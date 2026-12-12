@@ -6,7 +6,6 @@ import {
   CircleHelp,
   Link2,
   List,
-  Paperclip,
   Pin,
   FolderOpen,
   Tag,
@@ -23,7 +22,6 @@ import { HtmlReportFrame } from '../components/HtmlReportFrame';
 import { BoardOnReport } from '../components/map/views/board/BoardOnReport';
 import { OwnerMenu } from '../components/OwnerMenu';
 import { FillMark, WaitingCount } from '../components/Marks';
-import { SourceChip } from '../components/SourceChip';
 import { TaskDetailsDrawer } from '../components/TaskDetails';
 import { Spinner } from '../components/WorkingSign';
 import { projectCrumb } from '../components/ProjectHeader';
@@ -153,7 +151,6 @@ export function ReportReaderPage() {
     useWorkspace();
   const navigate = useNavigate();
 
-  const [showSourcesBar, setShowSourcesBar] = useState(false);
   const [sections, setSections] = useState<ReportSection[]>([]);
   const [fieldTotals, setFieldTotals] = useState<ReportFieldTotals | null>(null);
   const [activeSectionIndex, setActiveSectionIndex] = useState(0);
@@ -444,7 +441,6 @@ export function ReportReaderPage() {
 
   const cert = certaintyMeta(doc.certainty);
   // One connection graph for the Connected strip, the waiting count and the decision rows below
-  const sourceFiles = connections.files;
   const linkedDecisions = connections.decisions;
   const openLinked = linkedDecisions.filter((d) => d.status === 'open').length;
   const panelDecision = decisionPanel.openId
@@ -665,19 +661,6 @@ export function ReportReaderPage() {
               )}
             </button>
 
-            <button
-              type="button"
-              onClick={() => setShowSourcesBar((v) => !v)}
-              title={`Sources (${sourceFiles.length})`}
-              aria-label={`Sources (${sourceFiles.length})`}
-              aria-expanded={showSourcesBar}
-              className="ph-icon-btn tabular inline-flex items-center gap-1.5 px-2 text-body font-semibold"
-              style={
-                showSourcesBar ? { color: 'var(--accent)', borderColor: 'var(--accent)' } : undefined
-              }
-            >
-              <Paperclip className="h-3.5 w-3.5" aria-hidden="true" /> {sourceFiles.length}
-            </button>
             <OwnerMenu
               kind="report"
               id={doc.id}
@@ -687,33 +670,6 @@ export function ReportReaderPage() {
               onDeleted={() => navigate(`/projects/${project.id}/docs`)}
             />
           </>
-        }
-        below={
-          showSourcesBar && (
-            <div
-              className="border-t py-2.5"
-              style={{ borderColor: 'var(--line)', background: 'var(--bg)' }}
-            >
-              <div className={`${PAGE_COLUMN} flex items-start gap-2`} data-sources-row="">
-                {/* The clip sits on the first row; wrapped chips line up under the first chip */}
-                <span className="inline-flex h-ctl-sm shrink-0 items-center">
-                  <Paperclip className="h-3.5 w-3.5 text-[var(--mute)]" aria-label="Sources" />
-                </span>
-                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                  {sourceFiles.length === 0 ? (
-                    <span
-                      className="inline-flex h-ctl-sm items-center text-body"
-                      style={{ color: 'var(--mute)' }}
-                    >
-                      No sources
-                    </span>
-                  ) : (
-                    sourceFiles.map((file) => <SourceChip key={file.id} file={file} />)
-                  )}
-                </div>
-              </div>
-            </div>
-          )
         }
       />
 

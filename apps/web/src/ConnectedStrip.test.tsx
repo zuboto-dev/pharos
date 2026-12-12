@@ -116,7 +116,7 @@ describe('Report page: Connected strip', () => {
     expect(several.firstElementChild?.textContent).toBe('Sources');
   });
 
-  it('lists the decision (opening its panel) and the sources, and the sources count agrees', () => {
+  it('lists the decision (opening its panel) and the sources once, without a duplicate top-bar row', () => {
     const { container } = renderAt('/projects/prj_permit/docs/doc_prm_escrow', linkedData());
     const el = strip(container, 'report');
     const taskIds = () =>
@@ -160,7 +160,8 @@ describe('Report page: Connected strip', () => {
       'file_prm_zoning',
       'file_prm_plan',
     ]);
-    expect(screen.getByRole('button', { name: `Sources (${files.length})` })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Sources \(\d+\)$/ })).toBeNull();
+    expect(container.querySelector('[data-sources-row]')).toBeNull();
 
     // The decision row below the report stays
     expect(

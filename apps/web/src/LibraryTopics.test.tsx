@@ -132,7 +132,9 @@ function renderReader(data: WorkspaceData) {
     <WorkspaceProvider initialData={data} initialConnectionMode="offline">
       <MemoryRouter initialEntries={['/projects/prj_rem/docs/doc_rem_batch']}>
         <Routes>
-          <Route path="/projects/:projectId/docs/:docId" element={<ReportReaderPage />} />
+          <Route element={<AppShell />}>
+            <Route path="/projects/:projectId/docs/:docId" element={<ReportReaderPage />} />
+          </Route>
         </Routes>
       </MemoryRouter>
     </WorkspaceProvider>,
@@ -201,10 +203,13 @@ describe('Library wording: Topic, never Folder', () => {
     }
   });
 
-  it('the report page Sources bar shows no "Folder"', () => {
+  it('the report page Connected strip shows sources without "Folder" or a duplicate top-bar row', () => {
     const { container } = renderReader(mappedWorkspace());
-    fireEvent.click(screen.getByRole('button', { name: /^Sources \(/ }));
-    expect(container.querySelectorAll('[data-source-chip]').length).toBe(3);
+    const strip = container.querySelector('[data-connected-strip="report"]')!;
+    expect(strip).not.toBeNull();
+    expect(strip.querySelectorAll('[data-connected-file]').length).toBe(3);
+    expect(screen.queryByRole('button', { name: /^Sources \(/ })).toBeNull();
+    expect(container.querySelector('[data-sources-row]')).toBeNull();
     expect(screenWords(container)).not.toMatch(/folder/i);
   });
 });
@@ -310,7 +315,7 @@ describe('Source locations: each type shows its label and the right action', () 
     expect(row.querySelector('a')!.getAttribute('href')).toBe(CLOUD_URL);
   });
 
-  it('topic chips and the report Sources bar carry the same label and actions', async () => {
+  it('topic chips and the report Connected strip source preview carry the same label and actions', async () => {
     const lib = renderLibrary(mappedWorkspace());
     fireEvent.click(within(libraryMain(lib.container)).getByRole('button', { name: /^Audits/ }));
     const chip = lib.container.querySelector<HTMLElement>('[data-source-chip="file_rem_guide"]')!;
@@ -324,22 +329,35 @@ describe('Source locations: each type shows its label and the right action', () 
     expect(
       within(proofChip).getByRole('button', { name: 'Preview Signed-Proof.pdf' }),
     ).toBeTruthy();
+    // A local source chip shows its short path and copies the full path without creating a link
+    const localChip = lib.container.querySelector<HTMLElement>(
+      '[data-source-chip="file_rem_audit"]',
+    )!;
+    expect(localChip.textContent).toContain('Local');
+    expect(localChip.textContent).toContain(SHORT['file_rem_audit']);
+    expect(localChip.textContent).not.toContain(LOCAL_PATH);
+    expect(localChip.querySelector('[data-source-path]')!.getAttribute('title')).toBe(LOCAL_PATH);
+    expect(localChip.querySelector('a')).toBeNull();
+    fireEvent.click(within(localChip).getByRole('button', { name: /^Copy path of / }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(LOCAL_PATH));
     // The name still opens the preview
     fireEvent.click(within(chip).getByRole('button', { name: 'WCAG-SignOff-Checklist.pdf' }));
     expect(screen.getByRole('dialog', { name: 'Source: WCAG-SignOff-Checklist.pdf' })).toBeTruthy();
     lib.unmount();
 
     const reader = renderReader(mappedWorkspace());
-    fireEvent.click(screen.getByRole('button', { name: /^Sources \(/ }));
-    const local = reader.container.querySelector<HTMLElement>(
-      '[data-source-chip="file_rem_audit"]',
-    )!;
-    expect(local.textContent).toContain('Local');
-    expect(local.textContent).toContain(SHORT['file_rem_audit']);
-    expect(local.textContent).not.toContain(LOCAL_PATH);
-    expect(local.querySelector('[data-source-path]')!.getAttribute('title')).toBe(LOCAL_PATH);
-    expect(local.querySelector('a')).toBeNull();
-    fireEvent.click(within(local).getByRole('button', { name: /^Copy path of / }));
+    expect(screen.queryByRole('button', { name: /^Sources \(/ })).toBeNull();
+    expect(reader.container.querySelector('[data-sources-row]')).toBeNull();
+    const strip = reader.container.querySelector<HTMLElement>('[data-connected-strip="report"]')!;
+    fireEvent.click(strip.querySelector<HTMLElement>('[data-connected-file="file_rem_audit"]')!);
+    const dialog = screen.getByRole('dialog', { name: 'Source: Batch03-QA-Log.csv' });
+    const loc = dialog.querySelector<HTMLElement>('[data-source-location]')!;
+    expect(loc.textContent).toContain('Local');
+    expect(loc.textContent).toContain(SHORT['file_rem_audit']);
+    expect(loc.textContent).not.toContain(LOCAL_PATH);
+    expect(loc.querySelector('[data-source-path]')!.getAttribute('title')).toBe(LOCAL_PATH);
+    expect(loc.querySelector('a')).toBeNull();
+    fireEvent.click(within(loc).getByRole('button', { name: /^Copy path of / }));
     await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(LOCAL_PATH));
   });
 

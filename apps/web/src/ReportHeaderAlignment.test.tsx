@@ -1,13 +1,12 @@
 /*
  * The report page's header lines up: the sidebar head and the top bar share one 52 px row and
  * bottom line, the path gives way on narrow screens instead of running under the buttons, every
- * icon button in the bar is one 28 px square, the strip labels centre on their first row, and the
- * sources row keeps wrapped chips under the first chip.
+ * icon button in the bar is one 28 px square, and the strip labels centre on their first row.
  *
  * jsdom has no layout, so these check the classes that produce the alignment; the pixel numbers
  * were measured in a real browser.
  */
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { AppShell } from './components/AppShell';
@@ -106,17 +105,14 @@ describe('The path in the top bar gives way on narrow screens', () => {
 });
 
 describe('Every button in the report bar is one 28 px square on one line', () => {
-  it('pin and the actions menu are 28 x 28; sources has even padding; none sets size inline', () => {
+  it('pin and the actions menu are 28 x 28; none sets size inline; no duplicate sources button', () => {
     const { container } = renderReport();
     const actions = container.querySelector('[data-top-bar-actions]')!;
 
     const pin = screen.getByRole('button', { name: /^(Pin|Unpin) report$/ });
     expect(classes(pin)).toEqual(expect.arrayContaining(['ph-icon-btn', 'w-ctl-sm', 'px-0']));
 
-    const sources = screen.getByRole('button', { name: /^Sources \(\d+\)$/ });
-    expect(classes(sources)).toEqual(
-      expect.arrayContaining(['ph-icon-btn', 'inline-flex', 'items-center', 'px-2']),
-    );
+    expect(screen.queryByRole('button', { name: /^Sources \(\d+\)$/ })).toBeNull();
 
     const menu = actions.querySelector('[aria-haspopup="menu"]:not([aria-label^="Jump"])');
     expect(menu).not.toBeNull();
@@ -168,7 +164,7 @@ describe('The sidebar head meets the top bar on one line', () => {
   });
 });
 
-describe('The connected strip and the sources row line up', () => {
+describe('The connected strip lines up and owns report sources alone', () => {
   it('each strip label is one row tall and as wide as the widest label, centred on its first row', () => {
     const { container } = renderReport();
     const strip = container.querySelector('[data-connected-strip="report"]');
@@ -188,18 +184,18 @@ describe('The connected strip and the sources row line up', () => {
     }
   });
 
-  it('the paperclip sits on the first row; wrapped chips line up under the first chip', () => {
-    renderReport();
-    fireEvent.click(screen.getByRole('button', { name: /^Sources \(\d+\)$/ }));
-    const row = document.querySelector('[data-sources-row]')!;
-    expect(row).not.toBeNull();
-    expect(classes(row)).toEqual(expect.arrayContaining(['flex', 'items-start']));
-    expect(classes(row)).not.toContain('flex-wrap');
-    const [clip, chips] = [...row.children];
-    expect(classes(clip)).toEqual(expect.arrayContaining(['h-ctl-sm', 'shrink-0', 'items-center']));
-    expect(clip!.querySelector('[aria-label="Sources"]')).not.toBeNull();
-    expect(classes(chips)).toEqual(
-      expect.arrayContaining(['flex', 'min-w-0', 'flex-1', 'flex-wrap', 'items-center']),
+  it('renders linked sources once in ConnectedStrip with wrapped items aligned under the first source', () => {
+    const { container } = renderReport();
+    expect(screen.queryByRole('button', { name: /^Sources \(\d+\)$/ })).toBeNull();
+    expect(container.querySelector('[data-sources-row]')).toBeNull();
+    const filesGroup = container.querySelector(
+      '[data-connected-strip="report"] [data-connected-group="files"]',
+    )!;
+    expect(filesGroup).not.toBeNull();
+    expect(filesGroup.querySelectorAll('[data-connected-file]').length).toBeGreaterThan(0);
+    const [, items] = [...filesGroup.children];
+    expect(classes(items)).toEqual(
+      expect.arrayContaining(['flex', 'min-w-0', 'flex-wrap', 'items-center']),
     );
   });
 });

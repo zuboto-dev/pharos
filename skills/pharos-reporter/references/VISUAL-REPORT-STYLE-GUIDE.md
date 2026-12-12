@@ -106,8 +106,8 @@ Pharos already shows the project, folder, certainty and date above every report.
 
 ## 9. Links back to Pharos
 
-- **Open a source file:** `<button type="button" data-file-id="file_x">Ledger.csv</button>` or `window.pharos.openFile('file_x')`.
-- **Explain a term in place (Pillar 3):** add `data-tip="Plain explanation"` and a short `data-explain="term"` (under 60 characters) to any unfamiliar word or phrase (for example, `<span data-tip="Your share of shared building costs" data-explain="Pro-Rata Share">Pro-Rata Share</span>`). Pharos automatically adds keyboard focus, a subtle dotted underline, and an in-place light/dark explanation popover on click or Enter. Never stuff the full explanation sentence into `data-explain`. For a full domain-learning report, copy `examples/04-domain-primer-report.html`.
+- **Open a source file:** `<button type="button" data-file-id="file_x">Ledger.csv</button>` or `window.pharos.openFile('file_x')`. Place `data-file-id` citations inline beside the claims or figures they support rather than adding a redundant trailing "Sources" section at the bottom of the report.
+- **Explain a term in place (Pillar 3):** add `data-tip="Plain explanation"` and a short `data-explain="term"` (under 60 characters) to any unfamiliar word or phrase (for example, `<span data-tip="Your share of shared building costs" data-explain="Pro-Rata Share">Pro-Rata Share</span>`). Pharos automatically adds keyboard focus, a subtle dotted underline, and an in-place light/dark explanation popover on click or Enter. Prefer `<span data-tip="..." data-explain="...">` over `<abbr title="...">` so native browser `title` tooltips never compete with Pharos's popover. Never stuff the full explanation sentence into `data-explain`. For a full domain-learning report, copy `examples/04-domain-primer-report.html`.
 - Keep scripts small and plain (`querySelectorAll`, `dataset`). No frameworks.
 
 ## 10. Fill-in fields

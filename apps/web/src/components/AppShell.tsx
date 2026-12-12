@@ -19,14 +19,14 @@ import type { WorkspaceData } from '@pharos/schema';
 import { NavLink, Outlet, useLocation, useSearchParams } from 'react-router';
 import { rememberOpened, sectionKey } from '../lib/finder';
 import { currentSectionTitle } from '../lib/pickOnScreen';
-import { waitingCounts, waitingTooltip } from '../lib/counts';
+import { DECISION_TONE, waitingCounts, waitingTooltip } from '../lib/counts';
 import { useNarrowScreen, useSidebarPinned } from '../lib/sidebar';
 import { useWorkspace } from '../state/workspace';
 import { PICK_TOGGLE_ATTR, usePickMode } from './ClipboardPicker';
 import { CopiedIcon, useCopiedTick } from './CopyReferenceButton';
 import { FindBox, type FindContext } from './FindBox';
 import { FilePreviewDrawer } from './FilePreviewDrawer';
-import { ConnectionDot, useConnectionState } from './Marks';
+import { ConnectionDot, WaitingCount, useConnectionState } from './Marks';
 import { PharosMark } from './PharosMark';
 import { SidebarMore } from './SidebarMore';
 import { SidebarProjects, SidebarTreeLayer } from './SidebarProjects';
@@ -306,7 +306,12 @@ export function AppShell() {
             }
           >
             <span>Portfolio</span>
-            <span data-portfolio-count="" className="tabular text-small text-[var(--faint)]">
+            <span
+              data-portfolio-count=""
+              title={`${liveProjects(data.projects).length} ${liveProjects(data.projects).length === 1 ? 'active project' : 'active projects'}`}
+              aria-label={`${liveProjects(data.projects).length} ${liveProjects(data.projects).length === 1 ? 'active project' : 'active projects'}`}
+              className="tabular text-small text-[var(--faint)]"
+            >
               {liveProjects(data.projects).length}
             </span>
           </NavLink>
@@ -323,15 +328,11 @@ export function AppShell() {
           >
             <span>Inbox</span>
             {waiting.total > 0 && (
-              <span
-                data-count="waiting"
+              <WaitingCount
+                count={waiting.total}
                 title={waitingTooltip(waiting)}
-                aria-label={waitingTooltip(waiting)}
-                className="tabular text-small font-semibold"
-                style={{ color: 'var(--ink)' }}
-              >
-                {waiting.total}
-              </span>
+                countKey="waiting"
+              />
             )}
           </NavLink>
         </div>
@@ -541,7 +542,7 @@ export function AppShell() {
                   data-count="waiting-rail"
                   aria-hidden="true"
                   className="tabular absolute top-0.5 right-0.5 text-small font-semibold leading-none"
-                  style={{ color: 'var(--ink)' }}
+                  style={{ color: DECISION_TONE.fg }}
                 >
                   {waiting.total}
                 </span>

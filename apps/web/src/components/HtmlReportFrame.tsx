@@ -294,6 +294,7 @@ export function HtmlReportFrame({
       const msg = event.data as {
         type?: string;
         height?: number;
+        userAction?: boolean;
         deltaX?: unknown;
         deltaY?: unknown;
         deltaMode?: unknown;
@@ -315,14 +316,20 @@ export function HtmlReportFrame({
       } else if (msg.type === 'pharos:height' && typeof msg.height === 'number' && msg.height > 100) {
         const next = Math.min(Math.max(Math.ceil(msg.height), 260), MAX_FRAME_HEIGHT);
         if (next > heightRef.current) {
-          if (frozenRef.current) return;
-          const now = Date.now();
-          const recent = growthTimesRef.current.filter((at) => now - at < 2000);
-          recent.push(now);
-          growthTimesRef.current = recent;
-          if (recent.length > 15) {
-            frozenRef.current = true;
-            return;
+          if (msg.userAction === true) {
+            // Deliberate user action (e.g. expanding <details>) resets a prior load-time freeze
+            frozenRef.current = false;
+            growthTimesRef.current = [];
+          } else {
+            if (frozenRef.current) return;
+            const now = Date.now();
+            const recent = growthTimesRef.current.filter((at) => now - at < 2000);
+            recent.push(now);
+            growthTimesRef.current = recent;
+            if (recent.length > 15) {
+              frozenRef.current = true;
+              return;
+            }
           }
         }
         heightRef.current = next;

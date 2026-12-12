@@ -117,6 +117,30 @@ function findActiveScrollContainer(el: HTMLElement | null): HTMLElement | null {
   return null;
 }
 
+/** Shallow equality check so unchanged pharos:sections echoes never churn the sticky TOC listeners. */
+function sectionsEqual(a: readonly ReportSection[], b: readonly ReportSection[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x.title !== y.title || Math.abs(x.top - y.top) > 1) return false;
+    if (
+      x.fields?.total !== y.fields?.total ||
+      x.fields?.answered !== y.fields?.answered ||
+      x.fields?.openKey !== y.fields?.openKey
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function fieldTotalsEqual(a: ReportFieldTotals | null, b: ReportFieldTotals | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.total === b.total && a.answered === b.answered && a.keys.length === b.keys.length;
+}
+
 export function ReportReaderPage() {
   const { projectId, docId } = useParams();
   const { data, getProject, getDocument, togglePinDocument, markDocumentViewed, isPending } =
@@ -153,6 +177,14 @@ export function ReportReaderPage() {
     if (hash !== '#comments' || !activeDocId) return;
     document.getElementById('comments')?.scrollIntoView?.({ block: 'start' });
   }, [hash, activeDocId]);
+
+  const handleSectionsChange = useCallback((next: ReportSection[]) => {
+    setSections((prev) => (sectionsEqual(prev, next) ? prev : next));
+  }, []);
+
+  const handleFieldTotalsChange = useCallback((next: ReportFieldTotals | null) => {
+    setFieldTotals((prev) => (fieldTotalsEqual(prev, next) ? prev : next));
+  }, []);
 
   const handleFrameElement = useCallback((el: HTMLIFrameElement | null) => {
     frameElRef.current = el;
@@ -701,8 +733,8 @@ export function ReportReaderPage() {
                 projectId={project.id}
                 documentId={doc.id}
                 version={doc.updatedAt}
-                onSectionsChange={setSections}
-                onFieldTotalsChange={setFieldTotals}
+                onSectionsChange={handleSectionsChange}
+                onFieldTotalsChange={handleFieldTotalsChange}
                 onFrameElement={handleFrameElement}
                 onFieldSaveStatusChange={handleFieldSaveStatusChange}
                 onOpenTask={openTaskPanel}

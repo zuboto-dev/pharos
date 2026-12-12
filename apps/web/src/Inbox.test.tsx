@@ -235,7 +235,7 @@ describe('Inbox: one list of what waits on the owner', () => {
       within(screen.getByRole('listbox', { name: 'Show' }))
         .getAllByRole('option')
         .map((o) => o.textContent),
-    ).toEqual(['All', 'Decisions', 'Comments']);
+    ).toEqual(['All', 'Decisions', 'Comments', 'New reports']);
     fireEvent.click(screen.getByRole('option', { name: 'Comments' }));
     expect(container.querySelectorAll('[data-comment-row]')).toHaveLength(3);
     expect(container.querySelector('[data-decision-row]')).toBeNull();
@@ -322,5 +322,30 @@ describe('The Inbox filtered to one project (?project=<id>)', () => {
       String(waitingCounts(data).total),
     );
     expect(container.querySelectorAll('[data-comment-row]')).toHaveLength(ownerComments(data).length);
+  });
+});
+
+describe('Inbox new-report arrival separation (F3 & F4)', () => {
+  it('lists unread reports in New reports without inflating waiting-on-you counts', () => {
+    const data = structuredClone(INITIAL_WORKSPACE);
+    const unreadDoc = data.documents.find((d) => d.projectId === 'prj_permit')!;
+    unreadDoc.lastViewedAt = undefined;
+    for (const d of data.documents) {
+      if (d.id !== unreadDoc.id) d.lastViewedAt = '2026-12-10T00:00:00.000Z';
+    }
+    const { container } = inbox(data);
+    // Waiting count stays decisions + comments only
+    expect(Number(container.querySelector('h1 [data-count="waiting"]')!.textContent)).toBe(
+      waitingCounts(data).total,
+    );
+    // New reports appear separately with blue unread cue
+    expect(container.querySelector('[data-count="new-reports"]')?.textContent).toBe('1');
+    expect(container.querySelector(`[data-new-report-row="${unreadDoc.id}"]`)).toBeTruthy();
+
+    // Filtering Show -> New reports isolates them
+    fireEvent.click(screen.getByRole('combobox', { name: /Show/ }));
+    fireEvent.click(screen.getByRole('option', { name: 'New reports' }));
+    expect(container.querySelector(`[data-new-report-row="${unreadDoc.id}"]`)).toBeTruthy();
+    expect(container.querySelector('[data-decision-row]')).toBeNull();
   });
 });

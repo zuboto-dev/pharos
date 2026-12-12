@@ -919,6 +919,69 @@ export function lintVisualReportHtml(
 }
 
 /**
+ * Turns plain-English report quality warnings into concrete, first-pass remediation hints
+ * for MCP agents so reports clear with 0 warnings on the first retry (or first publish).
+ */
+export function buildReportLintHints(
+  warnings: readonly string[],
+  meta?: { sourceFileIds?: readonly string[] },
+): string[] {
+  const hints: string[] = [];
+  for (const w of warnings) {
+    const low = w.toLowerCase();
+    if (low.includes('no visual element')) {
+      hints.push(
+        'Add a .kpis strip (<div class="kpis"><div class="kpi">...</div></div>), a declarative <figure data-pharos-diagram="flow"> / <figure data-pharos-chart="..."> block, or a structured <table>.',
+      );
+    } else if (low.includes('words appear before the first visual')) {
+      hints.push(
+        'Move the .kpis strip or opening visual directly under <h1> and the 1-sentence <p class="lead"> so <= 90 words precede the first visual.',
+      );
+    } else if (low.includes('data-file-id')) {
+      const ids = (meta?.sourceFileIds ?? []).slice(0, 4);
+      const example =
+        ids.length > 0
+          ? ` (e.g. ${ids.map((id) => `<button type="button" data-file-id="${id}">...</button>`).join(', ')})`
+          : '';
+      hints.push(`Add clickable source buttons in the HTML for attached sourceFileIds${example}.`);
+    } else if (low.includes('wrong theme switch')) {
+      hints.push('Replace [data-theme="dark"] selectors with html.dark (or drop custom theme CSS and rely on .pharos-editorial tokens).');
+    } else if (low.includes('bare numbers instead of titles')) {
+      hints.push('Give every <section class="sec" data-section="..."> a short readable conclusion title instead of a bare number.');
+    } else if (low.includes('placed in a term name')) {
+      hints.push('Keep data-explain under 60 characters (term name only) and put the plain-English explanation in data-tip="...".');
+    } else if (low.includes('boxed cards')) {
+      hints.push('Replace repeated .card containers with .pharos-editorial open tables, .compare two-column layouts, or thin ruled lists.');
+    } else if (low.includes('left-stripe callout')) {
+      hints.push('Replace thick colored border-left boxes with <div class="callout"> or <aside class="side"> from the Swiss Base Kit.');
+    } else if (low.includes('eyebrow label')) {
+      hints.push('Remove the .eyebrow / .kicker element above <h1>; Pharos already shows project and topic breadcrumbs in the top bar.');
+    } else if (low.includes('rounded status pills')) {
+      hints.push('Replace .pill walls with quiet <span class="st"><span class="dot"></span>Label</span> marks or plain table text.');
+    } else if (low.includes('too many chart colors') || low.includes('accent colours found')) {
+      hints.push('Use Pharos kit tokens (--accent blue, --warn orange only for owner-waiting, --danger red for errors, neutral --ink/--mute/--line).');
+    } else if (low.includes('step-circle')) {
+      hints.push('Replace numbered step-circle cards with <ol class="steps"> from the Swiss Base Kit.');
+    } else if (low.includes('headline repeats')) {
+      hints.push('Remove the KPI ratio (e.g. N/M) from <h1> so the headline states the conclusion while .kpis carries the numbers.');
+    } else if (low.includes('long unbroken paragraph')) {
+      hints.push('Split paragraphs over 180 words into a table, bullet list, visual diagram, or <details> block.');
+    } else if (low.includes('small capitals')) {
+      hints.push('Remove uppercase + wide letter-spacing (> 0.05em) styles; use sentence case with default kit typography.');
+    } else if (low.includes('rounded corners above 4 px')) {
+      hints.push('Keep border-radius at 0–2px (or drop custom border-radius and rely on .pharos-editorial).');
+    } else if (low.includes('fixed white background')) {
+      hints.push('Replace fixed #fff/white/#f5f5f5 fills in SVGs/diagrams with none, var(--tint), var(--ink), or var(--rule-strong).');
+    } else if (low.includes('internal pharos ids')) {
+      hints.push('Replace raw Pharos IDs in visible prose and takeaway with human-readable titles; keep IDs strictly inside data-file-id/data-item-id attributes.');
+    } else if (low.includes('takeaway')) {
+      hints.push('Write takeaway as one plain-English conclusion sentence between 10 and 240 characters.');
+    }
+  }
+  return hints;
+}
+
+/**
  * Pick mode inside a report ('pharos:pick-*' messages). Its own block inside the bridge script:
  * the page sends 'pharos:pick-start' / 'pharos:pick-end' (only from the parent window, like
  * 'pharos:outline-field'); while on, the pointer is a crosshair and the thing under it gets an
@@ -1845,10 +1908,47 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
   var pendingFieldCount = 0;
   var applyingFields = false;
   var fieldsRequested = false;
-  function sendHeight(){
+  var layoutTimer = null;
+  function measureContentHeight(){
+    var body = document.body;
+    if (!body) return document.documentElement.scrollHeight || 0;
+    var bodyScroll = body.scrollHeight || 0;
+    var bodyOffset = body.offsetHeight || 0;
+    var maxBottom = 0;
     try {
-      var h = Math.max(document.documentElement.scrollHeight || 0, document.body ? document.body.scrollHeight : 0);
-      if (h > 0) window.parent.postMessage({ type: 'pharos:height', height: h }, '*');
+      var bodyRect = body.getBoundingClientRect ? body.getBoundingClientRect() : null;
+      var style = window.getComputedStyle ? window.getComputedStyle(body) : null;
+      var padBottom = style ? (parseFloat(style.paddingBottom) || 0) : 0;
+      var marginBottom = style ? (parseFloat(style.marginBottom) || 0) : 0;
+      if (bodyRect && bodyRect.height > 0) {
+        maxBottom = Math.ceil(bodyRect.height + marginBottom);
+      }
+      var kids = body.children || [];
+      for (var i = 0; i < kids.length; i++) {
+        var k = kids[i];
+        if (!k || !k.getBoundingClientRect) continue;
+        var tag = k.tagName ? k.tagName.toUpperCase() : '';
+        if (tag === 'SCRIPT' || tag === 'STYLE') continue;
+        var r = k.getBoundingClientRect();
+        if (r.height > 0 || r.width > 0) {
+          var b = Math.ceil(r.bottom + (window.scrollY || 0) + padBottom + marginBottom);
+          if (b > maxBottom) maxBottom = b;
+        }
+      }
+    } catch (e) {}
+    // Prefer body content bounds over documentElement.scrollHeight so collapsing <details> can shrink cleanly.
+    var measured = Math.max(bodyScroll, bodyOffset, maxBottom);
+    if (measured > 0) return measured;
+    return document.documentElement.scrollHeight || 0;
+  }
+  function sendHeight(userAction){
+    try {
+      var h = measureContentHeight();
+      if (h > 0) {
+        var payload = { type: 'pharos:height', height: h };
+        if (userAction || (Date.now() - lastClickAt <= 1200)) payload.userAction = true;
+        window.parent.postMessage(payload, '*');
+      }
     } catch (e) {}
   }
   function getFieldKind(el){
@@ -2193,9 +2293,16 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
       sendSections();
     }, typeof delay === 'number' ? delay : 80);
   }
-  function sendLayout(){
-    sendHeight();
+  function sendLayout(userAction){
+    sendHeight(userAction);
     scheduleSections(80);
+  }
+  function scheduleLayout(delay, userAction){
+    if (layoutTimer) clearTimeout(layoutTimer);
+    layoutTimer = setTimeout(function(){
+      layoutTimer = null;
+      sendLayout(userAction);
+    }, typeof delay === 'number' ? delay : 40);
   }
   function postExplain(term){
     if (typeof term !== 'string') return;
@@ -2250,10 +2357,10 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
   }
   document.addEventListener('input', onCountEvent, true);
   document.addEventListener('change', onCountEvent, true);
-  document.addEventListener('toggle', function(){ scheduleSections(80); }, true);
+  document.addEventListener('toggle', function(){ scheduleLayout(30, true); }, true);
   if (typeof MutationObserver !== 'undefined' && document.body) {
     try {
-      new MutationObserver(function(){ scheduleSections(120); }).observe(document.body, {
+      new MutationObserver(function(){ scheduleLayout(80, false); }).observe(document.body, {
         subtree: true,
         childList: true,
         attributes: true,
@@ -2744,18 +2851,21 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
     } catch (e) {}
   }, { passive: false });
   if (typeof ResizeObserver !== 'undefined') {
-    var ro = new ResizeObserver(sendLayout);
+    var ro = new ResizeObserver(function(){ scheduleLayout(40, false); });
     if (document.body) ro.observe(document.body);
   }
-  window.addEventListener('resize', function(){ scheduleSections(80); });
+  window.addEventListener('resize', function(){ scheduleLayout(80, false); });
   window.addEventListener('load', function(){
     wireTermAccessibility();
-    sendHeight();
+    sendHeight(false);
     scheduleSections(0);
     requestFields();
   });
   document.addEventListener('load', function(ev){
-    if (ev && ev.target && ev.target.tagName === 'IMG') sendLayout();
+    if (ev && ev.target && (ev.target.tagName === 'IMG' || ev.target.tagName === 'VIDEO')) scheduleLayout(40, false);
+  }, true);
+  document.addEventListener('loadedmetadata', function(ev){
+    if (ev && ev.target && ev.target.tagName === 'VIDEO') scheduleLayout(40, false);
   }, true);
   if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
     document.fonts.ready.then(function(){ sendLayout(); }, function(){});

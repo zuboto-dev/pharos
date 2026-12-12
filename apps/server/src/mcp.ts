@@ -7,6 +7,7 @@ import {
   ProjectSnapshotInputSchema,
   PublishDocumentInputSchema,
   UpsertProgressInputSchema,
+  buildReportLintHints,
   validateReportCharts,
   validateReportDiagrams,
   validateVisualReportHtml,
@@ -167,7 +168,7 @@ export function createPharosMcpServer(
     {
       title: 'Publish Visual Report',
       description:
-        'Publish a self-contained interactive HTML/CSS/SVG editorial visual report under a project topic (or folder; validated for CSP safety; rejects raw Markdown). Build every new report on Pharos\'s Swiss Base Kit: add class=\"page pharos-editorial\" on <main> (or class=\"pharos-editorial\" on <body>) and use its classes (.lead, .kpis/.kpi with .val/.lab/.delta, section.sec, .sec-grid, aside.side, open table with .num, .st/.dot, details, button[data-file-id]); it already gives one sans typeface, near-black ink, one blue accent, orange only for what waits on the owner, hairline rules, 0-2 px corners and light/dark through html.dark, so add little or no CSS of your own. Avoid card soup, thick left-stripe boxes, eyebrows above <h1>, spaced capitals, rounded boxes above 4 px, more than 2 accent colours, pill walls, rainbow chart palettes, step-circle cards, [data-theme="dark"], bare-number data-section, or long prose inside data-explain (use data-tip for explanations). If the response includes revisionNeeded: true, fix every item in qualityWarnings and re-call publish_document with the same id (at most 2 revision rounds, then report any remaining notes to the owner). Pass requestId to fulfill an open request, or fieldValues to prefill/update data-field inputs; re-publishing with the same id preserves saved field values and comments. To draw a board on the project map, publish with kind "board" (topic "Boards") and put the board in the HTML as <script type="application/pharos-board+json">{"title":"…","nodes":[{"id":"a","ref":"task:<id>"},{"id":"g","label":"Goal","kind":"goal"}],"edges":[{"from":"a","to":"g","label":"…"}]}</script>; ref is task:, decision:, report: or file: plus an id in this project; x/y are optional (laid out by itself); at most 60 nodes; Pharos shows the live state of each ref. Draw only what no map view already shows.',
+        'Publish a self-contained interactive HTML/CSS/SVG editorial visual report under a project topic (or folder; validated for CSP safety; rejects raw Markdown). First-pass 0-warning checklist: (1) wrap in <main class="page pharos-editorial"> and put .kpis or first visual within <=90 words; (2) cite attached sourceFileIds with <button data-file-id="...">; (3) use html.dark tokens only (never [data-theme="dark"] or fixed white diagram fills); (4) use readable data-section titles and short data-explain (<60 chars) with details in data-tip; (5) never print raw internal Pharos IDs in visible prose/takeaway or repeat KPI ratios in <h1>. Build on Pharos\'s Swiss Base Kit (.lead, .kpis/.kpi with .val/.lab/.delta, section.sec, .sec-grid, aside.side, open table with .num, .st/.dot, details, button[data-file-id]); avoid card soup, thick left-stripe boxes, eyebrows above <h1>, spaced capitals, rounded boxes above 4 px, more than 2 accent colours, pill walls, rainbow chart palettes, and step-circle cards. If the response includes revisionNeeded: true, apply every item in fixHints/qualityWarnings and re-call publish_document with the same id (at most 2 revision rounds, then report any remaining notes to the owner). Pass requestId to fulfill an open request, or fieldValues to prefill/update data-field inputs; re-publishing with the same id preserves saved field values and comments. To draw a board on the project map, publish with kind "board" (topic "Boards") and put the board in the HTML as <script type="application/pharos-board+json">{"title":"…","nodes":[{"id":"a","ref":"task:<id>"},{"id":"g","label":"Goal","kind":"goal"}],"edges":[{"from":"a","to":"g","label":"…"}]}</script>; ref is task:, decision:, report: or file: plus an id in this project; x/y are optional (laid out by itself); at most 60 nodes; Pharos shows the live state of each ref. Draw only what no map view already shows.',
       inputSchema: PublishDocumentInputSchema,
       annotations: { idempotentHint: true },
     },
@@ -206,8 +207,11 @@ export function createPharosMcpServer(
           ...(res.qualityWarnings.length > 0
             ? {
                 revisionNeeded: true,
+                fixHints: buildReportLintHints(res.qualityWarnings, {
+                  sourceFileIds: res.document.sourceFileIds,
+                }),
                 revisionGuidance:
-                  'Fix every item in qualityWarnings (use html.dark, readable data-section titles, short data-explain with data-tip, and the Swiss Base Kit classes) and re-call publish_document with the same id — stop after at most 2 revision rounds and report any remaining notes to the owner.',
+                  'Apply each concrete hint in fixHints to clear qualityWarnings (use html.dark, readable data-section titles, short data-explain with data-tip, and the Swiss Base Kit classes) and re-call publish_document with the same id — stop after at most 2 revision rounds and report any remaining notes to the owner.',
               }
             : {}),
           ...(res.fulfilledRequestId ? { fulfilledRequestId: res.fulfilledRequestId } : {}),

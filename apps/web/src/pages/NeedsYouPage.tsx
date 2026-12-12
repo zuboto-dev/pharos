@@ -1,19 +1,22 @@
 import { useMemo, useState, type ReactNode } from 'react';
-import { useSearchParams } from 'react-router';
-import { Check, CircleHelp, CornerDownRight, MessageSquareText } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router';
+import { CircleHelp, CornerDownRight, FileText, MessageSquareText } from 'lucide-react';
 import { DecisionDetailsPanel } from '../components/DecisionDetails';
 import { EmptyLine } from '../components/EmptyLine';
 import { DecisionRow } from '../components/DecisionRow';
 import { COMMENT_TONE, CommentRow } from '../components/InboxRows';
+import { UnreadMark } from '../components/Marks';
 import { Picker } from '../components/Picker';
 import { ProjectIcon } from '../components/ProjectIcon';
 import { PAGE_COLUMN, TopBar } from '../components/TopBar';
+import { isReportUnread, unreadCountTooltip } from '../lib/changes';
 import { buildSidebarTree } from '../lib/sidebarTree';
 import { DECISION_TONE, ownerComments, waitingCounts, waitingTooltip } from '../lib/counts';
 import { useDecisionParam } from '../lib/decisionDetails';
+import { formatShortDate } from '../lib/theme';
 import { useWorkspace } from '../state/workspace';
 
-type Show = 'all' | 'decisions' | 'comments';
+type Show = 'all' | 'decisions' | 'comments' | 'reports';
 
 function Section({
   label,
@@ -63,9 +66,16 @@ function RowList({ children }: { children: ReactNode }) {
 export function NeedsYouPage() {
   const { data } = useWorkspace();
   const tree = useMemo(() => buildSidebarTree(data.projects), [data.projects]);
-  const [show, setShow] = useState<Show>('all');
-  // One project only (?project=<id>), as the project header's waiting count links here
   const [params, setParams] = useSearchParams();
+  const initialShowParam = params.get('show');
+  const [show, setShow] = useState<Show>(
+    initialShowParam === 'decisions' ||
+      initialShowParam === 'comments' ||
+      initialShowParam === 'reports'
+      ? initialShowParam
+      : 'all',
+  );
+  // One project only (?project=<id>), as the project header's waiting count links here
   const projectParam = params.get('project');
   const project = projectParam ? data.projects.find((p) => p.id === projectParam) : undefined;
   const projectId = project?.id;
@@ -86,15 +96,25 @@ export function NeedsYouPage() {
   const openDecisions = data.decisions.filter((d) => d.status === 'open' && inProject(d));
   const resolvedDecisions = data.decisions.filter((d) => d.status !== 'open' && inProject(d));
   const comments = ownerComments(data, projectId);
+  const unreadReports = useMemo(
+    () =>
+      data.documents
+        .filter((d) => !d.archivedAt && isReportUnread(d) && inProject(d))
+        .sort((a, b) =>
+          a.updatedAt !== b.updatedAt ? (a.updatedAt < b.updatedAt ? 1 : -1) : a.id < b.id ? 1 : -1,
+        ),
+    [data.documents, projectId],
+  );
   const waiting = waitingCounts(data, projectId);
   const { openId, close } = useDecisionParam();
   const selected = openId ? data.decisions.find((d) => d.id === openId) : undefined;
   const shows = (kind: Show) => show === 'all' || show === kind;
-  // Nothing at all to show: one quiet line instead of two empty sections
+  // Nothing at all to show: one quiet line instead of empty sections
   const allEmpty =
     show === 'all' &&
     openDecisions.length === 0 &&
     comments.length === 0 &&
+    unreadReports.length === 0 &&
     resolvedDecisions.length === 0;
 
   return (
@@ -102,16 +122,30 @@ export function NeedsYouPage() {
       <TopBar crumbs={[{ label: 'Portfolio', to: '/' }, { label: 'Inbox' }]} />
       <div className={`${PAGE_COLUMN} space-y-8 py-7`}>
         <div className="flex items-center gap-4">
-          <h1 className="ph-title flex flex-1 items-baseline gap-3" title={waitingTooltip(waiting)}>
-            Inbox
-            <span
-              data-count={countKey('waiting')}
-              className="tabular font-normal"
-              style={{ color: 'var(--mute)' }}
-            >
-              {waiting.total}
-            </span>
-          </h1>
+          <div className="flex min-w-0 flex-1 items-baseline gap-4">
+            <h1 className="ph-title flex items-baseline gap-3" title={waitingTooltip(waiting)}>
+              Inbox
+              <span
+                data-count={countKey('waiting')}
+                className="tabular font-normal"
+                style={{ color: waiting.total > 0 ? DECISION_TONE.fg : 'var(--mute)' }}
+              >
+                {waiting.total}
+              </span>
+            </h1>
+            {unreadReports.length > 0 && (
+              <span
+                data-inbox-new-reports-badge=""
+                title={unreadCountTooltip(unreadReports.length)}
+                aria-label={unreadCountTooltip(unreadReports.length)}
+                className="tabular inline-flex items-center gap-1.5 text-body font-semibold"
+                style={{ color: 'var(--accent)' }}
+              >
+                <UnreadMark title={unreadCountTooltip(unreadReports.length)} />
+                {unreadReports.length} new {unreadReports.length === 1 ? 'report' : 'reports'}
+              </span>
+            )}
+          </div>
           <Picker
             label="Project"
             value={projectId ?? ''}
@@ -170,6 +204,11 @@ export function NeedsYouPage() {
                   <MessageSquareText className="h-3.5 w-3.5" style={{ color: COMMENT_TONE.fg }} />
                 ),
               },
+              {
+                value: 'reports',
+                label: 'New reports',
+                icon: <FileText className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />,
+              },
             ]}
           />
         </div>
@@ -220,6 +259,69 @@ export function NeedsYouPage() {
                     {comments.map((c) => (
                       <CommentRow key={c.id} comment={c} />
                     ))}
+                  </RowList>
+                )}
+              </Section>
+            )}
+
+            {!allEmpty && shows('reports') && (unreadReports.length > 0 || show === 'reports') && (
+              <Section
+                label="New reports"
+                count={unreadReports.length}
+                countKey={countKey('new-reports')}
+                color="var(--accent)"
+              >
+                {unreadReports.length === 0 ? (
+                  <EmptyLine text="All reports opened" />
+                ) : (
+                  <RowList>
+                    {unreadReports.map((doc) => {
+                      const docProject = data.projects.find((p) => p.id === doc.projectId);
+                      return (
+                        <div
+                          key={doc.id}
+                          data-new-report-row={doc.id}
+                          className="relative flex items-center gap-3 px-2 py-3 transition hover:bg-[var(--surface-2)]"
+                        >
+                          <UnreadMark title="Not opened yet" />
+                          {docProject && (
+                            <span title={docProject.name} className="inline-flex shrink-0">
+                              <ProjectIcon project={docProject} size="sm" />
+                            </span>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-baseline gap-2">
+                              <Link
+                                to={`/projects/${doc.projectId}/docs/${doc.id}`}
+                                className="truncate text-body font-semibold text-inherit no-underline after:absolute after:inset-0 hover:text-[var(--accent)]"
+                              >
+                                {doc.title}
+                              </Link>
+                              <span
+                                className="shrink-0 text-small"
+                                style={{ color: 'var(--faint)' }}
+                              >
+                                {doc.topic ?? doc.folder}
+                              </span>
+                            </div>
+                            {doc.takeaway && (
+                              <span
+                                className="mt-0.5 block truncate text-small"
+                                style={{ color: 'var(--mute)' }}
+                              >
+                                {doc.takeaway}
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            className="tabular shrink-0 text-small"
+                            style={{ color: 'var(--faint)' }}
+                          >
+                            {formatShortDate(doc.updatedAt)}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </RowList>
                 )}
               </Section>

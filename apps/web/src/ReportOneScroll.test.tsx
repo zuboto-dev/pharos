@@ -46,5 +46,14 @@ describe('A report has one scroll bar: the page', () => {
     const frozen = Number.parseInt(iframe.style.height, 10);
     expect(frozen).toBeLessThan(h);
     expect(frozen).toBeGreaterThanOrEqual(1000 + 15 * 500);
+
+    // A deliberate user toggle inside the frame still expands cleanly without clipping
+    const frameWindow = iframe.contentWindow!;
+    const toggleEv = new MessageEvent('message', {
+      data: { type: 'pharos:height', height: frozen + 1200, userAction: true },
+    });
+    Object.defineProperty(toggleEv, 'source', { value: frameWindow });
+    fireEvent(window, toggleEv);
+    expect(Number.parseInt(iframe.style.height, 10)).toBe(frozen + 1200);
   });
 });

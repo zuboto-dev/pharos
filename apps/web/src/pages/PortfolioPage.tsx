@@ -10,12 +10,17 @@ import {
   waitingTooltip,
 } from '../lib/counts';
 import { formatDeadlineCountdown, formatShortDate, statusMeta } from '../lib/theme';
-import { ChangedMark, WaitingCount, deadlineTone } from '../components/Marks';
+import { ChangedMark, UnreadMark, WaitingCount, deadlineTone } from '../components/Marks';
 import { InfoPopover, ProjectStatusLegend } from '../components/MarkLegends';
 import { FirstRunDone, FirstRunPanel } from '../components/FirstRunPanel';
 import { ProjectIcon } from '../components/ProjectIcon';
 import { PAGE_COLUMN, TopBar } from '../components/TopBar';
-import { changesTooltip, projectChanges } from '../lib/changes';
+import {
+  changesTooltip,
+  projectChanges,
+  unreadCountTooltip,
+  unreadReportCount,
+} from '../lib/changes';
 import { useWorkspace } from '../state/workspace';
 import { useCollapsedGroups } from '../lib/projectGroups';
 import { buildSidebarTree, liveProjects, showsSectionHeader, type TreeEntry } from '../lib/sidebarTree';
@@ -32,6 +37,13 @@ export function PortfolioPage() {
   // The same tree as the sidebar: Pinned first, then sections in the owner's order
   const tree = useMemo(() => buildSidebarTree(data.projects), [data.projects]);
   const { collapsed, toggle } = useCollapsedGroups();
+
+  const totalUnreadReports = useMemo(() => {
+    const liveIds = new Set(projects.map((p) => p.id));
+    return unreadReportCount(
+      data.documents.filter((d) => liveIds.has(d.projectId) && !d.archivedAt),
+    );
+  }, [data.documents, projects]);
 
   const nearest =
     projects
@@ -50,7 +62,9 @@ export function PortfolioPage() {
   const projectRow = (project: Project, child: boolean, inGroup = false) => {
     const stages = data.stages.filter((s) => s.projectId === project.id);
     const items = data.items.filter((i) => i.projectId === project.id);
-    const docCount = data.documents.filter((d) => d.projectId === project.id).length;
+    const projectDocs = data.documents.filter((d) => d.projectId === project.id && !d.archivedAt);
+    const docCount = projectDocs.length;
+    const unread = unreadReportCount(projectDocs);
     const fileCount = data.files.filter((f) => f.projectId === project.id).length;
     const projWaiting = waitingCounts(data, project.id);
     const changes = projectChanges(data, project);
@@ -170,6 +184,18 @@ export function PortfolioPage() {
             <span title={`${docCount} ${docCount === 1 ? 'report' : 'reports'}`}>
               {docCount} {docCount === 1 ? 'report' : 'reports'}
             </span>
+            {unread > 0 && (
+              <span
+                data-portfolio-unread={project.id}
+                title={unreadCountTooltip(unread)}
+                aria-label={unreadCountTooltip(unread)}
+                className="inline-flex items-center gap-1 font-semibold"
+                style={{ color: 'var(--accent)' }}
+              >
+                <UnreadMark title={unreadCountTooltip(unread)} />
+                {unread} new
+              </span>
+            )}
             <span title={`${fileCount} source ${fileCount === 1 ? 'file' : 'files'}`}>
               {fileCount} {fileCount === 1 ? 'file' : 'files'}
             </span>
@@ -243,6 +269,18 @@ export function PortfolioPage() {
                 <div className="tabular mt-1 text-title font-bold leading-tight">
                   {projects.length}
                 </div>
+                {totalUnreadReports > 0 && (
+                  <Link
+                    to="/inbox?show=reports"
+                    data-portfolio-total-unread=""
+                    title={unreadCountTooltip(totalUnreadReports)}
+                    className="tabular mt-1 inline-flex items-center gap-1.5 text-small font-semibold no-underline hover:underline"
+                    style={{ color: 'var(--accent)' }}
+                  >
+                    <UnreadMark title={unreadCountTooltip(totalUnreadReports)} />
+                    {totalUnreadReports} new {totalUnreadReports === 1 ? 'report' : 'reports'}
+                  </Link>
+                )}
               </div>
 
               <Link

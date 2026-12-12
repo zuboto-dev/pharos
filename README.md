@@ -6,33 +6,57 @@
 [![Node.js](https://img.shields.io/badge/Node-22.13%2B%20%7C%2024%20%7C%2026%2B-111111?style=flat-square)](./package.json)
 [![Website](https://img.shields.io/badge/Website-pharos.zuboto.com-0047ff?style=flat-square)](https://pharos.zuboto.com)
 
-[Project Site](https://pharos.zuboto.com) · [Documentation](https://pharos.zuboto.com/docs) · [Desktop App](./docs/DESKTOP-APP.md) · [Claude Desktop Setup](./docs/CLAUDE-DESKTOP.md) · [Self-Hosting Guide](./docs/SELF-HOSTING.md) · [Architecture Seams](./docs/ARCHITECTURE-SEAMS.md) · [Reporter Skill](./skills/pharos-reporter/SKILL.md)
+[Project Site](https://pharos.zuboto.com) · [Documentation](https://pharos.zuboto.com/docs) · [Download v0.3.0](https://github.com/zuboto-dev/pharos/releases/latest) · [Desktop App](./docs/DESKTOP-APP.md) · [Claude Desktop Setup](./docs/CLAUDE-DESKTOP.md) · [Self-Hosting Guide](./docs/SELF-HOSTING.md) · [Architecture Seams](./docs/ARCHITECTURE-SEAMS.md) · [Reporter Skill](./skills/pharos-reporter/SKILL.md)
+
+<p>
+  <a href="https://pharos.zuboto.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://pharos.zuboto.com/assets/readme-hero-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="https://pharos.zuboto.com/assets/readme-hero-light.png">
+      <img alt="Pharos — Your agents work in chaos. You decide in Pharos. Side-by-side comparison of streaming AI chat walls next to a calm Pharos workspace with live progress, proof files, and 1-click decisions." src="https://pharos.zuboto.com/assets/readme-hero-light.png">
+    </picture>
+  </a>
+</p>
 
 Pharos runs in one Node.js process backed by a single local SQLite database (`~/.pharos-v2/pharos.db`). AI agents publish progress, self-contained HTML/SVG visual reports, mapped source files, and structured decision cards through an exact **7-tool MCP surface** — so you can review every project in 30 seconds without walls of Markdown or chat clutter.
 
-> **Status:** `v0.3.0` — active daily-use open-source release (Apache-2.0).
+> **Status:** `v0.3.0` — active daily-use open-source release (Apache-2.0). Prebuilt installers for macOS, Windows, Linux, and Claude Desktop `.mcpb` are available on [GitHub Releases](https://github.com/zuboto-dev/pharos/releases/latest).
 
-![Pharos Portfolio overview showing five fictional starter projects with progress bars, current phase, cutoffs, and pending decision indicators](./docs/assets/01-portfolio-overview.png)
+---
 
-_Captured from the built-in fictional sample workspace (`PHAROS_SEED=1`)._
+## Real Work Radiates. Chat Only Scrolls.
+
+<p>
+  <a href="https://pharos.zuboto.com/#philosophy">
+    <img alt="Pharos philosophy animation: one question radiates outward, findings shift plans, monolithic chat fragments across threads, and Pharos anchors progress, visual briefs, and 1-click decisions." src="https://pharos.zuboto.com/assets/readme-philosophy.gif">
+  </a>
+</p>
+
+_One question never stays one. Findings shift the plan. Watch the full HD version at [pharos.zuboto.com/#philosophy](https://pharos.zuboto.com/#philosophy) ([direct MP4](https://pharos.zuboto.com/assets/pharos-philosophy.mp4))._
 
 ---
 
 ## Visual Walkthrough
 
-### 1. 30-Second Progress Scan & Interactive Project Map
+### 1. Portfolio Pulse & 30-Second Scan
+
+![Pharos Portfolio overview showing five fictional starter projects with progress bars, current phase, cutoffs, and pending decision indicators](./docs/assets/01-portfolio-overview.png)
+
+_Captured from the built-in fictional sample workspace (`PHAROS_SEED=1`)._
+
+### 2. Interactive Project Map
 
 Track multi-phase projects (including 1-level subprojects), task dependencies, deadlines, ownership, and live updates over Server-Sent Events (`/api/events`). Switch between **Plan**, **Timeline**, **Dependencies**, **Evidence**, **People**, and **Workflow** map views without digging through chat transcripts.
 
 ![Interactive Project Map Timeline view for Studio Permit & Launch showing five phases, task states, open decision marker, and target cutoffs](./docs/assets/02-project-map.png)
 
-### 2. Zero-Slop Visual Reports, Declarative Diagram Kit & Chart Kit
+### 3. Zero-Slop Visual Reports, Declarative Diagram Kit & Chart Kit
 
 Agents publish self-contained HTML/CSS/SVG briefs served inside a strict Content-Security-Policy sandbox (`/reports/:docId`) with zero external network calls. Every report builds on the **Swiss Base Kit** (`.pharos-editorial`), an **8-type declarative Diagram Kit**, and a **6-type declarative Chart Kit**, checked by a deterministic plain-language anti-slop linter with a 2-round self-correction signal. Reports include scroll-following section outlines (`data-section`), fill-in checklists (`data-field`), click-to-zoom images, and in-place term explanations (`data-tip` / `data-explain`).
 
 ![Swiss editorial visual report for Studio Permit & Launch in light mode showing the Connected Strip, hairline KPI metrics, compiled declarative flow diagram, and right-side section outline](./docs/assets/03-visual-report-light.png)
 
-### 3. Structured Decisions, Dark Mode Parity & Source Map
+### 4. Structured Decisions, Dark Mode Parity & Source Map
 
 Turn open questions into decision cards with options, trade-offs, a recommended default, and `decidedBy` provenance — right beside the report and its cited evidence. **Source Map** links tasks and reports to real files anywhere (`local`, `cloud`, `remote`, or `web`) with optional frozen local proof copies, and every workspace view and report switches cleanly between light and dark themes.
 

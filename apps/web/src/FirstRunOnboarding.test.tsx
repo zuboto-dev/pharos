@@ -116,9 +116,15 @@ describe('First-time onboarding alignment with pnpm pharos setup', () => {
       `{ "mcpServers": { "pharos": { "url": "${defaultUrl}" } } }`,
     );
 
-    // Claude Desktop .mcpb & Desktop App option includes bundle build command and live URL.
+    // Claude Code direct command uses --scope user to match setup.ts user-wide config.
+    const claudeSnippets = connectSnippets('claude', defaultUrl);
+    expect(claudeSnippets[1]?.text).toBe(
+      `claude mcp add --scope user --transport http pharos ${defaultUrl}`,
+    );
+
+    // Claude Desktop .mcpb & Desktop App option includes build + bundle command and live URL.
     const desktopSnippets = connectSnippets('desktop', defaultUrl);
-    expect(desktopSnippets[0]?.text).toBe('pnpm build:mcpb');
+    expect(desktopSnippets[0]?.text).toBe('pnpm build && pnpm build:mcpb');
     expect(desktopSnippets[1]?.text).toBe(defaultUrl);
 
     // First prompt explicitly asks for a visual brief.

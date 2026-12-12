@@ -116,7 +116,7 @@ export function connectSnippets(tab: AgentTab, url: string): ConnectSnippet[] {
       },
       {
         where: 'Or connect directly in terminal',
-        text: `claude mcp add --transport http pharos ${url}`,
+        text: `claude mcp add --scope user --transport http pharos ${url}`,
         label: 'Copy Claude Code command',
       },
     ];
@@ -153,7 +153,7 @@ export function connectSnippets(tab: AgentTab, url: string): ConnectSnippet[] {
     {
       where:
         'Claude Desktop (.mcpb) · build locally, then open dist/mcpb/pharos-*.mcpb (or download from Releases)',
-      text: 'pnpm build:mcpb',
+      text: 'pnpm build && pnpm build:mcpb',
       label: 'Copy Claude Desktop bundle command',
     },
     {

@@ -197,7 +197,7 @@ describe('Settings page', () => {
     fireEvent.click(screen.getByRole('combobox', { name: /Agent/ }));
     fireEvent.click(screen.getByRole('option', { name: 'Claude Code' }));
     expect(
-      screen.getAllByTestId('copy-text').some((el) => el.textContent?.includes('claude mcp add --transport http pharos')),
+      screen.getAllByTestId('copy-text').some((el) => el.textContent?.includes('claude mcp add --scope user --transport http pharos')),
     ).toBe(true);
   });
 

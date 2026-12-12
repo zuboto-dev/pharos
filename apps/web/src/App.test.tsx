@@ -1376,7 +1376,7 @@ describe('First screen: connect an agent, then the first project', () => {
     ).toBeTruthy();
     fireEvent.click(agentPicker());
     fireEvent.click(screen.getByRole('option', { name: 'Claude Code' }));
-    expect(screen.getByText(`claude mcp add --transport http pharos ${origin}/mcp`)).toBeTruthy();
+    expect(screen.getByText(`claude mcp add --scope user --transport http pharos ${origin}/mcp`)).toBeTruthy();
     fireEvent.click(agentPicker());
     fireEvent.click(screen.getByRole('option', { name: 'Codex' }));
     expect(agentPicker().textContent).toContain('Codex');
@@ -1386,7 +1386,7 @@ describe('First screen: connect an agent, then the first project', () => {
     expect(screen.getByText(`pnpm pharos setup --agent cursor --url ${origin}/mcp`)).toBeTruthy();
     fireEvent.click(agentPicker());
     fireEvent.click(screen.getByRole('option', { name: 'Claude Desktop (.mcpb) & Desktop App' }));
-    expect(screen.getByText('pnpm build:mcpb')).toBeTruthy();
+    expect(screen.getByText('pnpm build && pnpm build:mcpb')).toBeTruthy();
 
     const step1 = () => document.querySelector('[data-step="1"]') as HTMLElement;
     expect(step1().getAttribute('data-step-state')).toBe('current');

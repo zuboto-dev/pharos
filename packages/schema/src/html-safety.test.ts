@@ -29,13 +29,16 @@ describe('Report abbreviation and explained-term underline rules', () => {
     expect(lightReport).toContain(':where(abbr[title]){text-decoration:none}');
   });
 
-  it('clears text-decoration and uses a soft dotted border on [data-tip]/[data-explain] terms', () => {
+  it('clears text-decoration (preserving del/s/ins/u) and uses a soft dotted border on [data-tip]/[data-explain] terms', () => {
     const normalized = normalizeVisualReportHtml(
       '<main class="page pharos-editorial"><p><abbr title="Service Level Agreement" data-tip="Target uptime commitment" data-explain="SLA">SLA</abbr></p></main>',
       'Explained Term',
     );
     expect(normalized).toContain(
-      ':where([data-tip],[data-explain]):not(button):not(a):not(label):not(input):not(select):not(textarea):not(summary){text-decoration:none;border-bottom:1px dotted var(--faint,currentColor);cursor:help}',
+      ':where([data-tip],[data-explain]):not(button):not(a):not(label):not(input):not(select):not(textarea):not(summary){border-bottom:1px dotted var(--faint,currentColor);cursor:help}',
+    );
+    expect(normalized).toContain(
+      ':where([data-tip],[data-explain]):not(button):not(a):not(label):not(input):not(select):not(textarea):not(summary):not(del):not(s):not(ins):not(u){text-decoration:none}',
     );
   });
 });

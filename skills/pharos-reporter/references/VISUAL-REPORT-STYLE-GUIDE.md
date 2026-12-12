@@ -244,8 +244,13 @@ Reports may embed generated illustrations (for example from Nano Banana or anoth
 - **Use generated art for scenes and concepts, not data charts:** great for architectural cutaways, product mockups, physical workflows, and visual metaphors in Domain Primers. Keep inline `<svg>` for charts with exact numbers, crisp labels, interactive diagrams, and visuals that adapt to light and dark mode.
 - **No tiny text baked into generated images:** generate clean, text-free illustrations and keep all labels, callouts, and `FIG. n` captions in crisp HTML text beside or below the image.
 - **Compress to fit the 1.5 MB report limit:** base64 adds ~33% overhead. Resize wide visuals to ~1100–1300 px and compress to WebP or JPEG (~80–200 KB per image) so the whole HTML report stays well below 1.5 MB.
-- **Always include meaningful `alt` text and a `FIG. n` caption.** Give the image a soft `1px solid var(--rule)` border or rounded `8px` corners so light-toned art sits cleanly on both light and dark pages.
+- **Always include meaningful `alt` text and a `FIG. n` caption.** Give the image a soft `1px solid var(--rule)` border and sharp `0–2px` corners (never above `4px`) so light-toned art sits cleanly on both light and dark pages.
 - **Reading existing images:** when a project has photos, scans, or screenshots, inspect them and summarize or annotate the key findings visually rather than dumping huge raw scans into a report (attach the full original via `attach_file` and link it with `data-file-id`).
+- **Show concrete before/after proof in audits and reviews:** do not stop at a plain summary table when reporting bugs, reviews, or architectural fixes. Pair every catch and resolution with concrete visual evidence:
+  - `data-pharos-chart="dumbbell"` for measured before-and-after metrics (latency, contrast ratios, error rates, payload size);
+  - `data-pharos-diagram="sequence"` for race conditions, auth handshakes, or release pipelines;
+  - `data-pharos-diagram="tree"` for routing, policy, or decision branches;
+  - `.compare` side-by-side plates showing the exact broken output vs. verified fixed output (or cropped before/after screenshots).
 
 ## 13. Checks Pharos runs
 

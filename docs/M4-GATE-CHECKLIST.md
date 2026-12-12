@@ -1,6 +1,6 @@
-# Pharos v2 — M4 Daily-Use Gate Checklist (Historical Template)
+# Pharos v2 — M4 Daily-Use Gate Checklist (Observational Gate + Historical Template)
 
-> **Historical template:** Example 7-day daily-use evaluation checklist used during early Pharos v2 prototyping.
+> **Updated Dec 12, 2026 (Observational Gate):** Manual self-timed 30-second forms are superseded by passive local zero-PII signals (`~/.pharos-v2/friction.db` via `POST /api/friction` and `GET /api/friction/summary?days=7`) plus the read-only weekly transcript repair audit (`pnpm audit:transcripts --days 7`). Zero keystrokes, zero search text, zero report prose, and zero MCP tool expansion. The original manual template is preserved below for historical reference.
 
 Before expanding Pharos with any background automation (agent runners, schedulers, daemons, hooks, or extra MCP tools), the local app must prove itself in real daily use for **7 consecutive days** across active projects.
 

@@ -4,6 +4,7 @@ import {
   CreateItemCommentInputSchema,
   CreateProjectInputSchema,
   DocumentFieldValuesInputSchema,
+  FrictionEventInputSchema,
   MCP_TOOL_NAMES,
   PHAROS_EDITORIAL_BASE,
   PHAROS_FRAME_STYLE,
@@ -21,6 +22,7 @@ import {
   UpsertProgressInputSchema,
   WorkspaceDataSchema,
   buildReportCspHeader,
+  buildReportLintHints,
   computeChangesSince,
   computeConnections,
   computeProjectFolders,
@@ -1701,5 +1703,38 @@ describe('@pharos/schema', () => {
     );
     expect(normalized).toContain('pharos:open-item');
     expect(normalized).toContain('data-item-id');
+    expect(normalized).toContain('measureContentHeight');
+    expect(normalized).toContain("addEventListener('toggle', function(){ scheduleLayout(30, true); }");
+  });
+
+  it('builds actionable first-pass lint hints including concrete sourceFileIds examples', () => {
+    const lint = lintVisualReportHtml(
+      '<main><h1>Plain text report</h1><p>Just a paragraph with doc_leak_123 inside.</p></main>',
+      { takeaway: 'Short', sourceFileIds: ['file_alpha', 'file_beta'] },
+    );
+    const hints = buildReportLintHints(lint.warnings, {
+      sourceFileIds: ['file_alpha', 'file_beta'],
+    });
+    expect(hints.some((h) => h.includes('data-pharos-diagram'))).toBe(true);
+    expect(hints.some((h) => h.includes('data-file-id="file_alpha"'))).toBe(true);
+    expect(hints.some((h) => h.includes('human-readable titles'))).toBe(true);
+  });
+
+  it('strictly rejects any PII or unexpected keys on FrictionEventInputSchema', () => {
+    expect(
+      FrictionEventInputSchema.safeParse({
+        kind: 'quick_back',
+        routeKind: 'portfolio',
+        fromRouteKind: 'project',
+        durationMs: 1200,
+      }).success,
+    ).toBe(true);
+    expect(
+      FrictionEventInputSchema.safeParse({
+        kind: 'findbox_abandon',
+        routeKind: 'inbox',
+        query: 'must fail',
+      }).success,
+    ).toBe(false);
   });
 });

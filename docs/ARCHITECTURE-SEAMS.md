@@ -49,6 +49,7 @@ Filesystem- and SQLite-specific capabilities are optional on `PharosStorePort` s
 | `listBackups?()`                                            | Authenticated `/api/health` counts local backup files and reads the newest file's `mtime`.                                  | `backupCount` and `latestBackupAt` are omitted unless supplied by `getStorageHealth()`.                                                  |
 | `writeSnapshot?(dest)`                                      | `GET /api/backup` writes a consistent SQLite snapshot and streams it as `application/vnd.sqlite3` (`pharos-backup-*.db`).   | `GET /api/backup` returns HTTP `501 Not Implemented` (recommended for non-SQLite backends using external backups or managed cloud PITR). |
 | `readAgentConnection?()` & `recordAgentConnection?(client)` | Implement both together to persist MCP client connection metadata in your backend (e.g., database or cache).                | If either method is omitted, falls back to `<paths.homeDir>/agent-connection.json` when `paths` exists, or server-lifetime memory.       |
+| `recordFrictionEvent?(input)` & `getFrictionSummary?(days)` | Persist strictly zero-PII coarse UI navigation friction events (sidecar `<paths.homeDir>/friction.db` in SQLite adapter) for `POST /api/friction` and `GET /api/friction/summary`. | `POST /api/friction` returns `204 No Content` and `GET /api/friction/summary` returns `501 Not Implemented`. Never exposed on MCP. |
 
 ### Validation & Error Mapping Contract
 

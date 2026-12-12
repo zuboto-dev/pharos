@@ -1704,7 +1704,7 @@ describe('@pharos/schema', () => {
     expect(normalized).toContain('pharos:open-item');
     expect(normalized).toContain('data-item-id');
     expect(normalized).toContain('measureContentHeight');
-    expect(normalized).toContain("addEventListener('toggle', function(){ scheduleLayout(30, true); }");
+    expect(normalized).toContain('var isTrustedRecent = (Date.now() - lastClickAt) <= 500;');
   });
 
   it('builds actionable first-pass lint hints including concrete sourceFileIds examples', () => {

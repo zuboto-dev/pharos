@@ -47,13 +47,39 @@ describe('A report has one scroll bar: the page', () => {
     expect(frozen).toBeLessThan(h);
     expect(frozen).toBeGreaterThanOrEqual(1000 + 15 * 500);
 
-    // A deliberate user toggle inside the frame still expands cleanly without clipping
+    // A script-driven userAction message while the iframe is NOT focused cannot bypass the freeze guard
     const frameWindow = iframe.contentWindow!;
-    const toggleEv = new MessageEvent('message', {
+    const spoofedEv = new MessageEvent('message', {
       data: { type: 'pharos:height', height: frozen + 1200, userAction: true },
     });
-    Object.defineProperty(toggleEv, 'source', { value: frameWindow });
-    fireEvent(window, toggleEv);
-    expect(Number.parseInt(iframe.style.height, 10)).toBe(frozen + 1200);
+    Object.defineProperty(spoofedEv, 'source', { value: frameWindow });
+    fireEvent(window, spoofedEv);
+    expect(Number.parseInt(iframe.style.height, 10)).toBe(frozen);
+
+    // Once the owner actually focuses/clicks the iframe, a deliberate <details> toggle expands cleanly
+    Object.defineProperty(document, 'activeElement', { value: iframe, configurable: true });
+    try {
+      const toggleEv = new MessageEvent('message', {
+        data: { type: 'pharos:height', height: frozen + 1200, userAction: true },
+      });
+      Object.defineProperty(toggleEv, 'source', { value: frameWindow });
+      fireEvent(window, toggleEv);
+      expect(Number.parseInt(iframe.style.height, 10)).toBe(frozen + 1200);
+
+      // Even while focused, spamming >3 userAction resizes within 2s re-freezes to prevent runaway loops
+      for (let i = 1; i <= 5; i += 1) {
+        const burstEv = new MessageEvent('message', {
+          data: { type: 'pharos:height', height: frozen + 1200 + i * 500, userAction: true },
+        });
+        Object.defineProperty(burstEv, 'source', { value: frameWindow });
+        fireEvent(window, burstEv);
+      }
+      expect(Number.parseInt(iframe.style.height, 10)).toBeLessThan(frozen + 1200 + 5 * 500);
+    } finally {
+      Object.defineProperty(document, 'activeElement', {
+        value: document.body,
+        configurable: true,
+      });
+    }
   });
 });

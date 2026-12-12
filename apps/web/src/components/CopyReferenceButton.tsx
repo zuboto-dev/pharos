@@ -22,6 +22,7 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     // Fall through to execCommand fallback below.
   }
   if (typeof document === 'undefined' || typeof document.execCommand !== 'function') return false;
+  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const box = document.createElement('textarea');
   box.value = text;
   box.setAttribute('readonly', '');
@@ -35,6 +36,7 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     return false;
   } finally {
     box.remove();
+    previousFocus?.focus?.();
   }
 }
 

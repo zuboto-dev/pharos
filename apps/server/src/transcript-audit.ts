@@ -2,7 +2,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { MCP_TOOL_NAMES, type FrictionSummary } from '@pharos/schema';
-import { LocalFrictionLedger } from './friction-ledger.js';
+import { summarizeFrictionDbReadOnly } from './friction-ledger.js';
+import { resolvePharosPaths } from './paths.js';
 
 const MS_PER_DAY = 86_400_000;
 
@@ -22,7 +23,7 @@ export interface TranscriptAuditOptions {
   claudeProjectsDir?: string | null;
   /** Override Antigravity CLI brain root (defaults to ~/.gemini/antigravity-cli/brain). */
   antigravityBrainDir?: string | null;
-  /** Optional local friction.db path (read-only summary merge). */
+  /** Optional local friction.db path (read-only summary merge; respects PHAROS_HOME when omitted). */
   frictionDbPath?: string | null;
 }
 
@@ -83,6 +84,17 @@ const REPAIR_PATTERNS: Array<{ category: RepairCategory; pattern: RegExp }> = [
     pattern:
       /\b(why\s+(is|isn'?t|doesn'?t|didn'?t|aren'?t|won'?t)|still\s+(broken|not|missing|wrong)|i\s+don'?t\s+(get|see|understand)|didn'?t\s+work|not\s+working|wrong\s+(place|project|icon|count))\b/i,
   },
+];
+
+/**
+ * Leading tags or harness boilerplate that identify injected system/hook/notification
+ * messages rather than genuine human turns in Claude Code JSONL transcripts.
+ */
+const INJECTED_USER_PREFIXES = [
+  /^<(?:command-|local-command|system-reminder|task-notification|user-prompt-submit-hook|SYSTEM_MESSAGE|environment_details|teammate-message|antml_)/i,
+  /^This session is being continued from a previous conversation\b/i,
+  /^The user hasn't heard from you\b/i,
+  /^\[Request interrupted by user/i,
 ];
 
 const PHAROS_TOOL_SET = new Set<string>(MCP_TOOL_NAMES);
@@ -170,10 +182,8 @@ function unwrapJsonString(raw: unknown): string | null {
 function normalizePharosToolName(rawName: unknown, rawArgs?: unknown): string | null {
   const name = unwrapJsonString(rawName);
   if (!name) return null;
-  // Direct MCP tool name: mcp__pharos__publish_document or publish_document
   const stripped = name.replace(/^mcp__pharos__/, '');
   if (PHAROS_TOOL_SET.has(stripped)) return stripped;
-  // Lazy MCP tool wrapper: call_mcp_tool({ ServerName: 'pharos' | '"pharos"', ToolName: 'publish_document' | '"publish_document"' })
   if (name === 'call_mcp_tool' && rawArgs && typeof rawArgs === 'object') {
     const obj = rawArgs as Record<string, unknown>;
     const server = unwrapJsonString(obj['ServerName'] ?? obj['serverName']);
@@ -185,8 +195,13 @@ function normalizePharosToolName(rawName: unknown, rawArgs?: unknown): string | 
   return null;
 }
 
-function extractPublishedDocId(rawArgs: unknown): string | null {
-  if (!rawArgs || typeof rawArgs !== 'object') return null;
+interface PublishCallIdentity {
+  id: string | null;
+  title: string | null;
+}
+
+function extractPublishIdentity(rawArgs: unknown): PublishCallIdentity {
+  if (!rawArgs || typeof rawArgs !== 'object') return { id: null, title: null };
   const obj = rawArgs as Record<string, unknown>;
   const rawInner = obj['Arguments'] ?? obj;
 
@@ -198,22 +213,101 @@ function extractPublishedDocId(rawArgs: unknown): string | null {
       const parsed = JSON.parse(rawInner);
       if (parsed && typeof parsed === 'object') inner = parsed as Record<string, unknown>;
     } catch {
-      // Compact transcript.jsonl may truncate large Arguments JSON inside html; extract id/title safely
       const idMatch = rawInner.match(/"id"\s*:\s*"([^"\\]+)"/);
-      if (idMatch?.[1]) return idMatch[1].trim();
       const titleMatch =
         rawInner.match(/"title"\s*:\s*"([^"\\]+)"/) ??
         rawInner.match(/<title>([^<]{2,120})<\/title>/i);
-      if (titleMatch?.[1]) return `title:${titleMatch[1].trim().toLowerCase()}`;
-      return null;
+      return {
+        id: idMatch?.[1]?.trim() || null,
+        title: titleMatch?.[1]?.trim().toLowerCase() || null,
+      };
     }
   }
-  if (!inner) return null;
+  if (!inner) return { id: null, title: null };
   const id = unwrapJsonString(inner['id']);
-  if (id) return id;
-  const title = unwrapJsonString(inner['title']);
-  if (title) return `title:${title.toLowerCase()}`;
-  return null;
+  const rawTitle = unwrapJsonString(inner['title']);
+  const html = unwrapJsonString(inner['html']);
+  const htmlTitle = !rawTitle && html ? html.match(/<title>([^<]{2,120})<\/title>/i)?.[1]?.trim() : null;
+  return {
+    id,
+    title: (rawTitle ?? htmlTitle)?.toLowerCase() || null,
+  };
+}
+
+/**
+ * Tracks `publish_document` calls within a single session, linking calls that share
+ * either an `id` or a normalized `title` (so an initial publish without `id` followed
+ * by a revision publish with the returned `doc_...` id is accurately counted as a retry).
+ */
+class SessionPublishTracker {
+  private totalCalls = 0;
+  private clusterCount = 0;
+  private idToCluster = new Map<string, number>();
+  private titleToCluster = new Map<string, number>();
+  private clusterCalls = new Map<number, number>();
+  private sawRevisionNeeded = false;
+
+  recordCall(ident: PublishCallIdentity): void {
+    this.totalCalls += 1;
+    const byId = ident.id ? this.idToCluster.get(ident.id) : undefined;
+    const byTitle = ident.title ? this.titleToCluster.get(ident.title) : undefined;
+
+    let cluster: number;
+    if (byId !== undefined && byTitle !== undefined && byId !== byTitle) {
+      // Merge the two clusters under byId
+      const mergedCalls = (this.clusterCalls.get(byId) ?? 0) + (this.clusterCalls.get(byTitle) ?? 0);
+      this.clusterCalls.set(byId, mergedCalls);
+      this.clusterCalls.delete(byTitle);
+      for (const [k, v] of this.idToCluster) if (v === byTitle) this.idToCluster.set(k, byId);
+      for (const [k, v] of this.titleToCluster) if (v === byTitle) this.titleToCluster.set(k, byId);
+      cluster = byId;
+    } else if (byId !== undefined) {
+      cluster = byId;
+    } else if (byTitle !== undefined) {
+      cluster = byTitle;
+    } else {
+      cluster = ++this.clusterCount;
+      this.clusterCalls.set(cluster, 0);
+    }
+
+    this.clusterCalls.set(cluster, (this.clusterCalls.get(cluster) ?? 0) + 1);
+    if (ident.id) this.idToCluster.set(ident.id, cluster);
+    if (ident.title) this.titleToCluster.set(ident.title, cluster);
+  }
+
+  /** Link a server-returned document id+title from a publish_document response into the same cluster. */
+  recordResponseText(text: string): void {
+    if (/"revisionNeeded"\s*:\s*true/i.test(text)) {
+      this.sawRevisionNeeded = true;
+    }
+    const idMatch = text.match(/"id"\s*:\s*"(doc_[^"\\]+)"/);
+    const titleMatch = text.match(/"title"\s*:\s*"([^"\\]{1,160})"/);
+    if (idMatch?.[1] && titleMatch?.[1]) {
+      const id = idMatch[1].trim();
+      const title = titleMatch[1].trim().toLowerCase();
+      const existing = this.titleToCluster.get(title) ?? this.idToCluster.get(id);
+      if (existing !== undefined) {
+        this.idToCluster.set(id, existing);
+        this.titleToCluster.set(title, existing);
+      }
+    }
+  }
+
+  get hasPublishes(): boolean {
+    return this.totalCalls > 0;
+  }
+
+  get hadRetry(): boolean {
+    if (this.sawRevisionNeeded) return true;
+    for (const count of this.clusterCalls.values()) {
+      if (count >= 2) return true;
+    }
+    return false;
+  }
+}
+
+function isInjectedUserMessage(trimmed: string): boolean {
+  return INJECTED_USER_PREFIXES.some((re) => re.test(trimmed));
 }
 
 function classifyRepairText(text: string): RepairCategory[] {
@@ -228,6 +322,23 @@ function parseTimestampMs(raw: unknown): number | null {
   if (typeof raw !== 'string' || !raw) return null;
   const ms = Date.parse(raw);
   return Number.isFinite(ms) ? ms : null;
+}
+
+function extractToolResultText(block: Record<string, unknown>): string {
+  const c = block['content'];
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) {
+    return c
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && typeof (part as Record<string, unknown>)['text'] === 'string') {
+          return String((part as Record<string, unknown>)['text']);
+        }
+        return '';
+      })
+      .join('\n');
+  }
+  return '';
 }
 
 function scanClaudeCodeDir(
@@ -271,31 +382,40 @@ function scanClaudeCodeDir(
         continue;
       }
 
+      const parsedLines: Array<{ obj: Record<string, unknown>; ts: number | null }> = [];
+      let hasAnyTimestamp = false;
+      let hasInWindowTimestamp = false;
+      for (const line of raw.split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const obj = JSON.parse(line) as Record<string, unknown>;
+          const ts = parseTimestampMs(obj['timestamp']);
+          if (ts !== null) {
+            hasAnyTimestamp = true;
+            if (cutoffMs === 0 || ts >= cutoffMs) hasInWindowTimestamp = true;
+          }
+          parsedLines.push({ obj, ts });
+        } catch {
+          continue;
+        }
+      }
+      if (cutoffMs > 0 && hasAnyTimestamp && !hasInWindowTimestamp) continue;
+
       let sessionHasActivityInWindow = false;
       let sessionHumanTurns = 0;
       let sessionInbox = false;
       let sessionSnapshot = false;
-      const publishDocCounts = new Map<string, number>();
-      let anonymousPublishes = 0;
+      const publishTracker = new SessionPublishTracker();
 
-      for (const line of raw.split('\n')) {
-        if (!line.trim()) continue;
-        let obj: Record<string, unknown>;
-        try {
-          obj = JSON.parse(line) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-
-        const ts = parseTimestampMs(obj['timestamp']);
-        if (cutoffMs > 0 && ts !== null && ts < cutoffMs) continue;
+      for (const { obj, ts } of parsedLines) {
+        if (cutoffMs > 0 && hasAnyTimestamp && (ts === null || ts < cutoffMs)) continue;
         sessionHasActivityInWindow = true;
 
         const msg = obj['message'] as Record<string, unknown> | undefined;
         const type = obj['type'];
 
-        // Human user turns (excluding tool_result echoes and meta system injections)
-        if (type === 'user' && !obj['isMeta'] && msg) {
+        // Tool results & human user turns
+        if (type === 'user' && msg) {
           const content = msg['content'];
           let humanText = '';
           if (typeof content === 'string') {
@@ -306,13 +426,19 @@ function scanClaudeCodeDir(
               const b = block as Record<string, unknown>;
               if (b['type'] === 'text' && typeof b['text'] === 'string') {
                 humanText += `${b['text']}\n`;
-              } else if (b['type'] === 'tool_result' && b['is_error'] === true) {
-                metrics.toolErrors += 1;
+              } else if (b['type'] === 'tool_result') {
+                if (b['is_error'] === true) metrics.toolErrors += 1;
+                const resultText = extractToolResultText(b);
+                if (resultText) publishTracker.recordResponseText(resultText);
               }
             }
           }
+          const isSynthetic =
+            obj['isMeta'] === true ||
+            obj['isSidechain'] === true ||
+            obj['isCompactSummary'] === true;
           const trimmed = humanText.trim();
-          if (trimmed && !trimmed.startsWith('<command-') && !trimmed.startsWith('<local-command')) {
+          if (!isSynthetic && trimmed && !isInjectedUserMessage(trimmed)) {
             sessionHumanTurns += 1;
             metrics.humanTurns += 1;
             const cats = classifyRepairText(trimmed);
@@ -335,12 +461,7 @@ function scanClaudeCodeDir(
             if (tool === 'list_inbox') sessionInbox = true;
             if (tool === 'project_snapshot') sessionSnapshot = true;
             if (tool === 'publish_document') {
-              const docKey = extractPublishedDocId(b['input']);
-              if (docKey) {
-                publishDocCounts.set(docKey, (publishDocCounts.get(docKey) ?? 0) + 1);
-              } else {
-                anonymousPublishes += 1;
-              }
+              publishTracker.recordCall(extractPublishIdentity(b['input']));
             }
           }
         }
@@ -352,14 +473,9 @@ function scanClaudeCodeDir(
       if (sessionInbox) metrics.inboxPollingSessions += 1;
       if (sessionSnapshot) metrics.snapshotPollingSessions += 1;
 
-      const totalPublishes =
-        anonymousPublishes + [...publishDocCounts.values()].reduce((s, n) => s + n, 0);
-      if (totalPublishes > 0) {
+      if (publishTracker.hasPublishes) {
         metrics.publishSessions += 1;
-        const hadRetry =
-          [...publishDocCounts.values()].some((n) => n >= 2) ||
-          (publishDocCounts.size === 0 && anonymousPublishes >= 2);
-        if (hadRetry) metrics.publishRetrySessions += 1;
+        if (publishTracker.hadRetry) metrics.publishRetrySessions += 1;
         else metrics.publishFirstPassSessions += 1;
       }
     }
@@ -401,34 +517,41 @@ function scanAntigravityDir(
       continue;
     }
 
-    // Only scan Pharos-scoped sessions (mentions Pharos MCP tools or apps/pharos)
     if (!/pharos|publish_document|project_snapshot|upsert_progress/i.test(raw)) continue;
+
+    const parsedLines: Array<{ obj: Record<string, unknown>; ts: number | null }> = [];
+    let hasAnyTimestamp = false;
+    let hasInWindowTimestamp = false;
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const obj = JSON.parse(line) as Record<string, unknown>;
+        const ts = parseTimestampMs(obj['created_at']);
+        if (ts !== null) {
+          hasAnyTimestamp = true;
+          if (cutoffMs === 0 || ts >= cutoffMs) hasInWindowTimestamp = true;
+        }
+        parsedLines.push({ obj, ts });
+      } catch {
+        continue;
+      }
+    }
+    if (cutoffMs > 0 && hasAnyTimestamp && !hasInWindowTimestamp) continue;
 
     let sessionHasActivityInWindow = false;
     let sessionHumanTurns = 0;
     let sessionInbox = false;
     let sessionSnapshot = false;
-    const publishDocCounts = new Map<string, number>();
-    let anonymousPublishes = 0;
-    let sawRevisionNeeded = false;
+    const publishTracker = new SessionPublishTracker();
 
-    for (const line of raw.split('\n')) {
-      if (!line.trim()) continue;
-      let obj: Record<string, unknown>;
-      try {
-        obj = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-
-      const ts = parseTimestampMs(obj['created_at']);
-      if (cutoffMs > 0 && ts !== null && ts < cutoffMs) continue;
+    for (const { obj, ts } of parsedLines) {
+      if (cutoffMs > 0 && hasAnyTimestamp && (ts === null || ts < cutoffMs)) continue;
       sessionHasActivityInWindow = true;
 
       const stepType = obj['type'];
       if (stepType === 'USER_INPUT' && typeof obj['content'] === 'string') {
         const text = obj['content'].trim();
-        if (text) {
+        if (text && !isInjectedUserMessage(text)) {
           sessionHumanTurns += 1;
           metrics.humanTurns += 1;
           const cats = classifyRepairText(text);
@@ -450,20 +573,13 @@ function scanAntigravityDir(
           if (tool === 'list_inbox') sessionInbox = true;
           if (tool === 'project_snapshot') sessionSnapshot = true;
           if (tool === 'publish_document') {
-            const docKey = extractPublishedDocId(rawArgs);
-            if (docKey) {
-              publishDocCounts.set(docKey, (publishDocCounts.get(docKey) ?? 0) + 1);
-            } else {
-              anonymousPublishes += 1;
-            }
+            publishTracker.recordCall(extractPublishIdentity(rawArgs));
           }
         }
       }
 
       if (typeof obj['content'] === 'string') {
-        if (obj['content'].includes('"revisionNeeded": true') || obj['content'].includes('"revisionNeeded":true')) {
-          sawRevisionNeeded = true;
-        }
+        publishTracker.recordResponseText(obj['content']);
         if (
           obj['status'] === 'ERROR' ||
           obj['content'].includes('Command exited with code 1') ||
@@ -480,15 +596,9 @@ function scanAntigravityDir(
     if (sessionInbox) metrics.inboxPollingSessions += 1;
     if (sessionSnapshot) metrics.snapshotPollingSessions += 1;
 
-    const totalPublishes =
-      anonymousPublishes + [...publishDocCounts.values()].reduce((s, n) => s + n, 0);
-    if (totalPublishes > 0) {
+    if (publishTracker.hasPublishes) {
       metrics.publishSessions += 1;
-      const hadRetry =
-        sawRevisionNeeded ||
-        [...publishDocCounts.values()].some((n) => n >= 2) ||
-        (publishDocCounts.size === 0 && anonymousPublishes >= 2);
-      if (hadRetry) metrics.publishRetrySessions += 1;
+      if (publishTracker.hadRetry) metrics.publishRetrySessions += 1;
       else metrics.publishFirstPassSessions += 1;
     }
   }
@@ -498,7 +608,7 @@ function scanAntigravityDir(
 
 /**
  * Runs a strictly read-only, zero-PII aggregate audit across local Claude Code and
- * Antigravity transcripts (plus optional local SQLite friction ledger summary).
+ * Antigravity transcripts (plus optional strictly read-only local SQLite friction ledger summary).
  */
 export function runTranscriptAudit(options: TranscriptAuditOptions = {}): TranscriptAuditReport {
   const now = options.now ?? new Date();
@@ -522,16 +632,15 @@ export function runTranscriptAudit(options: TranscriptAuditOptions = {}): Transc
   let uiFriction: FrictionSummary | null = null;
   const frictionPath =
     options.frictionDbPath === undefined
-      ? join(home, '.pharos-v2', 'friction.db')
+      ? join(resolvePharosPaths().homeDir, 'friction.db')
       : options.frictionDbPath;
 
   if (frictionPath && existsSync(frictionPath)) {
-    const ledger = new LocalFrictionLedger(frictionPath);
-    try {
-      uiFriction = ledger.summarize(windowDays > 0 ? Math.min(windowDays, 30) : 30, now);
-    } finally {
-      ledger.close();
-    }
+    uiFriction = summarizeFrictionDbReadOnly(
+      frictionPath,
+      windowDays > 0 ? Math.min(windowDays, 30) : 30,
+      now,
+    );
   }
 
   return {

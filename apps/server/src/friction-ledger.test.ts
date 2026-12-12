@@ -117,9 +117,11 @@ describe('LocalFrictionLedger (zero-PII local SQLite sidecar)', () => {
       expect(summary.totalEvents).toBe(1);
       expect(summary.countsByKind['quick_back']).toBe(1);
 
-      // Invalid days parameter rejected
-      const badDays = await fetch(`${url}/api/friction/summary?days=99`);
-      expect(badDays.status).toBe(400);
+      // Invalid days parameter rejected (including partial numeric / float values)
+      for (const bad of ['99', '0', '7abc', '1.5']) {
+        const badDays = await fetch(`${url}/api/friction/summary?days=${encodeURIComponent(bad)}`);
+        expect(badDays.status).toBe(400);
+      }
 
       // Workspace pharos.db still has strictly the 9 core tables (friction lives in sidecar friction.db)
       const db = new DatabaseSync(store.paths.dbPath, { readOnly: true });
@@ -137,13 +139,63 @@ describe('LocalFrictionLedger (zero-PII local SQLite sidecar)', () => {
         db.close();
       }
 
-      // MCP surface remains strictly 7 tools (never exposes friction endpoints)
+      // MCP surface remains strictly 7 tools AND publish_document returns actionable fixHints on warnings
       const client = new Client({ name: 'friction-cap-check', version: '1.0.0' });
       const transport = new StreamableHTTPClientTransport(new URL(`${url}/mcp`));
       await client.connect(transport);
       try {
         const { tools } = await client.listTools();
         expect(tools.map((t) => t.name)).toEqual([...MCP_TOOL_NAMES]);
+
+        // Create a test project + file, then publish a warning-producing report to verify MCP fixHints
+        await client.callTool({
+          name: 'upsert_progress',
+          arguments: {
+            project: {
+              id: 'prj_hint_check',
+              name: 'Hint Check Project',
+              category: 'Product',
+              summary: 'Verify MCP fixHints',
+              status: 'on_track',
+            },
+          },
+        });
+        await client.callTool({
+          name: 'attach_file',
+          arguments: {
+            id: 'file_hint_1',
+            projectId: 'prj_hint_check',
+            name: 'notes.txt',
+            summary: 'Test evidence',
+            contentText: 'Sample text',
+          },
+        });
+        const pubRes = await client.callTool({
+          name: 'publish_document',
+          arguments: {
+            projectId: 'prj_hint_check',
+            topic: 'Reviews',
+            title: 'Plain Text Test',
+            summary: 'Plain report triggering lint warnings',
+            takeaway: 'Plain text report without visuals or source links.',
+            sourceFileIds: ['file_hint_1'],
+            html: '<!doctype html><html lang="en"><body><main><h1>Plain report</h1><p>This short narrative report intentionally omits any visual element and omits clickable source citations so publish_document returns actionable fix hints.</p></main></body></html>',
+          },
+        });
+        const textBlock = (pubRes.content as Array<{ type: string; text?: string }>).find(
+          (b) => b.type === 'text',
+        );
+        const payload = JSON.parse(textBlock?.text ?? '{}') as {
+          revisionNeeded?: boolean;
+          qualityWarnings?: string[];
+          fixHints?: string[];
+        };
+        expect(payload.revisionNeeded).toBe(true);
+        expect((payload.qualityWarnings ?? []).length).toBeGreaterThanOrEqual(2);
+        expect((payload.fixHints ?? []).some((h) => h.includes('data-file-id="file_hint_1"'))).toBe(
+          true,
+        );
+        expect((payload.fixHints ?? []).some((h) => h.includes('data-pharos-diagram'))).toBe(true);
       } finally {
         await client.close();
       }
@@ -151,6 +203,11 @@ describe('LocalFrictionLedger (zero-PII local SQLite sidecar)', () => {
       await server.close();
       store.close();
     }
+
+    // Calling friction methods after store.close() throws instead of silently reopening the ledger
+    expect(() =>
+      store.recordFrictionEvent({ kind: 'quick_back', routeKind: 'portfolio' }),
+    ).toThrow(/closed/i);
   });
 
   it('degrades gracefully (204 POST / 501 GET) when a custom PharosStorePort omits friction methods', async () => {

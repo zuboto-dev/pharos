@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -162,6 +162,155 @@ describe('Read-only transcript repair audit (Track B2)', () => {
     const serialized = `${JSON.stringify(report)}\n${formatTranscriptAuditText(report)}`;
     for (const secret of ['AcmeCorp', 'JaneDoe', 'conv-secret-uuid', 'prj_acme', 'doc_clean_1', 'Secret Brief', 'Private Plan']) {
       expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it('counts publish-without-id followed by retry-with-returned-id as a retry, skips injected task-notifications, never writes to empty friction.db, and respects PHAROS_HOME', () => {
+    const root = makeTempDir('pharos-audit-edge-');
+    const claudeDir = join(root, 'claude', 'proj-pharos');
+    const customHome = join(root, 'custom-home');
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(customHome, { recursive: true });
+
+    const now = new Date('2026-12-12T08:00:00.000Z');
+    const tsRecent = '2026-12-11T15:00:00.000Z';
+
+    // Session 1: publish without id -> tool_result returns doc_new_99 + revisionNeeded -> retry with id
+    // Also includes injected <task-notification> and <system-reminder> that MUST NOT count as human/repair turns.
+    writeFileSync(
+      join(claudeDir, 'session-retry-no-id.jsonl'),
+      [
+        JSON.stringify({
+          type: 'user',
+          timestamp: tsRecent,
+          message: { content: '<task-notification>build not working, still broken</task-notification>' },
+        }),
+        JSON.stringify({
+          type: 'user',
+          timestamp: tsRecent,
+          message: { content: '<system-reminder>why did that fail?</system-reminder>' },
+        }),
+        JSON.stringify({
+          type: 'user',
+          timestamp: tsRecent,
+          message: { content: 'Publish the quarterly review' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: tsRecent,
+          message: {
+            content: [
+              {
+                type: 'tool_use',
+                name: 'mcp__pharos__publish_document',
+                input: { title: 'Quarterly Review', html: '<main>v1</main>' },
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'user',
+          timestamp: tsRecent,
+          message: {
+            content: [
+              {
+                type: 'tool_result',
+                content: JSON.stringify({
+                  document: { id: 'doc_new_99', title: 'Quarterly Review' },
+                  revisionNeeded: true,
+                  qualityWarnings: ['No visual element detected'],
+                }),
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: tsRecent,
+          message: {
+            content: [
+              {
+                type: 'tool_use',
+                name: 'mcp__pharos__publish_document',
+                input: { id: 'doc_new_99', title: 'Quarterly Review', html: '<main>v2</main>' },
+              },
+            ],
+          },
+        }),
+      ].join('\n'),
+    );
+
+    // Session 2: publish without id, then retry with returned id + same title even without revisionNeeded echoed
+    writeFileSync(
+      join(claudeDir, 'session-retry-title-link.jsonl'),
+      [
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: tsRecent,
+          message: {
+            content: [
+              {
+                type: 'tool_use',
+                name: 'mcp__pharos__publish_document',
+                input: { title: 'Board Brief', html: '<main>v1</main>' },
+              },
+              {
+                type: 'tool_use',
+                name: 'mcp__pharos__publish_document',
+                input: { id: 'doc_board_2', title: 'Board Brief', html: '<main>v2</main>' },
+              },
+            ],
+          },
+        }),
+      ].join('\n'),
+    );
+
+    // Empty 0-byte friction.db inside custom PHAROS_HOME: audit MUST NOT mutate or create tables in it!
+    const emptyFrictionPath = join(customHome, 'friction.db');
+    writeFileSync(emptyFrictionPath, '');
+    const prevPharosHome = process.env['PHAROS_HOME'];
+    process.env['PHAROS_HOME'] = customHome;
+    try {
+      const report = runTranscriptAudit({
+        days: 7,
+        now,
+        claudeProjectsDir: join(root, 'claude'),
+        antigravityBrainDir: null,
+      });
+
+      expect(report.claudeCode.humanTurns).toBe(1);
+      expect(report.claudeCode.repairTurns).toBe(0);
+      expect(report.claudeCode.publishSessions).toBe(2);
+      expect(report.claudeCode.publishFirstPassSessions).toBe(0);
+      expect(report.claudeCode.publishRetrySessions).toBe(2);
+      expect(report.uiFriction).toBeNull();
+      // Strictly read-only: empty file remains 0 bytes!
+      expect(statSync(emptyFrictionPath).size).toBe(0);
+    } finally {
+      if (prevPharosHome === undefined) delete process.env['PHAROS_HOME'];
+      else process.env['PHAROS_HOME'] = prevPharosHome;
+    }
+
+    // Populated friction.db under custom PHAROS_HOME IS discovered automatically when frictionDbPath is omitted
+    const populatedHome = join(root, 'populated-home');
+    mkdirSync(populatedHome, { recursive: true });
+    const ledger = new LocalFrictionLedger(join(populatedHome, 'friction.db'));
+    ledger.record({ kind: 'report_bounce', routeKind: 'library', fromRouteKind: 'report', durationMs: 700 }, now);
+    ledger.close();
+
+    process.env['PHAROS_HOME'] = populatedHome;
+    try {
+      const report = runTranscriptAudit({
+        days: 7,
+        now,
+        claudeProjectsDir: null,
+        antigravityBrainDir: null,
+      });
+      expect(report.uiFriction?.totalEvents).toBe(1);
+      expect(report.uiFriction?.countsByKind.report_bounce).toBe(1);
+    } finally {
+      if (prevPharosHome === undefined) delete process.env['PHAROS_HOME'];
+      else process.env['PHAROS_HOME'] = prevPharosHome;
     }
   });
 });

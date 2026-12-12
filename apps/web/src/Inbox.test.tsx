@@ -348,4 +348,27 @@ describe('Inbox new-report arrival separation (F3 & F4)', () => {
     expect(container.querySelector(`[data-new-report-row="${unreadDoc.id}"]`)).toBeTruthy();
     expect(container.querySelector('[data-decision-row]')).toBeNull();
   });
+
+  it('excludes unread reports in archived projects from the all-projects count (matching Portfolio) and syncs ?show= two-way', () => {
+    const data = structuredClone(INITIAL_WORKSPACE);
+    const archivedProject = data.projects.find((p) => p.id !== 'prj_permit')!;
+    archivedProject.archivedAt = '2026-12-09T00:00:00.000Z';
+    const liveDoc = data.documents.find((d) => d.projectId === 'prj_permit')!;
+    const archivedDoc = data.documents.find((d) => d.projectId === archivedProject.id)!;
+    for (const d of data.documents) {
+      d.lastViewedAt = d.id === liveDoc.id || d.id === archivedDoc.id ? undefined : '2026-12-10T00:00:00.000Z';
+    }
+
+    const { container } = inbox(data, '/inbox?show=reports');
+    // Only the active project's unread report appears; the archived project's report stays excluded
+    expect(container.querySelector('[data-count="new-reports"]')?.textContent).toBe('1');
+    expect(container.querySelector(`[data-new-report-row="${liveDoc.id}"]`)).toBeTruthy();
+    expect(container.querySelector(`[data-new-report-row="${archivedDoc.id}"]`)).toBeNull();
+    expect(container.querySelector('[data-decision-row]')).toBeNull();
+
+    // Switching Show back to All updates URL and reveals decisions
+    fireEvent.click(screen.getByRole('combobox', { name: /Show/ }));
+    fireEvent.click(screen.getByRole('option', { name: 'All' }));
+    expect(container.querySelector('[data-decision-row]')).toBeTruthy();
+  });
 });

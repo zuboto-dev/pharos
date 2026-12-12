@@ -615,6 +615,9 @@ export class PharosStore implements PharosStorePort {
   private frictionLedger: LocalFrictionLedger | null = null;
 
   private getFrictionLedger(): LocalFrictionLedger {
+    if (this.closed) {
+      throw new PharosStoreError('PharosStore is closed', 500);
+    }
     if (!this.frictionLedger) {
       this.frictionLedger = new LocalFrictionLedger(join(this.paths.homeDir, 'friction.db'));
     }

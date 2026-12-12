@@ -138,7 +138,13 @@ function sectionsEqual(a: readonly ReportSection[], b: readonly ReportSection[])
 function fieldTotalsEqual(a: ReportFieldTotals | null, b: ReportFieldTotals | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
-  return a.total === b.total && a.answered === b.answered && a.keys.length === b.keys.length;
+  if (a.total !== b.total || a.answered !== b.answered || a.keys.length !== b.keys.length) {
+    return false;
+  }
+  for (let i = 0; i < a.keys.length; i += 1) {
+    if (a.keys[i] !== b.keys[i]) return false;
+  }
+  return true;
 }
 
 export function ReportReaderPage() {

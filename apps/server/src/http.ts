@@ -1013,8 +1013,11 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         return;
       }
       const rawDays = url.searchParams.get('days');
-      const days = rawDays !== null ? Number.parseInt(rawDays, 10) : 7;
-      if (rawDays !== null && (!Number.isFinite(days) || days < 1 || days > 30)) {
+      if (rawDays !== null && !/^\d+$/.test(rawDays.trim())) {
+        throw new PharosStoreError('days must be an integer between 1 and 30', 400);
+      }
+      const days = rawDays !== null ? Number.parseInt(rawDays.trim(), 10) : 7;
+      if (days < 1 || days > 30) {
         throw new PharosStoreError('days must be an integer between 1 and 30', 400);
       }
       const summary = await store.getFrictionSummary(days);

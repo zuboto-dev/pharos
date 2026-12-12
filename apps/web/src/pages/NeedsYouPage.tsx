@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { CircleHelp, CornerDownRight, FileText, MessageSquareText } from 'lucide-react';
 import { DecisionDetailsPanel } from '../components/DecisionDetails';
@@ -67,14 +67,19 @@ export function NeedsYouPage() {
   const { data } = useWorkspace();
   const tree = useMemo(() => buildSidebarTree(data.projects), [data.projects]);
   const [params, setParams] = useSearchParams();
-  const initialShowParam = params.get('show');
-  const [show, setShow] = useState<Show>(
-    initialShowParam === 'decisions' ||
-      initialShowParam === 'comments' ||
-      initialShowParam === 'reports'
-      ? initialShowParam
-      : 'all',
-  );
+  const rawShow = params.get('show');
+  const show: Show =
+    rawShow === 'decisions' || rawShow === 'comments' || rawShow === 'reports' ? rawShow : 'all';
+  const setShow = (nextShow: Show) =>
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (nextShow === 'all') next.delete('show');
+        else next.set('show', nextShow);
+        return next;
+      },
+      { replace: true },
+    );
   // One project only (?project=<id>), as the project header's waiting count links here
   const projectParam = params.get('project');
   const project = projectParam ? data.projects.find((p) => p.id === projectParam) : undefined;
@@ -96,14 +101,24 @@ export function NeedsYouPage() {
   const openDecisions = data.decisions.filter((d) => d.status === 'open' && inProject(d));
   const resolvedDecisions = data.decisions.filter((d) => d.status !== 'open' && inProject(d));
   const comments = ownerComments(data, projectId);
+  const liveProjectIds = useMemo(
+    () => new Set(data.projects.filter((p) => !p.archivedAt).map((p) => p.id)),
+    [data.projects],
+  );
   const unreadReports = useMemo(
     () =>
       data.documents
-        .filter((d) => !d.archivedAt && isReportUnread(d) && inProject(d))
+        .filter(
+          (d) =>
+            !d.archivedAt &&
+            isReportUnread(d) &&
+            inProject(d) &&
+            (Boolean(projectId) || liveProjectIds.has(d.projectId)),
+        )
         .sort((a, b) =>
           a.updatedAt !== b.updatedAt ? (a.updatedAt < b.updatedAt ? 1 : -1) : a.id < b.id ? 1 : -1,
         ),
-    [data.documents, projectId],
+    [data.documents, projectId, liveProjectIds],
   );
   const waiting = waitingCounts(data, projectId);
   const { openId, close } = useDecisionParam();

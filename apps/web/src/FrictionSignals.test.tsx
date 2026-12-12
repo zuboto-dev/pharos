@@ -3,7 +3,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useNavigate, type NavigateFunction } from 'react-router';
 import { AppShell } from './components/AppShell';
 import { INITIAL_WORKSPACE } from './data/fixtures';
-import { classifyRouteKind, QUICK_BACK_MS } from './lib/frictionSignals';
+import {
+  classifyRapidTransition,
+  classifyRouteKind,
+  MIN_CHECKIN_MS,
+  QUICK_BACK_MS,
+} from './lib/frictionSignals';
 import { NeedsYouPage } from './pages/NeedsYouPage';
 import { PortfolioPage } from './pages/PortfolioPage';
 import { ProjectProgressPage } from './pages/ProjectProgressPage';
@@ -62,44 +67,89 @@ describe('Zero-PII passive UI friction signals', () => {
     expect(classifyRouteKind('/unknown/secret')).toBe('other');
   });
 
-  it('records quick_back (<3s) and report_bounce (<3s) with zero IDs or prose, and stays silent offline', () => {
+  it('ignores fast forward drill-down and only flags backward/lateral quick backs and report bounces', () => {
+    // Efficient forward drill-down must NOT count as friction
+    expect(classifyRapidTransition('inbox', 'project', 900)).toBeNull();
+    expect(classifyRapidTransition('inbox', 'report', 800)).toBeNull();
+    expect(classifyRapidTransition('project', 'library', 700)).toBeNull();
+    expect(classifyRapidTransition('project', 'report', 1100)).toBeNull();
+    expect(classifyRapidTransition('library', 'report', 600)).toBeNull();
+    expect(classifyRapidTransition('report', 'report', 800)).toBeNull();
+    expect(classifyRapidTransition('report', 'project', 800)).toBeNull();
+
+    // True quick backs & report bounces
+    expect(classifyRapidTransition('project', 'portfolio', 1100)).toBe('quick_back');
+    expect(classifyRapidTransition('library', 'project', 1200)).toBe('quick_back');
+    expect(classifyRapidTransition('inbox', 'portfolio', 900)).toBe('quick_back');
+    expect(classifyRapidTransition('report', 'library', 900)).toBe('report_bounce');
+    expect(classifyRapidTransition('report', 'portfolio', 900)).toBe('report_bounce');
+  });
+
+  it('records quick_back (<3s) and report_bounce (<3s) without flagging forward drill-down, and stays silent offline', () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn(async () => new Response('{}', { status: 201 }));
     vi.stubGlobal('fetch', fetchMock);
     vi.stubGlobal('EventSource', undefined);
 
-    renderShell('/projects/prj_permit', 'server');
-    vi.advanceTimersByTime(1100);
+    // Fast forward drill-down: inbox -> project -> report (zero friction events!)
+    renderShell('/inbox', 'server');
+    vi.advanceTimersByTime(800);
+    act(() => {
+      goTo!('/projects/prj_permit');
+    });
+    vi.advanceTimersByTime(900);
     act(() => {
       goTo!('/projects/prj_permit/docs/doc_prm_escrow');
     });
+    expect(frictionPayloads(fetchMock)).toHaveLength(0);
+
+    // Rapid bounce back out of report -> library (report_bounce), then library -> portfolio (quick_back)
     vi.advanceTimersByTime(900);
     act(() => {
       goTo!('/projects/prj_permit/docs');
     });
-    // Stay longer than 3s on library -> leaving should NOT trigger quick_back
+    vi.advanceTimersByTime(1100);
+    act(() => {
+      goTo!('/');
+    });
+
+    // Normal stay >3s on project -> portfolio should NOT fire quick_back
+    act(() => {
+      goTo!('/projects/prj_permit');
+    });
     vi.advanceTimersByTime(QUICK_BACK_MS + 1000);
     act(() => {
       goTo!('/');
     });
 
     const events = frictionPayloads(fetchMock);
-    expect(events.map((e) => e['kind'])).toEqual(['quick_back', 'report_bounce']);
+    expect(events.map((e) => e['kind'])).toEqual(['report_bounce', 'quick_back']);
     expect(events[0]).toMatchObject({
-      kind: 'quick_back',
-      fromRouteKind: 'project',
-      routeKind: 'report',
-    });
-    expect(events[1]).toMatchObject({
       kind: 'report_bounce',
       fromRouteKind: 'report',
       routeKind: 'library',
+    });
+    expect(events[1]).toMatchObject({
+      kind: 'quick_back',
+      fromRouteKind: 'library',
+      routeKind: 'portfolio',
     });
     // Verify strictly zero IDs or private strings ever appear in payloads
     expect(JSON.stringify(events)).not.toContain('prj_permit');
     expect(JSON.stringify(events)).not.toContain('doc_prm_escrow');
 
+    // Verify visibility hide followed by immediate unmount does NOT double-emit checkin_complete
+    fetchMock.mockClear();
+    vi.advanceTimersByTime(MIN_CHECKIN_MS + 1000);
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
     cleanup();
+    const checkins = frictionPayloads(fetchMock).filter((e) => e['kind'] === 'checkin_complete');
+    expect(checkins).toHaveLength(1);
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+
     fetchMock.mockClear();
 
     // Offline / sample mode sends zero requests

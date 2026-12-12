@@ -176,4 +176,101 @@ export class LocalFrictionLedger {
   }
 }
 
+/**
+ * Strictly read-only summary reader for `friction.db`: never creates directories,
+ * never enables WAL mode, never creates tables, and never writes a single byte.
+ * Returns `null` when the file is empty or does not yet contain `friction_events`.
+ */
+export function summarizeFrictionDbReadOnly(
+  dbPath: string,
+  days = 7,
+  now = new Date(),
+): FrictionSummary | null {
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const hasTable = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'friction_events'")
+      .get();
+    if (!hasTable) return null;
+
+    const windowDays = Math.max(1, Math.min(RETENTION_DAYS, Math.floor(days || 7)));
+    const sinceIso = new Date(now.getTime() - windowDays * MS_PER_DAY).toISOString();
+
+    const rows = db
+      .prepare(
+        `SELECT id, kind, route_kind, from_route_kind, duration_ms, created_at
+         FROM friction_events
+         WHERE created_at >= ?
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all(sinceIso) as unknown as RawFrictionRow[];
+
+    const countsByKind = Object.fromEntries(
+      FRICTION_EVENT_KINDS.map((k) => [k, 0]),
+    ) as Record<FrictionEventKind, number>;
+
+    const checkinDurations: number[] = [];
+    const byDayMap = new Map<string, FrictionDayBucket>();
+
+    for (const row of rows) {
+      const kind = row.kind as FrictionEventKind;
+      if (!Object.prototype.hasOwnProperty.call(countsByKind, kind)) continue;
+      countsByKind[kind] += 1;
+
+      if (kind === 'checkin_complete' && typeof row.duration_ms === 'number') {
+        checkinDurations.push(row.duration_ms);
+      }
+
+      const date = row.created_at.slice(0, 10);
+      let bucket = byDayMap.get(date);
+      if (!bucket) {
+        bucket = {
+          date,
+          total: 0,
+          quickBacks: 0,
+          reportBounces: 0,
+          findboxOpens: 0,
+          findboxCopies: 0,
+          findboxAbandons: 0,
+          checkins: 0,
+        };
+        byDayMap.set(date, bucket);
+      }
+      bucket.total += 1;
+      if (kind === 'quick_back') bucket.quickBacks += 1;
+      else if (kind === 'report_bounce') bucket.reportBounces += 1;
+      else if (kind === 'findbox_open') bucket.findboxOpens += 1;
+      else if (kind === 'findbox_copy') bucket.findboxCopies += 1;
+      else if (kind === 'findbox_abandon') bucket.findboxAbandons += 1;
+      else if (kind === 'checkin_complete') bucket.checkins += 1;
+    }
+
+    const findboxDenominator =
+      countsByKind.findbox_open + countsByKind.findbox_copy + countsByKind.findbox_abandon;
+    const findboxAbandonRate =
+      findboxDenominator > 0
+        ? Math.round((countsByKind.findbox_abandon / findboxDenominator) * 1000) / 1000
+        : null;
+
+    return {
+      windowDays,
+      generatedAt: now.toISOString(),
+      totalEvents: rows.length,
+      countsByKind,
+      medianCheckinMs: medianInt(checkinDurations),
+      findboxAbandonRate,
+      byDay: [...byDayMap.values()].sort((a, b) => a.date.localeCompare(b.date)),
+    };
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close failure
+    }
+  }
+}
+
 export type { FrictionRouteKind };

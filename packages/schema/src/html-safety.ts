@@ -974,7 +974,7 @@ export function buildReportLintHints(
       hints.push('Keep border-radius at 0–2px (or drop custom border-radius and rely on .pharos-editorial).');
     } else if (low.includes('fixed white background')) {
       hints.push('Replace fixed #fff/white/#f5f5f5 fills in SVGs/diagrams with none, var(--tint), var(--ink), or var(--rule-strong).');
-    } else if (low.includes('takeaway')) {
+    } else if (low.startsWith('takeaway ')) {
       hints.push('Write takeaway as one plain-English conclusion sentence between 10 and 240 characters.');
     }
   }
@@ -1946,7 +1946,7 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
       var h = measureContentHeight();
       if (h > 0) {
         var payload = { type: 'pharos:height', height: h };
-        if (userAction || (Date.now() - lastClickAt <= 1200)) payload.userAction = true;
+        if (userAction === true) payload.userAction = true;
         window.parent.postMessage(payload, '*');
       }
     } catch (e) {}
@@ -2314,6 +2314,9 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
   document.addEventListener('click', function(ev){
     if (!ev || ev.isTrusted !== false) lastClickAt = Date.now();
   }, true);
+  document.addEventListener('keydown', function(ev){
+    if (!ev || ev.isTrusted !== false) lastClickAt = Date.now();
+  }, true);
   window.pharos = Object.assign(window.pharos || {}, {
     openFile: function(fileId){
       if (typeof fileId === 'string' && fileId) {
@@ -2357,7 +2360,10 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
   }
   document.addEventListener('input', onCountEvent, true);
   document.addEventListener('change', onCountEvent, true);
-  document.addEventListener('toggle', function(){ scheduleLayout(30, true); }, true);
+  document.addEventListener('toggle', function(){
+    var isTrustedRecent = (Date.now() - lastClickAt) <= 500;
+    scheduleLayout(30, isTrustedRecent);
+  }, true);
   if (typeof MutationObserver !== 'undefined' && document.body) {
     try {
       new MutationObserver(function(){ scheduleLayout(80, false); }).observe(document.body, {

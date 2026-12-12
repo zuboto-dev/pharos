@@ -137,6 +137,7 @@ export function HtmlReportFrame({
   // Growth is accepted until it repeats more than 15 times within 2 seconds; then the frame stops growing.
   const heightRef = useRef(560);
   const growthTimesRef = useRef<number[]>([]);
+  const userUnfreezeTimesRef = useRef<number[]>([]);
   const frozenRef = useRef(false);
   const [viewer, setViewer] = useState<{ images: ViewerImage[]; index: number } | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -255,6 +256,7 @@ export function HtmlReportFrame({
     // would keep a long report shorter than its content (then it scrolls inside the frame).
     heightRef.current = 560;
     growthTimesRef.current = [];
+    userUnfreezeTimesRef.current = [];
     frozenRef.current = false;
     onSectionsChangeRef.current?.([]);
     onFieldTotalsChangeRef.current?.(null);
@@ -316,13 +318,26 @@ export function HtmlReportFrame({
       } else if (msg.type === 'pharos:height' && typeof msg.height === 'number' && msg.height > 100) {
         const next = Math.min(Math.max(Math.ceil(msg.height), 260), MAX_FRAME_HEIGHT);
         if (next > heightRef.current) {
-          if (msg.userAction === true) {
-            // Deliberate user action (e.g. expanding <details>) resets a prior load-time freeze
-            frozenRef.current = false;
-            growthTimesRef.current = [];
+          const now = Date.now();
+          const ownerFocused =
+            document.activeElement === iframeRef.current ||
+            now - lastFrameFocusAtRef.current <= FRAME_FOCUS_WINDOW_MS ||
+            (lastFrameLeftAtRef.current > 0 && now - lastFrameLeftAtRef.current <= FRAME_FOCUS_WINDOW_MS);
+          if (msg.userAction === true && ownerFocused) {
+            // Deliberate user toggle inside a focused iframe can unfreeze a prior load-time freeze,
+            // bounded to at most 3 unfreezes per 2 seconds so an inline script can never loop endlessly.
+            const recentUnfreezes = userUnfreezeTimesRef.current.filter((at) => now - at < 2000);
+            if (recentUnfreezes.length < 3) {
+              recentUnfreezes.push(now);
+              userUnfreezeTimesRef.current = recentUnfreezes;
+              frozenRef.current = false;
+              growthTimesRef.current = [];
+            } else {
+              frozenRef.current = true;
+              return;
+            }
           } else {
             if (frozenRef.current) return;
-            const now = Date.now();
             const recent = growthTimesRef.current.filter((at) => now - at < 2000);
             recent.push(now);
             growthTimesRef.current = recent;

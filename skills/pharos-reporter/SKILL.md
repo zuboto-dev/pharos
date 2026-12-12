@@ -182,7 +182,7 @@ Minimal zero-CSS template (compiles cleanly with 0 warnings):
 
 ## 8. Non-Negotiable Quality Rules
 
-**First-Pass 0-Warning Checklist** *(eliminates the top 5 triggers observed in multi-pass `publish_document` retries)*:
+**First-Pass 0-Warning Checklist** *(eliminates the most common triggers of multi-pass `publish_document` retries)*:
 1. **Visual within 90 words:** Place `.kpis`, `<figure data-pharos-diagram="...">`, `<figure data-pharos-chart="...">`, `<svg>`, or `<table>` immediately after `<h1>` and a 1-sentence `<p class="lead">`.
 2. **Cite every attached source:** If `sourceFileIds` is non-empty, include at least one `<button type="button" data-file-id="...">` in the HTML body.
 3. **Dark-mode tokens only:** Wrap in `<main class="page pharos-editorial">` and use `html.dark` + CSS variables (`var(--ink)`, `var(--tint)`, `var(--accent)`). Never write `[data-theme="dark"]` or fixed `#fff`/`white`/`#f5f5f5` SVG backgrounds.

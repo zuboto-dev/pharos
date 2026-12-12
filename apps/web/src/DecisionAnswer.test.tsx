@@ -88,6 +88,8 @@ describe('Decision panel: one structure for the answer', () => {
       // Radio mark first, then the words, then the recommended spot, in every row
       expect(row.firstElementChild?.hasAttribute('data-option-mark')).toBe(true);
       expect(row.lastElementChild?.hasAttribute('data-option-recommended')).toBe(true);
+      expect(row.lastElementChild?.className).not.toContain('self-start');
+      expect(row.lastElementChild?.className).toContain('items-center');
       expect(row.querySelector('[data-option-label]')!.className).toContain('truncate');
       expect(row.querySelector('[data-option-summary]')!.className).toContain('line-clamp-2');
     }

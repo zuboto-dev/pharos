@@ -118,7 +118,10 @@ export function OptionRow({
           )}
         </span>
       </span>
-      <span className="inline-flex w-4 shrink-0 justify-center self-start pt-0.5" data-option-recommended>
+      <span
+        className="inline-flex h-4 w-4 shrink-0 items-center justify-center"
+        data-option-recommended
+      >
         {opt.recommended && (
           <span
             title="Recommended by the agent"

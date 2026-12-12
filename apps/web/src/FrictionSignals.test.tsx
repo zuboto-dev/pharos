@@ -75,13 +75,13 @@ describe('Zero-PII passive UI friction signals', () => {
     expect(classifyRapidTransition('project', 'report', 1100)).toBeNull();
     expect(classifyRapidTransition('library', 'report', 600)).toBeNull();
     expect(classifyRapidTransition('report', 'report', 800)).toBeNull();
-    expect(classifyRapidTransition('report', 'project', 800)).toBeNull();
 
     // True quick backs & report bounces
     expect(classifyRapidTransition('project', 'portfolio', 1100)).toBe('quick_back');
     expect(classifyRapidTransition('library', 'project', 1200)).toBe('quick_back');
     expect(classifyRapidTransition('inbox', 'portfolio', 900)).toBe('quick_back');
     expect(classifyRapidTransition('report', 'library', 900)).toBe('report_bounce');
+    expect(classifyRapidTransition('report', 'project', 800)).toBe('report_bounce');
     expect(classifyRapidTransition('report', 'portfolio', 900)).toBe('report_bounce');
   });
 

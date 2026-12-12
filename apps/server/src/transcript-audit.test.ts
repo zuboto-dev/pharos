@@ -240,9 +240,10 @@ describe('Read-only transcript repair audit (Track B2)', () => {
       ].join('\n'),
     );
 
-    // Session 2: publish without id, then retry with returned id + same title even without revisionNeeded echoed
+    // Session 2: publish with title only -> server returns doc_only_link (NO revisionNeeded) ->
+    // retry passes ONLY id: doc_only_link (NO title), proving response id<->title linking works on its own.
     writeFileSync(
-      join(claudeDir, 'session-retry-title-link.jsonl'),
+      join(claudeDir, 'session-retry-response-link.jsonl'),
       [
         JSON.stringify({
           type: 'assistant',
@@ -251,13 +252,88 @@ describe('Read-only transcript repair audit (Track B2)', () => {
             content: [
               {
                 type: 'tool_use',
+                id: 'tu_pub_1',
                 name: 'mcp__pharos__publish_document',
                 input: { title: 'Board Brief', html: '<main>v1</main>' },
               },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'user',
+          timestamp: tsRecent,
+          message: {
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'tu_pub_1',
+                content: JSON.stringify({
+                  document: { id: 'doc_only_link', title: 'Board Brief' },
+                  qualityWarnings: [],
+                }),
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: tsRecent,
+          message: {
+            content: [
               {
                 type: 'tool_use',
+                id: 'tu_pub_2',
                 name: 'mcp__pharos__publish_document',
-                input: { id: 'doc_board_2', title: 'Board Brief', html: '<main>v2</main>' },
+                input: { id: 'doc_only_link', html: '<main>v2</main>' },
+              },
+            ],
+          },
+        }),
+      ].join('\n'),
+    );
+
+    // Session 3: clean 1-pass publish + an UNRELATED tool_result containing "revisionNeeded": true
+    // (e.g. reading a source/test file) must STILL count as first-pass, NOT a false retry.
+    writeFileSync(
+      join(claudeDir, 'session-clean-with-unrelated-read.jsonl'),
+      [
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: tsRecent,
+          message: {
+            content: [
+              {
+                type: 'tool_use',
+                id: 'tu_read_1',
+                name: 'Read',
+                input: { file_path: 'mcp.ts' },
+              },
+              {
+                type: 'tool_use',
+                id: 'tu_pub_clean',
+                name: 'mcp__pharos__publish_document',
+                input: { title: 'Clean Report', html: '<main>ok</main>' },
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'user',
+          timestamp: tsRecent,
+          message: {
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'tu_read_1',
+                content: '{"revisionNeeded": true, "qualityWarnings": ["example in source file"]}',
+              },
+              {
+                type: 'tool_result',
+                tool_use_id: 'tu_pub_clean',
+                content: JSON.stringify({
+                  document: { id: 'doc_clean_9', title: 'Clean Report' },
+                  qualityWarnings: [],
+                }),
               },
             ],
           },
@@ -280,8 +356,8 @@ describe('Read-only transcript repair audit (Track B2)', () => {
 
       expect(report.claudeCode.humanTurns).toBe(1);
       expect(report.claudeCode.repairTurns).toBe(0);
-      expect(report.claudeCode.publishSessions).toBe(2);
-      expect(report.claudeCode.publishFirstPassSessions).toBe(0);
+      expect(report.claudeCode.publishSessions).toBe(3);
+      expect(report.claudeCode.publishFirstPassSessions).toBe(1);
       expect(report.claudeCode.publishRetrySessions).toBe(2);
       expect(report.uiFriction).toBeNull();
       // Strictly read-only: empty file remains 0 bytes!

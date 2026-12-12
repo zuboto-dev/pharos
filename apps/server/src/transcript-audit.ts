@@ -275,20 +275,67 @@ class SessionPublishTracker {
     if (ident.title) this.titleToCluster.set(ident.title, cluster);
   }
 
-  /** Link a server-returned document id+title from a publish_document response into the same cluster. */
-  recordResponseText(text: string): void {
+  /**
+   * Parse a `publish_document` response payload only, linking the server-returned
+   * `document.id` + `document.title` into the existing publish cluster and recording
+   * `revisionNeeded: true` without matching unrelated tool outputs or cross-object regex hits.
+   */
+  recordPublishResponseText(text: string): void {
+    // Only inspect payloads that look like publish_document responses
+    if (!/"qualityWarnings"|"revisionNeeded"|"reportUrl"/i.test(text)) return;
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const candidate = JSON.parse(text);
+      if (candidate && typeof candidate === 'object') parsed = candidate as Record<string, unknown>;
+    } catch {
+      // Compact transcript.jsonl may truncate large JSON; try extracting the JSON prefix safely
+      const start = text.indexOf('{');
+      if (start >= 0) {
+        try {
+          const candidate = JSON.parse(text.slice(start));
+          if (candidate && typeof candidate === 'object') {
+            parsed = candidate as Record<string, unknown>;
+          }
+        } catch {
+          parsed = null;
+        }
+      }
+    }
+
+    if (parsed) {
+      if (parsed['revisionNeeded'] === true) this.sawRevisionNeeded = true;
+      const doc = parsed['document'];
+      if (doc && typeof doc === 'object') {
+        const d = doc as Record<string, unknown>;
+        const id = typeof d['id'] === 'string' && d['id'].startsWith('doc_') ? d['id'].trim() : null;
+        const title = typeof d['title'] === 'string' && d['title'].trim() ? d['title'].trim().toLowerCase() : null;
+        if (id && title) {
+          const existing = this.titleToCluster.get(title) ?? this.idToCluster.get(id);
+          if (existing !== undefined) {
+            this.idToCluster.set(id, existing);
+            this.titleToCluster.set(title, existing);
+          }
+        }
+      }
+      return;
+    }
+
+    // Truncated fallback (still scoped strictly to publish_document responses)
     if (/"revisionNeeded"\s*:\s*true/i.test(text)) {
       this.sawRevisionNeeded = true;
     }
-    const idMatch = text.match(/"id"\s*:\s*"(doc_[^"\\]+)"/);
-    const titleMatch = text.match(/"title"\s*:\s*"([^"\\]{1,160})"/);
-    if (idMatch?.[1] && titleMatch?.[1]) {
-      const id = idMatch[1].trim();
-      const title = titleMatch[1].trim().toLowerCase();
-      const existing = this.titleToCluster.get(title) ?? this.idToCluster.get(id);
-      if (existing !== undefined) {
-        this.idToCluster.set(id, existing);
-        this.titleToCluster.set(title, existing);
+    const docBlockMatch = text.match(/"document"\s*:\s*\{[\s\S]{0,600}/);
+    if (docBlockMatch) {
+      const idMatch = docBlockMatch[0].match(/"id"\s*:\s*"(doc_[^"\\]+)"/);
+      const titleMatch = docBlockMatch[0].match(/"title"\s*:\s*"([^"\\]{1,160})"/);
+      if (idMatch?.[1] && titleMatch?.[1]) {
+        const id = idMatch[1].trim();
+        const title = titleMatch[1].trim().toLowerCase();
+        const existing = this.titleToCluster.get(title) ?? this.idToCluster.get(id);
+        if (existing !== undefined) {
+          this.idToCluster.set(id, existing);
+          this.titleToCluster.set(title, existing);
+        }
       }
     }
   }
@@ -406,6 +453,8 @@ function scanClaudeCodeDir(
       let sessionInbox = false;
       let sessionSnapshot = false;
       const publishTracker = new SessionPublishTracker();
+      const publishToolUseIds = new Set<string>();
+      let awaitingUnkeyedPublishResult = false;
 
       for (const { obj, ts } of parsedLines) {
         if (cutoffMs > 0 && hasAnyTimestamp && (ts === null || ts < cutoffMs)) continue;
@@ -428,8 +477,15 @@ function scanClaudeCodeDir(
                 humanText += `${b['text']}\n`;
               } else if (b['type'] === 'tool_result') {
                 if (b['is_error'] === true) metrics.toolErrors += 1;
-                const resultText = extractToolResultText(b);
-                if (resultText) publishTracker.recordResponseText(resultText);
+                const toolUseId = typeof b['tool_use_id'] === 'string' ? b['tool_use_id'] : null;
+                const isPublishResult =
+                  (toolUseId !== null && publishToolUseIds.has(toolUseId)) ||
+                  (toolUseId === null && awaitingUnkeyedPublishResult);
+                if (isPublishResult) {
+                  if (toolUseId === null) awaitingUnkeyedPublishResult = false;
+                  const resultText = extractToolResultText(b);
+                  if (resultText) publishTracker.recordPublishResponseText(resultText);
+                }
               }
             }
           }
@@ -462,6 +518,11 @@ function scanClaudeCodeDir(
             if (tool === 'project_snapshot') sessionSnapshot = true;
             if (tool === 'publish_document') {
               publishTracker.recordCall(extractPublishIdentity(b['input']));
+              if (typeof b['id'] === 'string' && b['id']) {
+                publishToolUseIds.add(b['id']);
+              } else {
+                awaitingUnkeyedPublishResult = true;
+              }
             }
           }
         }
@@ -543,6 +604,7 @@ function scanAntigravityDir(
     let sessionInbox = false;
     let sessionSnapshot = false;
     const publishTracker = new SessionPublishTracker();
+    let pendingPublishResponses = 0;
 
     for (const { obj, ts } of parsedLines) {
       if (cutoffMs > 0 && hasAnyTimestamp && (ts === null || ts < cutoffMs)) continue;
@@ -563,6 +625,7 @@ function scanAntigravityDir(
       }
 
       if (stepType === 'PLANNER_RESPONSE' && Array.isArray(obj['tool_calls'])) {
+        pendingPublishResponses = 0;
         for (const tc of obj['tool_calls']) {
           if (!tc || typeof tc !== 'object') continue;
           const call = tc as Record<string, unknown>;
@@ -574,12 +637,18 @@ function scanAntigravityDir(
           if (tool === 'project_snapshot') sessionSnapshot = true;
           if (tool === 'publish_document') {
             publishTracker.recordCall(extractPublishIdentity(rawArgs));
+            pendingPublishResponses += 1;
           }
         }
       }
 
       if (typeof obj['content'] === 'string') {
-        publishTracker.recordResponseText(obj['content']);
+        if (stepType === 'GENERIC' && pendingPublishResponses > 0) {
+          if (/"qualityWarnings"|"revisionNeeded"|"reportUrl"/i.test(obj['content'])) {
+            publishTracker.recordPublishResponseText(obj['content']);
+            pendingPublishResponses -= 1;
+          }
+        }
         if (
           obj['status'] === 'ERROR' ||
           obj['content'].includes('Command exited with code 1') ||

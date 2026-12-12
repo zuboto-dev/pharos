@@ -28,7 +28,7 @@ export function classifyRouteKind(pathname: string): FrictionRouteKind {
  * Distinguishes true backward/lateral bounces from efficient forward drill-down:
  * - Forward drill-down (`inbox -> project|library|report`, `project -> library|report`,
  *   `library -> report`, `report -> report`) is the efficient path, NOT friction.
- * - Backing out quickly (`report -> library|portfolio|inbox`, `library -> project|portfolio|inbox`,
+ * - Backing out quickly (`report -> library|project|portfolio|inbox`, `library -> project|portfolio|inbox`,
  *   `project -> portfolio|inbox|project`, `inbox -> portfolio`) in <3s indicates misleading scent.
  */
 export function classifyRapidTransition(
@@ -38,7 +38,12 @@ export function classifyRapidTransition(
 ): 'report_bounce' | 'quick_back' | null {
   if (dwellMs < 0) return null;
   if (fromKind === 'report' && dwellMs < REPORT_BOUNCE_MS) {
-    if (toKind === 'library' || toKind === 'portfolio' || toKind === 'inbox') {
+    if (
+      toKind === 'library' ||
+      toKind === 'project' ||
+      toKind === 'portfolio' ||
+      toKind === 'inbox'
+    ) {
       return 'report_bounce';
     }
     return null;

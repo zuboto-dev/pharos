@@ -113,6 +113,8 @@ describe('runSetupCommand', () => {
     // Existing remote MCP URL + token stay untouched
     expect(JSON.parse(readFileSync(mcpPath, 'utf8'))).toEqual(existingMcp);
     expect(out.join('\n')).not.toContain('existing-secret-token');
+    expect(out.join('\n')).toContain('pnpm pharos');
+    expect(out.join('\n')).not.toContain('npx pharos');
 
     // Updating --url alone preserves existing Authorization header
     runSetupCommand({
@@ -388,5 +390,24 @@ describe('runSetupCommand', () => {
       expect(res.actions.find((a) => a.path === tomlPath)?.action).toBe('preserve');
       expect(readFileSync(tomlPath, 'utf8')).toBe(content);
     }
+  });
+
+  it('prints clear client guidance when no agent directories exist and never suggests npx pharos', () => {
+    const emptyHome = makeTempDir('pharos-empty-home-');
+    const out: string[] = [];
+    const res = runSetupCommand({
+      userHome: emptyHome,
+      skillSourceDir: skillDir,
+      writeOut: (l) => out.push(l),
+    });
+    expect(res.detectedClients).toEqual([]);
+    expect(res.targetClients).toEqual([]);
+    const text = out.join('\n');
+    expect(text).toContain('~/.gemini');
+    expect(text).toContain('~/.claude');
+    expect(text).toContain('~/.codex');
+    expect(text).toContain('~/.cursor');
+    expect(text).toContain('antigravity|claude|codex|cursor|all');
+    expect(text).not.toContain('npx pharos');
   });
 });

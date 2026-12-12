@@ -190,8 +190,15 @@ describe('Settings page', () => {
     expect(document.querySelector('[data-count="tools"]')!.textContent).toBe('7');
     expect(screen.getByRole('button', { name: 'Copy the database path' })).toBeTruthy();
     await waitFor(() =>
-      expect(screen.getByTestId('copy-text').textContent).toContain('claude mcp add --transport http pharos'),
+      expect(screen.getByTestId('copy-text').textContent).toContain('pnpm pharos setup'),
     );
+    expect(screen.getByTestId('copy-text').textContent).not.toContain('npx pharos');
+    // Switching to Claude Code exposes the direct CLI command too
+    fireEvent.click(screen.getByRole('combobox', { name: /Agent/ }));
+    fireEvent.click(screen.getByRole('option', { name: 'Claude Code' }));
+    expect(
+      screen.getAllByTestId('copy-text').some((el) => el.textContent?.includes('claude mcp add --transport http pharos')),
+    ).toBe(true);
   });
 
   it('shows a wordless sign when the server cannot be reached', async () => {

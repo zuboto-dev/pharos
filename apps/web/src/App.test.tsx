@@ -1361,17 +1361,32 @@ describe('First screen: connect an agent, then the first project', () => {
     );
     renderFirst(empty, 'server');
     const origin = window.location.origin;
-    await screen.findByText(`claude mcp add --transport http pharos ${origin}/mcp`);
-    // The agent list is one dropdown showing the current agent
+    await screen.findByText(`pnpm pharos setup --url ${origin}/mcp`);
+    // The agent list is one dropdown showing auto-detect by default and all supported clients
     const agentPicker = () => screen.getByRole('combobox', { name: /Agent/ });
-    expect(agentPicker().textContent).toContain('Claude Code');
+    expect(agentPicker().textContent).toContain('Auto-detect all agents');
+    fireEvent.click(agentPicker());
+    fireEvent.click(screen.getByRole('option', { name: 'Antigravity' }));
+    expect(agentPicker().textContent).toContain('Antigravity');
+    expect(
+      screen.getByText(`pnpm pharos setup --agent antigravity --url ${origin}/mcp`),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(`{ "mcpServers": { "pharos": { "url": "${origin}/mcp" } } }`),
+    ).toBeTruthy();
+    fireEvent.click(agentPicker());
+    fireEvent.click(screen.getByRole('option', { name: 'Claude Code' }));
+    expect(screen.getByText(`claude mcp add --transport http pharos ${origin}/mcp`)).toBeTruthy();
     fireEvent.click(agentPicker());
     fireEvent.click(screen.getByRole('option', { name: 'Codex' }));
     expect(agentPicker().textContent).toContain('Codex');
     expect(screen.getByText(`codex mcp add pharos --url ${origin}/mcp`)).toBeTruthy();
     fireEvent.click(agentPicker());
-    fireEvent.click(screen.getByRole('option', { name: 'Gemini / Antigravity' }));
-    expect(screen.getByText(`gemini mcp add --transport http pharos ${origin}/mcp`)).toBeTruthy();
+    fireEvent.click(screen.getByRole('option', { name: 'Cursor' }));
+    expect(screen.getByText(`pnpm pharos setup --agent cursor --url ${origin}/mcp`)).toBeTruthy();
+    fireEvent.click(agentPicker());
+    fireEvent.click(screen.getByRole('option', { name: 'Claude Desktop (.mcpb) & Desktop App' }));
+    expect(screen.getByText('pnpm build:mcpb')).toBeTruthy();
 
     const step1 = () => document.querySelector('[data-step="1"]') as HTMLElement;
     expect(step1().getAttribute('data-step-state')).toBe('current');

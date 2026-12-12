@@ -1,4 +1,5 @@
-import { Clock, Plug, Wrench } from 'lucide-react';
+import { ArrowRight, Clock, Plug, Wrench } from 'lucide-react';
+import { Link } from 'react-router';
 import type { ItemStatus, WorkspaceData } from '@pharos/schema';
 import { EmptyLine } from '../components/EmptyLine';
 import {
@@ -101,6 +102,18 @@ export function AgentsPage() {
                 </span>
               ) : connection.state === 'ready' ? (
                 'None yet'
+              ) : undefined
+            }
+            actions={
+              connection.state === 'ready' && !last?.lastConnectedAt ? (
+                <Link
+                  to="/settings#connect"
+                  title="Open Settings: connect an agent"
+                  aria-label="Open Settings: connect an agent"
+                  className="ph-icon-btn"
+                >
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Link>
               ) : undefined
             }
           />

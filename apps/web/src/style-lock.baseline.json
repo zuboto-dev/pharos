@@ -15,9 +15,6 @@
   "components/FilePreviewDrawer.tsx": {
     "one-off size": ["max-w-[460px]"]
   },
-  "components/FirstRunPanel.tsx": {
-    "one-off size": ["max-w-[720px]", "w-[240px]"]
-  },
   "components/ImageViewer.tsx": {
     "raw colour": ["#fff", "rgb(0 0 0 / 0.5)", "rgb(24 27 33 / 0.88)", "rgb(6 8 11 / 0.92)"]
   },

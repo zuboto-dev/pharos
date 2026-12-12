@@ -1271,7 +1271,7 @@ export function runSetupCommand(options: SetupCommandOptions = {}): SetupResult 
     writeOut(`Pharos Agent ${modeLabel}${dryRun ? ' (dry run)' : ''}`);
     if (targetClients.length === 0 && !options.projectId) {
       writeOut(
-        '  No supported agent clients detected (~/.gemini, ~/.claude, ~/.codex, ~/.cursor). Pass --agent <name> to configure explicitly.',
+        '  No supported agent clients detected (~/.gemini, ~/.claude, ~/.codex, ~/.cursor). Pass --agent <antigravity|claude|codex|cursor|all> to configure explicitly.',
       );
     } else {
       for (const rec of actions) {
@@ -1280,6 +1280,9 @@ export function runSetupCommand(options: SetupCommandOptions = {}): SetupResult 
       if (!dryRun && !uninstall && targetClients.length > 0) {
         writeOut('');
         writeOut('Restart running agent sessions to activate the new Pharos rules and skill.');
+        writeOut(
+          'Next: run `pnpm pharos` (or launch Pharos Desktop) and ask your agent to set up your first project.',
+        );
       }
     }
   }

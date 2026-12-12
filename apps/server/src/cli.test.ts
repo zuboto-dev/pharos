@@ -192,10 +192,14 @@ describe('CLI commands (--help, --version, status, backup, backups, restore)', (
     expect(helpCap.stderr).toEqual([]);
     const helpText = helpCap.stdout.join('\n');
     expect(helpText).toContain('pharos [start]');
+    expect(helpText).toContain('pharos setup');
     expect(helpText).toContain('pharos mcp');
     expect(helpText).toContain('pharos status');
     expect(helpText).toContain('pharos backup');
     expect(helpText).toContain('pharos restore');
+    expect(helpText).toContain('pnpm pharos setup');
+    expect(helpText).toContain('pnpm pharos --no-seed');
+    expect(helpText).not.toContain('npx pharos');
 
     const verCap = createCaptureIo();
     expect(await runCli(['--version'], verCap.io)).toBe(0);
@@ -337,6 +341,10 @@ describe('startPharosServer & pharos mcp stdio integration', () => {
       expect(body.envLabel).toBe('TEST');
       expect(body.homeDir).toBe(home);
       expect(logs.some((l) => l.includes('mcp http:'))).toBe(true);
+      expect(logs.some((l) => l.includes('pnpm pharos setup') && l.includes('Antigravity'))).toBe(
+        true,
+      );
+      expect(logs.join('\n')).not.toContain('npx pharos');
     } finally {
       await started.close();
     }

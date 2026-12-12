@@ -428,6 +428,11 @@ export function formatCliHelp(version = readServerPackageVersion()): string {
     '  PHAROS_AUTH_TOKEN               Optional Bearer/Basic secret for network deployments',
     '  PHAROS_AUTH_SCOPE               "all" (default) or "mcp" (for SSO reverse proxies)',
     '  PHAROS_ENV_LABEL                Optional environment tag shown on /api/health and <title>',
+    '',
+    'Quick Start:',
+    '  pnpm pharos setup               Configure Antigravity, Claude Code, Codex, and Cursor',
+    '  pnpm pharos                     Start the local workspace at http://127.0.0.1:4310',
+    '  pnpm pharos --no-seed           Start with a blank workspace (no starter examples)',
   ].join('\n');
 }
 

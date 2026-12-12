@@ -72,6 +72,7 @@ export function GuidesPage() {
         <MoreRow
           icon={<Plug className="h-4 w-4" />}
           label="Connect an agent"
+          value="Antigravity, Claude Code, Codex, Cursor, Claude Desktop"
           actions={
             <Link
               to="/settings#connect"
@@ -87,6 +88,7 @@ export function GuidesPage() {
           <MoreRow
             icon={<Eye className="h-4 w-4" />}
             label="An example project"
+            value="Explore a starter project and visual brief"
             actions={
               <button
                 type="button"

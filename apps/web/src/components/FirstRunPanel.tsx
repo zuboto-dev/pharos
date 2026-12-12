@@ -1,7 +1,8 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { ArrowRight, Check, Copy, Eye, Inbox, X } from 'lucide-react';
+import { ArrowRight, Check, Eye, Inbox, X } from 'lucide-react';
 import { Link, useNavigate } from 'react-router';
 import { useWorkspace } from '../state/workspace';
+import { CopiedIcon, copyToClipboard, useCopiedTick } from './CopyReferenceButton';
 import { Picker } from './Picker';
 
 /** Remembers that this browser saw the first screen, so the Inbox step shows once afterwards. */
@@ -27,7 +28,10 @@ export function useMcpAddress(): string | null {
   const { connectionMode } = useWorkspace();
   const [address, setAddress] = useState<string | null>(null);
   useEffect(() => {
-    if (connectionMode !== 'server') return;
+    if (connectionMode !== 'server') {
+      setAddress(null);
+      return;
+    }
     const controller = new AbortController();
     fetch('/api/health', { signal: controller.signal, cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
@@ -46,40 +50,144 @@ export function useMcpAddress(): string | null {
   return address;
 }
 
-type AgentTab = 'claude' | 'codex' | 'gemini';
-const AGENT_TABS: Array<[AgentTab, string]> = [
+/** Matches `SUPPORTED_AGENT_CLIENTS` in `apps/server/src/setup.ts`, plus auto-detect and Desktop. */
+export type SetupClient = 'antigravity' | 'claude' | 'codex' | 'cursor';
+export type AgentTab = 'auto' | SetupClient | 'desktop';
+
+export const AGENT_TABS: ReadonlyArray<readonly [AgentTab, string]> = [
+  ['auto', 'Auto-detect all agents'],
+  ['antigravity', 'Antigravity'],
   ['claude', 'Claude Code'],
   ['codex', 'Codex'],
-  ['gemini', 'Gemini / Antigravity'],
+  ['cursor', 'Cursor'],
+  ['desktop', 'Claude Desktop (.mcpb) & Desktop App'],
 ];
 
-/** The exact line (or config) to paste for each agent, built from the server's address. */
-export function connectSnippets(tab: AgentTab, url: string): Array<{ where: string; text: string }> {
+const DEFAULT_LOCAL_MCP_URLS = new Set([
+  'http://127.0.0.1:4310/mcp',
+  'http://localhost:4310/mcp',
+]);
+
+/** Exact `pnpm pharos setup` command, passing `--url` only when running on a non-default URL. */
+export function setupCommand(url: string, agent?: SetupClient): string {
+  const parts = ['pnpm pharos setup'];
+  if (agent) parts.push('--agent', agent);
+  if (!DEFAULT_LOCAL_MCP_URLS.has(url)) parts.push('--url', url);
+  return parts.join(' ');
+}
+
+export interface ConnectSnippet {
+  where: string;
+  text: string;
+  label: string;
+}
+
+/** The exact command (or config) to paste for each agent, aligned with `pnpm pharos setup`. */
+export function connectSnippets(tab: AgentTab, url: string): ConnectSnippet[] {
+  if (tab === 'auto') {
+    return [
+      {
+        where: 'Terminal · configures Antigravity, Claude Code, Codex, and Cursor',
+        text: setupCommand(url),
+        label: 'Copy setup command',
+      },
+    ];
+  }
+  if (tab === 'antigravity') {
+    return [
+      {
+        where: 'Terminal · installs Antigravity plugin, rules, skill, and connection',
+        text: setupCommand(url, 'antigravity'),
+        label: 'Copy Antigravity setup command',
+      },
+      {
+        where: 'Or add manually to ~/.gemini/config/mcp_config.json',
+        text: `{ "mcpServers": { "pharos": { "url": "${url}" } } }`,
+        label: 'Copy Antigravity config',
+      },
+    ];
+  }
   if (tab === 'claude') {
-    return [{ where: 'Terminal', text: `claude mcp add --transport http pharos ${url}` }];
+    return [
+      {
+        where: 'Terminal · installs Claude Code rules, skill, and connection',
+        text: setupCommand(url, 'claude'),
+        label: 'Copy Claude Code setup command',
+      },
+      {
+        where: 'Or connect directly in terminal',
+        text: `claude mcp add --transport http pharos ${url}`,
+        label: 'Copy Claude Code command',
+      },
+    ];
   }
   if (tab === 'codex') {
-    return [{ where: 'Terminal', text: `codex mcp add pharos --url ${url}` }];
+    return [
+      {
+        where: 'Terminal · installs Codex rules, skill, and connection',
+        text: setupCommand(url, 'codex'),
+        label: 'Copy Codex setup command',
+      },
+      {
+        where: 'Or connect directly in terminal',
+        text: `codex mcp add pharos --url ${url}`,
+        label: 'Copy Codex command',
+      },
+    ];
+  }
+  if (tab === 'cursor') {
+    return [
+      {
+        where: 'Terminal · installs Cursor rule, skill, and connection',
+        text: setupCommand(url, 'cursor'),
+        label: 'Copy Cursor setup command',
+      },
+      {
+        where: 'Or add manually to ~/.cursor/mcp.json',
+        text: `{ "mcpServers": { "pharos": { "url": "${url}" } } }`,
+        label: 'Copy Cursor config',
+      },
+    ];
   }
   return [
-    { where: 'Gemini CLI, terminal', text: `gemini mcp add --transport http pharos ${url}` },
     {
-      where: 'Antigravity, mcp_config.json',
-      text: `{ "mcpServers": { "pharos": { "serverUrl": "${url}" } } }`,
+      where:
+        'Claude Desktop (.mcpb) · build locally, then open dist/mcpb/pharos-*.mcpb (or download from Releases)',
+      text: 'pnpm build:mcpb',
+      label: 'Copy Claude Desktop bundle command',
+    },
+    {
+      where: 'Pharos Desktop App & local clients · live connection URL',
+      text: url,
+      label: 'Copy connection URL',
     },
   ];
 }
 
+export function connectNote(tab: AgentTab): string {
+  if (tab === 'desktop') {
+    return 'Double-click the .mcpb file (or drag into Claude Desktop → Settings → Extensions). It shares the same local workspace as Pharos Desktop and pnpm pharos.';
+  }
+  if (tab === 'auto') {
+    return 'Installs reporting rules, the visual brief skill, and this server’s connection for every detected client. Restart open agent sessions once done.';
+  }
+  return 'Restart open agent sessions after running setup so the new rules and visual brief skill load.';
+}
+
 export const FIRST_PROJECT_PROMPT =
-  'Use Pharos to set up a project for <what you are working on>: phases, first tasks, and a short report on where it stands.';
+  'Use Pharos to set up a project for <what you are working on>: phases, first tasks, and a visual brief on where it stands.';
 
 export function CopyBlock({ text, where, label }: { text: string; where?: string; label: string }) {
   const { pushToast } = useWorkspace();
-  const copy = () => {
-    void navigator.clipboard
-      ?.writeText(text)
-      .then(() => pushToast('Copied'))
-      .catch(() => pushToast('Could not copy', 'info'));
+  const [copied, flash] = useCopiedTick();
+  const copy = async () => {
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      flash();
+      pushToast('Copied');
+    } else {
+      pushToast('Could not copy', 'info');
+    }
   };
   return (
     <div className="min-w-0">
@@ -97,12 +205,13 @@ export function CopyBlock({ text, where, label }: { text: string; where?: string
         </code>
         <button
           type="button"
-          onClick={copy}
-          title={label}
+          onClick={() => void copy()}
+          title={copied ? 'Copied' : label}
           aria-label={label}
+          data-copied={copied || undefined}
           className="ph-icon-btn shrink-0"
         >
-          <Copy className="h-3.5 w-3.5" />
+          <CopiedIcon copied={copied} />
         </button>
       </div>
     </div>
@@ -163,14 +272,17 @@ function Step({
   state,
   title,
   side,
+  open,
   children,
 }: {
   n: number;
   state: StepState;
   title: string;
   side?: ReactNode;
+  open?: boolean;
   children?: ReactNode;
 }) {
+  const showBody = (open ?? state === 'current') && Boolean(children);
   return (
     <li
       data-step={n}
@@ -194,21 +306,43 @@ function Step({
           </h2>
           {side}
         </div>
-        {state === 'current' && children && <div className="mt-3 space-y-3">{children}</div>}
+        {showBody && <div className="mt-3 space-y-3">{children}</div>}
       </div>
     </li>
   );
 }
 
 export function ConnectAgent({ address }: { address: string | null }) {
-  const [tab, setTab] = useState<AgentTab>('claude');
+  const { connectionMode } = useWorkspace();
+  const [tab, setTab] = useState<AgentTab>('auto');
+
   if (!address) {
+    if (connectionMode === 'server') {
+      return (
+        <div className="text-body" style={{ color: 'var(--mute)' }}>
+          Connecting to the local Pharos server…
+        </div>
+      );
+    }
     return (
-      <div className="text-body" style={{ color: 'var(--mute)' }}>
-        Start the Pharos server to see the address
+      <div className="space-y-2.5" data-agent-offline="">
+        <div className="text-body" style={{ color: 'var(--mute)' }}>
+          Run these two commands from your Pharos folder to connect your agents and launch locally:
+        </div>
+        <CopyBlock
+          where="1. Configure Antigravity, Claude Code, Codex, and Cursor"
+          text="pnpm pharos setup"
+          label="Copy setup command"
+        />
+        <CopyBlock
+          where="2. Start the local workspace"
+          text="pnpm pharos"
+          label="Copy start command"
+        />
       </div>
     );
   }
+
   return (
     <>
       {/* The agent list can grow, so it is one dropdown with the current agent shown */}
@@ -217,12 +351,15 @@ export function ConnectAgent({ address }: { address: string | null }) {
         value={tab}
         options={AGENT_TABS.map(([id, label]) => ({ value: id, label }))}
         onChange={(v) => setTab(v as AgentTab)}
-        className="w-[240px]"
+        className="w-full max-w-sm"
       />
       <div className="space-y-2.5" data-agent-snippets={tab}>
         {connectSnippets(tab, address).map((s) => (
-          <CopyBlock key={s.where} where={s.where} text={s.text} label="Copy" />
+          <CopyBlock key={s.where} where={s.where} text={s.text} label={s.label} />
         ))}
+      </div>
+      <div className="text-small" style={{ color: 'var(--mute)' }}>
+        {connectNote(tab)}
       </div>
     </>
   );
@@ -230,14 +367,23 @@ export function ConnectAgent({ address }: { address: string | null }) {
 
 /**
  * First screen for a workspace with no project of the person's own: connect an agent, have
- * it set up the first project, see it work. One step at a time; it gives way to the
+ * it set up the first project and visual brief, see it arrive live. Gives way to the
  * Portfolio as soon as the first project arrives.
  */
 export function FirstRunPanel() {
-  const { agentConnectedAt, agentClient, exampleProjectId, setSamplesHidden } = useWorkspace();
+  const {
+    agentConnectedAt,
+    agentClient,
+    exampleProjectId,
+    sampleProjectCount,
+    samplesHidden,
+    setSamplesHidden,
+  } = useWorkspace();
   const address = useMcpAddress();
   const navigate = useNavigate();
   const connected = Boolean(agentConnectedAt);
+  const [peekPrompt, setPeekPrompt] = useState(false);
+  const [reopenConnect, setReopenConnect] = useState(false);
 
   useEffect(() => {
     if (readFlag() !== 'done') writeFlag('shown');
@@ -249,26 +395,45 @@ export function FirstRunPanel() {
     void navigate(`/projects/${exampleProjectId}`);
   };
 
+  const sampleNoun = sampleProjectCount === 1 ? 'project' : 'projects';
+  const sampleVerb = sampleProjectCount === 1 ? 'is' : 'are';
+
   return (
-    <section className="mx-auto max-w-[720px]" aria-label="Start with Pharos">
-      <h1 className="text-title font-bold leading-tight tracking-tight">Start with Pharos</h1>
+    <section className="mx-auto max-w-3xl" aria-label="Start with Pharos">
+      <h1 className="ph-title">Start with Pharos</h1>
+      <div className="mt-1.5 text-body" style={{ color: 'var(--mute)' }}>
+        Connect an agent, paste one prompt, and watch your first project and visual brief appear
+        live.
+      </div>
 
       <ol className="mt-5 space-y-3">
         <Step
           n={1}
           state={connected ? 'done' : 'current'}
+          open={!connected || reopenConnect}
           title="Connect an agent"
           side={
             connected ? (
-              <span
-                role="status"
-                aria-label="An agent is connected"
-                title={`Connected ${new Date(agentConnectedAt!).toLocaleString()}`}
-                className="truncate text-small font-semibold"
-                style={{ color: 'var(--ok)' }}
-              >
-                {agentClient ?? ''}
-              </span>
+              <div className="flex items-center gap-2">
+                <span
+                  role="status"
+                  aria-label="An agent is connected"
+                  title={`Connected ${new Date(agentConnectedAt!).toLocaleString()}`}
+                  className="truncate text-small font-semibold"
+                  style={{ color: 'var(--ok)' }}
+                >
+                  {agentClient ?? ''}
+                </span>
+                <button
+                  type="button"
+                  aria-expanded={reopenConnect}
+                  onClick={() => setReopenConnect((v) => !v)}
+                  className="inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl px-2 text-small font-semibold transition hover:bg-[var(--surface-2)]"
+                  style={{ color: 'var(--mute)' }}
+                >
+                  {reopenConnect ? 'Hide setup' : 'Add another'}
+                </button>
+              </div>
             ) : (
               <LiveSign waiting="Waiting for an agent to connect" />
             )
@@ -279,28 +444,97 @@ export function FirstRunPanel() {
         <Step
           n={2}
           state={connected ? 'current' : 'next'}
+          open={connected || peekPrompt}
           title="Ask it to set up your first project"
           side={
             connected ? (
               <LiveSign waiting="Waiting for your first project" />
-            ) : undefined
+            ) : (
+              <button
+                type="button"
+                aria-expanded={peekPrompt}
+                onClick={() => setPeekPrompt((v) => !v)}
+                className="inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl px-2 text-small font-semibold transition hover:bg-[var(--surface-2)]"
+                style={{ color: 'var(--mute)' }}
+              >
+                {peekPrompt ? 'Hide prompt' : 'Show prompt'}
+              </button>
+            )
           }
         >
-          <CopyBlock text={FIRST_PROJECT_PROMPT} where="Paste into your agent" label="Copy" />
+          <CopyBlock
+            text={FIRST_PROJECT_PROMPT}
+            where="Paste into your agent"
+            label="Copy prompt"
+          />
+          <div className="text-small" style={{ color: 'var(--mute)' }}>
+            Your project, phases, tasks, and first visual brief appear here live — no reload needed.
+          </div>
         </Step>
       </ol>
 
-      {exampleProjectId && (
-        <div className="mt-4 flex justify-end">
-          <button
-            type="button"
-            onClick={lookAtExample}
-            className="inline-flex h-ctl cursor-pointer items-center gap-1.5 rounded-ctl px-2.5 text-body font-normal transition hover:bg-[var(--surface-2)]"
-            style={{ color: 'var(--mute)' }}
-          >
-            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-            Look at an example
-          </button>
+      {sampleProjectCount > 0 && (
+        <div
+          data-starter-toggle=""
+          className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t pt-4"
+          style={{ borderColor: 'var(--line)' }}
+        >
+          <div className="min-w-0">
+            <div className="text-body font-semibold" style={{ color: 'var(--ink)' }}>
+              {samplesHidden ? 'Blank workspace' : 'Starter examples shown'}
+            </div>
+            <div className="text-small" style={{ color: 'var(--mute)' }}>
+              {samplesHidden
+                ? `${sampleProjectCount} fictional starter ${sampleNoun} ${sampleVerb} tucked away until you want a tour.`
+                : `${sampleProjectCount} fictional starter ${sampleNoun} ${sampleVerb} visible in the sidebar. Switch back to blank anytime.`}
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <div
+              role="group"
+              aria-label="Workspace starter mode"
+              className="inline-flex rounded-ctl border p-0.5"
+              style={{ borderColor: 'var(--line-control)', background: 'var(--bg)' }}
+            >
+              <button
+                type="button"
+                aria-pressed={samplesHidden}
+                onClick={() => setSamplesHidden(true)}
+                className="inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl px-2.5 text-small font-semibold transition"
+                style={
+                  samplesHidden
+                    ? { background: 'var(--ink)', color: 'var(--bg)' }
+                    : { background: 'transparent', color: 'var(--mute)' }
+                }
+              >
+                Blank workspace
+              </button>
+              <button
+                type="button"
+                aria-pressed={!samplesHidden}
+                onClick={() => setSamplesHidden(false)}
+                className="inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl px-2.5 text-small font-semibold transition"
+                style={
+                  !samplesHidden
+                    ? { background: 'var(--ink)', color: 'var(--bg)' }
+                    : { background: 'transparent', color: 'var(--mute)' }
+                }
+              >
+                Starter examples
+              </button>
+            </div>
+            {exampleProjectId && (
+              <button
+                type="button"
+                onClick={lookAtExample}
+                className="inline-flex h-ctl cursor-pointer items-center gap-1.5 rounded-ctl border px-2.5 text-body font-normal transition hover:bg-[var(--surface-2)]"
+                style={{ borderColor: 'var(--line-strong)', color: 'var(--ink)' }}
+              >
+                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                Look at an example
+              </button>
+            )}
+          </div>
         </div>
       )}
     </section>
@@ -312,6 +546,7 @@ export function FirstRunPanel() {
  * where to look next.
  */
 export function FirstRunDone() {
+  const { data } = useWorkspace();
   const [show, setShow] = useState(false);
   useEffect(() => {
     if (readFlag() === 'shown') {
@@ -320,17 +555,31 @@ export function FirstRunDone() {
     }
   }, []);
   if (!show) return null;
+  const ownIds = new Set(data.projects.filter((p) => !p.isSample).map((p) => p.id));
+  const firstBrief = data.documents.find((d) => ownIds.has(d.projectId) && !d.archivedAt);
   return (
     <section
       aria-label="Your first project is in"
-      className="ph-panel mt-5 flex items-center gap-3.5 px-5 py-3.5"
+      className="ph-panel mt-5 flex flex-wrap items-center gap-3.5 px-5 py-3.5"
     >
       <StepMark n={1} state="done" />
       <StepMark n={2} state="done" />
       <StepMark n={3} state="current" />
       <span className="min-w-0 flex-1 text-lead font-semibold">
-        What waits on you shows up in the Inbox
+        {firstBrief
+          ? 'Your first visual brief is live — what waits on you shows up in the Inbox'
+          : 'What waits on you shows up in the Inbox'}
       </span>
+      {firstBrief && (
+        <Link
+          to={`/projects/${firstBrief.projectId}/docs/${firstBrief.id}`}
+          className="inline-flex h-ctl items-center gap-1.5 rounded-ctl border px-3 text-body font-semibold no-underline transition hover:bg-[var(--surface-2)]"
+          style={{ borderColor: 'var(--line-strong)', color: 'var(--ink)' }}
+        >
+          Open brief
+          <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+        </Link>
+      )}
       <Link
         to="/inbox"
         className="inline-flex h-ctl items-center gap-1.5 rounded-ctl px-3 text-body font-semibold no-underline transition hover:opacity-90"

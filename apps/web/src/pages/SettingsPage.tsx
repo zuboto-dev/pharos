@@ -89,7 +89,7 @@ export function SettingsPage() {
             label="Example projects"
             value={
               <span className="tabular" title={`${sampleProjectCount} example projects`}>
-                {samplesHidden ? 'Hidden' : 'Shown'} · {sampleProjectCount}
+                {samplesHidden ? 'Hidden (blank workspace)' : 'Shown'} · {sampleProjectCount}
               </span>
             }
             dataAttrs={{ 'data-setting': 'samples' }}

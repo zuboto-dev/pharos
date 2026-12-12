@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   buildReportCspHeader,
+  FrictionEventInputSchema,
   MCP_TOOL_NAMES,
   normalizeVisualReportHtml,
   withPharosFrameStyle,
@@ -987,6 +988,37 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         entityId: result.projectId,
       });
       sendJson(res, 200, result);
+      return;
+    }
+
+    // ── Local Zero-PII Observational Friction Ledger (HTTP-only, never MCP) ─
+    if (pathname === '/api/friction' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const parsed = FrictionEventInputSchema.parse(body);
+      if (!store.recordFrictionEvent) {
+        res.writeHead(204, { 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      const record = await store.recordFrictionEvent(parsed);
+      sendJson(res, 201, record);
+      return;
+    }
+
+    if (pathname === '/api/friction/summary' && method === 'GET') {
+      if (!store.getFrictionSummary) {
+        sendJson(res, 501, {
+          error: 'Local friction ledger is not supported by this storage adapter',
+        });
+        return;
+      }
+      const rawDays = url.searchParams.get('days');
+      const days = rawDays !== null ? Number.parseInt(rawDays, 10) : 7;
+      if (rawDays !== null && (!Number.isFinite(days) || days < 1 || days > 30)) {
+        throw new PharosStoreError('days must be an integer between 1 and 30', 400);
+      }
+      const summary = await store.getFrictionSummary(days);
+      sendJson(res, 200, summary);
       return;
     }
 

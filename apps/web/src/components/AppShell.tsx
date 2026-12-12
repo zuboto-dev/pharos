@@ -18,6 +18,7 @@ import { useEffect, useRef, useState, type FocusEvent, type ReactNode } from 're
 import type { WorkspaceData } from '@pharos/schema';
 import { NavLink, Outlet, useLocation, useSearchParams } from 'react-router';
 import { rememberOpened, sectionKey } from '../lib/finder';
+import { useRouteFrictionSignals } from '../lib/frictionSignals';
 import { currentSectionTitle } from '../lib/pickOnScreen';
 import { DECISION_TONE, waitingCounts, waitingTooltip } from '../lib/counts';
 import { useNarrowScreen, useSidebarPinned } from '../lib/sidebar';
@@ -188,6 +189,9 @@ export function AppShell() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+
+  // Passive zero-PII local observational friction signals (server mode only; zero keystrokes/prose)
+  useRouteFrictionSignals(location.pathname, connectionMode === 'server');
 
   // The finder's "Recent": each thing opened is remembered in this browser
   const openedKey = onScreenNow(data, location.pathname, params, previewFileId, false)

@@ -16,6 +16,9 @@ import type {
   DocumentFieldValuesMap,
   FileLocationType,
   FolderSummary,
+  FrictionEventInput,
+  FrictionEventRecord,
+  FrictionSummary,
   Item,
   ItemComment,
   PharosDocument,
@@ -486,4 +489,12 @@ export interface PharosStorePort {
    * in-memory record for the lifetime of the server.
    */
   recordAgentConnection?(client: string | null): MaybePromise<AgentConnection>;
+
+  /**
+   * Optional local zero-PII UI friction ledger for `POST /api/friction` and
+   * `GET /api/friction/summary` (HTTP-only, never exposed on MCP). Adapters that omit
+   * these methods return 204 on POST and 501 on GET summary.
+   */
+  recordFrictionEvent?(rawInput: FrictionEventInput): MaybePromise<FrictionEventRecord>;
+  getFrictionSummary?(days?: number): MaybePromise<FrictionSummary>;
 }

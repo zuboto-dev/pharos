@@ -76,6 +76,9 @@ import {
   type FileLocationType,
   type FilePreviewSection,
   type FileType,
+  type FrictionEventInput,
+  type FrictionEventRecord,
+  type FrictionSummary,
   type Item,
   type ItemComment,
   type PharosDocument,
@@ -135,6 +138,7 @@ import {
   type SearchableItem,
   type SearchableProject,
 } from './search.js';
+import { LocalFrictionLedger } from './friction-ledger.js';
 
 export {
   PharosStoreError,
@@ -602,8 +606,27 @@ export class PharosStore implements PharosStorePort {
     if (!this.closed) {
       this.closed = true;
       this.documentTextCache.clear();
+      this.frictionLedger?.close();
+      this.frictionLedger = null;
       this.db.close();
     }
+  }
+
+  private frictionLedger: LocalFrictionLedger | null = null;
+
+  private getFrictionLedger(): LocalFrictionLedger {
+    if (!this.frictionLedger) {
+      this.frictionLedger = new LocalFrictionLedger(join(this.paths.homeDir, 'friction.db'));
+    }
+    return this.frictionLedger;
+  }
+
+  recordFrictionEvent(rawInput: FrictionEventInput): FrictionEventRecord {
+    return this.getFrictionLedger().record(rawInput);
+  }
+
+  getFrictionSummary(days = 7): FrictionSummary {
+    return this.getFrictionLedger().summarize(days);
   }
 
   getDataVersion(): number {

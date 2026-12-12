@@ -555,3 +555,76 @@ export const AskDecisionInputSchema = z.object({
   ownerNote: z.string().max(2000).optional(),
 });
 export type AskDecisionInput = z.infer<typeof AskDecisionInputSchema>;
+
+// ── Local Zero-PII Observational Friction Ledger (HTTP-only, never MCP) ─────
+
+export const FRICTION_EVENT_KINDS = [
+  'quick_back',
+  'findbox_open',
+  'findbox_copy',
+  'findbox_abandon',
+  'report_bounce',
+  'checkin_complete',
+] as const;
+export const FrictionEventKindSchema = z.enum(FRICTION_EVENT_KINDS);
+export type FrictionEventKind = z.infer<typeof FrictionEventKindSchema>;
+
+export const FRICTION_ROUTE_KINDS = [
+  'portfolio',
+  'inbox',
+  'project',
+  'library',
+  'report',
+  'guides',
+  'settings',
+  'other',
+] as const;
+export const FrictionRouteKindSchema = z.enum(FRICTION_ROUTE_KINDS);
+export type FrictionRouteKind = z.infer<typeof FrictionRouteKindSchema>;
+
+/**
+ * Strictly bounded zero-PII UI friction event. `.strict()` rejects any extra keys
+ * (queries, titles, project/doc IDs, keystrokes, URLs, or prose).
+ */
+export const FrictionEventInputSchema = z
+  .object({
+    kind: FrictionEventKindSchema,
+    routeKind: FrictionRouteKindSchema,
+    fromRouteKind: FrictionRouteKindSchema.optional(),
+    durationMs: z.number().int().min(0).max(3_600_000).optional(),
+  })
+  .strict();
+export type FrictionEventInput = z.infer<typeof FrictionEventInputSchema>;
+
+export const FrictionEventRecordSchema = z.object({
+  id: z.number().int().positive(),
+  kind: FrictionEventKindSchema,
+  routeKind: FrictionRouteKindSchema,
+  fromRouteKind: FrictionRouteKindSchema.optional(),
+  durationMs: z.number().int().min(0).optional(),
+  createdAt: z.string().min(1),
+});
+export type FrictionEventRecord = z.infer<typeof FrictionEventRecordSchema>;
+
+export const FrictionDayBucketSchema = z.object({
+  date: z.string().min(10),
+  total: z.number().int().min(0),
+  quickBacks: z.number().int().min(0),
+  reportBounces: z.number().int().min(0),
+  findboxOpens: z.number().int().min(0),
+  findboxCopies: z.number().int().min(0),
+  findboxAbandons: z.number().int().min(0),
+  checkins: z.number().int().min(0),
+});
+export type FrictionDayBucket = z.infer<typeof FrictionDayBucketSchema>;
+
+export const FrictionSummarySchema = z.object({
+  windowDays: z.number().int().min(1).max(30),
+  generatedAt: z.string().min(1),
+  totalEvents: z.number().int().min(0),
+  countsByKind: z.record(FrictionEventKindSchema, z.number().int().min(0)),
+  medianCheckinMs: z.number().int().min(0).nullable(),
+  findboxAbandonRate: z.number().min(0).max(1).nullable(),
+  byDay: z.array(FrictionDayBucketSchema),
+});
+export type FrictionSummary = z.infer<typeof FrictionSummarySchema>;

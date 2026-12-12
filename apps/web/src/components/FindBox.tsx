@@ -1,7 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { CircleHelp, Copy, FileText, Folder, Hash, ListChecks, ListFilter, Paperclip, Search, X } from 'lucide-react';
-import { useNavigate } from 'react-router';
+import { useLocation, useNavigate } from 'react-router';
 import { DECISION_TONE } from '../lib/counts';
+import { classifyRouteKind, sendFrictionEvent } from '../lib/frictionSignals';
 import {
   FINDER_KINDS,
   buildFinderIndex,
@@ -392,10 +393,18 @@ export function FindBox({
   /** After a copy: the sidebar button shows its tick. */
   onCopied: () => void;
 }) {
-  const { data } = useWorkspace();
+  const { data, connectionMode } = useWorkspace();
   const navigate = useNavigate();
+  const location = useLocation();
   const listId = useId();
   const searchRef = useRef<HTMLInputElement>(null);
+  const openedAtRef = useRef<number>(Date.now());
+  const actedRef = useRef<boolean>(false);
+  const typedRef = useRef<boolean>(false);
+  const routeKindRef = useRef(classifyRouteKind(location.pathname));
+  routeKindRef.current = classifyRouteKind(location.pathname);
+  const telemetryEnabledRef = useRef(connectionMode === 'server');
+  telemetryEnabledRef.current = connectionMode === 'server';
 
   const index = useMemo(() => buildFinderIndex(data), [data]);
 
@@ -406,6 +415,19 @@ export function FindBox({
 
   useEffect(() => {
     searchRef.current?.focus();
+    return () => {
+      // Bad abandonment: closed after typing/filtering without opening or copying anything (zero query text recorded)
+      if (typedRef.current && !actedRef.current) {
+        sendFrictionEvent(
+          {
+            kind: 'findbox_abandon',
+            routeKind: routeKindRef.current,
+            durationMs: Date.now() - openedAtRef.current,
+          },
+          telemetryEnabledRef.current,
+        );
+      }
+    };
   }, []);
 
   const words = useMemo(() => queryWords(query), [query]);
@@ -458,6 +480,15 @@ export function FindBox({
 
   /** Copies the reference and closes; a section is its report with that section named. */
   const copyEntry = async (entry: FinderEntry) => {
+    actedRef.current = true;
+    sendFrictionEvent(
+      {
+        kind: 'findbox_copy',
+        routeKind: routeKindRef.current,
+        durationMs: Date.now() - openedAtRef.current,
+      },
+      telemetryEnabledRef.current,
+    );
     const target = entry.kind === 'section' ? { ...entry, kind: 'report' as const } : entry;
     const text = referenceText(data, target, window.location.origin, entry.section);
     if (text && (await copyToClipboard(text))) onCopied();
@@ -465,6 +496,15 @@ export function FindBox({
   };
 
   const openEntry = (entry: FinderEntry) => {
+    actedRef.current = true;
+    sendFrictionEvent(
+      {
+        kind: 'findbox_open',
+        routeKind: routeKindRef.current,
+        durationMs: Date.now() - openedAtRef.current,
+      },
+      telemetryEnabledRef.current,
+    );
     const link = referenceLink(data, entry, window.location.origin, entry.section);
     navigate(link.slice(window.location.origin.length));
     onClose();
@@ -494,6 +534,7 @@ export function FindBox({
   const projectName = (id: string) => data.projects.find((p) => p.id === id)?.name ?? id;
 
   const onQueryChange = (value: string) => {
+    if (value.trim().length > 0) typedRef.current = true;
     const chip = takeChipWord(value);
     if (chip) {
       setFilters((f) => ({ ...f, ...chip.patch }));

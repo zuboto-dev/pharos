@@ -6,7 +6,7 @@
 [![Node.js](https://img.shields.io/badge/Node-22.13%2B%20%7C%2024%20%7C%2026%2B-111111?style=flat-square)](./package.json)
 [![Website](https://img.shields.io/badge/Website-pharos.zuboto.com-0047ff?style=flat-square)](https://pharos.zuboto.com)
 
-[Project Site](https://pharos.zuboto.com) · [Documentation](https://pharos.zuboto.com/docs) · [Download v0.3.0](https://github.com/zuboto-dev/pharos/releases/latest) · [Desktop App](./docs/DESKTOP-APP.md) · [Claude Desktop Setup](./docs/CLAUDE-DESKTOP.md) · [Self-Hosting Guide](./docs/SELF-HOSTING.md) · [Architecture Seams](./docs/ARCHITECTURE-SEAMS.md) · [Reporter Skill](./skills/pharos-reporter/SKILL.md)
+[Project Site](https://pharos.zuboto.com) · [Documentation](https://pharos.zuboto.com/docs) · [Download v0.3.0](https://github.com/zuboto-dev/pharos/releases/tag/v0.3.0) · [Desktop App](./docs/DESKTOP-APP.md) · [Claude Desktop Setup](./docs/CLAUDE-DESKTOP.md) · [Self-Hosting Guide](./docs/SELF-HOSTING.md) · [Architecture Seams](./docs/ARCHITECTURE-SEAMS.md) · [Reporter Skill](./skills/pharos-reporter/SKILL.md)
 
 <p>
   <a href="https://pharos.zuboto.com">
@@ -20,7 +20,7 @@
 
 Pharos runs in one Node.js process backed by a single local SQLite database (`~/.pharos-v2/pharos.db`). AI agents publish progress, self-contained HTML/SVG visual reports, mapped source files, and structured decision cards through an exact **7-tool MCP surface** — so you can review every project in 30 seconds without walls of Markdown or chat clutter.
 
-> **Status:** `v0.3.0` — active daily-use open-source release (Apache-2.0). Prebuilt installers for macOS, Windows, Linux, and Claude Desktop `.mcpb` are available on [GitHub Releases](https://github.com/zuboto-dev/pharos/releases/latest).
+> **Status:** `v0.3.0` — active daily-use open-source release (Apache-2.0). Prebuilt installers for macOS, Windows, Linux, and Claude Desktop `.mcpb` are available on [GitHub Releases (`v0.3.0`)](https://github.com/zuboto-dev/pharos/releases/tag/v0.3.0).
 
 ---
 
@@ -66,9 +66,13 @@ Turn open questions into decision cards with options, trade-offs, a recommended 
 
 ## Quick Start
 
-**Requirements:** Node.js `22.13+`, `24.x`, or `26+` (uses built-in `node:sqlite`) and `pnpm`.
+### 1. Prebuilt Desktop App & Claude Desktop Extension (Zero Node.js Setup)
 
-### 1. CLI & IDE Agents (Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Antigravity)
+Download the standalone native installer for your platform from [GitHub Releases (`v0.3.0`)](https://github.com/zuboto-dev/pharos/releases/tag/v0.3.0) — macOS (`.dmg` / `.zip` for Apple Silicon and Intel), Windows (`.exe`), Linux (`.AppImage` for `x86_64` and `arm64`), and the one-click Claude Desktop `.mcpb` extension (`SHA256SUMS.txt` included). See [docs/DESKTOP-APP.md](./docs/DESKTOP-APP.md) for install and verification steps.
+
+### 2. CLI & IDE Agents from Source (Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Antigravity)
+
+**Requirements:** Node.js `22.13+`, `24.x`, or `26+` (uses built-in `node:sqlite`) and `pnpm`.
 
 Build, configure your installed AI agents (reporting rules, `pharos-reporter` skill, and MCP endpoint), and launch the local viewer + `/mcp` server:
 
@@ -82,7 +86,7 @@ pnpm pharos
 - **Agent setup (`pnpm pharos setup`):** Auto-detects installed clients (Antigravity, Claude Code, Codex CLI, Cursor), installs Pharos reporting rules + `pharos-reporter` skill (+ optional report reminder hook) + MCP server entries so agents publish visual briefs instead of leaving local Markdown files behind, while preserving existing MCP entries and user-edited skill folders. Supports `--dry-run`, `--agent <list>`, `--url <url>`, `--token-env <var>`, `--project <id> --dir <path>` (workspace project anchor), and `--uninstall`.
 - **Local workspace & MCP endpoint:** `http://127.0.0.1:4310` (`/mcp` for Streamable HTTP)
 - **Hot-reload contributor dev server:** `pnpm dev` → `http://localhost:5173` (proxies API, reports, and `/mcp` to `:4310`)
-- **Desktop App (Electron `.dmg` / `.exe` / `.AppImage`):** `pnpm desktop:build` stages the standalone desktop wrapper sharing `~/.pharos-v2/` seamlessly with the CLI and Claude Desktop `.mcpb` (see [docs/DESKTOP-APP.md](./docs/DESKTOP-APP.md))
+- **Build Desktop installers locally:** `pnpm desktop:build` stages the desktop bundle; `pnpm desktop:pack:mac`, `pnpm desktop:pack:win`, and `pnpm desktop:pack:linux` package platform installers (see [docs/DESKTOP-APP.md](./docs/DESKTOP-APP.md))
 - _Note on npm / `npx`:_ `@pharos/server` defines the `pharos` CLI binary (`apps/server/dist/cli.js`), and is currently `"private": true` while pre-1.0 alpha releases stabilize. Run `pnpm pharos` or `node apps/server/dist/cli.js` from your local checkout (a scoped npm package such as `npx @pharos/server` will follow once published).
 
 **Connect over Streamable HTTP** (recommended while Pharos is running):
@@ -111,7 +115,7 @@ pnpm pharos
 }
 ```
 
-### 2. Claude Desktop (`.mcpb` Bundle)
+### 3. Claude Desktop (`.mcpb` Bundle from Source)
 
 Package a self-contained MCP Bundle archive and install it in Claude Desktop without manual JSON editing:
 
@@ -123,7 +127,7 @@ pnpm build:mcpb
 
 Double-click `dist/mcpb/pharos-0.3.0.mcpb` (or drag it into **Settings → Extensions**). See [docs/CLAUDE-DESKTOP.md](./docs/CLAUDE-DESKTOP.md) for workspace directory configuration, Node runtime checks, and manual `claude_desktop_config.json` setup.
 
-### 3. Self-Hosted Docker
+### 4. Self-Hosted Docker
 
 Run Pharos as a single ~40–60 MB RAM container (`node` UID `1000`, `/data` volume, built-in `/api/health` check):
 

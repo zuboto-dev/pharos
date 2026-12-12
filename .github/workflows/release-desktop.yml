@@ -35,11 +35,15 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       is_draft: ${{ steps.meta.outputs.is_draft }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
+          fetch-depth: 0
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -54,19 +58,40 @@ jobs:
         id: meta
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./package.json').version")"
-          DESKTOP_VERSION="$(node -p "require('./apps/desktop/package.json').version")"
+          SCHEMA_VERSION="$(node -p "require('./packages/schema/package.json').version")"
           SERVER_VERSION="$(node -p "require('./apps/server/package.json').version")"
+          WEB_VERSION="$(node -p "require('./apps/web/package.json').version")"
+          DESKTOP_VERSION="$(node -p "require('./apps/desktop/package.json').version")"
+          MCPB_VERSION="$(node -p "require('./mcpb/manifest.json').version")"
 
-          if [ "$VERSION" != "$DESKTOP_VERSION" ] || [ "$VERSION" != "$SERVER_VERSION" ]; then
-            echo "::error::Workspace version mismatch (root=$VERSION, server=$SERVER_VERSION, desktop=$DESKTOP_VERSION)."
-            exit 1
-          fi
+          for pair in \
+            "packages/schema=${SCHEMA_VERSION}" \
+            "apps/server=${SERVER_VERSION}" \
+            "apps/web=${WEB_VERSION}" \
+            "apps/desktop=${DESKTOP_VERSION}" \
+            "mcpb/manifest.json=${MCPB_VERSION}"; do
+            name="${pair%%=*}"
+            val="${pair#*=}"
+            if [ "$val" != "$VERSION" ]; then
+              echo "::error::Version mismatch: root=${VERSION}, ${name}=${val}."
+              exit 1
+            fi
+          done
+
+          # Verify runtime version fallback literals match root package.json
+          for runtime_file in apps/desktop/src/runtime.ts apps/server/src/http.ts apps/server/src/mcp.ts; do
+            if ! grep -Fq "'${VERSION}'" "$runtime_file"; then
+              echo "::error::Runtime version literal '${VERSION}' not found in ${runtime_file}."
+              exit 1
+            fi
+          done
 
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
@@ -79,6 +104,23 @@ jobs:
           if [ "$TAG" != "v${VERSION}" ]; then
             echo "::error::Release tag '${TAG}' must match package.json version 'v${VERSION}' so installer filenames and tag match."
             exit 1
+          fi
+
+          # Fail fast if a published (non-draft) GitHub Release already exists for this tag
+          if EXISTING_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "$EXISTING_DRAFT" != "true" ]; then
+              echo "::error::Release ${TAG} is already published. Refusing to rebuild or overwrite published binaries; bump package versions for a new tag instead."
+              exit 1
+            fi
+          fi
+
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          if git rev-parse -q --verify "refs/tags/${TAG}^{commit}" >/dev/null; then
+            TAG_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            if [ "$COMMIT_SHA" != "$TAG_SHA" ]; then
+              echo "::error::Checked-out commit (${COMMIT_SHA}) does not match existing tag ${TAG} (${TAG_SHA})."
+              exit 1
+            fi
           fi
 
           IS_PRERELEASE="false"
@@ -94,19 +136,21 @@ jobs:
           {
             echo "version=${VERSION}"
             echo "tag=${TAG}"
+            echo "commit_sha=${COMMIT_SHA}"
             echo "is_prerelease=${IS_PRERELEASE}"
             echo "is_draft=${IS_DRAFT}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Prepared release metadata: tag=${TAG}, version=${VERSION}, prerelease=${IS_PRERELEASE}, draft=${IS_DRAFT}"
+          echo "Prepared release metadata: tag=${TAG}, version=${VERSION}, commit=${COMMIT_SHA}, prerelease=${IS_PRERELEASE}, draft=${IS_DRAFT}"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build, typecheck & verify workspace
+      - name: Build, typecheck, test & verify workspace
         run: |
           pnpm build
           pnpm typecheck
+          pnpm --recursive --workspace-concurrency=1 run test
           pnpm desktop:check
 
       - name: Build & verify Claude Desktop .mcpb bundle
@@ -150,6 +194,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -171,19 +217,20 @@ jobs:
       - name: Package installers with electron-builder
         shell: bash
         env:
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
-          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          TARGET_PLATFORM: ${{ matrix.id }}
+          CSC_LINK: ${{ matrix.id == 'macos' && secrets.CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ matrix.id == 'macos' && secrets.CSC_KEY_PASSWORD || '' }}
+          APPLE_ID: ${{ matrix.id == 'macos' && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ matrix.id == 'macos' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ matrix.id == 'macos' && secrets.APPLE_TEAM_ID || '' }}
+          WIN_CSC_LINK: ${{ matrix.id == 'windows' && secrets.WIN_CSC_LINK || '' }}
+          WIN_CSC_KEY_PASSWORD: ${{ matrix.id == 'windows' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
         run: |
           set -euo pipefail
-          if [ -z "${CSC_LINK:-}" ]; then
+          if [ "${TARGET_PLATFORM}" != "macos" ] || [ -z "${CSC_LINK:-}" ]; then
             unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
           fi
-          if [ -z "${WIN_CSC_LINK:-}" ]; then
+          if [ "${TARGET_PLATFORM}" != "windows" ] || [ -z "${WIN_CSC_LINK:-}" ]; then
             unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD
           fi
           if [ -z "${CSC_LINK:-}" ] && [ -z "${WIN_CSC_LINK:-}" ]; then
@@ -284,14 +331,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
           IS_DRAFT: ${{ needs.prepare.outputs.is_draft }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release ${TAG} already exists; uploading assets with --clobber and updating notes."
+          if EXISTING_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "$EXISTING_DRAFT" != "true" ]; then
+              echo "::error::Release ${TAG} is already published. Refusing to overwrite published binaries and checksums; cut a new patch version instead."
+              exit 1
+            fi
+            echo "Draft release ${TAG} already exists; updating assets and metadata."
             gh release upload "$TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$TAG" --notes-file release-notes.md --repo "$GITHUB_REPOSITORY"
+            edit_flags=(--target "$COMMIT_SHA" --notes-file release-notes.md --prerelease="$IS_PRERELEASE" --draft="$IS_DRAFT")
+            gh release edit "$TAG" "${edit_flags[@]}" --repo "$GITHUB_REPOSITORY"
           else
             flags=()
             if [ "$IS_PRERELEASE" = "true" ]; then
@@ -302,7 +355,7 @@ jobs:
             fi
             gh release create "$TAG" release-assets/* \
               --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
+              --target "$COMMIT_SHA" \
               --title "Pharos ${TAG}" \
               --notes-file release-notes.md \
               "${flags[@]}"

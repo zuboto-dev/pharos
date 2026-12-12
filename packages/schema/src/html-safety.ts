@@ -937,7 +937,9 @@ export function buildReportLintHints(
       hints.push(
         'Move the .kpis strip or opening visual directly under <h1> and the 1-sentence <p class="lead"> so <= 90 words precede the first visual.',
       );
-    } else if (low.includes('data-file-id')) {
+    } else if (low.includes('internal pharos ids')) {
+      hints.push('Replace raw Pharos IDs in visible prose and takeaway with human-readable titles; keep IDs strictly inside data-file-id/data-item-id attributes.');
+    } else if (low.includes('source files are attached') && low.includes('data-file-id')) {
       const ids = (meta?.sourceFileIds ?? []).slice(0, 4);
       const example =
         ids.length > 0
@@ -972,8 +974,6 @@ export function buildReportLintHints(
       hints.push('Keep border-radius at 0–2px (or drop custom border-radius and rely on .pharos-editorial).');
     } else if (low.includes('fixed white background')) {
       hints.push('Replace fixed #fff/white/#f5f5f5 fills in SVGs/diagrams with none, var(--tint), var(--ink), or var(--rule-strong).');
-    } else if (low.includes('internal pharos ids')) {
-      hints.push('Replace raw Pharos IDs in visible prose and takeaway with human-readable titles; keep IDs strictly inside data-file-id/data-item-id attributes.');
     } else if (low.includes('takeaway')) {
       hints.push('Write takeaway as one plain-English conclusion sentence between 10 and 240 characters.');
     }

@@ -118,21 +118,19 @@ jobs:
             exit 1
           fi
 
-          # Fail fast if a published (non-draft) GitHub Release already exists for this tag
-          RELEASE_ERR="$(mktemp)"
-          if EXISTING_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>"$RELEASE_ERR")"; then
-            rm -f "$RELEASE_ERR"
-            if [ "$EXISTING_DRAFT" != "true" ]; then
-              echo "::error::Release ${TAG} is already published. Refusing to rebuild or overwrite published binaries; bump package versions for a new tag instead."
-              exit 1
-            fi
-          elif ! grep -qi "release not found" "$RELEASE_ERR"; then
-            cat "$RELEASE_ERR" >&2
-            rm -f "$RELEASE_ERR"
-            echo "::error::Unable to query existing release state for ${TAG}; failing closed."
+          # Fail fast if a published (non-draft) GitHub Release already exists for this tag.
+          # Uses structured Releases API (includes drafts; any API/auth/5xx error exits non-zero).
+          RELEASES_JSON="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100")"
+          EXISTING_STATE="$(TAG="$TAG" node -e '
+            const pages = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            const matches = pages.flat().filter((r) => r.tag_name === process.env.TAG);
+            if (matches.some((r) => !r.draft)) console.log("published");
+            else if (matches.length > 0) console.log("draft");
+            else console.log("none");
+          ' <<< "$RELEASES_JSON")"
+          if [ "$EXISTING_STATE" = "published" ]; then
+            echo "::error::Release ${TAG} is already published. Refusing to rebuild or overwrite published binaries; bump package versions for a new tag instead."
             exit 1
-          else
-            rm -f "$RELEASE_ERR"
           fi
 
           COMMIT_SHA="$(git rev-parse HEAD)"
@@ -357,24 +355,24 @@ jobs:
           IS_DRAFT: ${{ needs.prepare.outputs.is_draft }}
         run: |
           set -euo pipefail
-          RELEASE_ERR="$(mktemp)"
-          if EXISTING_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>"$RELEASE_ERR")"; then
-            rm -f "$RELEASE_ERR"
-            if [ "$EXISTING_DRAFT" != "true" ]; then
-              echo "::error::Release ${TAG} is already published. Refusing to overwrite published binaries and checksums; cut a new patch version instead."
-              exit 1
-            fi
+          # Uses structured Releases API (includes drafts; any API/auth/5xx error exits non-zero).
+          RELEASES_JSON="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100")"
+          EXISTING_STATE="$(TAG="$TAG" node -e '
+            const pages = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            const matches = pages.flat().filter((r) => r.tag_name === process.env.TAG);
+            if (matches.some((r) => !r.draft)) console.log("published");
+            else if (matches.length > 0) console.log("draft");
+            else console.log("none");
+          ' <<< "$RELEASES_JSON")"
+          if [ "$EXISTING_STATE" = "published" ]; then
+            echo "::error::Release ${TAG} is already published. Refusing to overwrite published binaries and checksums; cut a new patch version instead."
+            exit 1
+          elif [ "$EXISTING_STATE" = "draft" ]; then
             echo "Draft release ${TAG} already exists; updating assets and metadata."
             gh release upload "$TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
             edit_flags=(--target "$COMMIT_SHA" --notes-file release-notes.md --prerelease="$IS_PRERELEASE" --draft="$IS_DRAFT")
             gh release edit "$TAG" "${edit_flags[@]}" --repo "$GITHUB_REPOSITORY"
-          elif ! grep -qi "release not found" "$RELEASE_ERR"; then
-            cat "$RELEASE_ERR" >&2
-            rm -f "$RELEASE_ERR"
-            echo "::error::Unable to query existing release state for ${TAG}; failing closed."
-            exit 1
           else
-            rm -f "$RELEASE_ERR"
             flags=()
             if [ "$IS_PRERELEASE" = "true" ]; then
               flags+=(--prerelease)

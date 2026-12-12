@@ -1,4 +1,4 @@
-import { ArrowRight, Crosshair, Eye, Plug, Search, X } from 'lucide-react';
+import { ArrowRight, Copy, Crosshair, Eye, Link2, Plug, Search, X } from 'lucide-react';
 import { Link, useNavigate } from 'react-router';
 import { CopyBlock, FIRST_PROJECT_PROMPT } from '../components/FirstRunPanel';
 import {
@@ -41,9 +41,21 @@ export function GuidesPage() {
         />
         <MoreRow
           icon={<Crosshair className="h-4 w-4" />}
-          label="Copy a reference"
+          label="Pick on screen to copy a reference"
           value={<Keys keys={['⌘', '⇧', 'X']} />}
-          dataAttrs={{ 'data-guide': 'pick' }}
+          dataAttrs={{ 'data-guide': 'pick', 'data-copy-icon': 'pick' }}
+        />
+        <MoreRow
+          icon={<Copy className="h-4 w-4" />}
+          label="Copy reference (place, state, ID, link)"
+          value={<span className="text-small" style={{ color: 'var(--mute)' }}>1 click on any card or header</span>}
+          dataAttrs={{ 'data-guide': 'copy-reference', 'data-copy-icon': 'copy' }}
+        />
+        <MoreRow
+          icon={<Link2 className="h-4 w-4" />}
+          label="Copy report link (URL only)"
+          value={<span className="text-small" style={{ color: 'var(--mute)' }}>Report top bar</span>}
+          dataAttrs={{ 'data-guide': 'copy-link', 'data-copy-icon': 'link' }}
         />
         <MoreRow
           icon={<X className="h-4 w-4" />}

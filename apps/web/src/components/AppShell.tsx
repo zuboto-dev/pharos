@@ -237,7 +237,7 @@ export function AppShell() {
     ? 'Copied'
     : pick.picking
       ? 'Click anything on the page to copy its reference (Escape stops)'
-      : 'Copy reference: point at a card, row or report part and click (⌘ ⇧ X). Search: ⌘ K';
+      : 'Pick on screen to copy a reference: point at a card, row or report part and click (⌘ ⇧ X). Search: ⌘ K';
   const pickStyle = pick.picking
     ? { borderColor: 'var(--accent)', background: 'var(--accent-soft)', color: 'var(--accent)' }
     : { borderColor: 'var(--line-strong)', background: 'var(--bg)', color: 'var(--ink)' };
@@ -281,6 +281,7 @@ export function AppShell() {
           title={pickTitle}
           aria-pressed={pick.picking}
           data-copied={copied || undefined}
+          data-copy-icon="pick"
           {...{ [PICK_TOGGLE_ATTR]: '' }}
           className="flex h-ctl w-full cursor-pointer items-center justify-center gap-2 rounded-ctl border px-3 text-body font-semibold transition hover:bg-[var(--surface-2)]"
           style={pickStyle}
@@ -512,6 +513,7 @@ export function AppShell() {
             aria-label="Copy reference"
             aria-pressed={pick.picking}
             data-copied={copied || undefined}
+            data-copy-icon="pick"
             {...{ [PICK_TOGGLE_ATTR]: '' }}
             className="grid h-ctl w-ctl cursor-pointer place-items-center rounded-ctl border transition hover:bg-[var(--surface-2)]"
             style={pickStyle}

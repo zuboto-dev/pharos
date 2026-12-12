@@ -146,6 +146,7 @@ function ResultRow({
           tabIndex={-1}
           aria-hidden="true"
           data-finder-copy={entry.key}
+          data-copy-icon="copy"
           title="Copy reference (Shift+Enter or ⌘C)"
           onMouseDown={(e) => e.preventDefault()}
           onClick={onCopy}

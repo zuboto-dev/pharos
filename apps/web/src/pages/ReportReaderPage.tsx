@@ -15,7 +15,7 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'reac
 import { computeConnections, type Decision } from '@pharos/schema';
 import { CommentThread } from '../components/CommentThread';
 import { ConnectedStrip, reportHref } from '../components/ConnectedStrip';
-import { copyToClipboard } from '../components/CopyReferenceButton';
+import { CopyReferenceButton, copyToClipboard } from '../components/CopyReferenceButton';
 import { DecisionDetailsDrawer } from '../components/DecisionDetails';
 import { DecisionRow } from '../components/DecisionRow';
 import { useOpenFile } from '../components/FilePreviewDrawer';
@@ -92,26 +92,6 @@ function SectionFillSlot({ section }: { section: ReportSection }) {
 
 /** How long the copy-link button shows its tick. */
 const LINK_COPIED_MS = 1800;
-
-/** Puts text on the clipboard; falls back to a hidden text box when the browser has no Clipboard API. */
-async function copyText(text: string): Promise<boolean> {
-  if (await copyToClipboard(text)) return true;
-  if (typeof document.execCommand !== 'function') return false;
-  const box = document.createElement('textarea');
-  box.value = text;
-  box.setAttribute('readonly', '');
-  box.style.position = 'fixed';
-  box.style.opacity = '0';
-  document.body.appendChild(box);
-  try {
-    box.select();
-    return document.execCommand('copy');
-  } catch {
-    return false;
-  } finally {
-    box.remove();
-  }
-}
 
 function findScrollableAncestor(el: HTMLElement | null): HTMLElement | null {
   let cur = el?.parentElement ?? null;
@@ -437,7 +417,7 @@ export function ReportReaderPage() {
   // The report's own address, without a panel, section or anchor
   const copyLink = async () => {
     const url = new URL(reportHref(doc), window.location.origin).toString();
-    if (!(await copyText(url))) return;
+    if (!(await copyToClipboard(url))) return;
     clearLinkTimer();
     setLinkCopied(true);
     linkTimerRef.current = window.setTimeout(() => {
@@ -606,12 +586,18 @@ export function ReportReaderPage() {
                 />
               </a>
             )}
+            <CopyReferenceButton
+              kind="report"
+              id={doc.id}
+              className="ph-icon-btn w-ctl-sm px-0"
+            />
             <button
               type="button"
               onClick={() => void copyLink()}
               title={linkCopied ? 'Report link copied' : 'Copy report link'}
               aria-label={linkCopied ? 'Report link copied' : 'Copy report link'}
               data-copy-report-link=""
+              data-copy-icon="link"
               data-copied={linkCopied ? 'true' : undefined}
               className="ph-icon-btn w-ctl-sm px-0"
             >

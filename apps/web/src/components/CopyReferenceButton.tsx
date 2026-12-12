@@ -3,14 +3,38 @@ import { Check, Copy } from 'lucide-react';
 import { referenceText, type FinderKind } from '../lib/finder';
 import { useWorkspace } from '../state/workspace';
 
-/** Puts text on the clipboard; false when the browser refuses. */
+/**
+ * Copy-reference icon contract across Pharos:
+ * - Crosshair (`data-copy-icon="pick"`): Pick-on-screen mode (⌘⇧X) in sidebar/rail & Guides.
+ * - Copy (`data-copy-icon="copy"`): 1-click structured reference (place, state, words, ID, link)
+ *   in Task/Decision/File drawers, MapFrame, FindBox rows, and ReportReaderPage header.
+ * - Link2 (`data-copy-icon="link"`): Plain report URL only (`Copy report link` in ReportReaderPage).
+ */
+
+/** Puts text on the clipboard; falls back to a hidden textarea when the Clipboard API is missing. */
 export async function copyToClipboard(text: string): Promise<boolean> {
   try {
-    if (!navigator.clipboard?.writeText) return false;
-    await navigator.clipboard.writeText(text);
-    return true;
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback below.
+  }
+  if (typeof document === 'undefined' || typeof document.execCommand !== 'function') return false;
+  const box = document.createElement('textarea');
+  box.value = text;
+  box.setAttribute('readonly', '');
+  box.style.position = 'fixed';
+  box.style.opacity = '0';
+  document.body.appendChild(box);
+  try {
+    box.select();
+    return document.execCommand('copy');
   } catch {
     return false;
+  } finally {
+    box.remove();
   }
 }
 
@@ -75,6 +99,7 @@ export function CopyReferenceButton({
       title={copied ? 'Copied' : 'Copy reference: where it is, its state and words, and a link'}
       aria-label="Copy reference"
       data-copy-reference={kind}
+      data-copy-icon="copy"
       data-copied={copied || undefined}
       className={className}
     >

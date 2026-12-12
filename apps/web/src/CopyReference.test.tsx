@@ -453,3 +453,24 @@ describe('A picked block reads as lines, and the pick widens and narrows', () =>
     }
   });
 });
+
+describe('Unified copy-reference icon convention across surfaces', () => {
+  it('ReportReaderPage exposes both 1-click Copy reference (Copy icon) and URL-only Copy report link (Link2 icon)', async () => {
+    renderAt('/projects/prj_permit/docs/doc_prm_escrow');
+    const copyRefBtn = document.querySelector<HTMLButtonElement>('[data-copy-reference="report"]')!;
+    const copyLinkBtn = document.querySelector<HTMLButtonElement>('[data-copy-report-link]')!;
+    expect(copyRefBtn).toBeTruthy();
+    expect(copyLinkBtn).toBeTruthy();
+    expect(copyRefBtn.getAttribute('data-copy-icon')).toBe('copy');
+    expect(copyRefBtn.getAttribute('aria-label')).toBe('Copy reference');
+    expect(copyLinkBtn.getAttribute('data-copy-icon')).toBe('link');
+    expect(copyLinkBtn.getAttribute('aria-label')).toBe('Copy report link');
+    expect(pickButton().getAttribute('data-copy-icon')).toBe('pick');
+
+    await act(async () => {
+      fireEvent.click(copyRefBtn);
+    });
+    expect(clipboard()).toBe(ref('report', 'doc_prm_escrow'));
+    expect(copyRefBtn.hasAttribute('data-copied')).toBe(true);
+  });
+});

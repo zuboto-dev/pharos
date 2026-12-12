@@ -1,5 +1,5 @@
+.old/
+docs/overview.html
 dist/
+node_modules/
 pnpm-lock.yaml
-
-# Generated, self-contained sketch pages
-docs/reframe/sketches/

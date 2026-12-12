@@ -1,0 +1,30 @@
+services:
+  pharos:
+    build:
+      context: .
+      args:
+        PHAROS_COMMIT_SHA: ${PHAROS_COMMIT_SHA:-}
+    image: pharos:local
+    restart: unless-stopped
+    ports:
+      - '${PHAROS_BIND_IP:-127.0.0.1}:${PHAROS_PORT:-4310}:4310'
+    environment:
+      PHAROS_HOST: '0.0.0.0'
+      PHAROS_PORT: '4310'
+      PHAROS_HOME: '/data'
+      # Set PHAROS_SEED=0 when migrating an existing database or starting blank.
+      PHAROS_SEED: '${PHAROS_SEED:-1}'
+      # Strongly recommended whenever Pharos is reachable beyond localhost.
+      PHAROS_AUTH_TOKEN: '${PHAROS_AUTH_TOKEN:-}'
+      # "all" (default): guards /mcp (Bearer) + UI/API (Bearer or HTTP Basic).
+      # "mcp": guards /mcp (Bearer) while an SSO reverse proxy guards UI/API.
+      PHAROS_AUTH_SCOPE: '${PHAROS_AUTH_SCOPE:-all}'
+      # Optional environment tag surfaced on /api/health and browser tab title (e.g. STAGING).
+      PHAROS_ENV_LABEL: '${PHAROS_ENV_LABEL:-}'
+      # Optional extra http(s)://host[:port] origins allowed to frame /reports/:docId.
+      PHAROS_REPORT_FRAME_ANCESTORS: '${PHAROS_REPORT_FRAME_ANCESTORS:-}'
+    volumes:
+      - pharos_data:/data
+
+volumes:
+  pharos_data:

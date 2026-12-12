@@ -1,34 +1,33 @@
-# Security
+# Security Policy
 
-## Reporting a vulnerability
+## Supported Versions
 
-Please do not post exploit details, credentials, project databases, or private logs in a public
-issue. Use **Security → Report a vulnerability** on the repository if that option is available.
-Otherwise, contact a maintainer using the private contact method on their public profile. If
-none is listed, open an issue asking for a private security contact without disclosing details.
+Pharos is currently in active open-source pre-1.0 development (`v0.3.0`). Security fixes are applied to the latest commit on `main`.
 
-In your private report, include the affected commit or version, steps to reproduce with synthetic
-data, the expected impact, and any suggested fix. Allow time to investigate before public
-disclosure. Security fixes target the current main branch; older snapshots do not have a
-separate maintenance policy.
+| Version | Supported |
+| :------ | :-------- |
+| `main` (`0.3.x`) | Yes |
+| Earlier snapshots | No |
 
-## Local trust model
+## Reporting a Vulnerability
 
-Pharos v0.2 is a single-user local application. It has no user authentication or tenant isolation.
-The HTTP server binds to `127.0.0.1` and checks local hosts and origins. Keep both the API/MCP
-server and web app on your own machine; do not expose them through public tunnels or reverse
-proxies. A local process or connected MCP client can read and modify your project data.
+Please **do not** open a public GitHub issue with exploit details.
 
-The one exception is a tunnel with a login in front of it (for example Cloudflare Tunnel with
-Cloudflare Access). Set `PHAROS_WEB_URL` to that address (`https://pharos.example.com`) and the
-server also accepts that host and that exact origin; nothing else is added, and a local or
-invalid `PHAROS_WEB_URL` adds nothing. Pharos itself still checks no identity: everyone the login
-admits, and every service token it accepts, is the owner. Never point it at a tunnel without one.
+Instead, report security vulnerabilities privately using GitHub Security Advisories:
 
-The optional answering agent receives project context and runs with your operating-system
-permissions. Only configure agent commands you trust. `PHAROS_AGENT_COMMAND=off` disables
-automatic answering; connected MCP clients remain independent of that setting.
+- **Private Security Advisory:** https://github.com/zuboto-dev/pharos/security/advisories/new
 
-The SQLite database contains project data and revision history, including earlier versions of
-changed or deleted data. Agent logs can also contain project context. Keep databases, their
-SQLite sidecar files, backups, and logs private. Use synthetic data for bug reports and fixtures.
+Include as much of the following as practical so we can reproduce and fix the issue quickly:
+
+- Affected component (HTTP server, MCP endpoint, report CSP sandbox, Desktop Electron wrapper, `.mcpb` bundle, or docs/site)
+- Pharos commit SHA or version (`GET /api/health` or `pnpm pharos --version`) and Node.js version
+- Minimal reproduction steps or proof-of-concept payload
+- Expected vs. observed impact
+
+We aim to acknowledge reports within **72 hours** and coordinate a fix before public disclosure.
+
+## Security Architecture Highlights
+
+- **Loopback default:** `PHAROS_HOST` defaults to `127.0.0.1`. Set `PHAROS_AUTH_TOKEN` and terminate TLS at a reverse proxy or encrypted mesh whenever binding beyond loopback (see [docs/SELF-HOSTING.md](./docs/SELF-HOSTING.md)).
+- **Report CSP sandbox:** Visual reports under `/reports/:docId` enforce `default-src 'none'`, blocking external network loads, nested frames, and parent-window DOM access.
+- **Desktop sandboxing:** The Electron wrapper runs with `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `<webview>` disabled, and zero raw `ipcRenderer` bindings (see [docs/DESKTOP-APP.md](./docs/DESKTOP-APP.md)).

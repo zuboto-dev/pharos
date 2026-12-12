@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;"
+    />
+    <title>Compliance &amp; Batch Audit Matrix</title>
+    <style>
+      :root {
+        --bg: #ffffff;
+        --card: #f8f8f6;
+        --ink: #111315;
+        --mute: #5b6370;
+        --faint: #8c95a3;
+        --line: #e4e6ea;
+        --accent: #1f4e9e;
+        --accent-soft: #eef3fb;
+        --ok: #1d6f42;
+        --ok-soft: #ecf7f0;
+        --warn: #9a5b13;
+        --warn-soft: #fdf5e6;
+        --danger: #b42318;
+        --danger-soft: #fef0ef;
+      }
+      html.dark {
+        --bg: #0b0d11;
+        --card: #131720;
+        --ink: #f2f4f7;
+        --mute: #9aa3b2;
+        --faint: #677182;
+        --line: #232936;
+        --accent: #7aa7ff;
+        --accent-soft: #16233d;
+        --ok: #4ade80;
+        --ok-soft: #0f281b;
+        --warn: #fbbf24;
+        --warn-soft: #2c210b;
+        --danger: #f87171;
+        --danger-soft: #2f1414;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 24px;
+        background: var(--bg);
+        color: var(--ink);
+        font:
+          13.5px/1.5 -apple-system,
+          BlinkMacSystemFont,
+          'Inter',
+          'Segoe UI',
+          sans-serif;
+      }
+      .tabnum {
+        font-variant-numeric: tabular-nums;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 2px;
+        padding: 18px 20px;
+      }
+      .sec {
+        margin-top: 14px;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .tag {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border-radius: 4px;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0;
+        background: var(--bg);
+        border: 1px solid var(--line);
+        color: var(--mute);
+      }
+      .tag.ok {
+        background: var(--ok-soft);
+        border-color: transparent;
+        color: var(--ok);
+      }
+      .tag.warn {
+        background: var(--warn-soft);
+        border-color: transparent;
+        color: var(--warn);
+      }
+      .tag.danger {
+        background: var(--danger-soft);
+        border-color: transparent;
+        color: var(--danger);
+      }
+      .tag.accent {
+        background: var(--accent-soft);
+        border-color: transparent;
+        color: var(--accent);
+      }
+      h1 {
+        margin: 10px 0 4px;
+        font-size: 21px;
+        letter-spacing: -0.02em;
+      }
+      h2 {
+        margin: 0 0 12px;
+        font-size: 15px;
+        font-weight: 600;
+        letter-spacing: 0;
+        color: var(--ink);
+      }
+      .sub {
+        margin: 0;
+        color: var(--mute);
+        font-size: 13px;
+      }
+      .kpis {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 10px;
+        margin-top: 14px;
+      }
+      .kpi {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 2px;
+        padding: 14px 16px;
+      }
+      .kpi .val {
+        font-size: 22px;
+        font-weight: 700;
+      }
+      .kpi .lab {
+        font-size: 12px;
+        letter-spacing: 0;
+        color: var(--mute);
+        margin-top: 2px;
+      }
+      .tabs {
+        display: flex;
+        gap: 6px;
+      }
+      .tab {
+        border: 1px solid var(--line);
+        background: var(--bg);
+        color: var(--mute);
+        border-radius: 2px;
+        padding: 4px 10px;
+        font: 600 11.5px/1.2 inherit;
+        cursor: pointer;
+      }
+      .tab.active {
+        background: var(--ink);
+        color: var(--bg);
+        border-color: var(--ink);
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12.5px;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 9px 10px;
+        border-bottom: 1px solid var(--line);
+      }
+      th {
+        font-size: 12px;
+        letter-spacing: 0;
+        color: var(--mute);
+      }
+      tr.hidden {
+        display: none;
+      }
+      details {
+        border: 1px solid var(--line);
+        border-radius: 2px;
+        padding: 10px 12px;
+        background: var(--bg);
+        margin-top: 8px;
+      }
+      summary {
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 12.5px;
+      }
+      .src-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        border: 1px solid var(--line);
+        background: var(--bg);
+        color: var(--ink);
+        border-radius: 2px;
+        padding: 5px 10px;
+        font: 600 12px/1 inherit;
+        cursor: pointer;
+      }
+      .src-btn:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+    </style>
+  </head>
+  <body>
+    <section class="card">
+      <div class="row">
+        <div style="display: flex; gap: 6px">
+          <span class="tag accent">Accessibility Audit · Audits</span>
+          <span class="tag ok">Confirmed</span>
+        </div>
+        <span class="sub tabnum">Updated Dec 8, 2026</span>
+      </div>
+      <h1>Compliance &amp; Batch Audit Matrix</h1>
+      <p class="sub">
+        142 of 160 client PDFs pass WCAG 2.1 AA and PDF/UA checks (88.8%); 6 critical issues remain
+        in Batch 03 ahead of Dec 10 sign-off.
+      </p>
+    </section>
+
+    <section class="kpis">
+      <div class="kpi">
+        <div class="val tabnum">142 / 160</div>
+        <div class="lab">Passing Files</div>
+      </div>
+      <div class="kpi">
+        <div class="val tabnum" style="color: var(--ok)">88.8%</div>
+        <div class="lab">Overall Pass Rate</div>
+      </div>
+      <div class="kpi">
+        <div class="val tabnum" style="color: var(--danger)">6</div>
+        <div class="lab">Critical Exceptions</div>
+      </div>
+      <div class="kpi">
+        <div class="val tabnum" style="color: var(--warn)">Dec 10</div>
+        <div class="lab">Delivery Cutoff</div>
+      </div>
+    </section>
+
+    <section class="card sec">
+      <h2>Batch Completion Progress</h2>
+      <svg viewBox="0 0 640 124" width="100%" role="img" aria-label="Batch completion bars">
+        <g font-size="11.5" fill="var(--mute)">
+          <text x="0" y="20">Batch 01 · Handbooks (45)</text>
+          <text x="0" y="50">Batch 02 · Forms (40)</text>
+          <text x="0" y="80">Batch 03 · Financials (45)</text>
+          <text x="0" y="110">Batch 04 · Appendices (30)</text>
+        </g>
+        <g transform="translate(180, 0)">
+          <rect x="0" y="8" width="400" height="16" rx="4" fill="var(--line)" opacity="0.55" />
+          <rect x="0" y="8" width="400" height="16" rx="4" fill="var(--ok)" />
+          <text x="408" y="20" font-size="11" font-weight="700" fill="var(--ok)">100%</text>
+
+          <rect x="0" y="38" width="400" height="16" rx="4" fill="var(--line)" opacity="0.55" />
+          <rect x="0" y="38" width="400" height="16" rx="4" fill="var(--ok)" />
+          <text x="408" y="50" font-size="11" font-weight="700" fill="var(--ok)">100%</text>
+
+          <rect x="0" y="68" width="400" height="16" rx="4" fill="var(--line)" opacity="0.55" />
+          <rect x="0" y="68" width="292" height="16" rx="4" fill="var(--warn)" />
+          <text x="408" y="80" font-size="11" font-weight="700" fill="var(--warn)">73%</text>
+
+          <rect x="0" y="98" width="400" height="16" rx="4" fill="var(--line)" opacity="0.55" />
+          <rect x="0" y="98" width="320" height="16" rx="4" fill="var(--accent)" />
+          <text x="408" y="110" font-size="11" font-weight="700" fill="var(--ink)">80%</text>
+        </g>
+      </svg>
+    </section>
+
+    <section class="card sec">
+      <div class="row" style="margin-bottom: 10px">
+        <h2 style="margin: 0">Open Exceptions</h2>
+        <div class="tabs" role="tablist" aria-label="Filter exceptions">
+          <button type="button" class="tab active" data-sev="all">All (4)</button>
+          <button type="button" class="tab" data-sev="critical">Critical (2)</button>
+          <button type="button" class="tab" data-sev="moderate">Moderate (2)</button>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Document</th>
+            <th>Failure Rule</th>
+            <th>Severity</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="exc-body">
+          <tr data-sev="critical">
+            <td><b>Q3-Consolidated-Tables.pdf</b></td>
+            <td>Nested table header scope</td>
+            <td><span class="tag danger">Critical</span></td>
+            <td>Manual header ID tagging</td>
+          </tr>
+          <tr data-sev="critical">
+            <td><b>Board-Minutes-2024.pdf</b></td>
+            <td>150 DPI unselectable scan</td>
+            <td><span class="tag danger">Critical</span></td>
+            <td>Request client DOCX or OCR</td>
+          </tr>
+          <tr data-sev="moderate">
+            <td><b>Benefits-Summary-2026.pdf</b></td>
+            <td>Missing figure alt-text (4 charts)</td>
+            <td><span class="tag warn">Moderate</span></td>
+            <td>Add concise chart descriptions</td>
+          </tr>
+          <tr data-sev="moderate">
+            <td><b>Appendix-B-Footnotes.pdf</b></td>
+            <td>Reading order jump on p.14</td>
+            <td><span class="tag warn">Moderate</span></td>
+            <td>Reorder footnote tag tree</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <details>
+        <summary>Manual Screen-Reader Acceptance Gate (Dec 9)</summary>
+        <p class="sub" style="margin-top: 6px">
+          10% random sample across Batches 03–04 tested with NVDA and macOS VoiceOver after
+          automated PAC 2024 passes zero critical errors.
+        </p>
+      </details>
+
+      <div style="margin-top: 14px">
+        <button type="button" class="src-btn" data-file-id="file_rem_audit">
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+          >
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+          </svg>
+          Batch03-QA-Log.csv
+        </button>
+      </div>
+    </section>
+
+    <script>
+      document.querySelectorAll('.tab').forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          var sev = tab.getAttribute('data-sev');
+          document.querySelectorAll('.tab').forEach(function (t) {
+            t.classList.remove('active');
+          });
+          tab.classList.add('active');
+          document.querySelectorAll('#exc-body tr').forEach(function (row) {
+            row.classList.toggle('hidden', sev !== 'all' && row.getAttribute('data-sev') !== sev);
+          });
+        });
+      });
+    </script>
+  </body>
+</html>

@@ -1,57 +1,124 @@
-import { useEffect, useState } from 'react';
+import type { AccentColor, Certainty, ProjectStatus } from '@pharos/schema';
 
-export type Theme = 'system' | 'light' | 'dark';
+/**
+ * Projects carry no colour of their own: the icon keeps its shape and draws in grey, so
+ * colour stays free for what waits on you. The saved accent is kept but not shown.
+ */
+export function projectDotColor(_accent: AccentColor): string {
+  return 'var(--mute)';
+}
 
-const KEY = 'pharos-theme';
-const media = () => window.matchMedia('(prefers-color-scheme: dark)');
-
-function readTheme(): Theme {
-  try {
-    const value = localStorage.getItem(KEY);
-    return value === 'light' || value === 'dark' ? value : 'system';
-  } catch {
-    return 'system';
+export function statusMeta(status: ProjectStatus): {
+  label: string;
+  /** What the status means, for the tooltip and the Portfolio status legend. */
+  hint: string;
+  fg: string;
+  soft: string;
+} {
+  switch (status) {
+    case 'on_track':
+      return { label: 'On Track', hint: 'Going as planned', fg: 'var(--ok)', soft: 'var(--ok-soft)' };
+    case 'attention':
+      return {
+        label: 'Attention',
+        hint: 'Something may slip; worth a look',
+        fg: 'var(--ink)',
+        soft: 'var(--surface-2)',
+      };
+    case 'at_risk':
+      return {
+        label: 'At Risk',
+        hint: 'Likely to miss a cutoff',
+        fg: 'var(--danger)',
+        soft: 'var(--danger-soft)',
+      };
+    case 'completed':
+      return { label: 'Complete', hint: 'Finished', fg: 'var(--mute)', soft: 'var(--surface-2)' };
+    case 'paused':
+      return { label: 'Paused', hint: 'On hold for now', fg: 'var(--mute)', soft: 'var(--surface-2)' };
   }
 }
 
-function applyTheme(theme: Theme): void {
-  const dark = theme === 'dark' || (theme === 'system' && media().matches);
-  document.documentElement.classList.toggle('dark', dark);
+export function certaintyMeta(certainty: Certainty): {
+  label: string;
+  /** What the mark means, for the tooltip. */
+  hint: string;
+  fg: string;
+  soft: string;
+} {
+  switch (certainty) {
+    case 'confirmed':
+      return {
+        label: 'Confirmed',
+        hint: 'Confirmed: checked and settled',
+        fg: 'var(--ok)',
+        soft: 'var(--ok-soft)',
+      };
+    case 'sourced':
+      return {
+        label: 'Sourced',
+        hint: 'Sourced: taken from a cited source, not yet confirmed',
+        fg: 'var(--mute)',
+        soft: 'var(--surface-2)',
+      };
+    case 'draft':
+      return {
+        label: 'Draft',
+        hint: 'Draft: not checked yet',
+        fg: 'var(--ink)',
+        soft: 'var(--surface-2)',
+      };
+  }
 }
 
-const listeners = new Set<(theme: Theme) => void>();
+export function formatShortDate(iso?: string): string {
+  if (!iso) return '—';
+  const date = new Date(`${iso.slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC',
+  });
+}
 
-/**
- * The colour theme, remembered per browser; "system" follows the OS setting live. Every caller
- * shares one theme, so the app shell keeps it applied while Settings changes it.
- */
-export function useTheme(): [Theme, (theme: Theme) => void] {
-  const [theme, setTheme] = useState<Theme>(readTheme);
+export function formatDeadlineCountdown(daysUntil: number): {
+  label: string;
+  urgent: boolean;
+} {
+  if (daysUntil < 0) return { label: `${Math.abs(daysUntil)}d overdue`, urgent: true };
+  if (daysUntil === 0) return { label: 'Today', urgent: true };
+  if (daysUntil <= 5) return { label: `${daysUntil}d`, urgent: true };
+  return { label: `${daysUntil}d`, urgent: false };
+}
 
-  useEffect(() => {
-    listeners.add(setTheme);
-    return () => {
-      listeners.delete(setTheme);
-    };
-  }, []);
+export function formatClaimTime(iso?: string): string {
+  if (!iso) return 'recently';
+  if (iso.length === 10) return formatShortDate(iso);
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
 
-  useEffect(() => {
-    applyTheme(theme);
-    if (theme !== 'system') return;
-    const query = media();
-    const onChange = () => applyTheme('system');
-    query.addEventListener('change', onChange);
-    return () => query.removeEventListener('change', onChange);
-  }, [theme]);
+export function formatRelativeTime(iso: string, nowMs = Date.now()): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  const diffSec = Math.max(0, Math.round((nowMs - ts) / 1000));
+  if (diffSec < 45) return 'just now';
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.round(diffHr / 24);
+  if (diffDay < 30) return `${diffDay}d ago`;
+  return formatShortDate(iso);
+}
 
-  const choose = (next: Theme) => {
-    try {
-      if (next === 'system') localStorage.removeItem(KEY);
-      else localStorage.setItem(KEY, next);
-    } catch {
-      // Storage can be unavailable (private windows); the choice then lasts for this page only.
-    }
-    for (const listener of listeners) listener(next);
-  };
-  return [theme, choose];
+export function formatCommentAuthor(author: string): string {
+  return author === 'owner' ? 'You' : author;
 }

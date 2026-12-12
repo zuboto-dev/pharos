@@ -1,28 +1,29 @@
 {
   "name": "@pharos/web",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "license": "MIT",
+  "license": "Apache-2.0",
+  "homepage": "https://pharos.zuboto.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zuboto-dev/pharos.git",
+    "directory": "apps/web"
+  },
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "vite --port 5173",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview",
+    "preview": "vite preview --port 4173",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
     "@pharos/schema": "workspace:*",
-    "@xterm/addon-fit": "^0.11.0",
-    "@xterm/xterm": "^6.0.0",
     "clsx": "^2.1.1",
     "lucide-react": "^1.52.0",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
-    "react-markdown": "^10.1.0",
-    "react-router": "^8.4.0",
-    "remark-gfm": "^4.0.1",
-    "zod": "^4.6.5"
+    "react-router": "^8.4.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",

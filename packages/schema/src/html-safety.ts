@@ -1,0 +1,3082 @@
+import {
+  compileReportCharts,
+  hasDeclarativeCharts,
+  stripDeclarativeChartPayloads,
+} from './charts/html.js';
+import {
+  compileReportDiagrams,
+  hasDeclarativeDiagrams,
+  stripDeclarativeDiagramPayloads,
+} from './diagrams/html.js';
+
+export const MAX_REPORT_HTML_BYTES = 1_500_000;
+
+export const REPORT_CSP_META =
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src data:;";
+
+export const REPORT_CSP_HEADER = `${REPORT_CSP_META} frame-ancestors 'self' http://localhost:* http://127.0.0.1:*;`;
+
+const SAFE_FRAME_ORIGIN_RE = /^https?:\/\/(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?$/;
+
+/**
+ * Builds the strict sandbox Content-Security-Policy header for `/reports/:docId`,
+ * optionally allowing additional explicit `http(s)://host[:port]` embedding origins
+ * (for split-origin self-hosting or dedicated report sandbox deployments).
+ */
+export function buildReportCspHeader(extraFrameAncestors?: readonly string[]): string {
+  if (!extraFrameAncestors || extraFrameAncestors.length === 0) {
+    return REPORT_CSP_HEADER;
+  }
+  const validated: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of extraFrameAncestors) {
+    const trimmed = raw.trim().replace(/\/+$/, '');
+    if (!trimmed) continue;
+    const match = SAFE_FRAME_ORIGIN_RE.exec(trimmed);
+    if (!match) {
+      throw new Error(
+        `Invalid report frame-ancestors origin "${raw}": expected explicit http(s)://host[:port] origin without wildcards or paths.`,
+      );
+    }
+    if (match[1]) {
+      const port = Number(match[1]);
+      if (port < 1 || port > 65535) {
+        throw new Error(`Invalid port in report frame-ancestors origin "${raw}".`);
+      }
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      validated.push(trimmed);
+    }
+  }
+  if (validated.length === 0) return REPORT_CSP_HEADER;
+  return `${REPORT_CSP_META} frame-ancestors 'self' http://localhost:* http://127.0.0.1:* ${validated.join(' ')};`;
+}
+
+export type HtmlValidationResult = { ok: true } | { ok: false; errors: string[] };
+
+const HTML_STRUCTURAL_TAG_RE =
+  /<(?:!doctype\s+html|html|head|body|main|section|article|div|svg|table|header|figure)\b/i;
+
+const FORBIDDEN_PATTERNS: ReadonlyArray<{ re: RegExp; reason: string }> = [
+  { re: /<iframe\b/i, reason: 'Nested <iframe> elements are forbidden in visual reports.' },
+  { re: /<object\b/i, reason: '<object> elements are forbidden in visual reports.' },
+  { re: /<embed\b/i, reason: '<embed> elements are forbidden in visual reports.' },
+  { re: /<base\b/i, reason: '<base> tags are forbidden in visual reports.' },
+  {
+    re: /<meta[^>]+http-equiv\s*=\s*["']?refresh/i,
+    reason: 'Meta refresh redirects are forbidden in visual reports.',
+  },
+  {
+    re: /<script[^>]+src\s*=/i,
+    reason: 'External <script src="..."> loads are forbidden; reports must be self-contained.',
+  },
+  {
+    re: /<link[^>]+href\s*=\s*["']?\s*(?:https?:|\/\/)/i,
+    reason: 'External <link href="..."> stylesheets/fonts are forbidden; inline CSS instead.',
+  },
+  {
+    re: /@import\s+(?:url\s*\()?\s*["']?\s*(?:https?:|\/\/)/i,
+    reason: 'External CSS @import rules are forbidden; inline all styles.',
+  },
+  {
+    re: /\b(?:fetch\s*\(|XMLHttpRequest\b|navigator\.sendBeacon\b|new\s+WebSocket\b|new\s+EventSource\b)/,
+    reason: 'Network calls are forbidden in self-contained reports.',
+  },
+  {
+    re: /\b(?:document\.cookie|window\.top|parent\.document|window\.parent\.location)\b/,
+    reason: 'Parent/cookie access is forbidden in sandboxed reports.',
+  },
+];
+
+function utf8ByteLength(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+export function validateVisualReportHtml(html: string): HtmlValidationResult {
+  const errors: string[] = [];
+  const trimmed = html.trim();
+
+  if (!trimmed) {
+    return { ok: false, errors: ['Report HTML cannot be empty.'] };
+  }
+
+  const byteLen = utf8ByteLength(trimmed);
+  if (byteLen > MAX_REPORT_HTML_BYTES) {
+    errors.push(
+      `Report HTML exceeds ${Math.round(MAX_REPORT_HTML_BYTES / 1024)} KB limit (${Math.round(byteLen / 1024)} KB).`,
+    );
+  }
+
+  if (!HTML_STRUCTURAL_TAG_RE.test(trimmed)) {
+    errors.push(
+      'Report must be a bespoke HTML/CSS/SVG document (contains no structural HTML elements — do not publish raw Markdown).',
+    );
+  } else if (
+    /^(?:#{1,6}\s|---\s*\n)/m.test(trimmed) &&
+    !/<(?:!doctype|html|style|svg)\b/i.test(trimmed)
+  ) {
+    errors.push(
+      'Input looks like Markdown rather than a self-contained HTML/CSS/SVG visual report.',
+    );
+  }
+
+  for (const rule of FORBIDDEN_PATTERNS) {
+    if (rule.re.test(trimmed)) {
+      errors.push(rule.reason);
+    }
+  }
+
+  return errors.length === 0 ? { ok: true } : { ok: false, errors };
+}
+
+export interface VisualReportLintResult {
+  warnings: string[];
+  metrics: {
+    wordsBeforeVisual: number;
+    hasSvg: boolean;
+    hasTable: boolean;
+    hasKpi: boolean;
+    hasSourceLinks: boolean;
+  };
+}
+
+function stripTagsToPlain(fragment: string): string {
+  return fragment
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&[a-z#0-9]+;/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripTagsToWords(fragment: string): number {
+  const plain = stripTagsToPlain(fragment);
+  if (!plain) return 0;
+  return plain.split(' ').filter(Boolean).length;
+}
+
+function normalizeSaturatedHex(raw: string): string | null {
+  let h = raw.replace('#', '').toLowerCase();
+  if (h.length === 3) {
+    h = `${h[0]}${h[0]}${h[1]}${h[1]}${h[2]}${h[2]}`;
+  }
+  if (h.length !== 6) return null;
+  const r = Number.parseInt(h.slice(0, 2), 16);
+  const g = Number.parseInt(h.slice(2, 4), 16);
+  const b = Number.parseInt(h.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+  // Ignore near-neutral grays, black, white, and warm stone tints.
+  if (Math.max(r, g, b) - Math.min(r, g, b) < 28) return null;
+  return `#${h}`;
+}
+
+const MAX_KPI_SCAN_COUNT = 12;
+const MAX_KPI_SCAN_CHARS = 2000;
+
+function extractBalancedClassTexts(html: string, targetClass: string): string[] {
+  const results: string[] = [];
+  const openRe = /<([a-z][a-z0-9-]*)\b[^>]*\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>/gi;
+  let attempts = 0;
+  let match: RegExpExecArray | null;
+  while ((match = openRe.exec(html)) !== null) {
+    const tag = match[1]!.toLowerCase();
+    const classRaw = (match[2] ?? match[3] ?? '').trim();
+    const tokens = classRaw.toLowerCase().split(/\s+/);
+    if (!tokens.includes(targetClass)) continue;
+    attempts += 1;
+    if (attempts > MAX_KPI_SCAN_COUNT * 2) break;
+    const contentStart = match.index + match[0].length;
+    const windowEnd = Math.min(html.length, contentStart + MAX_KPI_SCAN_CHARS);
+    const slice = html.slice(contentStart, windowEnd);
+    const tagTokenRe = new RegExp(`<(\\/?)${tag}\\b[^>]*>`, 'gi');
+    let depth = 1;
+    let endOffset = -1;
+    let inner: RegExpExecArray | null;
+    while ((inner = tagTokenRe.exec(slice)) !== null) {
+      if (inner[1] === '/') {
+        depth -= 1;
+        if (depth === 0) {
+          endOffset = inner.index;
+          break;
+        }
+      } else if (!inner[0].endsWith('/>')) {
+        depth += 1;
+      }
+    }
+    if (endOffset !== -1) {
+      results.push(stripTagsToPlain(slice.slice(0, endOffset)));
+      openRe.lastIndex = contentStart + endOffset;
+      if (results.length >= MAX_KPI_SCAN_COUNT) break;
+    }
+  }
+  return results;
+}
+
+/**
+ * Single-pass O(n) strip of balanced `<details>...</details>` blocks so progressive
+ * disclosure appendices do not trigger prose-wall warnings.
+ */
+function stripDetailsBlocks(html: string): string {
+  const lower = html.toLowerCase();
+  let out = '';
+  let pos = 0;
+  while (pos < html.length) {
+    const openIdx = lower.indexOf('<details', pos);
+    if (openIdx === -1) {
+      out += html.slice(pos);
+      break;
+    }
+    const nextCh = lower[openIdx + 8];
+    if (nextCh && !/[\s/>]/.test(nextCh)) {
+      out += html.slice(pos, openIdx + 8);
+      pos = openIdx + 8;
+      continue;
+    }
+    const closeIdx = lower.indexOf('</details>', openIdx + 8);
+    if (closeIdx === -1) {
+      out += html.slice(pos);
+      break;
+    }
+    out += html.slice(pos, openIdx);
+    pos = closeIdx + 10;
+  }
+  return out;
+}
+
+/**
+ * Single-pass O(n) maximum word count of any `<p>` paragraph (handles unclosed `<p>`
+ * tags by stopping at the next `<p>` or block-level opener without merging paragraphs).
+ */
+function maxParagraphWords(html: string): number {
+  let maxWords = 0;
+  const openRe = /<p\b[^>]*>/gi;
+  const endRe =
+    /<\/p>|<(?:p|div|section|article|aside|header|footer|main|nav|table|svg|ul|ol|dl|figure|details|h[1-6])\b/gi;
+  let match: RegExpExecArray | null;
+  while ((match = openRe.exec(html)) !== null) {
+    const start = match.index + match[0].length;
+    endRe.lastIndex = start;
+    const stop = endRe.exec(html);
+    const end = stop ? stop.index : html.length;
+    const words = stripTagsToWords(html.slice(start, end));
+    if (words > maxWords) maxWords = words;
+    if (end > openRe.lastIndex) {
+      openRe.lastIndex = end;
+    }
+  }
+  return maxWords;
+}
+
+/**
+ * Single-pass O(n) scan over closed `<svg>...</svg>` blocks returning the maximum
+ * number of distinct saturated hex fills in any single SVG.
+ */
+function maxSvgSaturatedColorCount(body: string): number {
+  const lower = body.toLowerCase();
+  let maxColors = 0;
+  let pos = 0;
+  while (pos < body.length) {
+    const openIdx = lower.indexOf('<svg', pos);
+    if (openIdx === -1) break;
+    const nextCh = lower[openIdx + 4];
+    if (nextCh && !/[\s/>]/.test(nextCh)) {
+      pos = openIdx + 4;
+      continue;
+    }
+    const closeIdx = lower.indexOf('</svg>', openIdx + 4);
+    if (closeIdx === -1) break;
+    const fragment = body.slice(openIdx, closeIdx + 6);
+    const satColors = new Set<string>();
+    for (const c of fragment.matchAll(/fill\s*(?:=\s*["']|:\s*)(#[0-9a-f]{3,6})\b/gi)) {
+      const normalized = normalizeSaturatedHex(c[1]!);
+      if (normalized) satColors.add(normalized);
+    }
+    if (satColors.size > maxColors) maxColors = satColors.size;
+    pos = closeIdx + 6;
+  }
+  return maxColors;
+}
+
+function hasNonZeroBorderRadius(cssBlock: string): boolean {
+  for (const m of cssBlock.matchAll(/\bborder-radius\s*:\s*([^;}\n]+)/gi)) {
+    const value = (m[1] ?? '').trim();
+    if (!value) continue;
+    if (
+      /(?:^|[\s/])(?:[1-9]\d*(?:\.\d+)?|0?\.\d*[1-9]\d*)(?:px|rem|em|%|ch|vw|vh)?\b/i.test(value) ||
+      /\b(?:var|calc)\s*\(/i.test(value)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasThickLeftStripeBox(cssBlock: string): boolean {
+  const hasThickLeftBorder =
+    /\bborder-left\s*:\s*(?:[3-9]|\d{2,})px\s+solid\b/i.test(cssBlock) ||
+    /\bborder-left-width\s*:\s*(?:[3-9]|\d{2,})px\b/i.test(cssBlock);
+  return hasThickLeftBorder && hasNonZeroBorderRadius(cssBlock);
+}
+
+/** A letter-spacing value in em (px counted against a 16 px text size); null for normal or unknown. */
+function letterSpacingEm(raw: string): number | null {
+  const m = /^\s*(-?\d*\.?\d+)\s*(em|rem|px)?\s*$/i.exec(raw);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) return null;
+  const unit = (m[2] ?? 'px').toLowerCase();
+  return unit === 'px' ? n / 16 : n;
+}
+
+const SPACED_CAPS_EM = 0.05;
+
+/**
+ * True when uppercase text carries letter-spacing above 0.05em: a style rule (or inline style)
+ * with both `text-transform:uppercase` and wide letter-spacing, or an SVG/HTML element whose own
+ * letter-spacing is wide and whose text is written in capitals.
+ */
+function hasSpacedCapitals(cssBlocks: readonly string[], body: string): boolean {
+  const isCapitals = (text: string) => {
+    const letters = text.replace(/[^A-Za-z]/g, '');
+    return letters.length >= 3 && letters === letters.toUpperCase();
+  };
+  // Classes whose rule spaces letters wide without turning them into capitals
+  const wideClasses = new Set<string>();
+  for (const block of cssBlocks) {
+    let wide = false;
+    for (const m of block.matchAll(/\bletter-spacing\s*:\s*([^;}\n!]+)/gi)) {
+      const em = letterSpacingEm(m[1] ?? '');
+      if (em !== null && em > SPACED_CAPS_EM) wide = true;
+    }
+    if (!wide) continue;
+    if (/\btext-transform\s*:\s*uppercase\b/i.test(block)) return true;
+    const selector = block.includes('{') ? block.slice(0, block.lastIndexOf('{')) : '';
+    for (const c of selector.matchAll(/\.([A-Za-z_][\w-]*)/g)) wideClasses.add(c[1]!.toLowerCase());
+  }
+  if (wideClasses.size > 0) {
+    for (const m of body.matchAll(
+      /<[a-z][a-z0-9]*\b[^>]*\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([^<]{3,})</gi,
+    )) {
+      const tokens = (m[1] ?? m[2] ?? '').toLowerCase().split(/\s+/);
+      if (tokens.some((t) => wideClasses.has(t)) && isCapitals(m[3] ?? '')) return true;
+    }
+  }
+  for (const m of body.matchAll(
+    /<(text|tspan|span|div|p|small|strong|b|h[1-6]|th|td|dt|li|label)\b([^>]*\bletter-spacing\s*[=:]\s*["']?\s*([-\d.]+(?:em|rem|px)?)[^>]*)>([^<]{3,})</gi,
+  )) {
+    const em = letterSpacingEm(m[3] ?? '');
+    if (em === null || em <= SPACED_CAPS_EM) continue;
+    if (isCapitals(m[4] ?? '')) return true;
+  }
+  return false;
+}
+
+/** A border-radius length in px (rem/em at 16 px); percentages and var()/calc() are not counted. */
+function radiusPx(token: string): number | null {
+  const m = /^(\d*\.?\d+)(px|rem|em)?$/i.exec(token.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  const unit = (m[2] ?? 'px').toLowerCase();
+  return unit === 'px' ? n : n * 16;
+}
+
+const MAX_BOX_RADIUS_PX = 4;
+
+/** True when a style rule, inline style or SVG rectangle rounds its corners by more than 4 px. */
+function hasRoundedBoxes(cssBlocks: readonly string[], body: string): boolean {
+  for (const block of cssBlocks) {
+    for (const m of block.matchAll(/\bborder(?:-[a-z]+)*-radius\s*:\s*([^;}\n!]+)/gi)) {
+      for (const token of (m[1] ?? '').split(/[\s/]+/)) {
+        const px = radiusPx(token);
+        if (px !== null && px > MAX_BOX_RADIUS_PX) return true;
+      }
+    }
+  }
+  for (const m of body.matchAll(/<rect\b([^>]*)>/gi)) {
+    for (const r of (m[1] ?? '').matchAll(/\br[xy]\s*=\s*["']?\s*(\d*\.?\d+)/gi)) {
+      if (Number(r[1]) > MAX_BOX_RADIUS_PX) return true;
+    }
+  }
+  return false;
+}
+
+/** Hue (0-360), saturation and lightness (0-1) of a colour written as hex, rgb() or hsl(). */
+function parseColourHsl(raw: string): { h: number; s: number; l: number } | null {
+  const v = raw.trim().toLowerCase();
+  let r: number;
+  let g: number;
+  let b: number;
+  const hex = /^#([0-9a-f]{3,8})$/.exec(v);
+  if (hex) {
+    let h = hex[1]!;
+    if (h.length === 3 || h.length === 4) {
+      h = h
+        .slice(0, 3)
+        .split('')
+        .map((c) => c + c)
+        .join('');
+    } else if (h.length === 6 || h.length === 8) {
+      h = h.slice(0, 6);
+    } else {
+      return null;
+    }
+    r = parseInt(h.slice(0, 2), 16);
+    g = parseInt(h.slice(2, 4), 16);
+    b = parseInt(h.slice(4, 6), 16);
+  } else {
+    const rgb = /^rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/.exec(v);
+    if (rgb) {
+      r = Number(rgb[1]);
+      g = Number(rgb[2]);
+      b = Number(rgb[3]);
+    } else {
+      const hsl = /^hsla?\(\s*(-?\d*\.?\d+)(?:deg)?[\s,]+(\d*\.?\d+)%[\s,]+(\d*\.?\d+)%/.exec(v);
+      if (!hsl) return null;
+      return {
+        h: ((Number(hsl[1]) % 360) + 360) % 360,
+        s: Number(hsl[2]) / 100,
+        l: Number(hsl[3]) / 100,
+      };
+    }
+  }
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (d === 0) return { h: 0, s: 0, l };
+  const s = d / (1 - Math.abs(2 * l - 1));
+  let h: number;
+  if (max === rn) h = ((gn - bn) / d) % 6;
+  else if (max === gn) h = (bn - rn) / d + 2;
+  else h = (rn - gn) / d + 4;
+  h = (h * 60 + 360) % 360;
+  return { h, s, l };
+}
+
+/**
+ * The colour family of a clearly coloured value, or null for greys, near-whites, near-blacks,
+ * and the two status colours that never count as accents: orange (waits on the owner) and red
+ * (errors), hues from 340 to 45 degrees.
+ */
+function accentFamily(raw: string): string | null {
+  const c = parseColourHsl(raw);
+  if (!c || c.s < 0.35 || c.l < 0.12 || c.l > 0.9) return null;
+  const h = c.h;
+  if (h >= 340 || h < 45) return null;
+  if (h < 75) return 'yellow';
+  if (h < 160) return 'green';
+  if (h < 195) return 'cyan';
+  if (h < 255) return 'blue';
+  if (h < 290) return 'purple';
+  return 'pink';
+}
+
+/** True for white and near-white colours (lightness 92% or more); see-through washes are not. */
+function isNearWhite(raw: string): boolean {
+  const v = raw.trim().toLowerCase();
+  if (v === 'white') return true;
+  const c = parseColourHsl(v);
+  if (!c) return false;
+  const rgbaAlpha = /^rgba\([^)]*[,/]\s*(\d*\.?\d+)\s*\)$/.exec(v);
+  if (rgbaAlpha && Number(rgbaAlpha[1]) < 0.5) return false;
+  const hexAlpha = /^#[0-9a-f]{6}([0-9a-f]{2})$/.exec(v);
+  if (hexAlpha && parseInt(hexAlpha[1]!, 16) / 255 < 0.5) return false;
+  return c.l >= 0.92;
+}
+
+const DIAGRAM_SELECTOR_RE = /\b(?:svg|rect|circle|ellipse|polygon|path|figure)\b|diagram|chart|\.fig\b/i;
+const LIGHT_PAINT_DECL_RE = /(?:^|;)\s*(?:background(?:-color)?|fill)\s*:\s*([^;!]+)/gi;
+
+/**
+ * True when a diagram paints a fixed white or near-white surface that dark mode never changes:
+ * a light `fill` or background written on a drawing's shapes, or a style rule for drawings
+ * (svg, figure, .diagram, .chart, .fig) with a light background and no dark-mode rule for it.
+ * Custom properties (`--dg-bg:#fff`) are not paint and are skipped.
+ */
+function hasFixedLightDiagram(body: string, stylesText: string): boolean {
+  const { rest, dark: darkMedia } = splitDarkMediaBlocks(stylesText);
+  const darkRules: string[] = [darkMedia];
+  const lightRules: Array<{ selector: string; decls: string }> = [];
+  for (const m of rest.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const selector = (m[1] ?? '').trim();
+    if (/\.dark\b|\[data-theme\s*=\s*["']?dark/i.test(selector)) {
+      darkRules.push(`${selector}{${m[2] ?? ''}}`);
+    } else {
+      lightRules.push({ selector, decls: m[2] ?? '' });
+    }
+  }
+  const darkText = darkRules.join('\n');
+  const darkPaintsDiagrams =
+    /(?:background|fill)\s*:/i.test(darkText) && DIAGRAM_SELECTOR_RE.test(darkText);
+
+  for (const svg of body.matchAll(/<svg\b[\s\S]*?<\/svg>/gi)) {
+    for (const tag of svg[0].matchAll(/<(?:svg|rect|circle|ellipse|polygon|path|g)\b[^>]*>/gi)) {
+      const t = tag[0];
+      const attr = /\sfill\s*=\s*["']([^"']+)["']/i.exec(t);
+      // A fill attribute gives way to any style rule, so a dark rule for drawings can repaint it
+      if (attr && isNearWhite(attr[1]!) && !darkPaintsDiagrams) return true;
+      const style = /\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(t);
+      if (style) {
+        for (const d of (style[1] ?? style[2] ?? '').matchAll(LIGHT_PAINT_DECL_RE)) {
+          if (isNearWhite(d[1]!)) return true;
+        }
+      }
+    }
+  }
+
+  for (const { selector, decls } of lightRules) {
+    if (selector.startsWith('@') || !DIAGRAM_SELECTOR_RE.test(selector)) continue;
+    const lastParts = selector.split(',').map((x) => x.trim().split(/\s+/).pop() ?? '');
+    // A light mat behind a screenshot (`figure img{background:#fff}`) is a picture, not a drawing
+    if (lastParts.every((part) => /^img\b/i.test(part))) continue;
+    for (const d of decls.matchAll(LIGHT_PAINT_DECL_RE)) {
+      if (!isNearWhite(d[1]!)) continue;
+      if (!lastParts.some((part) => part && darkText.includes(part))) return true;
+    }
+  }
+  return false;
+}
+
+const COLOUR_VALUE_RE = /#[0-9a-f]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)/gi;
+
+/** Removes `@media (prefers-color-scheme: dark) { ... }` blocks and returns them separately. */
+function splitDarkMediaBlocks(css: string): { rest: string; dark: string } {
+  let rest = '';
+  let dark = '';
+  let pos = 0;
+  const re = /@media[^{]*prefers-color-scheme\s*:\s*dark[^{]*\{/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(css))) {
+    rest += css.slice(pos, m.index);
+    let depth = 1;
+    let i = m.index + m[0].length;
+    while (i < css.length && depth > 0) {
+      if (css[i] === '{') depth += 1;
+      else if (css[i] === '}') depth -= 1;
+      i += 1;
+    }
+    dark += css.slice(m.index + m[0].length, i - 1);
+    pos = i;
+    re.lastIndex = i;
+  }
+  rest += css.slice(pos);
+  return { rest, dark };
+}
+
+/**
+ * Counts accent colour families, separately for the light and the dark look (a report needs a
+ * light and a dark shade of the same accent), and returns the larger count. Orange and red are
+ * status colours and greys are not accents, so neither is counted.
+ */
+function countAccentColours(
+  stylesText: string,
+  inlineStyles: readonly string[],
+  body: string,
+): number {
+  const { rest, dark: darkMedia } = splitDarkMediaBlocks(stylesText);
+  const light = new Set<string>();
+  const dark = new Set<string>();
+  const add = (set: Set<string>, text: string) => {
+    for (const m of text.matchAll(COLOUR_VALUE_RE)) {
+      const family = accentFamily(m[0]);
+      if (family) set.add(family);
+    }
+  };
+  for (const rule of rest.matchAll(/([^{}]*)\{([^{}]*)\}/g)) {
+    const selector = rule[1] ?? '';
+    const isDark = /\.dark\b|data-theme\s*=\s*["']?dark/i.test(selector);
+    add(isDark ? dark : light, rule[2] ?? '');
+  }
+  add(dark, darkMedia);
+  const shared = new Set<string>();
+  for (const style of inlineStyles) add(shared, style);
+  for (const m of body.matchAll(
+    /\b(?:fill|stroke|stop-color|color|flood-color)\s*=\s*["']\s*([^"']+)["']/gi,
+  )) {
+    add(shared, m[1] ?? '');
+  }
+  for (const family of shared) {
+    light.add(family);
+    dark.add(family);
+  }
+  return Math.max(light.size, dark.size);
+}
+
+/**
+ * Non-blocking quality and anti-slop check for published HTML/SVG reports:
+ * checks visual-first layout, concise lead-in before first visual/KPI, clear takeaway,
+ * clickable source links when sourceFileIds are attached, Pharos integration correctness
+ * (`html.dark`, readable `data-section`, concise `data-explain`), and common AI-slop tells
+ * (card soup, thick left-stripe boxes, eyebrow chrome, pill walls, rainbow charts,
+ * step-circle templates, redundant KPI counts in headlines, and prose walls).
+ */
+export function lintVisualReportHtml(
+  html: string,
+  meta?: { takeaway?: string; sourceFileIds?: readonly string[] },
+): VisualReportLintResult {
+  const withoutInjected = html
+    .replace(/<script\b[^>]*data-pharos-bridge="1"[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(
+      /<style\b[^>]*data-pharos-(?:editorial|frame|diagram-style|chart-style)="1"[^>]*>[\s\S]*?<\/style>/gi,
+      '',
+    );
+
+  const stylesText = [...withoutInjected.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)]
+    .map((m) => m[1] ?? '')
+    .join('\n');
+
+  const bodyMatch = withoutInjected.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+  const rawBody = (bodyMatch ? bodyMatch[1]! : withoutInjected)
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+  const hasDeclarativeDiagram = hasDeclarativeDiagrams(rawBody);
+  const hasDeclarativeChart = hasDeclarativeCharts(rawBody);
+  const body = stripDeclarativeChartPayloads(stripDeclarativeDiagramPayloads(rawBody));
+
+  const hasSvg = /<svg\b/i.test(body) || hasDeclarativeDiagram || hasDeclarativeChart;
+  const hasTable = /<table\b/i.test(body);
+  const hasKpi = /class\s*=\s*["'][^"']*\b(?:kpi|kpis|meter|bar|metric|signal)\b/i.test(body);
+  const hasVisual = hasSvg || hasTable || hasKpi || /<(?:figure|canvas)\b/i.test(body);
+  const hasSourceLinks = /data-file-id\s*=|pharos\.openFile\s*\(/i.test(withoutInjected);
+
+  const firstVisualIdx = body.search(
+    /<(?:svg|table|figure|canvas)\b|class\s*=\s*["'][^"']*\b(?:kpi|kpis|meter|bar|metric|signal)\b/i,
+  );
+  const beforeVisual = firstVisualIdx === -1 ? body : body.slice(0, firstVisualIdx);
+  const wordsBeforeVisual = stripTagsToWords(beforeVisual);
+
+  const warnings: string[] = [];
+  if (!hasVisual) {
+    warnings.push(
+      'No visual element detected (add an inline <svg> diagram/chart, KPI signal strip, or structured <table>).',
+    );
+  } else if (wordsBeforeVisual > 90) {
+    warnings.push(
+      `Lead with the takeaway and KPI/visual strip earlier (${wordsBeforeVisual} words appear before the first visual; target <= 90).`,
+    );
+  }
+
+  if (meta?.takeaway !== undefined) {
+    const t = meta.takeaway.trim();
+    if (t.length < 10) {
+      warnings.push('Takeaway is very short; summarize the key conclusion in one crisp sentence.');
+    } else if (t.length > 240) {
+      warnings.push('Takeaway exceeds 240 characters; keep it scannable in 5 seconds.');
+    }
+  }
+
+  if (meta?.sourceFileIds && meta.sourceFileIds.length > 0 && !hasSourceLinks) {
+    warnings.push(
+      'Source files are attached, but the report body has no clickable data-file-id / pharos.openFile() citation buttons.',
+    );
+  }
+
+  // ── Pharos integration & anti-slop checks ────────────────────────────────
+  // All new notes use plain language (no HTML/CSS syntax or code terms) so they read
+  // cleanly if shown verbatim to the owner in Pharos's Report Check list.
+
+  // 1. Broken dark mode ([data-theme="dark"] without html.dark)
+  if (
+    /\[\s*data-theme\s*=\s*["']?dark["']?\s*\]/i.test(stylesText) &&
+    !/html\.dark\b/i.test(stylesText)
+  ) {
+    warnings.push(
+      'Dark mode uses the wrong theme switch; use the Pharos dark class on the page root so dark mode works.',
+    );
+  }
+
+  // 2. Bare-number data-section values (breaks sidebar outline)
+  let hasBareNumberSection = false;
+  for (const m of body.matchAll(/\bdata-section\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+    const val = (m[1] ?? m[2] ?? '').trim();
+    if (/^\d+\.?$/.test(val)) {
+      hasBareNumberSection = true;
+      break;
+    }
+  }
+  if (hasBareNumberSection) {
+    warnings.push(
+      'Section outline labels use bare numbers instead of titles; give each section a short conclusion title.',
+    );
+  }
+
+  // 3. Long explanation stuffed into data-explain instead of data-tip
+  let hasLongDataExplain = false;
+  for (const m of body.matchAll(/\bdata-explain\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+    const val = (m[1] ?? m[2] ?? '').trim();
+    if (val.length > 60) {
+      hasLongDataExplain = true;
+      break;
+    }
+  }
+  if (hasLongDataExplain) {
+    warnings.push(
+      'Full explanation sentences were placed in a term name instead of its popover note; keep term names short (under 60 characters).',
+    );
+  }
+
+  // Single-pass exact class-token counts across body
+  let cardCount = 0;
+  let pillCount = 0;
+  let stepCircleCount = 0;
+  let hasLegend = false;
+  let hasEyebrow = false;
+
+  const h1CloseIdx = body.search(/<\/h1>/i);
+  const firstSectionIdx = body.search(/<(?:section|h2)\b/i);
+  const headerRegionEnd =
+    h1CloseIdx !== -1
+      ? h1CloseIdx
+      : firstSectionIdx !== -1
+        ? firstSectionIdx
+        : Math.min(body.length, 600);
+
+  for (const m of body.matchAll(/\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+    const raw = (m[1] ?? m[2] ?? '').trim();
+    if (!raw) continue;
+    for (const token of raw.toLowerCase().split(/\s+/)) {
+      if (token === 'card') cardCount += 1;
+      else if (token === 'pill') pillCount += 1;
+      else if (token === 'legend') hasLegend = true;
+      else if (token === 'step-num' || token === 'step-badge' || token === 'step-circle') {
+        stepCircleCount += 1;
+      } else if ((token === 'eyebrow' || token === 'kicker') && (m.index ?? 0) < headerRegionEnd) {
+        hasEyebrow = true;
+      }
+    }
+  }
+
+  // 4. Card soup (>= 5 boxed .card containers)
+  if (cardCount >= 5) {
+    warnings.push(
+      `Too many boxed cards (${cardCount} found); replace repeated card boxes with thin divider lines, open tables, and margin notes.`,
+    );
+  }
+
+  // 5. Colored left-stripe callout box (border-left: 3px+ solid combined with border-radius)
+  let hasLeftStripeCallout = stylesText.split('}').some((block) => hasThickLeftStripeBox(block));
+  if (!hasLeftStripeCallout) {
+    for (const m of body.matchAll(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+      if (hasThickLeftStripeBox(m[1] ?? m[2] ?? '')) {
+        hasLeftStripeCallout = true;
+        break;
+      }
+    }
+  }
+  if (hasLeftStripeCallout) {
+    warnings.push(
+      'Thick left-stripe callout box found; replace bordered accent boxes with a quiet margin note or thin divider line.',
+    );
+  }
+
+  // 6. Eyebrow / kicker above headline
+  if (hasEyebrow) {
+    warnings.push(
+      'An eyebrow label above the headline repeats the top bar; open directly with the one-sentence conclusion and key numbers.',
+    );
+  }
+
+  // 7. Pill wall (>= 5 .pill badges)
+  if (pillCount >= 5) {
+    warnings.push(
+      `Too many rounded status pills (${pillCount} found); replace pill walls with quiet status dots and plain text.`,
+    );
+  }
+
+  // 8. Rainbow chart palette (5+ --bar-N/--series-N/--chart-N vars, 5+ saturated colors paired with a legend, or 6+ saturated colors in one chart)
+  const seriesVars = new Set<string>();
+  for (const m of `${stylesText}\n${body}`.matchAll(/--(?:bar|series|chart)-\d+/gi)) {
+    seriesVars.add(m[0].toLowerCase());
+  }
+  const maxSvgSaturatedColors = maxSvgSaturatedColorCount(body);
+  if (
+    seriesVars.size >= 5 ||
+    (maxSvgSaturatedColors >= 5 && hasLegend) ||
+    maxSvgSaturatedColors >= 6
+  ) {
+    warnings.push(
+      'Too many chart colors used; limit charts to one accent color plus one alert color and label marks directly.',
+    );
+  }
+
+  // 9. Numbered step-circle card template
+  if (stepCircleCount >= 2) {
+    warnings.push(
+      'Numbered step-circle boxes found; use a clean ruled list or open action table instead.',
+    );
+  }
+
+  // 10. Headline repeats a count/ratio already in the KPI strip (e.g. "123/123")
+  const h1Match = body.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i);
+  if (h1Match) {
+    const h1Plain = stripTagsToPlain(h1Match[1]!);
+    const h1Ratios = [...h1Plain.matchAll(/\b(\d+)\s*\/\s*(\d+)\b/g)].map((m) => `${m[1]}/${m[2]}`);
+    if (h1Ratios.length > 0) {
+      const kpiRatios = new Set<string>();
+      for (const kpiText of extractBalancedClassTexts(body, 'kpi')) {
+        for (const m of kpiText.matchAll(/\b(\d+)\s*\/\s*(\d+)\b/g)) {
+          kpiRatios.add(`${m[1]}/${m[2]}`);
+        }
+      }
+      const duplicate = h1Ratios.find((r) => kpiRatios.has(r));
+      if (duplicate) {
+        warnings.push(
+          `The headline repeats ${duplicate} from the number strip; keep the headline focused on the conclusion.`,
+        );
+      }
+    }
+  }
+
+  // 11. Long unbroken paragraph (> 180 words in a single <p> outside <details>)
+  const bodyWithoutDetails = stripDetailsBlocks(body);
+  const maxProseWords = maxParagraphWords(bodyWithoutDetails);
+  if (maxProseWords > 180) {
+    warnings.push(
+      `Long unbroken paragraph found (${maxProseWords} words); break dense prose into a chart, table, or collapsible details section.`,
+    );
+  }
+
+  // ── Swiss look checks (notes only, like every check above) ────────────────
+  const inlineStyles = [...body.matchAll(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)].map(
+    (m) => m[1] ?? m[2] ?? '',
+  );
+  const cssBlocks = [...stylesText.split('}'), ...inlineStyles];
+
+  // 12. Spaced capitals (uppercase text with letter-spacing above 0.05em)
+  if (hasSpacedCapitals(cssBlocks, body)) {
+    warnings.push(
+      'Small capitals with wide letter spacing found; write headings and labels in sentence case with normal spacing.',
+    );
+  }
+
+  // 13. Rounded boxes (corners above 4 px)
+  if (hasRoundedBoxes(cssBlocks, body)) {
+    warnings.push(
+      'Rounded corners above 4 px found; use square corners (0 to 2 px) and thin dividing lines instead of rounded boxes.',
+    );
+  }
+
+  // 14. More than 2 accent colours (orange for what waits on the owner and red for errors are not counted)
+  const accentCount = countAccentColours(stylesText, inlineStyles, body);
+  if (accentCount > 2) {
+    warnings.push(
+      `${accentCount} accent colours found; use one accent colour, orange only for what waits on the owner, and red only for errors.`,
+    );
+  }
+
+  // 15. A diagram with a fixed light background in a report that follows dark mode
+  if (
+    (hasSvg || /<figure\b/i.test(body)) &&
+    reportStylesDarkMode(withoutInjected) &&
+    hasFixedLightDiagram(body, stylesText)
+  ) {
+    warnings.push(
+      'A diagram has a fixed white background, so it stays bright in dark mode; colour diagram boxes, lines and words with the kit colours or the text colour.',
+    );
+  }
+
+  // 16. Internal Pharos IDs leaking into visible report text or takeaway instead of human-readable titles
+  const visibleReportText = `${meta?.takeaway ?? ''}\n${stripTagsToPlain(body)}`.replace(
+    /https?:\/\/[^\s<>]+|\/(?:projects|reports|api)\/[^\s<>]+/gi,
+    ' ',
+  );
+  const rawPharosIds = [
+    ...new Set(
+      [
+        ...visibleReportText.matchAll(
+          /\b(?:prj|stg|itm|doc|file|dec|req|cmt)_[A-Za-z0-9_-]{2,}\b(?!\.[A-Za-z0-9]{2,5}\b)/g,
+        ),
+      ].map((m) => m[0]!),
+    ),
+  ];
+  if (rawPharosIds.length > 0) {
+    const preview = rawPharosIds.slice(0, 3).join(', ');
+    warnings.push(
+      `Internal Pharos IDs appear in visible text (${preview}); use human-readable project, task, report, file, and decision titles instead (keep IDs only inside data-file-id or data-item-id attributes).`,
+    );
+  }
+
+  return {
+    warnings,
+    metrics: { wordsBeforeVisual, hasSvg, hasTable, hasKpi, hasSourceLinks },
+  };
+}
+
+/**
+ * Pick mode inside a report ('pharos:pick-*' messages). Its own block inside the bridge script:
+ * the page sends 'pharos:pick-start' / 'pharos:pick-end' (only from the parent window, like
+ * 'pharos:outline-field'); while on, the pointer is a crosshair and the thing under it gets an
+ * outline and a small label with its heading path. The thing is what the pointer is on when it
+ * carries words or is drawn (a heading, a paragraph, a list item, a table cell, column or row, a
+ * chart, a stat, a button or tab, a picture, code, a quote, a callout, a term, a file chip, a line
+ * of text, a card); words inside a sentence count as the sentence, and a bare wrapper falls back to
+ * the callout, card or section around it; a row of labelled buttons is a filter bar, a row of file
+ * chips a file list, checkbox rows a checklist. ↑ (or Alt + wheel up, or 'pharos:pick-wider' from
+ * the page) widens the outline to the box around it, ↓ ('pharos:pick-narrower') steps back; the
+ * label's tooltip says so. A click posts 'pharos:picked' with the heading path, the kind, its words
+ * as lines (each block on its own line, "Label: a · b" for a group of buttons, "- item" for list
+ * items, "[x] " / "[ ] " for checklist rows, hidden words and icon glyphs left out, about 600
+ * characters cut where a line ends), one detail (the chart point, the cell, the term's meaning, the
+ * file id, the lists a filter bar controls) and its anchor. Escape posts 'pharos:pick-cancel'.
+ * Clicks, hovers, arrow keys and Alt + wheel while picking never reach the report or the rest of the
+ * bridge (tabs, term pop-ups, file openers, links).
+ */
+const PHAROS_PICK_BLOCK = `
+  // ---- Pick mode ('pharos:pick-*') ----
+  (function pickMode(){
+    var picking = false;
+    var box = null;
+    var tag = null;
+    var cursorStyle = null;
+    // The block under the pointer, and the steps out from it that the arrow keys walked
+    var current = null;
+    var lastPoint = null;
+    var ladder = [];
+    var BLOCK_EVENTS = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu'];
+    // The report's own hover effects (pop-ups, tooltips drawn by its script) stay quiet while picking
+    var HOVER_EVENTS = ['pointerover', 'pointerout', 'pointerenter', 'pointerleave', 'mouseover', 'mouseout', 'mouseenter', 'mouseleave'];
+    var HEADINGS = 'h1,h2,h3,h4,h5,h6';
+    function flat(s, max){
+      var t = String(s || '').replace(/\\s+/g, ' ').trim();
+      return t.length > max ? t.slice(0, max) : t;
+    }
+    function isOwn(el){
+      return el === box || el === tag || (box && box.contains && box.contains(el)) || (tag && tag.contains && tag.contains(el));
+    }
+    var STRUCTURE = 'section,article,[data-section],main';
+    var PHRASING = /^(a|span|b|strong|em|i|u|s|small|mark|sup|sub|code|kbd|abbr|cite|q|time|dfn|var|samp|label|data|del|ins|font|bdi|bdo)$/;
+    var STAT_CLASS = /(^|\\s)[\\w-]*(kpi|stat|metric)(-?(card|tile|box|item|cell))?(\\s|$)/i;
+    var STAT_STRIP = /(^|\\s)[\\w-]*(kpis|stats|metrics|kpi-row|kpi-strip|kpi-grid|stat-strip|stat-row|stat-grid|stats-row|stats-grid)(\\s|$)/i;
+    var CALLOUT_CLASS = /(^|\\s)[\\w-]*(callout|sidenote|side-note|admonition|aside|alert|notice|warning|note)(\\s|$)/i;
+    var NUMBERISH = /^[^A-Za-z0-9]{0,3}\\d[\\d.,:%\\/\\s\\u00d7x+\\u2013\\u2192-]*[A-Za-z%\\u00d7+]{0,6}$/;
+    function cls(el){ return String((el && el.getAttribute && el.getAttribute('class')) || ''); }
+    function tagOf(el){ return String(el.tagName || '').toLowerCase(); }
+    function ownText(el){
+      var kids = el.childNodes || [];
+      for (var i = 0; i < kids.length; i++) if (kids[i].nodeType === 3 && flat(kids[i].textContent, 1)) return true;
+      return false;
+    }
+    function displayOf(el){
+      try { return String(window.getComputedStyle(el).display || ''); } catch (e) { return ''; }
+    }
+    // Words inside a sentence (a link, bold words, a footnote mark) belong to the line around them
+    function isInline(el){
+      if (!PHRASING.test(tagOf(el))) return false;
+      var d = displayOf(el);
+      return !d || d === 'inline' || d === 'contents';
+    }
+    // A box the reader sees as one thing: a border, a fill or a shadow of its own
+    function isBox(el){
+      try {
+        var cs = window.getComputedStyle(el);
+        var bg = String(cs.backgroundColor || '');
+        var filled = bg && bg !== 'transparent' && !/rgba\\([^)]*,\\s*0\\)$/.test(bg);
+        var bordered = parseFloat(cs.borderTopWidth) > 0 && cs.borderTopStyle !== 'none' && parseFloat(cs.borderBottomWidth) > 0;
+        var shadow = cs.boxShadow && cs.boxShadow !== 'none';
+        return !!(filled || bordered || shadow);
+      } catch (e) { return false; }
+    }
+    function isCallout(el){
+      if (!el || !el.matches) return false;
+      if (el.matches('aside,[role=note],[role=alert],[role=status]')) return true;
+      return CALLOUT_CLASS.test(cls(el)) && !isInline(el);
+    }
+    function isStructure(el){ return !!(el && el.matches && el.matches(STRUCTURE)); }
+    // A number with its label: .kpi > .v + .l, a cell of a .kpis strip, or a small card of two to four
+    // short lines where one is a number
+    function looksLikeStat(n){
+      var kids = n.children || [];
+      if (kids.length < 2 || kids.length > 4 || ownText(n)) return false;
+      var total = flat(n.textContent, 400);
+      if (!total || total.length > 200) return false;
+      var number = false;
+      for (var i = 0; i < kids.length; i++) {
+        if (kids[i].children && kids[i].children.length > 1) return false;
+        var t = flat(kids[i].textContent, 60);
+        if (t && t.length <= 16 && NUMBERISH.test(t)) number = true;
+      }
+      return number && !!n.parentElement && n.parentElement.children.length >= 2;
+    }
+    function statAround(el){
+      var n = el;
+      for (var depth = 0; n && depth < 4; depth++, n = n.parentElement) {
+        if (n === document.body || isStructure(n) || n.matches('table,ul,ol,li,p,figure,svg,h1,h2,h3,h4,h5,h6')) return null;
+        if (STAT_CLASS.test(cls(n))) return n;
+        if (n.parentElement && STAT_STRIP.test(cls(n.parentElement))) return n;
+        if (looksLikeStat(n)) return n;
+        // A big number set apart from the words that follow it: <div><b>0</b> reports use …</div>
+        var own = flat(n.textContent, 60);
+        var up = n.parentElement;
+        if (n !== el || !up || n.children.length || own.length > 16 || !NUMBERISH.test(own)) continue;
+        if (up !== document.body && !isStructure(up) && ownText(up) && flat(up.textContent, 400).length <= 200 && displayOf(n) !== 'inline') return up;
+      }
+      return null;
+    }
+    function topSvg(el){
+      var svg = el.closest('svg');
+      if (!svg) return null;
+      while (svg.parentElement && svg.parentElement.closest && svg.parentElement.closest('svg')) svg = svg.parentElement.closest('svg');
+      return svg;
+    }
+    // A small drawing with no words of its own (an icon, a dot) is part of what is around it
+    function isIcon(svg){
+      if (svg.closest('a,button,[role=button],summary,label')) return true;
+      var r = svg.getBoundingClientRect ? svg.getBoundingClientRect() : null;
+      return !!(r && r.width > 0 && r.height > 0 && r.width <= 32 && r.height <= 32 && !svg.querySelector('text'));
+    }
+    // The drawings in a figure, not counting the small ones inside them
+    function chartsIn(fig){
+      var all = fig.querySelectorAll('svg,canvas');
+      var n = 0;
+      for (var i = 0; i < all.length; i++) if (!(all[i].parentElement && all[i].parentElement.closest('svg'))) n++;
+      return n;
+    }
+    // ---- Readable excerpts: one line per block, "Label: a · b" groups, [x] / [ ] checklist rows ----
+    var SKIP_TAGS = /^(script|style|template|noscript|svg|canvas|use|title|iframe|object|meta|link|head)$/;
+    var LETTER = /[0-9A-Za-zª-ʯͰ-῿Ⰰ-ⷿ぀-퟿]/;
+    // Icon-font letters, emoji and lone drawn glyphs (a dot, a box, a tick) say nothing in words
+    var ICON_CHARS = /[-️‍]|[\\ud800-\\udbff][\\udc00-\\udfff]/g;
+    var ICON_TOKEN = /(^|\\s)[•⌀-⏿■-➿⬀-⯿]+(?=\\s|$)/g;
+    var EXCERPT_MAX = 600;
+    var VALUE_SEL = 'button,a[href],option,[role=button],[role=tab],[role=option],[role=radio],[role=switch],[role=menuitemradio],[data-file-id]';
+    var CHIP_CLASS = /(^|\\s)[\\w-]*(chip|pill|tag|badge|token|toggle)(\\s|$)/i;
+    function isHidden(el){
+      if (!el || el.nodeType !== 1) return false;
+      if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return true;
+      if (/(^|;)\\s*(display\\s*:\\s*none|visibility\\s*:\\s*hidden)/i.test(String(el.getAttribute('style') || ''))) return true;
+      try {
+        var cs = window.getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return true;
+      } catch (e) {}
+      return false;
+    }
+    function dropGlyphs(s){
+      return String(s || '').replace(ICON_CHARS, '').replace(ICON_TOKEN, '$1').replace(/\\s+/g, ' ').trim();
+    }
+    // The words a reader sees: hidden parts, drawings and icon glyphs left out; a box boundary is a space
+    function textOf(el, skipSel){
+      var parts = [];
+      (function grab(n){
+        if (n.nodeType === 3) { parts.push(n.nodeValue || ''); return; }
+        if (n.nodeType !== 1 || isOwn(n) || isHidden(n)) return;
+        var t = tagOf(n);
+        if (SKIP_TAGS.test(t)) return;
+        if (n !== el && skipSel && n.matches && n.matches(skipSel)) return;
+        if (t === 'br') { parts.push(' '); return; }
+        if (t === 'input' || t === 'textarea') {
+          var ty = String(n.getAttribute('type') || '').toLowerCase();
+          if (ty === 'checkbox' || ty === 'radio' || ty === 'hidden') return;
+          var v = flat(n.value, 160);
+          if (v) parts.push(' ' + v + ' ');
+          return;
+        }
+        if (t === 'select') {
+          var opt = n.options && n.selectedIndex >= 0 ? n.options[n.selectedIndex] : null;
+          if (opt) parts.push(' ' + flat(opt.textContent, 120) + ' ');
+          return;
+        }
+        var inl = isInline(n);
+        parts.push(inl ? '\\u0001' : ' ');
+        var kids = n.childNodes || [];
+        for (var i = 0; i < kids.length; i++) grab(kids[i]);
+        parts.push(inl ? '\\u0001' : ' ');
+      })(el);
+      // A number set against a word in its own span ("01" + "Prepare") gets a space; else the join is tight
+      return tidyJoin(parts.join(''));
+    }
+    function tidyJoin(s){
+      return dropGlyphs(String(s).replace(/(\\d)\\u0001+(?=[A-Za-z])|([A-Za-z])\\u0001+(?=\\d)/g, '$1$2 ').replace(/\\u0001/g, ''));
+    }
+    function labelText(el){
+      return textOf(el) || flat(el.getAttribute('aria-label'), 120) || flat(el.getAttribute('title'), 120);
+    }
+    // A row's parts: what sits in separate boxes (a title and its note) stays apart
+    function pieces(el){
+      var n = el;
+      for (var d = 0; d < 8; d++) {
+        var kids = [];
+        for (var i = 0; i < n.children.length; i++) {
+          var c = n.children[i];
+          if (tagOf(c) !== 'input' && textOf(c)) kids.push(c);
+        }
+        if (ownText(n) || !kids.length) return [textOf(n)];
+        if (kids.length === 1) { n = kids[0]; continue; }
+        var out = [];
+        for (var j = 0; j < kids.length; j++) out.push(textOf(kids[j]));
+        return out;
+      }
+      return [textOf(n)];
+    }
+    function checkboxOf(el){
+      var boxes = el.querySelectorAll('input[type=checkbox],[role=checkbox]');
+      return boxes.length === 1 ? boxes[0] : null;
+    }
+    function isChecked(cb){
+      return tagOf(cb) === 'input' ? !!cb.checked : cb.getAttribute('aria-checked') === 'true';
+    }
+    function isCheckItem(el){
+      return !!(el && el.matches && el.matches('li,[role=listitem]') && checkboxOf(el) && !el.querySelector('li,[role=listitem]'));
+    }
+    function checkItemLine(el){
+      var cb = checkboxOf(el);
+      var words = pieces(el).filter(function(p){ return !!p; }).join(' — ');
+      return (cb && isChecked(cb) ? '[x] ' : '[ ] ') + words;
+    }
+    function isValue(el){
+      if (!el.matches) return false;
+      if (el.matches(VALUE_SEL) || CHIP_CLASS.test(cls(el))) return true;
+      return tagOf(el) === 'label' && !!el.querySelector('input[type=radio],input[type=checkbox]');
+    }
+    // A label followed by buttons, options or chips: "View: All · Unchecked"; null when it is not one
+    function groupLines(el){
+      var kids = el.children || [];
+      if (kids.length < 2) return null;
+      var lines = [];
+      var label = '';
+      var vals = [];
+      var count = 0;
+      var files = 0;
+      var links = 0;
+      var labelled = false;
+      for (var i = 0; i < kids.length; i++) {
+        var c = kids[i];
+        if (isHidden(c) || SKIP_TAGS.test(tagOf(c))) continue;
+        var t = labelText(c);
+        if (isValue(c)) {
+          if (t) {
+            vals.push(t);
+            count++;
+            if (c.matches('[data-file-id]')) files++;
+            if (c.matches('a[href]')) links++;
+          }
+          continue;
+        }
+        if (!t) continue;
+        if (t.length > 40 || c.querySelector(VALUE_SEL)) return null;
+        if (label && !vals.length) return null;
+        if (vals.length) lines.push((label ? label + ': ' : '') + vals.join(' · '));
+        label = t;
+        labelled = true;
+        vals = [];
+      }
+      if (label && !vals.length) return null;
+      if (vals.length) lines.push((label ? label + ': ' : '') + vals.join(' · '));
+      if (count < 2) return null;
+      return { lines: lines, files: files === count, links: links === count, labelled: labelled };
+    }
+    // A bar of groups: the element itself, or each of its parts, is a label-and-buttons group
+    function controlGroup(el){
+      if (!el || el.nodeType !== 1 || el === document.body) return null;
+      var g = groupLines(el);
+      if (g) return g;
+      var kids = el.children || [];
+      var all = { lines: [], files: true, links: true, labelled: false };
+      var n = 0;
+      for (var i = 0; i < kids.length; i++) {
+        if (isHidden(kids[i]) || !textOf(kids[i])) continue;
+        var sub = groupLines(kids[i]);
+        if (!sub) return null;
+        n++;
+        all.lines = all.lines.concat(sub.lines);
+        all.files = all.files && sub.files;
+        all.links = all.links && sub.links;
+        all.labelled = all.labelled || sub.labelled;
+      }
+      return n >= 2 ? all : null;
+    }
+    function isStatEl(el){
+      if (!el || !el.matches || el.matches('table,ul,ol,li,p,figure,svg,h1,h2,h3,h4,h5,h6')) return false;
+      return STAT_CLASS.test(cls(el)) || (!!el.parentElement && STAT_STRIP.test(cls(el.parentElement))) || looksLikeStat(el);
+    }
+    function statText(el){
+      var parts = [];
+      var nodes = el.childNodes || [];
+      for (var i = 0; i < nodes.length; i++) {
+        var t = nodes[i].nodeType === 3 ? dropGlyphs(nodes[i].nodeValue) : (nodes[i].nodeType === 1 ? textOf(nodes[i]) : '');
+        if (t) parts.push(t);
+      }
+      // Pieces in boxes of their own are set apart; a number followed by its words reads as one line
+      return parts.length ? parts.join(ownText(el) ? ' ' : ' · ') : textOf(el);
+    }
+    function tableLines(table){
+      var names = columnNames(table);
+      var rows = table.querySelectorAll('tr');
+      var out = [];
+      for (var i = 0; i < rows.length; i++) {
+        var r = rows[i];
+        if (r.closest('table') !== table || isHidden(r)) continue;
+        if (names.length && (r.closest('thead') || isHeaderRow(r))) continue;
+        if (names.length) { var p = rowPairs(r, names); if (p) out.push(p); continue; }
+        var cells = [];
+        for (var j = 0; j < r.children.length; j++) { var v = textOf(r.children[j]); if (v) cells.push(v); }
+        if (cells.length) out.push(cells.join(' | '));
+      }
+      return out;
+    }
+    var LINE_TAGS = /^(h[1-6]|p|dt|dd|figcaption|caption|blockquote|summary|legend|label)$/;
+    // The block as lines: headings, paragraphs and rows each on their own line, lists as "- item"
+    function excerptLines(root){
+      var out = [];
+      var total = 0;
+      function add(line){
+        var lead = /^ */.exec(String(line))[0];
+        var t = dropGlyphs(line);
+        if (!t || total > EXCERPT_MAX) return;
+        t = lead + t;
+        out.push(t);
+        total += t.length + 1;
+      }
+      function addIndented(indent, line){
+        var t = dropGlyphs(line);
+        if (t) add(indent + t);
+      }
+      function walk(el, indent, top){
+        if (total > EXCERPT_MAX || el.nodeType !== 1 || isOwn(el) || isHidden(el)) return;
+        var t = tagOf(el);
+        if (SKIP_TAGS.test(t)) {
+          if ((t === 'svg' || t === 'canvas') && !isIcon(el)) {
+            var cn = flat(el.getAttribute('aria-label'), 160);
+            if (cn) addIndented(indent, 'Chart: ' + cn);
+          }
+          return;
+        }
+        if (t === 'img') { addIndented(indent, flat(el.getAttribute('alt'), 200)); return; }
+        if (t === 'pre') {
+          var code = String(el.textContent || '').split('\\n');
+          for (var c = 0; c < code.length; c++) if (code[c].trim()) add(indent + code[c].trim());
+          return;
+        }
+        if (t === 'table') { var tl = tableLines(el); for (var r = 0; r < tl.length; r++) addIndented(indent, tl[r]); return; }
+        if (isCheckItem(el)) { add(indent + checkItemLine(el)); return; }
+        if (t === 'li') {
+          addIndented(indent, (top ? '' : '- ') + textOf(el, 'ul,ol'));
+          for (var k = 0; k < el.children.length; k++) {
+            if (el.children[k].matches('ul,ol')) walk(el.children[k], indent + '  ', false);
+          }
+          return;
+        }
+        if (LINE_TAGS.test(t)) { addIndented(indent, textOf(el)); return; }
+        if (isStatEl(el)) { addIndented(indent, statText(el)); return; }
+        var g = controlGroup(el);
+        if (g) { for (var q = 0; q < g.lines.length; q++) addIndented(indent, g.lines[q]); return; }
+        if (isInline(el)) { addIndented(indent, textOf(el)); return; }
+        // A box: its parts in order; loose words between them make a line of their own
+        var buf = [];
+        function flush(){
+          if (!buf.length) return;
+          addIndented(indent, tidyJoin(buf.join('\\u0001')));
+          buf = [];
+        }
+        var kids = el.childNodes || [];
+        for (var i = 0; i < kids.length; i++) {
+          var ch = kids[i];
+          if (ch.nodeType === 3) { buf.push(ch.nodeValue || ''); continue; }
+          if (ch.nodeType !== 1) continue;
+          if (isInline(ch) && !isCheckItem(ch)) { buf.push(textOf(ch)); continue; }
+          flush();
+          walk(ch, indent, false);
+        }
+        flush();
+      }
+      walk(root, '', true);
+      return out;
+    }
+    // About 600 characters, cut where a line ends
+    function trimLines(lines){
+      var out = [];
+      var total = 0;
+      for (var i = 0; i < lines.length; i++) {
+        var l = lines[i];
+        if (total + l.length > EXCERPT_MAX) {
+          if (!out.length) {
+            var cut = l.slice(0, EXCERPT_MAX);
+            var sp = cut.lastIndexOf(' ');
+            out.push((sp > EXCERPT_MAX * 0.6 ? cut.slice(0, sp) : cut).replace(/[\\s,.;:]+$/, '') + '…');
+          } else out.push('…');
+          return out;
+        }
+        out.push(l);
+        total += l.length + 1;
+      }
+      return out;
+    }
+    // A container's kind: what the reader would call it
+    function containerKind(el){
+      if (isCheckItem(el)) return 'checklist item';
+      var t = tagOf(el);
+      if (t === 'li') return 'list item';
+      if (t === 'table') return 'table';
+      if (t === 'tr') return 'table row';
+      if (t === 'figure') return el.querySelector('svg,canvas') ? 'chart' : 'figure';
+      if (t === 'blockquote') return 'quote';
+      var g = controlGroup(el);
+      if (g) return g.files ? 'file list' : g.links ? 'list' : 'filter bar';
+      if (isFileList(el)) return 'file list';
+      var checks = el.querySelectorAll('li input[type=checkbox],li [role=checkbox]').length;
+      if (t === 'ul' || t === 'ol') return checks >= 1 ? 'checklist' : 'list';
+      if (isStatEl(el)) return 'stat';
+      if (isCallout(el)) return 'callout';
+      if (isStructure(el)) return checks >= 2 && !ownHeading(el) ? 'checklist' : 'section';
+      if (checks >= 2) return 'checklist';
+      if (isBox(el)) return 'card';
+      return 'block';
+    }
+    // A section's own heading: an h2 / h3 as its child or in its first box (not the page's h1)
+    function ownHeading(el){
+      for (var i = 0; i < el.children.length; i++) {
+        var c = el.children[i];
+        if (/^h[23]$/.test(tagOf(c))) return true;
+        for (var j = 0; j < c.children.length; j++) if (/^h[23]$/.test(tagOf(c.children[j]))) return true;
+      }
+      return false;
+    }
+    // Rows that each hold a file chip
+    function isFileList(el){
+      if (el.querySelectorAll('[data-file-id]').length < 2) return false;
+      var others = 0;
+      for (var i = 0; i < el.children.length; i++) {
+        var c = el.children[i];
+        if (isHidden(c) || !textOf(c)) continue;
+        if (c.matches('[data-file-id]') || c.querySelector('[data-file-id]')) continue;
+        if (++others > 1 || textOf(c).length > 40) return false;
+      }
+      return true;
+    }
+    // The next wider block: the nearest box around it that shows more than it does
+    function widerBlock(block){
+      var base = textOf(block.el);
+      for (var u = block.el.parentElement; u && u !== document.body && u !== document.documentElement; u = u.parentElement) {
+        if (isOwn(u) || isInline(u)) continue;
+        if (textOf(u) === base) continue;
+        return { el: u, kind: containerKind(u) };
+      }
+      return null;
+    }
+    // The list a filter bar works on: aria-controls, else the lists and sections right after it
+    function controlledNames(el){
+      var names = [];
+      function nameOf(n){
+        var h = n.matches(HEADINGS) ? n : n.querySelector(HEADINGS);
+        return flat(n.getAttribute('aria-label'), 80) || flat(n.getAttribute('data-section'), 80) || (h ? textOf(h).slice(0, 80) : '') || containerKind(n);
+      }
+      var ids = String(el.getAttribute('aria-controls') || '').split(/\\s+/);
+      for (var i = 0; i < ids.length; i++) {
+        var target = ids[i] ? document.getElementById(ids[i]) : null;
+        if (target && !isOwn(target)) names.push(nameOf(target));
+      }
+      if (names.length) return names;
+      var first = null;
+      for (var s = el.nextElementSibling; s && names.length < 6; s = s.nextElementSibling) {
+        if (SKIP_TAGS.test(tagOf(s))) continue;
+        var listy = s.matches('ul,ol,table,section,article,details,[data-section],[role=list],[role=table],[role=grid]') || s.querySelector('li,tr');
+        if (!listy) break;
+        if (first && tagOf(s) !== tagOf(first)) break;
+        if (!first) first = s;
+        names.push(nameOf(s));
+      }
+      return names;
+    }
+    function blockAt(target){
+      var el = target && target.nodeType === 1 ? target : (target && target.parentElement);
+      if (!el || !el.closest || isOwn(el)) return null;
+      if (el === document.documentElement || el === document.body) return null;
+      var file = el.closest('[data-file-id]');
+      if (file) return { el: file, kind: 'file' };
+      var term = el.closest('[data-tip],[data-explain]');
+      if (term) return { el: term, kind: 'term' };
+      var svg = topSvg(el);
+      if (svg && !isIcon(svg)) {
+        var fig = svg.closest('figure');
+        var mark = el === svg ? null : el;
+        return { el: fig && chartsIn(fig) === 1 ? fig : svg, kind: 'chart', svg: svg, mark: mark };
+      }
+      if (svg) el = svg.parentElement || el;
+      // A button is its label; a big one that holds a whole card lets its parts be picked
+      var btn = el.closest('button,[role=tab],[role=button],summary');
+      if (btn && flat(btn.textContent, 200).length <= 120) return { el: btn, kind: 'button' };
+      var img = el.closest('img');
+      if (img) return { el: img, kind: 'picture' };
+      var canvas = el.closest('canvas');
+      if (canvas) return { el: canvas.closest('figure') || canvas, kind: 'chart', svg: canvas };
+      var pre = el.closest('pre');
+      if (pre) return { el: pre, kind: 'code' };
+      var cell = el.closest('td,th');
+      if (cell) {
+        var row = cell.parentElement;
+        var head = row && (row.closest('thead') || isHeaderRow(row));
+        return { el: cell, kind: head ? 'table column' : 'table cell' };
+      }
+      var tr = el.closest('tr');
+      if (tr) return { el: tr, kind: 'table row' };
+      var table = el.closest('table');
+      if (table) return { el: table, kind: 'table' };
+      var h = el.closest(HEADINGS);
+      if (h) return { el: h, kind: 'heading' };
+      var cap = el.closest('figcaption,caption');
+      if (cap) return { el: cap, kind: 'caption' };
+      var li = el.closest('li');
+      if (li) return { el: li, kind: isCheckItem(li) ? 'checklist item' : 'list item' };
+      var p = el.closest('p,dd,dt');
+      if (p) return { el: p, kind: 'paragraph' };
+      var q = el.closest('blockquote');
+      if (q) return { el: q, kind: 'quote' };
+      var stat = statAround(el);
+      if (stat) return { el: stat, kind: 'stat' };
+      // A drawn shape without words (a dot, a bar) belongs to the nearest thing with words
+      var b = el;
+      while (b && b !== document.body && !flat(b.textContent, 1)) b = b.parentElement;
+      while (b && b !== document.body && b.parentElement && b.parentElement !== document.body && isInline(b)) b = b.parentElement;
+      if (!b || b === document.body || b === document.documentElement) return null;
+      if (b !== el) {
+        var statUp = statAround(b);
+        if (statUp) return { el: statUp, kind: 'stat' };
+      }
+      if (b.matches('figure')) return { el: b, kind: b.querySelector('svg,canvas') ? 'chart' : 'figure', svg: b.querySelector('svg,canvas') };
+      if (b.matches('a[href]')) return { el: b, kind: 'link' };
+      // The label of a row of buttons or file chips stands for the whole row
+      var up = b.parentElement;
+      if (up && up !== document.body && !isValue(b) && !isStructure(up) && controlGroup(up)) return { el: up, kind: containerKind(up) };
+      if (b.matches('ul,ol') || controlGroup(b) || isFileList(b)) return { el: b, kind: containerKind(b) };
+      if (isStructure(b)) return { el: b, kind: containerKind(b) };
+      if (isCallout(b)) return { el: b, kind: 'callout' };
+      if (ownText(b)) return { el: b, kind: 'text' };
+      if (isBox(b)) return { el: b, kind: containerKind(b) };
+      // One short line made of a few pieces (a legend entry, a label row)
+      if (b.children.length <= 6 && flat(b.textContent, 400).length <= 200) return { el: b, kind: 'text' };
+      // A bare wrapper: the callout, card or section around it
+      for (var u = b.parentElement; u && u !== document.body; u = u.parentElement) {
+        if (isCallout(u)) return { el: u, kind: 'callout' };
+        if (isStructure(u) || isBox(u)) return { el: u, kind: containerKind(u) };
+      }
+      return { el: b, kind: 'block' };
+    }
+    // A row where every cell is a header cell (a header row outside a thead)
+    function isHeaderRow(row){
+      var cells = row.children || [];
+      if (!cells.length) return false;
+      for (var i = 0; i < cells.length; i++) if (tagOf(cells[i]) !== 'th') return false;
+      return true;
+    }
+    function cellIndex(cell){
+      var idx = 0;
+      var row = cell.parentElement;
+      for (var i = 0; row && i < row.children.length; i++) {
+        if (row.children[i] === cell) return idx;
+        idx += Number(row.children[i].getAttribute('colspan')) || 1;
+      }
+      return idx;
+    }
+    // The column names: the last header row in the thead, else the first row when it is all header cells
+    function columnNames(table){
+      var rows = table.querySelectorAll('tr');
+      var headRow = null;
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i].closest('table') !== table) continue;
+        if (rows[i].closest('thead') || isHeaderRow(rows[i])) headRow = rows[i];
+        else break;
+      }
+      var names = [];
+      if (!headRow) return names;
+      for (var j = 0; j < headRow.children.length; j++) {
+        var c = headRow.children[j];
+        var span = Number(c.getAttribute('colspan')) || 1;
+        for (var s = 0; s < span; s++) names.push(flat(c.textContent, 60));
+      }
+      return names;
+    }
+    function rowPairs(row, names){
+      var out = [];
+      for (var i = 0; i < row.children.length; i++) {
+        var c = row.children[i];
+        var v = flat(c.textContent, 120);
+        if (!v) continue;
+        var name = names[cellIndex(c)];
+        out.push(name && name !== v ? name + ': ' + v : v);
+      }
+      return out.join(' \\u00b7 ');
+    }
+    function columnValues(th){
+      var table = th.closest('table');
+      var idx = cellIndex(th);
+      var vals = [];
+      var rows = table ? table.querySelectorAll('tr') : [];
+      for (var i = 0; i < rows.length && vals.length < 12; i++) {
+        if (rows[i].closest('table') !== table || rows[i].closest('thead') || isHeaderRow(rows[i])) continue;
+        for (var j = 0; j < rows[i].children.length; j++) {
+          if (cellIndex(rows[i].children[j]) === idx) { var v = flat(rows[i].children[j].textContent, 60); if (v) vals.push(v); break; }
+        }
+      }
+      return vals.join(' \\u00b7 ');
+    }
+    // A chart mark's own words: its text, its <title> or aria-label; else the words of the small group
+    // it sits in (a point and its label) with its data-* values
+    function markLabel(mark, svg){
+      var words = '';
+      var data = [];
+      for (var n = mark; n && n !== svg && n.nodeType === 1; n = n.parentElement) {
+        var t = tagOf(n);
+        if (t === 'text' || t === 'tspan') return flat((t === 'tspan' && n.parentElement ? n.parentElement : n).textContent, 160);
+        for (var k = 0; k < n.children.length; k++) {
+          if (tagOf(n.children[k]) === 'title') { var tt = flat(n.children[k].textContent, 160); if (tt) return tt; }
+        }
+        var aria = flat(n.getAttribute('aria-label'), 160);
+        if (aria) return aria;
+        if (!words && t === 'g') { var gw = flat(n.textContent, 200); if (gw.length <= 120) words = gw; }
+        for (var a = 0; a < n.attributes.length && data.length < 4; a++) {
+          var at = n.attributes[a];
+          if (/^data-/.test(at.name) && !/^data-(pharos|zoom|no-zoom)/.test(at.name) && flat(at.value, 1)) data.push(at.name.slice(5).replace(/-/g, ' ') + ': ' + flat(at.value, 60));
+        }
+      }
+      return flat([words, data.join(', ')].filter(Boolean).join(' · '), 200);
+    }
+    function chartName(block){
+      var fig = block.el.matches && block.el.matches('figure') ? block.el : null;
+      var cap = fig ? fig.querySelector('figcaption') : null;
+      var svg = block.svg || block.el;
+      var title = null;
+      for (var k = 0; svg.children && k < svg.children.length; k++) if (tagOf(svg.children[k]) === 'title') title = svg.children[k];
+      return flat((cap && cap.textContent) || (svg.getAttribute && svg.getAttribute('aria-label')) || (title && title.textContent) || block.el.textContent, 400);
+    }
+    function labelOf(el){
+      return flat(el.textContent, 200) || flat(el.getAttribute('aria-label'), 200) || flat(el.getAttribute('title'), 200) || flat(el.getAttribute('alt'), 200);
+    }
+    // What the reference says: the words of the block, and one detail (the point, the cell, the meaning)
+    function wordsOf(block){
+      var el = block.el;
+      var k = block.kind;
+      if (k === 'picture') {
+        var fc = el.closest('figure') ? el.closest('figure').querySelector('figcaption') : null;
+        return { text: [flat(el.getAttribute('alt'), 300), fc ? flat(fc.textContent, 300) : ''].filter(Boolean).join(' \\u2014 ') };
+      }
+      if (k === 'chart') return { text: chartName(block), detail: block.mark ? markLabel(block.mark, block.svg) : '' };
+      if (k === 'stat') {
+        var parts = [];
+        var nodes = el.childNodes || [];
+        for (var i = 0; i < nodes.length; i++) { var t = flat(nodes[i].textContent, 160); if (t) parts.push(t); }
+        // Pieces in boxes of their own are set apart; a number followed by its words reads as one line
+        return { text: parts.length ? parts.join(ownText(el) ? ' ' : ' \\u00b7 ') : flat(el.textContent, 400) };
+      }
+      if (k === 'table cell') {
+        var tbl = el.closest('table');
+        var names = tbl ? columnNames(tbl) : [];
+        var name = names[cellIndex(el)];
+        var v = flat(el.textContent, 160);
+        return { text: rowPairs(el.parentElement, names), detail: name && name !== v ? name + ': ' + v : v };
+      }
+      if (k === 'table column') return { text: flat(el.textContent, 80) + ': ' + columnValues(el) };
+      if (k === 'table row') { var t2 = el.closest('table'); return { text: rowPairs(el, t2 ? columnNames(t2) : []) }; }
+      if (k === 'table') return { lines: tableLines(el) };
+      if (k === 'button' || k === 'link') return { text: labelOf(el), detail: k === 'link' ? flat(el.getAttribute('href'), 200) : '' };
+      if (k === 'term') {
+        // The term as the reader sees it, and its meaning (data-tip, else data-explain when it says more)
+        var shown = flat(el.textContent, 120) || flat(el.getAttribute('data-explain'), 120);
+        var explain = flat(el.getAttribute('data-explain'), 300);
+        return { text: shown, detail: flat(el.getAttribute('data-tip'), 300) || (explain.toLowerCase() !== shown.toLowerCase() ? explain : '') };
+      }
+      if (k === 'file') return { text: labelOf(el), detail: flat(el.getAttribute('data-file-id'), 120) };
+      if (k === 'filter bar') {
+        var fg = controlGroup(el);
+        return { lines: fg ? fg.lines : excerptLines(el), detail: controlledNames(el).join(' \\u00b7 ') };
+      }
+      if (k === 'checklist item') return { text: checkItemLine(el) };
+      var lines = excerptLines(el);
+      return lines.length ? { lines: lines } : { text: labelOf(el) };
+    }
+    // The headings above the block, outermost first (h1 > h2 > h3); a section counts from its own heading
+    function headingTrail(block){
+      var point = block.el;
+      if (block.kind === 'section') point = block.el.querySelector(HEADINGS) || block.el;
+      var all = document.querySelectorAll(HEADINGS);
+      var stack = [];
+      for (var i = 0; i < all.length; i++) {
+        var h = all[i];
+        if (isOwn(h)) continue;
+        // Before the block, or the heading the block sits in (a term inside a heading)
+        if (h !== point && !(h.compareDocumentPosition(point) & 4)) continue;
+        var level = Number(String(h.tagName).slice(1)) || 6;
+        while (stack.length && stack[stack.length - 1].level >= level) stack.pop();
+        var text = flat(textOf(h), 120);
+        if (text) stack.push({ level: level, text: text, el: h });
+      }
+      return stack;
+    }
+    // The section the reader page lists the block under: its [data-section] (the one around it, else
+    // the last one before it) when the report marks sections that way, else the last h2 above it
+    function readerSection(block, trail){
+      var marked = document.querySelectorAll('[data-section]');
+      if (marked.length > 0) {
+        var sec = block.el.closest('[data-section]');
+        if (!sec || isOwn(sec)) {
+          sec = null;
+          for (var i = 0; i < marked.length; i++) {
+            if (marked[i].compareDocumentPosition(block.el) & 4) sec = marked[i];
+          }
+        }
+        return sec ? flat(sec.getAttribute('data-section'), 80) : '';
+      }
+      for (var k = trail.length - 1; k >= 0; k--) {
+        if (trail[k].level === 2) return flat(trail[k].text, 80);
+      }
+      return '';
+    }
+    // Only a heading's own id or a single section's own id: never a block's id or a page-wide wrapper
+    function anchorFor(block, trail){
+      for (var j = trail.length - 1; j >= 0; j--) {
+        if (trail[j].level >= 2 && trail[j].el.id) return trail[j].el.id;
+      }
+      var sec = block.el.closest('section[id],article[id],[data-section][id]');
+      if (sec && !isOwn(sec) && sec.querySelectorAll('h1,h2').length <= 1) return sec.id;
+      return '';
+    }
+    function describe(block){
+      var trail = headingTrail(block);
+      // The h1 is the report's headline: the reference names the report already
+      var headings = [];
+      for (var i = 0; i < trail.length; i++) if (trail[i].level >= 2) headings.push(trail[i].text);
+      var words = wordsOf(block);
+      var msg = {
+        type: 'pharos:picked',
+        headings: headings,
+        kind: block.kind,
+        text: words.lines ? trimLines(words.lines).join('\\n') : flat(words.text, 400),
+        anchor: flat(anchorFor(block, trail), 120),
+        section: readerSection(block, trail)
+      };
+      var detail = flat(words.detail, 300);
+      if (detail) msg.detail = detail;
+      return msg;
+    }
+    function accent(){
+      return document.documentElement.classList.contains('dark') ? '#6d98f0' : '#1f4e9e';
+    }
+    function hideMarks(){
+      if (box) box.style.display = 'none';
+      if (tag) tag.style.display = 'none';
+    }
+    function showMarks(block){
+      if (!document.body) return;
+      if (!box) {
+        box = document.createElement('div');
+        box.setAttribute('data-pharos-pick-outline', '');
+        box.setAttribute('aria-hidden', 'true');
+        tag = document.createElement('div');
+        tag.setAttribute('data-pharos-pick-label', '');
+        tag.setAttribute('aria-hidden', 'true');
+        document.body.appendChild(box);
+        document.body.appendChild(tag);
+      }
+      var r = block.el.getBoundingClientRect();
+      var c = accent();
+      var dark = document.documentElement.classList.contains('dark');
+      // The outline stays inside the report's width, so a block as wide as the page still shows its sides
+      var vw0 = window.innerWidth || document.documentElement.clientWidth || 0;
+      var bl = Math.max(1, r.left - 3);
+      var bw = r.width + 6 - (bl - (r.left - 3));
+      if (vw0 && bl + bw > vw0 - 1) bw = Math.max(0, vw0 - 1 - bl);
+      box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483646;border:2px solid ' + c + ';border-radius:6px;' +
+        'top:' + (r.top - 3) + 'px;left:' + bl + 'px;width:' + bw + 'px;height:' + (r.height + 6) + 'px;';
+      var d = describe(block);
+      // The nearest two headings and the kind; the label stays inside the report's width
+      var near = d.headings.slice(-2);
+      for (var n = 0; n < near.length; n++) if (near[n].length > 32) near[n] = near[n].slice(0, 31) + '\\u2026';
+      var label = (d.headings.length > 2 ? '\\u2026 \\u203a ' : '') + near.concat([d.kind]).join(' \\u203a ');
+      tag.textContent = label;
+      // The keys that widen and narrow the pick, as a tooltip on the label
+      tag.setAttribute('title', '\\u2191 wider \\u00b7 \\u2193 narrower');
+      var tagTop = r.top - 26 < 4 ? r.bottom + 6 : r.top - 26;
+      var tagLeft = Math.max(4, r.left - 3);
+      // A tall block (the report is as tall as its words, the page scrolls it): the label goes by the pointer
+      if (lastPoint && r.height > 320) {
+        tagTop = Math.max(4, lastPoint.y - 30);
+        tagLeft = Math.max(4, lastPoint.x + 12);
+      }
+      tag.style.cssText = 'position:fixed;pointer-events:auto;z-index:2147483647;max-width:min(520px,calc(100vw - 16px));overflow:hidden;' +
+        'white-space:nowrap;text-overflow:ellipsis;padding:2px 8px;border-radius:6px;font:600 12px/18px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;' +
+        'background:' + c + ';color:' + (dark ? '#0b0f17' : '#ffffff') + ';top:' + tagTop + 'px;left:' + tagLeft + 'px;';
+      var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+      var tw = tag.offsetWidth || 0;
+      if (vw && tw && tagLeft + tw > vw - 4) tag.style.left = Math.max(4, vw - 4 - tw) + 'px';
+    }
+    function onBlocked(ev){
+      if (!picking) return;
+      ev.preventDefault();
+      if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+      if (ev.type !== 'click') return;
+      // The block as widened or narrowed with the arrow keys, while the pointer is still on it
+      var block = current && (isOwn(ev.target) || current.el.contains(ev.target)) ? current : blockAt(ev.target);
+      if (!block) return;
+      var msg = describe(block);
+      stop();
+      window.parent.postMessage(msg, '*');
+    }
+    function onMove(ev){
+      if (!picking) return;
+      if (typeof ev.clientX === 'number') lastPoint = { x: ev.clientX, y: ev.clientY };
+      if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+      // On the label: the outline stays where it is, so its tooltip can be read and a click picks it
+      if (isOwn(ev.target)) return;
+      // Still inside the widened block: it stays widened
+      if (current && ladder.indexOf(current) > 0 && current.el.contains(ev.target)) return;
+      var block = blockAt(ev.target);
+      if (block && current && ladder.length && block.el === ladder[0].el) { showMarks(current); return; }
+      ladder = block ? [block] : [];
+      current = block;
+      if (block) showMarks(block); else hideMarks();
+    }
+    // \\u2191 (or Alt + wheel up) takes the box around the hovered block; \\u2193 steps back in
+    function wider(){
+      if (!current) return;
+      var i = ladder.indexOf(current);
+      var next = ladder[i + 1] || widerBlock(current);
+      if (!next) return;
+      if (!ladder[i + 1]) ladder.push(next);
+      current = next;
+      showMarks(current);
+    }
+    function narrower(){
+      var i = ladder.indexOf(current);
+      if (i <= 0) return;
+      current = ladder[i - 1];
+      showMarks(current);
+    }
+    var lastWheel = -1000;
+    function onWheel(ev){
+      if (!picking || !ev.altKey || !ev.deltaY) return;
+      ev.preventDefault();
+      if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+      var now = Date.now();
+      if (now - lastWheel < 150) return;
+      lastWheel = now;
+      if (ev.deltaY < 0) wider(); else narrower();
+    }
+    function onHover(ev){
+      if (!picking) return;
+      if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+    }
+    function onKey(ev){
+      if (!picking) return;
+      if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+        if (ev.key === 'ArrowUp') wider(); else narrower();
+        return;
+      }
+      if (ev.key !== 'Escape') return;
+      ev.preventDefault();
+      if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+      stop();
+      window.parent.postMessage({ type: 'pharos:pick-cancel' }, '*');
+    }
+    function start(){
+      if (picking) return;
+      picking = true;
+      for (var i = 0; i < BLOCK_EVENTS.length; i++) window.addEventListener(BLOCK_EVENTS[i], onBlocked, true);
+      for (var j = 0; j < HOVER_EVENTS.length; j++) window.addEventListener(HOVER_EVENTS[j], onHover, true);
+      window.addEventListener('pointermove', onMove, true);
+      window.addEventListener('mousemove', onMove, true);
+      window.addEventListener('keydown', onKey, true);
+      window.addEventListener('wheel', onWheel, { capture: true, passive: false });
+      document.documentElement.setAttribute('data-pharos-picking', '');
+      try {
+        cursorStyle = document.createElement('style');
+        cursorStyle.textContent = 'html[data-pharos-picking],html[data-pharos-picking] *{cursor:crosshair!important}';
+        (document.head || document.documentElement).appendChild(cursorStyle);
+      } catch (e) {}
+    }
+    function stop(){
+      if (!picking) return;
+      picking = false;
+      for (var i = 0; i < BLOCK_EVENTS.length; i++) window.removeEventListener(BLOCK_EVENTS[i], onBlocked, true);
+      for (var j = 0; j < HOVER_EVENTS.length; j++) window.removeEventListener(HOVER_EVENTS[j], onHover, true);
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('mousemove', onMove, true);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('wheel', onWheel, { capture: true, passive: false });
+      current = null;
+      ladder = [];
+      document.documentElement.removeAttribute('data-pharos-picking');
+      if (cursorStyle && cursorStyle.parentNode) cursorStyle.parentNode.removeChild(cursorStyle);
+      cursorStyle = null;
+      if (box && box.parentNode) box.parentNode.removeChild(box);
+      if (tag && tag.parentNode) tag.parentNode.removeChild(tag);
+      box = null;
+      tag = null;
+    }
+    window.addEventListener('message', function(ev){
+      if (!ev || ev.source !== window.parent || !ev.data || typeof ev.data !== 'object') return;
+      if (ev.data.type === 'pharos:pick-start') start();
+      else if (ev.data.type === 'pharos:pick-end') stop();
+      else if (ev.data.type === 'pharos:pick-wider' && picking) wider();
+      else if (ev.data.type === 'pharos:pick-narrower' && picking) narrower();
+    });
+  })();
+  // ---- End of pick mode ----
+`;
+
+const PHAROS_BRIDGE_MARKER = 'data-pharos-bridge="1"';
+
+const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
+(function(){
+  if (window.__pharosBridgeReady) return;
+  window.__pharosBridgeReady = true;
+  var lastClickAt = 0;
+  var sectionsTimer = null;
+  var FIELD_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
+  var MAX_FIELDS = 100;
+  var MAX_FIELD_LEN = 4000;
+  var fieldsTimer = null;
+  var pendingFields = {};
+  var pendingFieldCount = 0;
+  var applyingFields = false;
+  var fieldsRequested = false;
+  function sendHeight(){
+    try {
+      var h = Math.max(document.documentElement.scrollHeight || 0, document.body ? document.body.scrollHeight : 0);
+      if (h > 0) window.parent.postMessage({ type: 'pharos:height', height: h }, '*');
+    } catch (e) {}
+  }
+  function getFieldKind(el){
+    if (!el || el.nodeType !== 1 || !el.tagName) return null;
+    var tag = el.tagName.toUpperCase();
+    if (tag === 'TEXTAREA') return 'text';
+    if (tag === 'SELECT') return 'select';
+    if (tag === 'INPUT') {
+      var t = String(el.getAttribute('type') || el.type || 'text').toLowerCase();
+      if (t === 'text' || t === 'date' || t === 'checkbox' || t === 'radio') return t;
+    }
+    return null;
+  }
+  function getFieldKey(el){
+    if (!el || !el.getAttribute) return null;
+    var k = el.getAttribute('data-field');
+    if (typeof k !== 'string' || !FIELD_KEY_RE.test(k)) return null;
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') return null;
+    return k;
+  }
+  function isWithinFieldLimit(key){
+    if (!document.querySelectorAll) return false;
+    var nodes = document.querySelectorAll('[data-field]');
+    var seen = {};
+    var count = 0;
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (!getFieldKind(n)) continue;
+      var k = getFieldKey(n);
+      if (!k) continue;
+      if (!Object.prototype.hasOwnProperty.call(seen, k)) {
+        seen[k] = true;
+        count++;
+      }
+      if (k === key) return count <= MAX_FIELDS;
+      if (count >= MAX_FIELDS) return false;
+    }
+    return false;
+  }
+  function flushFields(){
+    if (fieldsTimer) {
+      clearTimeout(fieldsTimer);
+      fieldsTimer = null;
+    }
+    if (pendingFieldCount === 0) return;
+    var payload = pendingFields;
+    pendingFields = {};
+    pendingFieldCount = 0;
+    try {
+      window.parent.postMessage({ type: 'pharos:fields', values: payload }, '*');
+    } catch (e) {}
+  }
+  function requestFields(){
+    if (fieldsRequested) return;
+    fieldsRequested = true;
+    try {
+      window.parent.postMessage({ type: 'pharos:fields-request' }, '*');
+    } catch (e) {}
+  }
+  function applyFields(values){
+    if (!values || typeof values !== 'object' || !document.querySelectorAll) return;
+    applyingFields = true;
+    try {
+      var nodes = document.querySelectorAll('[data-field]');
+      var changedAny = false;
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        var kind = getFieldKind(el);
+        if (!kind) continue;
+        var key = getFieldKey(el);
+        if (!key || !Object.prototype.hasOwnProperty.call(values, key)) continue;
+        var val = values[key];
+        var elChanged = false;
+        if (kind === 'checkbox') {
+          if (typeof val === 'boolean') touchedKeys[key] = true;
+          if (typeof val === 'boolean' && el.checked !== val) {
+            el.checked = val;
+            elChanged = true;
+          }
+        } else if (kind === 'radio') {
+          if (typeof val === 'string') {
+            var shouldCheck = el.value === val;
+            if (el.checked !== shouldCheck) {
+              el.checked = shouldCheck;
+              elChanged = true;
+            }
+          }
+        } else if (typeof val === 'string') {
+          var nextVal = val.slice(0, MAX_FIELD_LEN);
+          if (el.value !== nextVal) {
+            el.value = nextVal;
+            elChanged = true;
+          }
+        }
+        if (elChanged) {
+          changedAny = true;
+          try {
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          } catch (e) {}
+        }
+      }
+      if (changedAny) sendHeight();
+    } finally {
+      applyingFields = false;
+    }
+    scheduleSections(60);
+  }
+  function onFieldEvent(ev){
+    if (applyingFields || !ev) return;
+    var el = ev.target;
+    var kind = getFieldKind(el);
+    if (!kind) return;
+    var key = getFieldKey(el);
+    if (!key) return;
+    var isImmediate = kind === 'checkbox' || kind === 'radio' || kind === 'select';
+    if (ev.type === 'input' && isImmediate) return;
+    if (!isWithinFieldLimit(key)) return;
+    var val;
+    if (kind === 'checkbox') {
+      val = Boolean(el.checked);
+    } else if (kind === 'radio') {
+      if (!el.checked) return;
+      val = String(el.value || '').slice(0, MAX_FIELD_LEN);
+    } else {
+      val = String(el.value || '').slice(0, MAX_FIELD_LEN);
+    }
+    if (!Object.prototype.hasOwnProperty.call(pendingFields, key)) {
+      if (pendingFieldCount >= MAX_FIELDS) return;
+      pendingFieldCount++;
+    }
+    pendingFields[key] = val;
+    if (isImmediate) {
+      flushFields();
+    } else {
+      if (fieldsTimer) clearTimeout(fieldsTimer);
+      fieldsTimer = setTimeout(flushFields, 600);
+    }
+  }
+  function isHiddenEl(el){
+    var cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.hidden) return true;
+      if (cur.getAttribute && cur.getAttribute('aria-hidden') === 'true') return true;
+      if (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) return true;
+      if (typeof window.getComputedStyle === 'function') {
+        try {
+          var cs = window.getComputedStyle(cur);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return true;
+        } catch (e) {}
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  function collectFromNodes(nodes, fromAttr){
+    var list = [];
+    var scrollY = window.scrollY || window.pageYOffset || 0;
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (!el) continue;
+      if (el.closest && el.closest('nav')) continue;
+      if (isHiddenEl(el)) continue;
+      var rawTitle = fromAttr ? el.getAttribute('data-section') : el.textContent;
+      var title = String(rawTitle || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+      if (!title) continue;
+      var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { top: 0 };
+      var top = Math.round((rect.top || 0) + scrollY);
+      if (!isFinite(top)) continue;
+      list.push({ title: title, top: top, node: el });
+      if (list.length >= 50) break;
+    }
+    return list;
+  }
+  function collectSectionNodes(){
+    if (!document.querySelectorAll) return { list: [], contain: true };
+    var sections = collectFromNodes(document.querySelectorAll('[data-section]'), true);
+    if (sections.length > 0) return { list: sections, contain: true };
+    return { list: collectFromNodes(document.querySelectorAll('h2'), false), contain: false };
+  }
+  // Fill-in progress: keys with a saved or entered value (a checkbox left unticked on purpose counts once touched)
+  var touchedKeys = {};
+  function isInClosedDetails(el){
+    var cur = el.parentElement;
+    var child = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.tagName && cur.tagName.toUpperCase() === 'DETAILS' && !cur.open && !cur.hasAttribute('open')) {
+        var inSummary = child && child.tagName && child.tagName.toUpperCase() === 'SUMMARY';
+        if (!inSummary) return true;
+      }
+      child = cur;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  function isSkippedField(el){
+    if (el.disabled) return true;
+    if (el.closest && el.closest('fieldset[disabled]')) return true;
+    if (el.closest && el.closest('nav')) return true;
+    if (isInClosedDetails(el)) return true;
+    return isHiddenEl(el);
+  }
+  // One entry per data-field name (a radio group counts once), in page order, within the save limit;
+  // a field that is hidden or disabled right now is left out, so a skipped follow-up never counts.
+  function collectCountedFields(){
+    var out = [];
+    if (!document.querySelectorAll) return out;
+    var nodes = document.querySelectorAll('[data-field]');
+    var byKey = {};
+    var order = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      var kind = getFieldKind(n);
+      if (!kind) continue;
+      var k = getFieldKey(n);
+      if (!k) continue;
+      if (!Object.prototype.hasOwnProperty.call(byKey, k)) {
+        if (order.length >= MAX_FIELDS) continue;
+        byKey[k] = { key: k, kind: kind, els: [] };
+        order.push(k);
+      }
+      byKey[k].els.push(n);
+    }
+    for (var j = 0; j < order.length; j++) {
+      var entry = byKey[order[j]];
+      var first = null;
+      var answered = false;
+      for (var m = 0; m < entry.els.length; m++) {
+        var el = entry.els[m];
+        if (!first && !isSkippedField(el)) first = el;
+        var ek = getFieldKind(el);
+        if (ek === 'radio') {
+          if (el.checked) answered = true;
+        } else if (ek === 'checkbox') {
+          if (el.checked || touchedKeys[entry.key] === true) answered = true;
+        } else if (String(el.value || '').trim() !== '') {
+          answered = true;
+        }
+      }
+      if (!first) continue;
+      out.push({ key: entry.key, el: first, answered: answered });
+    }
+    return out;
+  }
+  function sectionIndexFor(el, sec){
+    var found = -1;
+    for (var i = 0; i < sec.list.length; i++) {
+      var node = sec.list[i].node;
+      if (sec.contain) {
+        if (node === el || (node.contains && node.contains(el))) found = i;
+      } else if (node.compareDocumentPosition && (node.compareDocumentPosition(el) & 4)) {
+        found = i;
+      }
+    }
+    return found;
+  }
+  function collectSections(){
+    var sec = collectSectionNodes();
+    var fields = collectCountedFields();
+    var counts = [];
+    for (var i = 0; i < sec.list.length; i++) counts.push({ total: 0, answered: 0, open: null });
+    var keys = [];
+    var answeredAll = 0;
+    for (var j = 0; j < fields.length; j++) {
+      var f = fields[j];
+      keys.push(f.key);
+      if (f.answered) answeredAll++;
+      var idx = sectionIndexFor(f.el, sec);
+      if (idx < 0) continue;
+      counts[idx].total++;
+      if (f.answered) counts[idx].answered++;
+      else if (!counts[idx].open) counts[idx].open = f;
+    }
+    var scrollY = window.scrollY || window.pageYOffset || 0;
+    var sections = [];
+    for (var s = 0; s < sec.list.length; s++) {
+      var item = { title: sec.list[s].title, top: sec.list[s].top };
+      var c = counts[s];
+      if (c.total > 0) {
+        item.fields = { total: c.total, answered: c.answered };
+        if (c.open) {
+          var r = c.open.el.getBoundingClientRect ? c.open.el.getBoundingClientRect() : { top: 0 };
+          var openTop = Math.round((r.top || 0) + scrollY);
+          if (isFinite(openTop)) {
+            item.fields.openTop = openTop;
+            item.fields.openKey = c.open.key;
+          }
+        }
+      }
+      sections.push(item);
+    }
+    var msg = { type: 'pharos:sections', sections: sections };
+    if (fields.length > 0) msg.fields = { total: fields.length, answered: answeredAll, keys: keys };
+    return msg;
+  }
+  function sendSections(){
+    try {
+      window.parent.postMessage(collectSections(), '*');
+    } catch (e) {}
+  }
+  var outlineTimer = null;
+  var outlined = null;
+  function clearOutline(){
+    if (outlineTimer) {
+      clearTimeout(outlineTimer);
+      outlineTimer = null;
+    }
+    if (outlined) {
+      outlined.el.style.outline = outlined.outline;
+      outlined.el.style.outlineOffset = outlined.offset;
+      outlined = null;
+    }
+  }
+  // Briefly outline the first field with this name that is shown now (asked by the page, never by the report)
+  function outlineField(key){
+    if (typeof key !== 'string' || !FIELD_KEY_RE.test(key) || !document.querySelectorAll) return;
+    var nodes = document.querySelectorAll('[data-field]');
+    var target = null;
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (!getFieldKind(n) || getFieldKey(n) !== key || isSkippedField(n)) continue;
+      target = n;
+      break;
+    }
+    if (!target) return;
+    var kind = getFieldKind(target);
+    var box = target;
+    if (kind === 'radio' || kind === 'checkbox') {
+      var label = target.closest ? target.closest('label') : null;
+      box = (label || target).parentElement || target;
+    }
+    clearOutline();
+    outlined = { el: box, outline: box.style.outline, offset: box.style.outlineOffset };
+    var dark = document.documentElement.classList.contains('dark');
+    box.style.outline = '2px solid ' + (dark ? '#6d98f0' : '#1f4e9e');
+    box.style.outlineOffset = '3px';
+    outlineTimer = setTimeout(clearOutline, 2200);
+  }
+  function scheduleSections(delay){
+    if (sectionsTimer) clearTimeout(sectionsTimer);
+    sectionsTimer = setTimeout(function(){
+      sectionsTimer = null;
+      sendSections();
+    }, typeof delay === 'number' ? delay : 80);
+  }
+  function sendLayout(){
+    sendHeight();
+    scheduleSections(80);
+  }
+  function postExplain(term){
+    if (typeof term !== 'string') return;
+    var clean = term.trim().slice(0, 80);
+    if (clean) {
+      window.parent.postMessage({ type: 'pharos:explain-term', term: clean, fromClick: true }, '*');
+    }
+  }
+  document.addEventListener('click', function(ev){
+    if (!ev || ev.isTrusted !== false) lastClickAt = Date.now();
+  }, true);
+  window.pharos = Object.assign(window.pharos || {}, {
+    openFile: function(fileId){
+      if (typeof fileId === 'string' && fileId) {
+        window.parent.postMessage({ type: 'pharos:open-file', fileId: fileId }, '*');
+      }
+    },
+    openItem: function(itemId){
+      if (typeof itemId === 'string' && itemId) {
+        window.parent.postMessage({ type: 'pharos:open-item', itemId: itemId }, '*');
+      }
+    },
+    explainTerm: function(term){
+      if (Date.now() - lastClickAt <= 1000) {
+        postExplain(term);
+      }
+    }
+  });
+  window.addEventListener('message', function(ev){
+    if (!ev || !ev.data || typeof ev.data !== 'object') return;
+    if (ev.data.type === 'pharos:theme') {
+      // A report written for light only stays light in dark mode, its pop-up notes too.
+      var lightOnly = !!document.querySelector('style[data-pharos-light-only]');
+      document.documentElement.classList.toggle('dark', ev.data.theme === 'dark' && !lightOnly);
+      setTimeout(sendLayout, 30);
+    } else if (ev.data.type === 'pharos:fields-values' && ev.data.values) {
+      applyFields(ev.data.values);
+    } else if (ev.data.type === 'pharos:outline-field' && ev.source === window.parent) {
+      outlineField(ev.data.key);
+    }
+  });
+  document.addEventListener('input', onFieldEvent, true);
+  document.addEventListener('change', onFieldEvent, true);
+  // Recount answers after the report's own handlers ran (they may show or hide follow-ups)
+  function onCountEvent(ev){
+    var el = ev && ev.target;
+    if (el && getFieldKind(el) === 'checkbox') {
+      var key = getFieldKey(el);
+      if (key) touchedKeys[key] = true;
+    }
+    scheduleSections(120);
+  }
+  document.addEventListener('input', onCountEvent, true);
+  document.addEventListener('change', onCountEvent, true);
+  document.addEventListener('toggle', function(){ scheduleSections(80); }, true);
+  if (typeof MutationObserver !== 'undefined' && document.body) {
+    try {
+      new MutationObserver(function(){ scheduleSections(120); }).observe(document.body, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ['hidden', 'style', 'class', 'open', 'disabled', 'aria-hidden']
+      });
+    } catch (e) {}
+  }
+  var activePop = null;
+  var activeAnchor = null;
+  function closeTermPop(restoreFocus){
+    if (activePop && activePop.parentNode) activePop.parentNode.removeChild(activePop);
+    if (activeAnchor) {
+      activeAnchor.classList.remove('pharos-term-open');
+      activeAnchor.setAttribute('aria-expanded', 'false');
+      if (restoreFocus && typeof activeAnchor.focus === 'function') {
+        try { activeAnchor.focus(); } catch (e) {}
+      }
+    }
+    activePop = null;
+    activeAnchor = null;
+    setTimeout(sendHeight, 30);
+  }
+  function openTermPop(anchor, term, tip, fromKeyboard){
+    if (activeAnchor === anchor) {
+      closeTermPop(Boolean(fromKeyboard));
+      return;
+    }
+    closeTermPop(false);
+    if (!document.body) return;
+    var pop = document.createElement('div');
+    pop.className = 'pharos-term-pop';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('tabindex', '-1');
+    pop.setAttribute('aria-label', term ? ('Explanation of ' + term) : 'Term explanation');
+    var head = document.createElement('div');
+    head.className = 'pharos-term-head';
+    var titleEl = document.createElement('strong');
+    titleEl.className = 'pharos-term-title';
+    titleEl.textContent = term || 'Plain meaning';
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'pharos-term-close';
+    closeBtn.setAttribute('aria-label', 'Close explanation');
+    closeBtn.textContent = '\u00d7';
+    closeBtn.addEventListener('click', function(e){
+      e.stopPropagation();
+      closeTermPop(true);
+    });
+    head.appendChild(titleEl);
+    head.appendChild(closeBtn);
+    pop.appendChild(head);
+
+    var bodyEl = document.createElement('p');
+    bodyEl.className = 'pharos-term-body';
+    bodyEl.textContent = tip;
+    pop.appendChild(bodyEl);
+    // No "ask" button: Pharos does not ask agents for reports; the explanation is the whole popover.
+
+    var docW = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0, 340);
+    var docH = Math.max(document.body.scrollHeight || 0, document.documentElement.scrollHeight || 0);
+    pop.style.visibility = 'hidden';
+    document.body.appendChild(pop);
+    var rect = anchor.getBoundingClientRect();
+    var popW = pop.offsetWidth || 300;
+    var popH = pop.offsetHeight || 120;
+    var scrollX = window.scrollX || window.pageXOffset || 0;
+    var scrollY = window.scrollY || window.pageYOffset || 0;
+    var left = Math.min(Math.max(12, rect.left + scrollX), Math.max(12, docW - popW - 12));
+    var top = rect.bottom + scrollY + 8;
+    if (top + popH + 12 > docH && rect.top + scrollY - popH - 8 >= 8) {
+      top = rect.top + scrollY - popH - 8;
+    }
+    pop.style.left = Math.round(left) + 'px';
+    pop.style.top = Math.round(top) + 'px';
+    pop.style.visibility = 'visible';
+    pop.addEventListener('focusout', function(){
+      setTimeout(function(){
+        if (!activePop) return;
+        var ae = document.activeElement;
+        if (ae && (activePop.contains(ae) || ae === activeAnchor)) return;
+        closeTermPop(false);
+      }, 0);
+    });
+    anchor.classList.add('pharos-term-open');
+    anchor.setAttribute('aria-expanded', 'true');
+    activePop = pop;
+    activeAnchor = anchor;
+    if (fromKeyboard && typeof pop.focus === 'function') {
+      try { pop.focus({ preventScroll: true }); } catch (e) {}
+    }
+    setTimeout(sendHeight, 30);
+  }
+  var ROLE_SKIP_TAGS = { TD: 1, TH: 1, TR: 1, TABLE: 1, LI: 1, DT: 1, DD: 1 };
+  function shouldSkipTermActivation(termEl, target){
+    if (!termEl) return true;
+    var termTag = termEl.tagName ? termEl.tagName.toUpperCase() : '';
+    if (
+      termTag === 'LABEL' ||
+      termTag === 'INPUT' ||
+      termTag === 'SELECT' ||
+      termTag === 'TEXTAREA' ||
+      termTag === 'SUMMARY' ||
+      termTag === 'OPTION'
+    ) {
+      return true;
+    }
+    if (termTag === 'A' && termEl.hasAttribute('href')) return true;
+    if (termTag === 'BUTTON' && !termEl.hasAttribute('data-explain')) return true;
+    var hit =
+      target && target.closest
+        ? target.closest('a[href],button,input,select,textarea,label,summary,option')
+        : null;
+    if (hit && hit !== termEl) return true;
+    return false;
+  }
+  function handleTermActivate(el, ev, fromKeyboard){
+    if (!el || (ev && ev.isTrusted === false)) return;
+    lastClickAt = Date.now();
+    var tip = (el.getAttribute('data-tip') || '').trim();
+    var term = (el.getAttribute('data-explain') || el.textContent || '').trim().slice(0, 80);
+    // A term with an explanation opens it in place; nothing is sent to Pharos (it does not ask
+    // agents for reports, so a click on a term never becomes a request).
+    if (tip) openTermPop(el, term, tip, fromKeyboard);
+  }
+  function wireTermAccessibility(){
+    try {
+      var nodes = document.querySelectorAll('[data-tip],[data-explain]');
+      for (var i = 0; i < nodes.length; i++) {
+        var n = nodes[i];
+        if (shouldSkipTermActivation(n, n)) continue;
+        var tag = n.tagName ? n.tagName.toUpperCase() : '';
+        if (tag !== 'BUTTON' && tag !== 'A' && !n.hasAttribute('tabindex')) {
+          n.setAttribute('tabindex', '0');
+          if (!n.hasAttribute('role') && !ROLE_SKIP_TAGS[tag]) n.setAttribute('role', 'button');
+        }
+        if (n.getAttribute('data-tip') && !n.hasAttribute('aria-expanded')) {
+          n.setAttribute('aria-expanded', 'false');
+        }
+      }
+    } catch (e) {}
+  }
+  function clearDiagramFocus(svg){
+    if (!svg || !svg.hasAttribute('data-dg-focus')) return;
+    svg.removeAttribute('data-dg-focus');
+    var nodes = svg.querySelectorAll('[data-dg-node]');
+    for (var i = 0; i < nodes.length; i++) {
+      nodes[i].removeAttribute('data-dg-selected');
+      nodes[i].removeAttribute('data-dg-dim');
+      nodes[i].setAttribute('aria-pressed', 'false');
+    }
+    var edges = svg.querySelectorAll('[data-dg-edge]');
+    for (var j = 0; j < edges.length; j++) {
+      edges[j].removeAttribute('data-dg-bright');
+      edges[j].removeAttribute('data-dg-dim');
+    }
+    var notes = svg.querySelectorAll('[data-dg-note-edge]');
+    for (var k = 0; k < notes.length; k++) {
+      notes[k].removeAttribute('data-dg-dim');
+    }
+  }
+  function clearAllDiagramFocus(exceptSvg){
+    if (!document.querySelectorAll) return;
+    var svgs = document.querySelectorAll('svg[data-pharos-dg][data-dg-focus]');
+    for (var i = 0; i < svgs.length; i++) {
+      if (svgs[i] !== exceptSvg) clearDiagramFocus(svgs[i]);
+    }
+  }
+  function indexSet(raw){
+    var map = {};
+    var parts = String(raw || '').split(',');
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i].trim();
+      if (p) map[p] = true;
+    }
+    return map;
+  }
+  function clearChartFocus(svg){
+    if (!svg || !svg.hasAttribute('data-ch-focus')) return;
+    svg.removeAttribute('data-ch-focus');
+    var focusables = svg.querySelectorAll('[data-ch-focus]');
+    for (var f = 0; f < focusables.length; f++) {
+      focusables[f].removeAttribute('data-ch-selected');
+      focusables[f].setAttribute('aria-pressed', 'false');
+    }
+    var items = svg.querySelectorAll('[data-ch-item]');
+    for (var i = 0; i < items.length; i++) {
+      items[i].removeAttribute('data-ch-dim');
+      items[i].removeAttribute('data-ch-selected');
+    }
+    var links = svg.querySelectorAll('[data-ch-link]');
+    for (var j = 0; j < links.length; j++) {
+      links[j].removeAttribute('data-ch-bright');
+      links[j].removeAttribute('data-ch-dim');
+    }
+  }
+  function clearAllChartFocus(exceptSvg){
+    if (!document.querySelectorAll) return;
+    var svgs = document.querySelectorAll('svg[data-pharos-ch][data-ch-focus]');
+    for (var i = 0; i < svgs.length; i++) {
+      if (svgs[i] !== exceptSvg) clearChartFocus(svgs[i]);
+    }
+  }
+  function toggleChartFocus(svg, el){
+    if (!svg || !el) return;
+    var key = el.getAttribute('data-ch-focus');
+    if (key === null) return;
+    clearAllDiagramFocus(null);
+    clearAllChartFocus(svg);
+    if (svg.getAttribute('data-ch-focus') === key) {
+      clearChartFocus(svg);
+      return;
+    }
+    svg.setAttribute('data-ch-focus', key);
+    var reachItems = indexSet(el.getAttribute('data-ch-reach-items'));
+    var reachLinks = indexSet(el.getAttribute('data-ch-reach-links'));
+    var focusables = svg.querySelectorAll('[data-ch-focus]');
+    for (var f = 0; f < focusables.length; f++) {
+      var fe = focusables[f];
+      var isSel = fe.getAttribute('data-ch-focus') === key;
+      fe.setAttribute('aria-pressed', isSel ? 'true' : 'false');
+      if (isSel) fe.setAttribute('data-ch-selected', '1'); else fe.removeAttribute('data-ch-selected');
+    }
+    var items = svg.querySelectorAll('[data-ch-item]');
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      var iIdx = it.getAttribute('data-ch-item');
+      if (reachItems[iIdx]) it.removeAttribute('data-ch-dim'); else it.setAttribute('data-ch-dim', '1');
+    }
+    var links = svg.querySelectorAll('[data-ch-link]');
+    for (var j = 0; j < links.length; j++) {
+      var lk = links[j];
+      var lIdx = lk.getAttribute('data-ch-link');
+      if (reachLinks[lIdx]) { lk.setAttribute('data-ch-bright', '1'); lk.removeAttribute('data-ch-dim'); }
+      else { lk.removeAttribute('data-ch-bright'); lk.setAttribute('data-ch-dim', '1'); }
+    }
+  }
+  function toggleDiagramFocus(svg, node){
+    if (!svg || !node) return;
+    var idx = node.getAttribute('data-dg-node');
+    if (idx === null) return;
+    clearAllChartFocus(null);
+    clearAllDiagramFocus(svg);
+    if (svg.getAttribute('data-dg-focus') === idx) {
+      clearDiagramFocus(svg);
+      return;
+    }
+    svg.setAttribute('data-dg-focus', idx);
+    var reachNodes = indexSet(node.getAttribute('data-dg-reach-nodes'));
+    var reachEdges = indexSet(node.getAttribute('data-dg-reach-edges'));
+    var nodes = svg.querySelectorAll('[data-dg-node]');
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      var nIdx = n.getAttribute('data-dg-node');
+      var isSel = nIdx === idx;
+      n.setAttribute('aria-pressed', isSel ? 'true' : 'false');
+      if (isSel) n.setAttribute('data-dg-selected', '1'); else n.removeAttribute('data-dg-selected');
+      if (reachNodes[nIdx]) n.removeAttribute('data-dg-dim'); else n.setAttribute('data-dg-dim', '1');
+    }
+    var edges = svg.querySelectorAll('[data-dg-edge]');
+    for (var j = 0; j < edges.length; j++) {
+      var e = edges[j];
+      var eIdx = e.getAttribute('data-dg-edge');
+      if (reachEdges[eIdx]) { e.setAttribute('data-dg-bright', '1'); e.removeAttribute('data-dg-dim'); }
+      else { e.removeAttribute('data-dg-bright'); e.setAttribute('data-dg-dim', '1'); }
+    }
+    var notes = svg.querySelectorAll('[data-dg-note-edge]');
+    for (var k = 0; k < notes.length; k++) {
+      var ne = notes[k];
+      var neIdx = ne.getAttribute('data-dg-note-edge');
+      if (reachEdges[neIdx]) ne.removeAttribute('data-dg-dim'); else ne.setAttribute('data-dg-dim', '1');
+    }
+  }
+  document.addEventListener('click', function(ev){
+    var target = ev.target;
+    if (activePop && target && activePop.contains(target)) return;
+    var dgNode = target && target.closest ? target.closest('[data-dg-node]') : null;
+    if (dgNode) {
+      var dgSvg = dgNode.closest ? dgNode.closest('svg[data-pharos-dg]') : null;
+      if (dgSvg) {
+        if (activePop) closeTermPop(false);
+        toggleDiagramFocus(dgSvg, dgNode);
+        return;
+      }
+    }
+    var chEl = target && target.closest ? target.closest('[data-ch-focus]') : null;
+    if (chEl) {
+      var chSvg = chEl.closest ? chEl.closest('svg[data-pharos-ch]') : null;
+      if (chSvg) {
+        if (activePop) closeTermPop(false);
+        toggleChartFocus(chSvg, chEl);
+        return;
+      }
+    }
+    clearAllDiagramFocus(null);
+    clearAllChartFocus(null);
+    var el = target && target.closest ? target.closest('[data-file-id]') : null;
+    if (el) {
+      closeTermPop(false);
+      var id = el.getAttribute('data-file-id');
+      if (id) window.pharos.openFile(id);
+      return;
+    }
+    var itemEl = target && target.closest ? target.closest('[data-item-id]') : null;
+    var nestedTerm = target && target.closest ? target.closest('[data-tip],[data-explain]') : null;
+    if (
+      itemEl &&
+      !(
+        nestedTerm &&
+        nestedTerm !== itemEl &&
+        itemEl.contains(nestedTerm) &&
+        !shouldSkipTermActivation(nestedTerm, target)
+      )
+    ) {
+      ev.preventDefault();
+      closeTermPop(false);
+      var itemId = itemEl.getAttribute('data-item-id');
+      if (itemId) window.pharos.openItem(itemId);
+      return;
+    }
+    var termEl = target && target.closest ? target.closest('[data-tip],[data-explain]') : null;
+    if (termEl && !shouldSkipTermActivation(termEl, target) && (!ev || ev.isTrusted !== false)) {
+      ev.preventDefault();
+      handleTermActivate(termEl, ev, false);
+      return;
+    }
+    if (activePop) closeTermPop(false);
+  });
+  document.addEventListener('keydown', function(ev){
+    if (!ev) return;
+    if (ev.key === 'Escape') {
+      if (activePop) {
+        closeTermPop(true);
+        return;
+      }
+      clearAllDiagramFocus(null);
+      clearAllChartFocus(null);
+      return;
+    }
+    if ((ev.key === 'Enter' || ev.key === ' ') && ev.target && ev.target.closest) {
+      if (activePop && activePop.contains(ev.target)) return;
+      var dgNode = ev.target.closest('[data-dg-node]');
+      if (dgNode && ev.target === dgNode) {
+        var dgSvg = dgNode.closest('svg[data-pharos-dg]');
+        if (dgSvg) {
+          ev.preventDefault();
+          toggleDiagramFocus(dgSvg, dgNode);
+          return;
+        }
+      }
+      var chEl = ev.target.closest('[data-ch-focus]');
+      if (chEl && ev.target === chEl) {
+        var chSvg = chEl.closest('svg[data-pharos-ch]');
+        if (chSvg) {
+          ev.preventDefault();
+          toggleChartFocus(chSvg, chEl);
+          return;
+        }
+      }
+      var termEl = ev.target.closest('[data-tip],[data-explain]');
+      if (
+        termEl &&
+        ev.target === termEl &&
+        !shouldSkipTermActivation(termEl, ev.target) &&
+        (!ev || ev.isTrusted !== false)
+      ) {
+        ev.preventDefault();
+        handleTermActivate(termEl, ev, true);
+      }
+    }
+  });
+  var MAX_IMAGE_SRC = 11500000;
+  var MAX_IMAGES = 60;
+  var SVG_STYLE_PROPS = ['fill','fill-opacity','stroke','stroke-width','stroke-opacity','stroke-dasharray','opacity','font-family','font-size','font-weight','text-anchor','dominant-baseline','color'];
+  function isPlainImageSrc(src){
+    return typeof src === 'string' && src.length <= MAX_IMAGE_SRC && src.indexOf('data:image/') === 0;
+  }
+  function zoomBlocked(el){
+    return !!(el.closest && el.closest('a,button,[data-file-id],[data-item-id],[data-explain],[data-tip],[data-no-zoom],.pharos-term-pop'));
+  }
+  function svgToImageSrc(svg){
+    try {
+      var clone = svg.cloneNode(true);
+      var from = [svg].concat([].slice.call(svg.querySelectorAll('*')));
+      var to = [clone].concat([].slice.call(clone.querySelectorAll('*')));
+      for (var i = 0; i < from.length && i < to.length; i++) {
+        var cs = window.getComputedStyle(from[i]);
+        var parts = [];
+        for (var j = 0; j < SVG_STYLE_PROPS.length; j++) {
+          var v = cs.getPropertyValue(SVG_STYLE_PROPS[j]);
+          if (v) parts.push(SVG_STYLE_PROPS[j] + ':' + v);
+        }
+        if (parts.length) to[i].setAttribute('style', parts.join(';') + ';' + (to[i].getAttribute('style') || ''));
+      }
+      var box = svg.getBoundingClientRect();
+      clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+      if (!clone.getAttribute('width') || /%/.test(clone.getAttribute('width'))) clone.setAttribute('width', String(Math.round(box.width) || 800));
+      if (!clone.getAttribute('height') || /%/.test(clone.getAttribute('height'))) clone.setAttribute('height', String(Math.round(box.height) || 450));
+      var text = new XMLSerializer().serializeToString(clone);
+      return 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(text)));
+    } catch (e) {
+      return null;
+    }
+  }
+  function zoomableList(){
+    var nodes = document.querySelectorAll('img, svg[data-zoom]');
+    var list = [];
+    for (var i = 0; i < nodes.length && list.length < MAX_IMAGES; i++) {
+      var n = nodes[i];
+      if (zoomBlocked(n) || isHiddenEl(n)) continue;
+      if (n.tagName.toUpperCase() === 'IMG') {
+        var src = n.getAttribute('src') || '';
+        if (isPlainImageSrc(src)) list.push({ el: n, src: src, alt: n.getAttribute('alt') || '' });
+      } else {
+        list.push({ el: n, src: null, alt: n.getAttribute('aria-label') || n.getAttribute('data-zoom') || '' });
+      }
+    }
+    return list;
+  }
+  function openImage(target){
+    var list = zoomableList();
+    var index = -1;
+    var images = [];
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i];
+      var src = item.src || svgToImageSrc(item.el);
+      if (!isPlainImageSrc(src)) continue;
+      if (item.el === target) index = images.length;
+      images.push({ src: src, alt: String(item.alt).slice(0, 200) });
+    }
+    if (index < 0) return;
+    window.parent.postMessage({ type: 'pharos:open-image', src: images[index].src, alt: images[index].alt, index: index, images: images }, '*');
+  }
+  (function(){
+    try {
+      var st = document.createElement('style');
+      st.setAttribute('data-pharos-zoom', '1');
+      st.textContent = 'img[src^="data:image/"],svg[data-zoom]{cursor:zoom-in}a img,button img,[data-file-id] img,[data-explain] img,[data-tip] img,[data-no-zoom] img,a svg[data-zoom],button svg[data-zoom]{cursor:inherit}:where([data-tip],[data-explain]):not(button):not(a):not(label):not(input):not(select):not(textarea):not(summary){border-bottom:1px dotted currentColor;cursor:help}[data-tip].pharos-term-open::after,[data-tip].pharos-term-open::before{display:none!important}.pharos-term-pop{position:absolute;z-index:9999;width:min(320px,calc(100vw - 24px));padding:12px 14px;border-radius:10px;border:1px solid #d7dbe3;background:#ffffff;color:#111315;box-shadow:0 10px 28px rgba(15,23,42,0.14);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;text-align:left}.pharos-term-pop:focus{outline:2px solid #1f4e9e;outline-offset:2px}.pharos-term-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:6px}.pharos-term-title{font-weight:700;font-size:14px;line-height:1.3}.pharos-term-close{flex:0 0 auto;width:24px;height:24px;border:0;border-radius:6px;background:transparent;color:#5b6370;font-size:17px;line-height:1;cursor:pointer}.pharos-term-close:hover{background:#f1f3f7;color:#111315}.pharos-term-body{margin:0;font-size:13.5px;line-height:1.5;color:#464e5c}.pharos-term-foot{margin-top:10px;padding-top:8px;border-top:1px solid #e5e7eb;display:flex;justify-content:flex-end}.pharos-term-ask{border:1px solid #cfd6e4;border-radius:6px;background:#f5f8ff;color:#1f4e9e;font:600 12.5px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:5px 9px;cursor:pointer}.pharos-term-ask:hover{border-color:#1f4e9e}html.dark .pharos-term-pop{background:#171b24;color:#eef0f4;border-color:#2f3747;box-shadow:0 12px 30px rgba(0,0,0,0.45)}html.dark .pharos-term-pop:focus{outline-color:#7aa7ff}html.dark .pharos-term-close{color:#9aa3b2}html.dark .pharos-term-close:hover{background:#232936;color:#eef0f4}html.dark .pharos-term-body{color:#b4bccb}html.dark .pharos-term-foot{border-top-color:#293040}html.dark .pharos-term-ask{background:#17233b;border-color:#324a78;color:#7aa7ff}html.dark .pharos-term-ask:hover{border-color:#7aa7ff}';
+      (document.head || document.documentElement).appendChild(st);
+    } catch (e) {}
+  })();
+  document.addEventListener('click', function(ev){
+    // Pharos itself opens the picture only right after the owner clicked in this frame
+    if (!ev || ev.defaultPrevented) return;
+    var t = ev.target;
+    if (!t || !t.closest) return;
+    var target = t.tagName && t.tagName.toUpperCase() === 'IMG' ? t : t.closest('svg[data-zoom]');
+    if (!target || zoomBlocked(target)) return;
+    lastClickAt = Date.now();
+    openImage(target);
+  });
+  // Wheel hand-off: the frame is as tall as the report, so the page scrolls, not the frame.
+  // Some browsers (Safari) do not pass a wheel out of a sandboxed frame; when nothing under the
+  // pointer can scroll up or down, an up-and-down wheel goes to Pharos, which scrolls the page.
+  // A mostly sideways wheel is never touched: it reaches wide tables, and at the edge the
+  // browser's own two-finger swipe back and forward.
+  function wheelRoom(el, dy, isRoot){
+    if (!el || el.nodeType !== 1) return false;
+    if (!isRoot) {
+      var st = null;
+      try { st = window.getComputedStyle(el); } catch (e) { return false; }
+      if (!st || !/(auto|scroll|overlay)/.test(st.overflowY)) return false;
+    }
+    var top = el.scrollTop || 0;
+    if (dy > 0) return top + el.clientHeight < el.scrollHeight - 1;
+    return top > 0;
+  }
+  function wheelStaysInside(ev, dy){
+    var root = document.scrollingElement || document.documentElement;
+    for (var el = ev.target; el && el.nodeType === 1; el = el.parentElement || (el.parentNode && el.parentNode.nodeType === 1 ? el.parentNode : null)) {
+      if (el === root || el === document.body || el === document.documentElement) continue;
+      if (wheelRoom(el, dy, false)) return true;
+    }
+    return wheelRoom(root, dy, true);
+  }
+  window.__pharosWheelReady = true;
+  window.addEventListener('wheel', function(ev){
+    if (!ev || ev.defaultPrevented || ev.ctrlKey || ev.metaKey) return;
+    // A wheel that cannot be stopped is already being scrolled by the browser: never scroll twice
+    if (ev.cancelable === false) return;
+    var dx = Number(ev.deltaX) || 0;
+    var dy = Number(ev.deltaY) || 0;
+    // Only a wheel that goes mostly up or down is handed on; sideways stays with the browser
+    if (Math.abs(dy) <= Math.abs(dx)) return;
+    if (wheelStaysInside(ev, dy)) return;
+    ev.preventDefault();
+    try {
+      window.parent.postMessage({ type: 'pharos:wheel', deltaY: dy, deltaMode: Number(ev.deltaMode) || 0 }, '*');
+    } catch (e) {}
+  }, { passive: false });
+  if (typeof ResizeObserver !== 'undefined') {
+    var ro = new ResizeObserver(sendLayout);
+    if (document.body) ro.observe(document.body);
+  }
+  window.addEventListener('resize', function(){ scheduleSections(80); });
+  window.addEventListener('load', function(){
+    wireTermAccessibility();
+    sendHeight();
+    scheduleSections(0);
+    requestFields();
+  });
+  document.addEventListener('load', function(ev){
+    if (ev && ev.target && ev.target.tagName === 'IMG') sendLayout();
+  }, true);
+  if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+    document.fonts.ready.then(function(){ sendLayout(); }, function(){});
+  }
+  if (document.readyState === 'complete') {
+    wireTermAccessibility();
+    requestFields();
+  }
+${PHAROS_PICK_BLOCK}
+  wireTermAccessibility();
+  setTimeout(sendHeight, 60);
+  setTimeout(sendHeight, 250);
+  scheduleSections(60);
+})();
+</script>`;
+
+function escapeHtmlAttr(str: string): string {
+  return str
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+/**
+ * Ensures any validated HTML report has a full document wrapper, strict CSP meta tag,
+ * and the lightweight Pharos bridge (`pharos.openFile`, theme sync, auto-height).
+ */
+const BRIDGE_SCRIPT_TAG_RE = /<script\b[^>]*\bdata-pharos-bridge\s*=\s*["']?1["']?[^>]*>/i;
+
+/** The text of every inline `<script>` in the document, joined. */
+function scriptBodies(doc: string): string {
+  const parts: string[] = [];
+  const re = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+  for (let m = re.exec(doc); m; m = re.exec(doc)) parts.push(m[1] ?? '');
+  return parts.join('\n');
+}
+
+export function normalizeVisualReportHtml(html: string, title: string): string {
+  let doc = html.trim();
+  const hasHtmlRoot = /<html\b/i.test(doc);
+
+  if (!hasHtmlRoot) {
+    doc = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="${REPORT_CSP_META}" />
+<title>${escapeHtmlAttr(title)}</title>
+</head>
+<body>
+${doc}
+</body>
+</html>`;
+  } else {
+    if (!/http-equiv\s*=\s*["']?Content-Security-Policy/i.test(doc)) {
+      const cspTag = `<meta http-equiv="Content-Security-Policy" content="${REPORT_CSP_META}" />`;
+      if (/<head\b[^>]*>/i.test(doc)) {
+        doc = doc.replace(/<head\b[^>]*>/i, (m) => `${m}\n${cspTag}`);
+      } else {
+        doc = doc.replace(/<html\b[^>]*>/i, (m) => `${m}\n<head>\n${cspTag}\n</head>`);
+      }
+    }
+  }
+
+  // Only a real <script data-pharos-bridge="1"> tag counts: a report's own script may name the
+  // marker in a selector (`script[data-pharos-bridge="1"]`), and treating that text as the bridge
+  // left the report with no bridge at all (no height, no theme).
+  const hasBridgeMarker = BRIDGE_SCRIPT_TAG_RE.test(doc);
+  // A report that carries its own copy of the bridge sends height and file clicks itself; the words
+  // must sit inside a script, not in the report's text or a code sample.
+  const scriptText = scriptBodies(doc);
+  const hasCustomBridge = scriptText.includes('pharos:open-file') && scriptText.includes('pharos:height');
+
+  if (hasBridgeMarker) {
+    doc = doc.replace(
+      /<script\b[^>]*data-pharos-bridge="1"[^>]*>[\s\S]*?<\/script>/i,
+      () => PHAROS_BRIDGE_SCRIPT,
+    );
+  } else if (!hasCustomBridge) {
+    if (/<\/body>/i.test(doc)) {
+      doc = doc.replace(/<\/body>/i, () => `${PHAROS_BRIDGE_SCRIPT}\n</body>`);
+    } else {
+      doc = `${doc}\n${PHAROS_BRIDGE_SCRIPT}`;
+    }
+  }
+
+  return doc;
+}
+
+const PHAROS_EDITORIAL_BASE_MARKER = 'data-pharos-editorial="1"';
+const PHAROS_FRAME_STYLE_MARKER = 'data-pharos-frame="1"';
+
+/**
+ * Swiss Base Kit (the class is still `pharos-editorial`), injected BEFORE a report's own styles
+ * when shown inside Pharos. It is the base for every new report. All rules are scoped to
+ * `.pharos-editorial` and wrapped in zero-specificity `:where(...)`, so reports without the class
+ * render unchanged, and a report's own `<style>` can override any rule.
+ *
+ * The look matches the app (apps/web/src/index.css): one sans face, near-black ink, greys for
+ * lines, one blue accent, orange only for what waits on the owner (`--slip` / `--warn`), red only
+ * for errors (`--danger`). Hairline rules instead of boxes, 0–2 px corners, weights 400/600/700,
+ * tabular numbers, sentence-case headings without letter-spaced capitals, and a calm number strip
+ * (`.kpis`: numbers in columns with thin rules between them, no cards). Every older variable name
+ * stays defined (`--serif` now points at the sans face) so reports written for the first kit keep
+ * working.
+ */
+export const PHAROS_EDITORIAL_BASE = `<style ${PHAROS_EDITORIAL_BASE_MARKER}>
+:where(.pharos-editorial){
+  --ink:#111111;
+  --mute:#555555;
+  --faint:#666666;
+  --rule:#e5e5e5;
+  --rule-strong:#cccccc;
+  --tint:#f2f2f2;
+  --accent:#0047ff;
+  --accent-soft:#ebebeb;
+  --slip:#b54700;
+  --slip-soft:#fff1e5;
+  --warn:#b54700;
+  --warn-soft:#fff1e5;
+  --danger:#c4161c;
+  --danger-soft:#fdecec;
+  --ok:#333333;
+  --sans:"Helvetica Neue",Helvetica,Inter,"Segoe UI",Roboto,Arial,system-ui,sans-serif;
+  --serif:"Helvetica Neue",Helvetica,Inter,"Segoe UI",Roboto,Arial,system-ui,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  color:var(--ink);
+  font-family:var(--sans);
+  font-size:15px;
+  font-weight:400;
+  line-height:1.6;
+  -webkit-font-smoothing:antialiased;
+}
+:where(html.dark .pharos-editorial){
+  --ink:#ededed;
+  --mute:#a3a3a3;
+  --faint:#939393;
+  --rule:#2a2a2a;
+  --rule-strong:#3d3d3d;
+  --tint:#1c1c1c;
+  --accent:#6b9bff;
+  --accent-soft:#262626;
+  --slip:#ff9640;
+  --slip-soft:#2b1a0c;
+  --warn:#ff9640;
+  --warn-soft:#2b1a0c;
+  --danger:#ff7070;
+  --danger-soft:#2e1414;
+  --ok:#d4d4d4;
+}
+:where(.pharos-editorial),:where(.pharos-editorial *){box-sizing:border-box}
+:where(.pharos-editorial) *::before,:where(.pharos-editorial) *::after{box-sizing:border-box}
+:where(body.pharos-editorial,body:has(.pharos-editorial)){margin:0}
+:where(.pharos-editorial.page,.pharos-editorial .page){max-width:960px;margin:0;padding:8px 0 48px}
+:where(.pharos-editorial h1){margin:0 0 12px;font-family:var(--sans);font-weight:700;font-size:clamp(26px,3.2vw,32px);line-height:1.15;letter-spacing:-.02em;color:var(--ink)}
+:where(.pharos-editorial .lead){margin:0 0 24px;max-width:68ch;font-size:15px;line-height:1.6;color:var(--mute)}
+:where(.pharos-editorial h2){margin:0 0 10px;font-family:var(--sans);font-weight:600;font-size:20px;line-height:1.3;letter-spacing:-.01em;color:var(--ink)}
+:where(.pharos-editorial h3){margin:18px 0 8px;font-family:var(--sans);font-weight:600;font-size:15px;line-height:1.35;color:var(--ink)}
+:where(.pharos-editorial h4){margin:14px 0 6px;font-family:var(--sans);font-weight:600;font-size:13px;line-height:1.4;color:var(--ink)}
+:where(.pharos-editorial p){margin:0 0 12px}
+:where(.pharos-editorial strong,.pharos-editorial b){font-weight:600}
+:where(.pharos-editorial a){color:var(--accent);text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:2px}
+:where(.pharos-editorial code,.pharos-editorial kbd,.pharos-editorial samp,.pharos-editorial pre){font-family:var(--mono);font-size:.9em}
+:where(.pharos-editorial hr){margin:24px 0;border:0;border-top:1px solid var(--rule)}
+:where(.pharos-editorial .kpis){display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:0;padding:0;margin:0 0 28px;border-top:1px solid var(--ink);border-bottom:1px solid var(--rule)}
+:where(.pharos-editorial .kpi){min-width:0;padding:12px 16px 14px;border-left:1px solid var(--rule)}
+:where(.pharos-editorial .kpi:first-child){padding-left:0;border-left:0}
+:where(.pharos-editorial .kpi .val){font-family:var(--sans);font-weight:700;font-size:24px;line-height:1.2;font-variant-numeric:tabular-nums;letter-spacing:-.01em;color:var(--ink)}
+:where(.pharos-editorial .kpi .lab){margin-top:4px;font-size:13px;line-height:1.4;color:var(--mute)}
+:where(.pharos-editorial .kpi .delta){margin-top:2px;font-size:12px;line-height:1.4;color:var(--faint);font-variant-numeric:tabular-nums}
+:where(.pharos-editorial .kpi.accent .val){color:var(--accent)}
+:where(.pharos-editorial .kpi.slip .val,.pharos-editorial .kpi.warn .val){color:var(--slip)}
+:where(.pharos-editorial .kpi.danger .val){color:var(--danger)}
+:where(.pharos-editorial .kpi.ok .val){color:var(--ok)}
+:where(.pharos-editorial section.sec){padding-top:24px;margin-top:28px;border-top:1px solid var(--rule)}
+:where(.pharos-editorial .sec-num){display:inline-block;margin-right:8px;font-family:var(--sans);font-weight:600;font-size:13px;line-height:1;color:var(--faint);font-variant-numeric:tabular-nums}
+:where(.pharos-editorial .sec-grid){display:grid;grid-template-columns:minmax(0,1fr) 220px;gap:18px 32px;align-items:start}
+:where(.pharos-editorial aside.side){font-size:13px;line-height:1.5;color:var(--mute);padding-left:16px;border-left:1px solid var(--rule)}
+:where(.pharos-editorial aside.side strong){color:var(--ink);font-weight:600}
+:where(.pharos-editorial table){width:100%;border-collapse:collapse;margin:12px 0;font-size:14px;line-height:1.45}
+:where(.pharos-editorial th){text-align:left;font-weight:600;font-size:13px;color:var(--ink);padding:8px 12px 8px 0;border-bottom:1px solid var(--ink)}
+:where(.pharos-editorial td){padding:9px 12px 9px 0;border-bottom:1px solid var(--rule);vertical-align:top}
+:where(.pharos-editorial td,.pharos-editorial th){font-variant-numeric:tabular-nums}
+:where(.pharos-editorial .num){text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+:where(.pharos-editorial figure){margin:16px 0 8px}
+:where(.pharos-editorial figcaption,.pharos-editorial .fig){margin-top:8px;font-size:12px;color:var(--faint);font-variant-numeric:tabular-nums}
+:where(.pharos-editorial svg text){font-family:var(--sans)}
+:where(.pharos-editorial .st){display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ink);white-space:nowrap}
+:where(.pharos-editorial .dot){display:inline-block;width:7px;height:7px;border-radius:0;background:var(--faint);flex:0 0 auto}
+:where(.pharos-editorial .dot.ok){background:var(--ok)}
+:where(.pharos-editorial .dot.slip,.pharos-editorial .dot.warn){background:var(--slip)}
+:where(.pharos-editorial .dot.danger){background:var(--danger)}
+:where(.pharos-editorial .dot.accent){background:var(--accent)}
+:where(.pharos-editorial .compare){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0;margin:16px 0;border-top:1px solid var(--ink);border-bottom:1px solid var(--rule)}
+:where(.pharos-editorial .compare>*){min-width:0;padding:14px 18px 16px;border-left:1px solid var(--rule)}
+:where(.pharos-editorial .compare>*:first-child){padding-left:0;border-left:0}
+:where(.pharos-editorial .compare h3,.pharos-editorial .compare h4){margin:0 0 8px}
+:where(.pharos-editorial .compare>*>:last-child){margin-bottom:0}
+:where(.pharos-editorial .steps){list-style:none;margin:14px 0;padding:0;counter-reset:pharos-step;border-top:1px solid var(--rule)}
+:where(.pharos-editorial .steps>li){position:relative;counter-increment:pharos-step;padding:11px 0 11px 36px;border-bottom:1px solid var(--rule)}
+:where(.pharos-editorial .steps>li)::before{content:counter(pharos-step,decimal-leading-zero);position:absolute;left:0;top:11px;font-weight:600;font-size:13px;line-height:1.6;color:var(--faint);font-variant-numeric:tabular-nums}
+:where(.pharos-editorial .steps>li>:last-child){margin-bottom:0}
+:where(.pharos-editorial .callout){margin:16px 0;padding:12px 16px;border:1px solid var(--rule-strong);border-radius:2px;background:var(--tint);font-size:14px;line-height:1.55;color:var(--ink)}
+:where(.pharos-editorial .callout.warn,.pharos-editorial .callout.slip){border-color:var(--slip);background:var(--slip-soft)}
+:where(.pharos-editorial .callout.danger){border-color:var(--danger);background:var(--danger-soft)}
+:where(.pharos-editorial .callout>:last-child){margin-bottom:0}
+:where(.pharos-editorial .honesty){margin:20px 0 8px;padding:12px 16px;border-top:1px solid var(--ink);border-right:1px solid var(--rule);border-bottom:1px solid var(--rule);border-left:1px solid var(--rule);border-radius:0;font-size:13px;line-height:1.55;color:var(--mute)}
+:where(.pharos-editorial .honesty strong,.pharos-editorial .honesty h3,.pharos-editorial .honesty h4){color:var(--ink)}
+:where(.pharos-editorial .honesty>:last-child){margin-bottom:0}
+:where(.pharos-editorial details){margin:12px 0;padding:10px 0;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule)}
+:where(.pharos-editorial summary){cursor:pointer;font-weight:600;font-size:13px;color:var(--ink)}
+:where(.pharos-editorial button[data-file-id],.pharos-editorial button[data-item-id]){appearance:none;display:inline-flex;align-items:center;gap:5px;padding:3px 8px;margin:2px 4px 2px 0;font-family:var(--sans);font-weight:600;font-size:12px;line-height:1.35;color:var(--accent);background:transparent;border:1px solid var(--rule-strong);border-radius:2px;cursor:pointer}
+:where(.pharos-editorial button[data-file-id]:hover,.pharos-editorial button[data-item-id]:hover){border-color:var(--accent);background:var(--accent-soft)}
+:where(.pharos-editorial button[data-file-id]:focus-visible,.pharos-editorial button[data-item-id]:focus-visible){outline:2px solid var(--accent);outline-offset:1px}
+@media (max-width:760px){
+  :where(.pharos-editorial .sec-grid){grid-template-columns:minmax(0,1fr)}
+  :where(.pharos-editorial aside.side){padding-left:0;padding-top:10px;border-left:0;border-top:1px solid var(--rule)}
+  :where(.pharos-editorial .kpi){padding-left:0;border-left:0}
+  :where(.pharos-editorial .compare){grid-template-columns:minmax(0,1fr)}
+  :where(.pharos-editorial .compare>*){padding:12px 0;border-left:0;border-top:1px solid var(--rule)}
+  :where(.pharos-editorial .compare>*:first-child){border-top:0}
+}
+</style>`;
+
+/**
+ * Style added when a report is shown inside Pharos: keeps whole words intact with
+ * `overflow-wrap:break-word` (so short words and numbers like "06" never split across
+ * lines), while wrapping URLs and inline code/IDs inside table cells with `anywhere` so
+ * long identifiers never push a table wider than the frame. html and body never become a
+ * scroll box (a report's `height:100vh; overflow:auto` would trap the wheel inside the frame):
+ * the frame grows to the report's height and the page scrolls. Added last so it wins over
+ * report styles.
+ */
+const FRAME_STYLE_RULES = `html,body{height:auto!important;max-height:none!important;overflow-y:visible!important}
+body{overflow-wrap:break-word}
+p,li,td,th,dd,dt,h1,h2,h3,h4,figcaption,blockquote{overflow-wrap:break-word}
+td :is(a,code,kbd,samp),th :is(a,code,kbd,samp){overflow-wrap:anywhere}
+p,li,dd,h1,h2,h3,h4,figcaption,blockquote{white-space:normal!important}
+pre,code{white-space:pre-wrap;overflow-wrap:anywhere}
+img,svg,video,canvas,table{max-width:100%}`;
+
+/** A report that styles its own dark mode sits on the Pharos page with no background of its own. */
+export const PHAROS_FRAME_STYLE = `<style ${PHAROS_FRAME_STYLE_MARKER}>
+html,body{background:transparent!important}
+${FRAME_STYLE_RULES}
+</style>`;
+
+/**
+ * A report written for light only keeps a light page in dark mode, so its dark text stays readable.
+ * (Its own background stays in light mode too.) The `data-pharos-light-only` mark tells the bridge
+ * never to switch the page to dark, so nothing inside it (pop-up notes included) turns dark.
+ */
+export const PHAROS_FRAME_STYLE_LIGHT_ONLY = `<style ${PHAROS_FRAME_STYLE_MARKER} data-pharos-light-only="1">
+html{color-scheme:light}
+html.dark,html.dark body{background-color:#ffffff}
+html.dark .pharos-dg{--dg-bg:#ffffff;--dg-surface:#ffffff;--dg-subtle:#f2f2f2;--dg-ink:#111111;--dg-mute:#555555;--dg-faint:#666666;--dg-rule:#e5e5e5;--dg-border:#cccccc;--dg-line:#555555;--dg-accent:#0047ff;--dg-warn:#b54700;--dg-danger:#c4161c;--dg-ok:#333333}
+html.dark .pharos-ch{--ch-bg:#ffffff;--ch-surface:#ffffff;--ch-subtle:#f2f2f2;--ch-ink:#111111;--ch-mute:#555555;--ch-faint:#666666;--ch-rule:#e5e5e5;--ch-border:#cccccc;--ch-total:#262626;--ch-accent:#0047ff;--ch-warn:#b54700;--ch-danger:#c4161c;--ch-ok:#333333}
+${FRAME_STYLE_RULES}
+</style>`;
+
+/** True when the report styles its own dark mode or opts into the dark-aware `.pharos-editorial` kit. */
+export function reportStylesDarkMode(html: string): boolean {
+  // Scripts and Pharos-injected styles are left out so injected dark rules never mask light-only reports.
+  const withoutInjected = html
+    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+    .replace(
+      /<style\b[^>]*data-pharos-(?:editorial|frame|diagram-style|chart-style)="1"[^>]*>[\s\S]*?<\/style>/gi,
+      '',
+    );
+  if (
+    /\bclass\s*=\s*(?:"[^"]*\bpharos-editorial\b[^"]*"|'[^']*\bpharos-editorial\b[^']*')/i.test(
+      withoutInjected,
+    )
+  ) {
+    return true;
+  }
+  return /html\.dark\b|\.dark\s+[a-z.#*[:]|prefers-color-scheme\s*:\s*dark|\[data-theme=["']?dark/i.test(
+    withoutInjected,
+  );
+}
+
+export function withPharosFrameStyle(html: string): string {
+  const darkAware = reportStylesDarkMode(html);
+  let out = html;
+
+  if (!out.includes(PHAROS_EDITORIAL_BASE_MARKER)) {
+    const headOpen = /<head\b[^>]*>/i.exec(out);
+    if (headOpen) {
+      const insertAt = headOpen.index + headOpen[0].length;
+      out = `${out.slice(0, insertAt)}\n${PHAROS_EDITORIAL_BASE}${out.slice(insertAt)}`;
+    } else {
+      const doctypeMatch = /^\s*<!doctype\b[^>]*>/i.exec(out);
+      if (doctypeMatch) {
+        const insertAt = doctypeMatch.index + doctypeMatch[0].length;
+        out = `${out.slice(0, insertAt)}\n${PHAROS_EDITORIAL_BASE}${out.slice(insertAt)}`;
+      } else {
+        out = `${PHAROS_EDITORIAL_BASE}\n${out}`;
+      }
+    }
+  }
+
+  out = compileReportDiagrams(out);
+  out = compileReportCharts(out);
+
+  if (!out.includes(PHAROS_FRAME_STYLE_MARKER)) {
+    const style = darkAware ? PHAROS_FRAME_STYLE : PHAROS_FRAME_STYLE_LIGHT_ONLY;
+    const headClose = out.search(/<\/head>/i);
+    if (headClose !== -1) {
+      out = `${out.slice(0, headClose)}${style}\n${out.slice(headClose)}`;
+    } else {
+      const lastStyleClose = out.toLowerCase().lastIndexOf('</style>');
+      if (lastStyleClose !== -1) {
+        const afterStyle = lastStyleClose + '</style>'.length;
+        out = `${out.slice(0, afterStyle)}\n${style}${out.slice(afterStyle)}`;
+      } else {
+        out = `${style}\n${out}`;
+      }
+    }
+  }
+
+  return out;
+}

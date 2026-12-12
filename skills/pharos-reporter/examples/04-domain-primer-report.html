@@ -1,0 +1,685 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;"
+    />
+    <title>
+      Capping pass-through operating costs protects 5-year studio rent from surprise spikes
+    </title>
+    <style>
+      :root {
+        --ink: #111315;
+        --mute: #5b6370;
+        --faint: #8e96a3;
+        --rule: #e2e4e8;
+        --accent: #1f4e9e;
+        --accent-soft: #e8eef9;
+        --slip: #b4531f;
+        --slip-soft: #fdf2ec;
+        --card: #f8f9fb;
+      }
+      html.dark {
+        --ink: #eef0f4;
+        --mute: #9aa3b2;
+        --faint: #6b7586;
+        --rule: #262c38;
+        --accent: #7aa7ff;
+        --accent-soft: #17233b;
+        --slip: #f0a35c;
+        --slip-soft: #2b1d14;
+        --card: #161a22;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        background: transparent;
+        color: var(--ink);
+        font:
+          16px/1.55 -apple-system,
+          BlinkMacSystemFont,
+          'Segoe UI',
+          Roboto,
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+        overflow-wrap: anywhere;
+      }
+      .page {
+        max-width: 1080px;
+        padding: 8px 4px 40px;
+      }
+      .num {
+        font-variant-numeric: tabular-nums;
+      }
+      h1 {
+        font-size: 40px;
+        line-height: 1.13;
+        letter-spacing: -0.025em;
+        margin: 0;
+        max-width: 860px;
+      }
+      .kpis {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        margin: 26px 0 0;
+        border-top: 1px solid var(--rule);
+        border-bottom: 1px solid var(--rule);
+      }
+      .kpi {
+        padding: 16px 18px 16px 0;
+      }
+      .kpi + .kpi {
+        padding-left: 18px;
+        border-left: 1px solid var(--rule);
+      }
+      .kpi .v {
+        font-size: 34px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        line-height: 1.1;
+      }
+      .kpi .l {
+        font-size: 14px;
+        color: var(--mute);
+        margin-top: 4px;
+      }
+      .kpi .d {
+        font-size: 13px;
+        font-weight: 600;
+        margin-top: 2px;
+        color: var(--mute);
+      }
+      .kpi .d.slip {
+        color: var(--slip);
+      }
+      section.sec {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 230px;
+        column-gap: 36px;
+        margin-top: 42px;
+        padding-top: 22px;
+        border-top: 1px solid var(--rule);
+      }
+      .sec h2 {
+        grid-column: 1;
+        font-size: 22px;
+        line-height: 1.25;
+        letter-spacing: -0.015em;
+        margin: 0 0 14px;
+      }
+      .sec h2 .n {
+        color: var(--faint);
+        font-weight: 600;
+        margin-right: 8px;
+      }
+      .side {
+        grid-column: 2;
+        grid-row: 1 / span 3;
+        font-size: 13.5px;
+        color: var(--mute);
+        border-left: 1px solid var(--rule);
+        padding-left: 14px;
+        align-self: start;
+      }
+      .side p {
+        margin: 0 0 10px;
+      }
+      .side h3 {
+        margin: 0 0 6px;
+        font-size: 14.5px;
+        color: var(--ink);
+      }
+      .side .tag {
+        display: inline-block;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--accent);
+        background: var(--accent-soft);
+        border-radius: 2px;
+        padding: 2px 8px;
+        margin-bottom: 8px;
+      }
+      .main {
+        grid-column: 1;
+        min-width: 0;
+      }
+      .bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+        margin-bottom: 10px;
+      }
+      .bar .sp {
+        flex: 1;
+      }
+      .tbtn,
+      .src-link {
+        font: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--mute);
+        background: transparent;
+        border: 1px solid var(--rule);
+        border-radius: 2px;
+        padding: 3px 10px;
+        cursor: pointer;
+      }
+      .src-link {
+        color: var(--accent);
+      }
+      .tbtn[aria-pressed='true'] {
+        color: var(--ink);
+        border-color: var(--ink);
+      }
+      figure {
+        margin: 0;
+      }
+      figcaption {
+        font-size: 12.5px;
+        letter-spacing: 0;
+        color: var(--faint);
+        margin-top: 8px;
+        font-variant-numeric: tabular-nums;
+      }
+      figure [data-view='table'] {
+        display: none;
+      }
+      figure.as-table [data-view='table'] {
+        display: table;
+      }
+      figure.as-table [data-view='chart'] {
+        display: none;
+      }
+      svg text {
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        fill: var(--ink);
+      }
+      svg .mute {
+        fill: var(--mute);
+      }
+      .node-box {
+        cursor: pointer;
+      }
+      .node-box rect {
+        fill: var(--card);
+        stroke: var(--rule);
+        stroke-width: 1.5;
+        transition: stroke 140ms ease;
+      }
+      .node-box:hover rect,
+      .node-box:focus rect {
+        stroke: var(--accent);
+        outline: none;
+      }
+      .node-box[aria-pressed='true'] rect {
+        fill: var(--accent-soft);
+        stroke: var(--accent);
+        stroke-width: 2;
+      }
+      .node-box.risk[aria-pressed='true'] rect {
+        fill: var(--slip-soft);
+        stroke: var(--slip);
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 14.5px;
+        font-variant-numeric: tabular-nums;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 9px 8px;
+        border-bottom: 1px solid var(--rule);
+        vertical-align: top;
+      }
+      th {
+        font-size: 12.5px;
+        color: var(--mute);
+        font-weight: 600;
+      }
+      .traps {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      .traps li {
+        display: grid;
+        grid-template-columns: 36px minmax(0, 1fr);
+        gap: 12px;
+        padding: 12px 0;
+        border-bottom: 1px solid var(--rule);
+      }
+      .traps .tn {
+        font-weight: 700;
+        color: var(--slip);
+        font-variant-numeric: tabular-nums;
+      }
+      .traps b {
+        display: block;
+        margin-bottom: 2px;
+      }
+      .traps p {
+        margin: 0;
+        font-size: 14.5px;
+        color: var(--mute);
+      }
+      @media (max-width: 760px) {
+        section.sec {
+          grid-template-columns: 1fr;
+        }
+        .side {
+          grid-column: 1;
+          grid-row: auto;
+          margin-top: 12px;
+        }
+        .kpis {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <h1>Capping pass-through operating costs protects 5-year studio rent from surprise spikes</h1>
+
+      <div class="kpis">
+        <div class="kpi">
+          <div class="v num">3% / yr</div>
+          <div class="l">Fixed base rent step</div>
+          <div class="d">Predictable on schedule</div>
+        </div>
+        <div class="kpi">
+          <div class="v num">5% cap</div>
+          <div class="l">Target OpEx ceiling</div>
+          <div class="d">On controllable building costs</div>
+        </div>
+        <div class="kpi">
+          <div class="v num">$21.4k</div>
+          <div class="l">5-year savings with cap</div>
+          <div class="d slip">If building expenses rise 9%/yr</div>
+        </div>
+        <div class="kpi">
+          <div class="v num">90 days</div>
+          <div class="l">Audit lookback window</div>
+          <div class="d">Right to inspect annual bills</div>
+        </div>
+      </div>
+
+      <section class="sec" data-section="How your monthly bill builds up">
+        <h2>
+          <span class="n">01</span>Four lease clauses determine what you actually pay each month
+        </h2>
+        <div class="main">
+          <figure>
+            <svg
+              viewBox="0 0 680 170"
+              width="100%"
+              role="img"
+              aria-label="Interactive commercial lease cost flow"
+            >
+              <g class="node-box" tabindex="0" role="button" aria-pressed="true" data-node="base">
+                <rect x="4" y="26" width="144" height="96" rx="2" />
+                <text x="16" y="54" font-size="12" class="mute">STEP 1</text>
+                <text x="16" y="76" font-size="14.5" font-weight="700">Base Rent</text>
+                <text x="16" y="98" font-size="12.5" class="mute">$4,200/mo + 3%/yr</text>
+              </g>
+              <line x1="148" y1="74" x2="174" y2="74" stroke="var(--faint)" stroke-width="1.5" />
+
+              <g
+                class="node-box risk"
+                tabindex="0"
+                role="button"
+                aria-pressed="false"
+                data-node="cam"
+              >
+                <rect x="174" y="26" width="152" height="96" rx="2" />
+                <text x="186" y="54" font-size="12" class="mute">STEP 2</text>
+                <text x="186" y="76" font-size="14.5" font-weight="700">Building OpEx</text>
+                <text x="186" y="98" font-size="12.5" class="mute">CAM, tax, insurance</text>
+              </g>
+              <line x1="326" y1="74" x2="352" y2="74" stroke="var(--faint)" stroke-width="1.5" />
+
+              <g class="node-box" tabindex="0" role="button" aria-pressed="false" data-node="share">
+                <rect x="352" y="26" width="148" height="96" rx="2" />
+                <text x="364" y="54" font-size="12" class="mute">STEP 3</text>
+                <text x="364" y="76" font-size="14.5" font-weight="700">Pro-Rata Share</text>
+                <text x="364" y="98" font-size="12.5" class="mute">Your % of building</text>
+              </g>
+              <line x1="500" y1="74" x2="526" y2="74" stroke="var(--faint)" stroke-width="1.5" />
+
+              <g class="node-box" tabindex="0" role="button" aria-pressed="false" data-node="guard">
+                <rect x="526" y="26" width="148" height="96" rx="2" />
+                <text x="538" y="54" font-size="12" class="mute">STEP 4</text>
+                <text x="538" y="76" font-size="14.5" font-weight="700">Cap &amp; Audit</text>
+                <text x="538" y="98" font-size="12.5" class="mute">Protects your downside</text>
+              </g>
+              <text x="4" y="152" font-size="12.5" class="mute">
+                Click or press Enter on any box above to read what it covers and what to negotiate.
+              </text>
+            </svg>
+            <figcaption>
+              FIG. 1 · COMMERCIAL LEASE COST PIPELINE · INTERACTIVE MENTAL MODEL
+            </figcaption>
+          </figure>
+        </div>
+        <aside class="side" id="node-detail" aria-live="polite">
+          <span class="tag" id="nd-tag">Predictable</span>
+          <h3 id="nd-title">Base Rent</h3>
+          <p id="nd-body">
+            Your core monthly price per square foot. Escalations are usually fixed at 3% per year
+            and easy to model in advance.
+          </p>
+          <p id="nd-tip">
+            Check whether the step compounds every year on the lease anniversary date.
+          </p>
+        </aside>
+      </section>
+
+      <section class="sec" data-section="Key terms explained in place">
+        <h2><span class="n">02</span>Six lease terms to understand before signing</h2>
+        <div class="main">
+          <table>
+            <thead>
+              <tr>
+                <th>Term (click to inspect)</th>
+                <th>What it means for your budget</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>
+                  <span
+                    tabindex="0"
+                    data-tip="A lease where the tenant pays base rent plus its share of three building bills: property taxes, building insurance, and common-area maintenance."
+                    data-explain="Triple-Net (NNN) lease"
+                    >Triple-Net (NNN)</span
+                  >
+                </td>
+                <td>Base rent is only part of the bill; operating pass-throughs sit on top.</td>
+              </tr>
+              <tr>
+                <td>
+                  <span
+                    tabindex="0"
+                    data-tip="A baseline year of building operating costs built into base rent; you only pay increases above that baseline in future years."
+                    data-explain="Base Year Stop"
+                    >Base Year Stop</span
+                  >
+                </td>
+                <td>Protects you from paying existing costs twice if negotiated cleanly.</td>
+              </tr>
+              <tr>
+                <td>
+                  <span
+                    tabindex="0"
+                    data-tip="Your rented square footage divided by the building's total rentable area — the exact percentage of shared bills passed to you."
+                    data-explain="Pro-Rata Share"
+                    >Pro-Rata Share</span
+                  >
+                </td>
+                <td>Verify the denominator uses total rentable area, not only leased units.</td>
+              </tr>
+              <tr>
+                <td>
+                  <span
+                    tabindex="0"
+                    data-tip="An annual percentage ceiling (typically 4–5%) on how fast the landlord can raise controllable maintenance and management charges."
+                    data-explain="Controllable OpEx Cap"
+                    >Controllable OpEx Cap</span
+                  >
+                </td>
+                <td>Stops sudden vendor switches or management fee jumps from blowing up rent.</td>
+              </tr>
+              <tr>
+                <td>
+                  <span
+                    tabindex="0"
+                    data-tip="Lets the landlord adjust variable costs like cleaning and utilities as if the building were 95% full so empty suites do not distort the baseline."
+                    data-explain="Gross-Up Clause"
+                    >Gross-Up Clause</span
+                  >
+                </td>
+                <td>Fair only when applied to both the Base Year and later years consistently.</td>
+              </tr>
+              <tr>
+                <td>
+                  <span
+                    tabindex="0"
+                    data-tip="The number of days after receiving an annual reconciliation bill during which you may inspect invoices and challenge errors."
+                    data-explain="Audit Lookback Window"
+                    >Audit Lookback Window</span
+                  >
+                </td>
+                <td>
+                  Ask for at least 90 days; 30-day windows expire before accounting reviews finish.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <figcaption>
+            FIG. 2 · PLAIN-ENGLISH GLOSSARY · CLICK ANY UNDERLINED TERM FOR IN-PLACE POPOVER
+          </figcaption>
+        </div>
+        <aside class="side">
+          <p>
+            Click any dotted-underline term to read its plain meaning in place, or ask your agent
+            for a deeper brief from inside the popover.
+          </p>
+        </aside>
+      </section>
+
+      <section class="sec" data-section="Capped vs uncapped 5-year impact">
+        <h2>
+          <span class="n">03</span>A 5% cap saves $21.4k over five years if building costs jump
+        </h2>
+        <div class="main">
+          <div class="bar">
+            <button
+              type="button"
+              class="tbtn"
+              data-fig="fig-cap"
+              data-to="chart"
+              aria-pressed="true"
+            >
+              Chart
+            </button>
+            <button
+              type="button"
+              class="tbtn"
+              data-fig="fig-cap"
+              data-to="table"
+              aria-pressed="false"
+            >
+              Table
+            </button>
+            <span class="sp"></span>
+            <button type="button" class="src-link" data-file-id="file_prm_escrow">
+              Lease-Summary.pdf
+            </button>
+          </div>
+          <figure id="fig-cap">
+            <svg
+              data-view="chart"
+              viewBox="0 0 680 155"
+              width="100%"
+              role="img"
+              aria-label="5-year total rent comparison with and without a 5% controllable OpEx cap"
+            >
+              <text x="0" y="24" font-size="14" font-weight="600">
+                Without OpEx cap (9%/yr OpEx growth)
+              </text>
+              <rect x="0" y="34" width="560" height="28" rx="4" fill="var(--slip)" />
+              <text x="572" y="53" font-size="14" font-weight="700">$346.8k</text>
+
+              <text x="0" y="96" font-size="14" font-weight="600">
+                With 5% controllable OpEx cap
+              </text>
+              <rect x="0" y="106" width="525" height="28" rx="4" fill="var(--accent)" />
+              <text x="537" y="125" font-size="14" font-weight="700">$325.4k</text>
+              <text x="12" y="125" font-size="12.5" font-weight="700" fill="#ffffff">
+                Saves $21.4k over 5 years
+              </text>
+            </svg>
+            <table data-view="table">
+              <thead>
+                <tr>
+                  <th>Scenario</th>
+                  <th>Year 1 Total</th>
+                  <th>Year 5 Total</th>
+                  <th>5-Year Cumulative</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Uncapped (9%/yr OpEx)</td>
+                  <td>$61,200</td>
+                  <td>$78,400</td>
+                  <td>$346,800</td>
+                </tr>
+                <tr>
+                  <td>5% Controllable Cap</td>
+                  <td>$61,200</td>
+                  <td>$71,100</td>
+                  <td>$325,400</td>
+                </tr>
+              </tbody>
+            </table>
+            <figcaption>
+              FIG. 3 · ILLUSTRATIVE 5-YEAR TOTAL OCCUPANCY COST · 2,000 SQ FT STUDIO
+            </figcaption>
+          </figure>
+        </div>
+        <aside class="side">
+          <p>
+            Always confirm whether the cap is <strong>non-cumulative</strong> (unused cap room does
+            not roll over into a later year).
+          </p>
+        </aside>
+      </section>
+
+      <section class="sec" data-section="Common traps to check">
+        <h2><span class="n">04</span>Three lease traps to check before returning redlines</h2>
+        <div class="main">
+          <ol class="traps">
+            <li>
+              <span class="tn">01</span>
+              <div>
+                <b>Capital replacements disguised as maintenance</b>
+                <p>
+                  A new roof or HVAC chiller is a landlord capital improvement, not a one-year
+                  repair passed through in a single bill.
+                </p>
+              </div>
+            </li>
+            <li>
+              <span class="tn">02</span>
+              <div>
+                <b>Cumulative caps that bank unused increases</b>
+                <p>
+                  If costs rise 1% for three years, a cumulative 5% cap lets the landlord jump your
+                  charge 17% in year four. Ask for a non-cumulative cap.
+                </p>
+              </div>
+            </li>
+            <li>
+              <span class="tn">03</span>
+              <div>
+                <b>Vague administrative fees stacked on top of CAM</b>
+                <p>
+                  Watch for an extra 10–15% management or admin surcharge billed on top of already
+                  passed-through property management salaries.
+                </p>
+              </div>
+            </li>
+          </ol>
+        </div>
+        <aside class="side">
+          <p>
+            Redline these three items early — landlords rarely push back on a non-cumulative 5% cap
+            and 90-day audit window.
+          </p>
+        </aside>
+      </section>
+    </main>
+
+    <script>
+      (function () {
+        var nodes = {
+          base: {
+            tag: 'Predictable',
+            title: 'Base Rent',
+            body: 'Your core monthly price per square foot. Escalations are usually fixed at 3% per year and easy to model in advance.',
+            tip: 'Check whether the step compounds every year on the lease anniversary date.',
+          },
+          cam: {
+            tag: 'Main risk area',
+            title: 'Building Operating Expenses (OpEx)',
+            body: 'Shared costs for cleaning, security, landscaping, repairs, insurance, and property taxes. Without guardrails, this line drives most surprises.',
+            tip: 'Separate controllable expenses (maintenance, management) from uncontrollable ones (taxes, utilities).',
+          },
+          share: {
+            tag: 'Check math',
+            title: 'Pro-Rata Share',
+            body: 'Your suite size divided by total building rentable area. A 2,000 sq ft studio in a 20,000 sq ft building carries a 10% share.',
+            tip: 'Make sure empty units do not shrink the denominator and shift vacant space bills onto you.',
+          },
+          guard: {
+            tag: 'Negotiate these',
+            title: 'Cap & Audit Rights',
+            body: 'A 5% non-cumulative cap limits annual increases on controllable costs, and a 90-day audit window lets you verify the annual reconciliation.',
+            tip: 'Both clauses are standard commercial requests and save thousands over a 5-year term.',
+          },
+        };
+        var tagEl = document.getElementById('nd-tag');
+        var titleEl = document.getElementById('nd-title');
+        var bodyEl = document.getElementById('nd-body');
+        var tipEl = document.getElementById('nd-tip');
+        var boxes = document.querySelectorAll('.node-box[data-node]');
+
+        function selectNode(key) {
+          var info = nodes[key];
+          if (!info) return;
+          for (var i = 0; i < boxes.length; i++) {
+            boxes[i].setAttribute('aria-pressed', String(boxes[i].dataset.node === key));
+          }
+          if (tagEl) tagEl.textContent = info.tag;
+          if (titleEl) titleEl.textContent = info.title;
+          if (bodyEl) bodyEl.textContent = info.body;
+          if (tipEl) tipEl.textContent = info.tip;
+        }
+
+        boxes.forEach(function (box) {
+          box.addEventListener('click', function () {
+            selectNode(box.dataset.node);
+          });
+          box.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              selectNode(box.dataset.node);
+            }
+          });
+        });
+
+        document.querySelectorAll('[data-fig]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var fig = document.getElementById(btn.dataset.fig);
+            if (!fig) return;
+            var toTable = btn.dataset.to === 'table';
+            fig.classList.toggle('as-table', toTable);
+            document.querySelectorAll("[data-fig='" + btn.dataset.fig + "']").forEach(function (b) {
+              b.setAttribute('aria-pressed', String(b === btn));
+            });
+          });
+        });
+      })();
+    </script>
+  </body>
+</html>

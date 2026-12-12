@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "module": "CommonJS",
+    "moduleResolution": "bundler",
+    "isolatedModules": false,
+    "verbatimModuleSyntax": false,
+    "types": ["node"],
+    "outDir": "./dist/.preload-tmp",
+    "rootDir": "./src",
+    "declaration": false,
+    "sourceMap": false,
+    "removeComments": true
+  },
+  "include": ["src/preload.ts", "src/electron-types.d.ts"]
+}

@@ -1,0 +1,1309 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;"
+    />
+    <title>Morning bakery orders move from intake to doorstep in 14 hours</title>
+    <style>
+      :root {
+        --ink: #111315;
+        --mute: #555b66;
+        --faint: #8a909b;
+        --rule: #e2e2dc;
+        --rule-strong: #c8c8be;
+        --card: #ffffff;
+        --surface: #f4f4f0;
+        --accent: #1f4e9e;
+        --accent-soft: #edf2fb;
+        --slip: #a84d18;
+        --slip-soft: #fbf0e6;
+      }
+      html.dark {
+        --ink: #eef0f4;
+        --mute: #9aa3b2;
+        --faint: #677182;
+        --rule: #252b36;
+        --rule-strong: #394252;
+        --card: #131720;
+        --surface: #191e28;
+        --accent: #7aa7ff;
+        --accent-soft: #17233b;
+        --slip: #f0a35c;
+        --slip-soft: #2c2015;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        background: transparent;
+        color: var(--ink);
+        font:
+          16px/1.55 -apple-system,
+          BlinkMacSystemFont,
+          'Segoe UI',
+          Roboto,
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+        overflow-wrap: anywhere;
+      }
+      .page {
+        max-width: 1080px;
+        padding: 8px 4px 44px;
+      }
+      .num {
+        font-variant-numeric: tabular-nums;
+      }
+      h1 {
+        font-size: 40px;
+        line-height: 1.14;
+        letter-spacing: -0.025em;
+        margin: 0;
+        max-width: 860px;
+      }
+      .kpis {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        margin: 26px 0 0;
+        border-top: 1px solid var(--rule);
+        border-bottom: 1px solid var(--rule);
+      }
+      .kpi {
+        padding: 16px 18px 16px 0;
+      }
+      .kpi + .kpi {
+        padding-left: 18px;
+        border-left: 1px solid var(--rule);
+      }
+      .kpi .v {
+        font-size: 34px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        line-height: 1.1;
+      }
+      .kpi .l {
+        font-size: 14px;
+        color: var(--mute);
+        margin-top: 4px;
+      }
+      .kpi .d {
+        font-size: 13px;
+        font-weight: 600;
+        margin-top: 2px;
+        color: var(--mute);
+      }
+      .kpi .d.slip {
+        color: var(--slip);
+      }
+      section.sec {
+        margin-top: 40px;
+        padding-top: 22px;
+        border-top: 1px solid var(--rule);
+      }
+      section.sec.with-side {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 210px;
+        column-gap: 40px;
+      }
+      .sec h2 {
+        font-size: 22px;
+        line-height: 1.25;
+        letter-spacing: -0.015em;
+        margin: 0 0 14px;
+      }
+      section.sec.with-side h2,
+      section.sec.with-side .main {
+        grid-column: 1;
+        min-width: 0;
+      }
+      .sec h2 .n {
+        color: var(--faint);
+        font-weight: 600;
+        margin-right: 8px;
+      }
+      .side {
+        grid-column: 2;
+        grid-row: 1 / span 3;
+        font-size: 13.5px;
+        color: var(--mute);
+        border-left: 1px solid var(--rule);
+        padding-left: 14px;
+        align-self: start;
+      }
+      .side p {
+        margin: 0 0 10px;
+      }
+      /* Interactive diagram toolbar */
+      .diag-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+      .chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+      }
+      .chip,
+      .zbtn {
+        font: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--mute);
+        background: var(--card);
+        border: 1px solid var(--rule);
+        border-radius: 2px;
+        padding: 4px 10px;
+        cursor: pointer;
+        transition:
+          border-color 0.12s,
+          color 0.12s,
+          background 0.12s;
+      }
+      .chip:hover,
+      .zbtn:hover {
+        color: var(--ink);
+        border-color: var(--rule-strong);
+      }
+      .chip:focus-visible,
+      .zbtn:focus-visible,
+      .jump-btn:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      .chip[aria-pressed='true'] {
+        color: var(--accent);
+        background: var(--accent-soft);
+        border-color: var(--accent);
+      }
+      .chip.bottleneck[aria-pressed='true'] {
+        color: var(--slip);
+        background: var(--slip-soft);
+        border-color: var(--slip);
+      }
+      .zoom-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        padding: 2px;
+        background: var(--card);
+        border: 1px solid var(--rule);
+        border-radius: 2px;
+      }
+      .zbtn {
+        border: 0;
+        background: transparent;
+        min-width: 28px;
+        height: 26px;
+        padding: 0 7px;
+      }
+      .zbtn:hover {
+        background: var(--surface);
+      }
+      .zbtn:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+      }
+      .zpct {
+        min-width: 46px;
+        text-align: center;
+        font-variant-numeric: tabular-nums;
+      }
+      /* Diagram + side detail card layout */
+      .diag-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 290px;
+        gap: 16px;
+        align-items: stretch;
+      }
+      .stage {
+        position: relative;
+        border: 1px solid var(--rule);
+        border-radius: 2px;
+        background-color: var(--surface);
+        background-image: radial-gradient(var(--rule) 1px, transparent 1px);
+        background-size: 18px 18px;
+        overflow: hidden;
+        min-height: 360px;
+        cursor: grab;
+        user-select: none;
+      }
+      .stage:active {
+        cursor: grabbing;
+      }
+      .stage:focus {
+        outline: none;
+        box-shadow: inset 0 0 0 2px var(--accent);
+      }
+      .stage svg {
+        display: block;
+        width: 100%;
+        height: 360px;
+      }
+      .stage-hint {
+        position: absolute;
+        left: 10px;
+        bottom: 8px;
+        font-size: 12px;
+        color: var(--mute);
+        background: var(--card);
+        border: 1px solid var(--rule);
+        border-radius: 2px;
+        padding: 2px 8px;
+        pointer-events: none;
+      }
+      /* SVG node and link states */
+      svg text {
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      }
+      .node {
+        cursor: pointer;
+        transition: opacity 0.15s ease;
+      }
+      .node rect.box {
+        fill: var(--card);
+        stroke: var(--rule-strong);
+        stroke-width: 1.4;
+        transition:
+          stroke 0.15s ease,
+          fill 0.15s ease,
+          stroke-width 0.15s ease;
+      }
+      .node.bottleneck rect.box {
+        fill: var(--slip-soft);
+        stroke: var(--slip);
+      }
+      .node.is-active rect.box,
+      .node:hover rect.box {
+        stroke: var(--accent);
+        stroke-width: 2.2;
+      }
+      .node.bottleneck.is-active rect.box,
+      .node.bottleneck:hover rect.box {
+        stroke: var(--slip);
+        stroke-width: 2.4;
+      }
+      .node:focus {
+        outline: none;
+      }
+      .node:focus-visible rect.box {
+        stroke: var(--accent);
+        stroke-width: 2.6;
+      }
+      .node.is-dim {
+        opacity: 0.24;
+      }
+      .node-team {
+        font-size: 11px;
+        font-weight: 600;
+        fill: var(--mute);
+      }
+      .node.bottleneck .node-team {
+        fill: var(--slip);
+      }
+      .node-title {
+        font-size: 14px;
+        font-weight: 700;
+        fill: var(--ink);
+      }
+      .node-meta {
+        font-size: 12px;
+        fill: var(--mute);
+        font-variant-numeric: tabular-nums;
+      }
+      .edge {
+        fill: none;
+        stroke: var(--rule-strong);
+        stroke-width: 1.6;
+        transition:
+          opacity 0.15s ease,
+          stroke 0.15s ease,
+          stroke-width 0.15s ease;
+      }
+      .edge.dashed {
+        stroke-dasharray: 5 4;
+      }
+      .edge.is-active {
+        stroke: var(--accent);
+        stroke-width: 2.4;
+        opacity: 1;
+      }
+      .edge.is-dim {
+        opacity: 0.18;
+      }
+      .edge-label {
+        font-size: 11.5px;
+        fill: var(--mute);
+        transition: opacity 0.15s ease;
+      }
+      .edge-label.is-dim {
+        opacity: 0.2;
+      }
+      /* Side detail card inside report */
+      .detail-card {
+        border: 1px solid var(--rule);
+        border-radius: 2px;
+        background: var(--card);
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .detail-top {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .detail-team {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--accent);
+      }
+      .detail-team.slip {
+        color: var(--slip);
+      }
+      .detail-title {
+        font-size: 17px;
+        font-weight: 700;
+        margin: 2px 0 0;
+        line-height: 1.25;
+      }
+      .detail-meta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        font-size: 13px;
+        color: var(--mute);
+        padding-bottom: 10px;
+        border-bottom: 1px solid var(--rule);
+      }
+      .detail-body {
+        margin: 0;
+        font-size: 14px;
+        line-height: 1.5;
+      }
+      .detail-note {
+        margin: 0;
+        font-size: 13px;
+        color: var(--mute);
+        background: var(--surface);
+        border-radius: 2px;
+        padding: 8px 10px;
+      }
+      .detail-links-label {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--mute);
+        margin-bottom: 6px;
+      }
+      .jump-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .jump-btn {
+        font: inherit;
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--ink);
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 2px;
+        padding: 3px 8px;
+        cursor: pointer;
+      }
+      .jump-btn:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      figure {
+        margin: 0;
+      }
+      figcaption {
+        font-size: 12.5px;
+        letter-spacing: 0;
+        color: var(--faint);
+        margin-top: 10px;
+        font-variant-numeric: tabular-nums;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 14.5px;
+        font-variant-numeric: tabular-nums;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 8px 8px;
+        border-bottom: 1px solid var(--rule);
+      }
+      th {
+        font-size: 12.5px;
+        color: var(--mute);
+        font-weight: 600;
+      }
+      .badge-slip {
+        color: var(--slip);
+        font-weight: 600;
+      }
+      @media (max-width: 860px) {
+        .diag-grid {
+          grid-template-columns: 1fr;
+        }
+        section.sec.with-side {
+          grid-template-columns: 1fr;
+        }
+        .side {
+          grid-column: 1;
+          grid-row: auto;
+          margin-top: 12px;
+        }
+        .kpis {
+          grid-template-columns: 1fr;
+        }
+        .kpi + .kpi {
+          padding-left: 0;
+          border-left: 0;
+          border-top: 1px solid var(--rule);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <h1>
+        Morning bakery orders move from intake to doorstep in 14 hours; the deck oven is the single
+        bottleneck.
+      </h1>
+
+      <div class="kpis">
+        <div class="kpi">
+          <div class="v num">14 hrs</div>
+          <div class="l">Order-to-delivery cycle</div>
+          <div class="d num">−1 hr vs last month</div>
+        </div>
+        <div class="kpi">
+          <div class="v num">96%</div>
+          <div class="l">Delivered before 8:00 AM</div>
+          <div class="d num">+2% vs last month</div>
+        </div>
+        <div class="kpi">
+          <div class="v num">1 step</div>
+          <div class="l">Shared oven bottleneck</div>
+          <div class="d slip num">2 batches queue at 3:00 AM</div>
+        </div>
+      </div>
+
+      <section class="sec" data-section="Order-to-delivery process map">
+        <h2><span class="n">1</span>Seven steps connect order intake to morning van delivery</h2>
+        <figure>
+          <div class="diag-bar">
+            <div class="chips" role="group" aria-label="Filter process steps">
+              <button type="button" class="chip" data-filter="all" aria-pressed="true">
+                All steps
+              </button>
+              <button type="button" class="chip" data-filter="front" aria-pressed="false">
+                Front counter
+              </button>
+              <button type="button" class="chip" data-filter="bakehouse" aria-pressed="false">
+                Bakehouse
+              </button>
+              <button type="button" class="chip" data-filter="delivery" aria-pressed="false">
+                Delivery
+              </button>
+              <button
+                type="button"
+                class="chip bottleneck"
+                data-filter="bottleneck"
+                aria-pressed="false"
+              >
+                Bottleneck
+              </button>
+            </div>
+            <div class="zoom-group" role="group" aria-label="Diagram zoom controls">
+              <button
+                type="button"
+                class="zbtn"
+                id="btn-zoom-out"
+                aria-label="Zoom out"
+                title="Zoom out (-)"
+              >
+                −
+              </button>
+              <button
+                type="button"
+                class="zbtn zpct"
+                id="btn-zoom-reset"
+                aria-label="Reset zoom to 100%"
+                title="Normal size (0)"
+              >
+                100%
+              </button>
+              <button
+                type="button"
+                class="zbtn"
+                id="btn-zoom-in"
+                aria-label="Zoom in"
+                title="Zoom in (+)"
+              >
+                +
+              </button>
+              <button
+                type="button"
+                class="zbtn"
+                id="btn-zoom-fit"
+                aria-label="Fit diagram to box"
+                title="Fit diagram to box (F)"
+              >
+                Fit
+              </button>
+            </div>
+          </div>
+
+          <div class="diag-grid">
+            <div
+              class="stage"
+              id="diagram-stage"
+              tabindex="0"
+              role="region"
+              aria-label="Interactive bakery order-to-delivery diagram"
+            >
+              <svg
+                id="diagram-svg"
+                viewBox="0 0 840 326"
+                role="img"
+                aria-label="Seven-step bakery order-to-delivery process diagram"
+              >
+                <defs>
+                  <marker
+                    id="arr-base"
+                    viewBox="0 0 10 10"
+                    refX="8"
+                    refY="5"
+                    markerWidth="6"
+                    markerHeight="6"
+                    orient="auto"
+                  >
+                    <path d="M0,1 L9,5 L0,9 z" fill="var(--rule-strong)" />
+                  </marker>
+                  <marker
+                    id="arr-active"
+                    viewBox="0 0 10 10"
+                    refX="8"
+                    refY="5"
+                    markerWidth="6"
+                    markerHeight="6"
+                    orient="auto"
+                  >
+                    <path d="M0,1 L9,5 L0,9 z" fill="var(--accent)" />
+                  </marker>
+                </defs>
+                <g id="diagram-viewport" transform="translate(0 0) scale(1)">
+                  <!-- Process arrows -->
+                  <path
+                    class="edge"
+                    data-from="order"
+                    data-to="mix"
+                    d="M 198 66 L 226 66"
+                    marker-end="url(#arr-base)"
+                  />
+                  <path
+                    class="edge"
+                    data-from="mix"
+                    data-to="shape"
+                    d="M 404 66 L 432 66"
+                    marker-end="url(#arr-base)"
+                  />
+                  <path
+                    class="edge"
+                    data-from="shape"
+                    data-to="bake"
+                    d="M 610 66 L 638 66"
+                    marker-end="url(#arr-base)"
+                  />
+                  <path
+                    class="edge"
+                    data-from="bake"
+                    data-to="cool"
+                    d="M 729 104 L 729 216"
+                    marker-end="url(#arr-base)"
+                  />
+                  <path
+                    class="edge"
+                    data-from="cool"
+                    data-to="pack"
+                    d="M 642 258 L 511 258"
+                    marker-end="url(#arr-base)"
+                  />
+                  <path
+                    class="edge"
+                    data-from="pack"
+                    data-to="deliver"
+                    d="M 333 258 L 202 258"
+                    marker-end="url(#arr-base)"
+                  />
+                  <path
+                    class="edge dashed"
+                    data-from="order"
+                    data-to="deliver"
+                    d="M 92 104 L 92 216"
+                    marker-end="url(#arr-base)"
+                  />
+                  <path
+                    class="edge dashed"
+                    data-from="order"
+                    data-to="pack"
+                    d="M 152 104 C 152 162, 420 156, 420 216"
+                    marker-end="url(#arr-base)"
+                  />
+
+                  <!-- Quiet link labels in the middle channel -->
+                  <text class="edge-label" data-from="order" data-to="deliver" x="102" y="164">
+                    Route sheet
+                  </text>
+                  <text class="edge-label" data-from="order" data-to="pack" x="256" y="150">
+                    Allergy &amp; box labels
+                  </text>
+                  <text class="edge-label" data-from="bake" data-to="cool" x="740" y="164">
+                    Rack unload
+                  </text>
+
+                  <!-- 7 Process boxes -->
+                  <g
+                    class="node"
+                    data-id="order"
+                    data-team="front"
+                    tabindex="0"
+                    role="button"
+                    aria-pressed="false"
+                    aria-label="1. Take order, Front counter, 15 minutes"
+                  >
+                    <rect class="box" x="24" y="28" width="174" height="76" rx="2" />
+                    <text class="node-team" x="36" y="48">Front counter</text>
+                    <text class="node-title" x="36" y="69">1. Take order</text>
+                    <text class="node-meta" x="36" y="89">15 min · Cutoff 6 PM</text>
+                  </g>
+
+                  <g
+                    class="node"
+                    data-id="mix"
+                    data-team="bakehouse"
+                    tabindex="0"
+                    role="button"
+                    aria-pressed="false"
+                    aria-label="2. Mix and ferment, Bakehouse, 4 hours"
+                  >
+                    <rect class="box" x="230" y="28" width="174" height="76" rx="2" />
+                    <text class="node-team" x="242" y="48">Bakehouse</text>
+                    <text class="node-title" x="242" y="69">2. Mix &amp; ferment</text>
+                    <text class="node-meta" x="242" y="89">4 hrs · Cold bulk rise</text>
+                  </g>
+
+                  <g
+                    class="node"
+                    data-id="shape"
+                    data-team="bakehouse"
+                    tabindex="0"
+                    role="button"
+                    aria-pressed="false"
+                    aria-label="3. Shape and proof, Bakehouse, 2.5 hours"
+                  >
+                    <rect class="box" x="436" y="28" width="174" height="76" rx="2" />
+                    <text class="node-team" x="448" y="48">Bakehouse</text>
+                    <text class="node-title" x="448" y="69">3. Shape &amp; proof</text>
+                    <text class="node-meta" x="448" y="89">2.5 hrs · Basket proof</text>
+                  </g>
+
+                  <g
+                    class="node bottleneck"
+                    data-id="bake"
+                    data-team="bakehouse"
+                    data-bottleneck="1"
+                    tabindex="0"
+                    role="button"
+                    aria-pressed="true"
+                    aria-label="4. Deck oven bake, Bakehouse, 1.5 hours, bottleneck"
+                  >
+                    <rect class="box" x="642" y="28" width="174" height="76" rx="2" />
+                    <text class="node-team" x="654" y="48">Bakehouse · Bottleneck</text>
+                    <text class="node-title" x="654" y="69">4. Deck oven bake</text>
+                    <text class="node-meta" x="654" y="89">1.5 hrs · 2 decks max</text>
+                  </g>
+
+                  <g
+                    class="node"
+                    data-id="cool"
+                    data-team="bakehouse"
+                    tabindex="0"
+                    role="button"
+                    aria-pressed="false"
+                    aria-label="5. Cool and check, Bakehouse, 1 hour"
+                  >
+                    <rect class="box" x="642" y="220" width="174" height="76" rx="2" />
+                    <text class="node-team" x="654" y="240">Bakehouse</text>
+                    <text class="node-title" x="654" y="261">5. Cool &amp; check</text>
+                    <text class="node-meta" x="654" y="281">1 hr · Crust check</text>
+                  </g>
+
+                  <g
+                    class="node"
+                    data-id="pack"
+                    data-team="front"
+                    tabindex="0"
+                    role="button"
+                    aria-pressed="false"
+                    aria-label="6. Pack and label, Front counter, 45 minutes"
+                  >
+                    <rect class="box" x="333" y="220" width="174" height="76" rx="2" />
+                    <text class="node-team" x="345" y="240">Front counter</text>
+                    <text class="node-title" x="345" y="261">6. Pack &amp; label</text>
+                    <text class="node-meta" x="345" y="281">45 min · Allergy tags</text>
+                  </g>
+
+                  <g
+                    class="node"
+                    data-id="deliver"
+                    data-team="delivery"
+                    tabindex="0"
+                    role="button"
+                    aria-pressed="false"
+                    aria-label="7. Load and deliver, Delivery, 2 hours"
+                  >
+                    <rect class="box" x="24" y="220" width="174" height="76" rx="2" />
+                    <text class="node-team" x="36" y="240">Delivery</text>
+                    <text class="node-title" x="36" y="261">7. Load &amp; deliver</text>
+                    <text class="node-meta" x="36" y="281">2 hrs · 2 vans at 6 AM</text>
+                  </g>
+                </g>
+              </svg>
+              <div class="stage-hint">
+                Drag to pan · Ctrl+wheel or +/−/0/F and arrows when focused · Click any step
+              </div>
+            </div>
+
+            <aside class="detail-card" id="detail-card" aria-live="polite">
+              <div class="detail-top">
+                <div>
+                  <div class="detail-team slip" id="detail-team">Bakehouse · Bottleneck</div>
+                  <h3 class="detail-title" id="detail-title">4. Deck oven bake</h3>
+                </div>
+                <button
+                  type="button"
+                  class="zbtn"
+                  id="detail-clear"
+                  aria-label="Clear selected step"
+                  title="Clear selection"
+                >
+                  ×
+                </button>
+              </div>
+              <div class="detail-meta num" id="detail-meta">
+                <span>Typical time: 1.5 hrs</span>
+                <span>Window: 2:30–4:00 AM</span>
+              </div>
+              <p class="detail-body" id="detail-body">
+                All sourdough boules and country loaves share two steam decks. When wholesale orders
+                exceed 160 loaves, two trays wait 25 minutes for deck recovery.
+              </p>
+              <p class="detail-note" id="detail-note">
+                Hand-off rule: unload only when internal temperature reaches 98 °C and crust colour
+                matches the sample card.
+              </p>
+              <div id="detail-links">
+                <div class="detail-links-label">Connected steps</div>
+                <div class="jump-list" id="detail-jump-list"></div>
+              </div>
+            </aside>
+          </div>
+          <figcaption>FIG. 1 · Morning bakery order-to-delivery flow · Dec 8, 2026</figcaption>
+        </figure>
+      </section>
+
+      <section class="sec with-side" data-section="Step times and hand-off checks">
+        <h2><span class="n">2</span>Hand-off timing and where batches queue</h2>
+        <div class="main">
+          <figure>
+            <table>
+              <thead>
+                <tr>
+                  <th>Step</th>
+                  <th>Team</th>
+                  <th>Typical time</th>
+                  <th>Hand-off check</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>1. Take order</td>
+                  <td>Front counter</td>
+                  <td>15 min</td>
+                  <td>Cutoff locked at 6:00 PM; route and allergy sheets printed</td>
+                </tr>
+                <tr>
+                  <td>2. Mix &amp; ferment</td>
+                  <td>Bakehouse</td>
+                  <td>4 hrs</td>
+                  <td>Dough temperature 24 °C before overnight cold rest</td>
+                </tr>
+                <tr>
+                  <td>3. Shape &amp; proof</td>
+                  <td>Bakehouse</td>
+                  <td>2.5 hrs</td>
+                  <td>Baskets tagged by bake wave (Wave A / Wave B)</td>
+                </tr>
+                <tr>
+                  <td><span class="badge-slip">4. Deck oven bake</span></td>
+                  <td>Bakehouse</td>
+                  <td>1.5 hrs</td>
+                  <td>Two decks hold 80 loaves each; steam recharge takes 12 min</td>
+                </tr>
+                <tr>
+                  <td>5. Cool &amp; check</td>
+                  <td>Bakehouse</td>
+                  <td>1 hr</td>
+                  <td>Loaves rest on wire racks before paper bagging</td>
+                </tr>
+                <tr>
+                  <td>6. Pack &amp; label</td>
+                  <td>Front counter</td>
+                  <td>45 min</td>
+                  <td>Box counts and allergy labels matched to order sheet</td>
+                </tr>
+                <tr>
+                  <td>7. Load &amp; deliver</td>
+                  <td>Delivery</td>
+                  <td>2 hrs</td>
+                  <td>North and South vans depart 6:00 AM; last drop by 8:00 AM</td>
+                </tr>
+              </tbody>
+            </table>
+            <figcaption>FIG. 2 · Step timing breakdown · Dec 8, 2026</figcaption>
+          </figure>
+        </div>
+        <aside class="side">
+          <p>
+            Staggering Wave B shaping by 20 minutes prevents over-proofing while trays wait for the
+            second deck cycle.
+          </p>
+          <p>
+            Click or tap any box above to inspect its upstream and downstream hand-offs without
+            needing hover.
+          </p>
+        </aside>
+      </section>
+    </main>
+
+    <script>
+      (function () {
+        var STEPS = {
+          order: {
+            team: 'Front counter',
+            bottleneck: false,
+            title: '1. Take order',
+            time: '15 min',
+            window: 'Until 6:00 PM',
+            body: 'Counter staff collect cafe standing orders and next-day shop pre-orders into one tally sheet before the 6:00 PM cutoff.',
+            note: 'Hand-off rule: print the mix tally for the bakehouse, allergy stickers for packing, and route slips for the drivers.',
+          },
+          mix: {
+            team: 'Bakehouse',
+            bottleneck: false,
+            title: '2. Mix & ferment',
+            time: '4 hrs',
+            window: '6:30–10:30 PM',
+            body: 'Bakers scale flour, starter, and water in two spiral mixers, complete three folds, and move dough tubs into cold bulk fermentation.',
+            note: 'Hand-off rule: log dough temperature on each tub lid so the early shift knows whether to warm the proof box.',
+          },
+          shape: {
+            team: 'Bakehouse',
+            bottleneck: false,
+            title: '3. Shape & proof',
+            time: '2.5 hrs',
+            window: '12:00–2:30 AM',
+            body: 'Dough is divided, pre-shaped, and placed into floured proofing baskets grouped into Wave A (wholesale) and Wave B (retail).',
+            note: 'Hand-off rule: hold Wave B in the cool room until Wave A clears the first deck cycle.',
+          },
+          bake: {
+            team: 'Bakehouse · Bottleneck',
+            bottleneck: true,
+            title: '4. Deck oven bake',
+            time: '1.5 hrs',
+            window: '2:30–4:00 AM',
+            body: 'All sourdough boules and country loaves share two steam decks. When wholesale orders exceed 160 loaves, two trays wait 25 minutes for deck recovery.',
+            note: 'Hand-off rule: unload only when internal temperature reaches 98 °C and crust colour matches the sample card.',
+          },
+          cool: {
+            team: 'Bakehouse',
+            bottleneck: false,
+            title: '5. Cool & check',
+            time: '1 hr',
+            window: '4:00–5:00 AM',
+            body: 'Fresh loaves rest on open wire racks so steam escapes and the crumb sets before slicing or bagging.',
+            note: 'Hand-off rule: pull any split or pale loaves aside for cafe toast before racks roll to the front counter.',
+          },
+          pack: {
+            team: 'Front counter',
+            bottleneck: false,
+            title: '6. Pack & label',
+            time: '45 min',
+            window: '5:00–5:45 AM',
+            body: 'Morning counter staff bag loaves, attach nut-free and sesame allergy labels from the order sheet, and stack crates by van route.',
+            note: 'Hand-off rule: match crate count against the 6:00 PM order tally before signing the hand-off slip.',
+          },
+          deliver: {
+            team: 'Delivery',
+            bottleneck: false,
+            title: '7. Load & deliver',
+            time: '2 hrs',
+            window: '6:00–8:00 AM',
+            body: 'Two drivers load the North and South vans using the printed route sheet and complete all 18 cafe and doorstep drops by 8:00 AM.',
+            note: 'Hand-off rule: photograph any unattended doorstep drop and log late cafes for next-day route tuning.',
+          },
+        };
+
+        var stage = document.getElementById('diagram-stage');
+        var svg = document.getElementById('diagram-svg');
+        var viewport = document.getElementById('diagram-viewport');
+        var nodes = Array.prototype.slice.call(svg.querySelectorAll('.node'));
+        var edges = Array.prototype.slice.call(svg.querySelectorAll('.edge'));
+        var edgeLabels = Array.prototype.slice.call(svg.querySelectorAll('.edge-label'));
+        var filterBtns = Array.prototype.slice.call(document.querySelectorAll('[data-filter]'));
+
+        var detailTeam = document.getElementById('detail-team');
+        var detailTitle = document.getElementById('detail-title');
+        var detailMeta = document.getElementById('detail-meta');
+        var detailBody = document.getElementById('detail-body');
+        var detailNote = document.getElementById('detail-note');
+        var detailClear = document.getElementById('detail-clear');
+        var detailJumpList = document.getElementById('detail-jump-list');
+
+        var btnOut = document.getElementById('btn-zoom-out');
+        var btnReset = document.getElementById('btn-zoom-reset');
+        var btnIn = document.getElementById('btn-zoom-in');
+        var btnFit = document.getElementById('btn-zoom-fit');
+
+        var activeFilter = 'all';
+        var selectedId = 'bake';
+        var hoveredId = null;
+
+        var MIN_ZOOM = 0.4;
+        var MAX_ZOOM = 2.0;
+        var ZOOM_STEP = 0.1;
+        var state = { scale: 1, x: 0, y: 0 };
+
+        function clamp(v, lo, hi) {
+          return Math.min(hi, Math.max(lo, Math.round(v * 1000) / 1000));
+        }
+
+        function applyTransform() {
+          viewport.setAttribute(
+            'transform',
+            'translate(' + state.x.toFixed(1) + ' ' + state.y.toFixed(1) + ') scale(' + state.scale + ')',
+          );
+          var pct = Math.round(state.scale * 100) + '%';
+          btnReset.textContent = pct;
+          btnReset.setAttribute('aria-label', 'Zoom ' + pct + ', reset to 100%');
+          btnOut.disabled = state.scale <= MIN_ZOOM;
+          btnIn.disabled = state.scale >= MAX_ZOOM;
+        }
+
+        function clientToSvgPoint(clientX, clientY) {
+          var rect = svg.getBoundingClientRect();
+          if (!rect.width || !rect.height) return { x: 420, y: 163 };
+          return {
+            x: ((clientX - rect.left) / rect.width) * 840,
+            y: ((clientY - rect.top) / rect.height) * 326,
+          };
+        }
+
+        function zoomAround(targetScale, anchor) {
+          var next = clamp(targetScale, MIN_ZOOM, MAX_ZOOM);
+          if (next === state.scale) return;
+          var ratio = next / state.scale;
+          state.x = anchor.x - (anchor.x - state.x) * ratio;
+          state.y = anchor.y - (anchor.y - state.y) * ratio;
+          state.scale = next;
+          applyTransform();
+        }
+
+        function resetView() {
+          state = { scale: 1, x: 0, y: 0 };
+          applyTransform();
+        }
+
+        function nodeMatchesFilter(el) {
+          if (activeFilter === 'all') return true;
+          if (activeFilter === 'bottleneck') return el.getAttribute('data-bottleneck') === '1';
+          return el.getAttribute('data-team') === activeFilter;
+        }
+
+        function neighborsOf(id) {
+          var set = {};
+          set[id] = true;
+          edges.forEach(function (edge) {
+            var from = edge.getAttribute('data-from');
+            var to = edge.getAttribute('data-to');
+            if (from === id) set[to] = true;
+            if (to === id) set[from] = true;
+          });
+          return set;
+        }
+
+        function renderDetail() {
+          var step = selectedId ? STEPS[selectedId] : null;
+          if (!step) {
+            detailTeam.textContent = 'Process overview';
+            detailTeam.className = 'detail-team';
+            detailTitle.textContent = 'Select a step to inspect it';
+            detailMeta.innerHTML = '<span>7 steps</span><span>3 teams</span>';
+            detailBody.textContent =
+              'Click or tap any box on the left, or press Tab and Enter, to see its timing, hand-off rule, and direct links.';
+            detailNote.textContent =
+              'Use the filter chips above to focus on Front counter, Bakehouse, Delivery, or the bottleneck step.';
+            detailClear.hidden = true;
+            detailJumpList.innerHTML = '';
+            return;
+          }
+          detailClear.hidden = false;
+          detailTeam.textContent = step.team;
+          detailTeam.className = step.bottleneck ? 'detail-team slip' : 'detail-team';
+          detailTitle.textContent = step.title;
+          detailMeta.innerHTML =
+            '<span>Typical time: ' + step.time + '</span><span>Window: ' + step.window + '</span>';
+          detailBody.textContent = step.body;
+          detailNote.textContent = step.note;
+
+          detailJumpList.innerHTML = '';
+          edges.forEach(function (edge) {
+            var from = edge.getAttribute('data-from');
+            var to = edge.getAttribute('data-to');
+            var targetId = from === selectedId ? to : to === selectedId ? from : null;
+            if (!targetId || !STEPS[targetId]) return;
+            var dir = from === selectedId ? '→ ' : '← ';
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'jump-btn';
+            btn.textContent = dir + STEPS[targetId].title;
+            btn.addEventListener('click', function () {
+              selectedId = targetId;
+              renderState();
+            });
+            detailJumpList.appendChild(btn);
+          });
+        }
+
+        function renderState() {
+          var focusId = hoveredId || selectedId;
+          var linked = focusId ? neighborsOf(focusId) : null;
+
+          nodes.forEach(function (node) {
+            var id = node.getAttribute('data-id');
+            var match = nodeMatchesFilter(node);
+            var isFocused = id === focusId;
+            var isLinked = linked ? Boolean(linked[id]) : true;
+            var dim = !match || (linked && !isLinked);
+            node.classList.toggle('is-dim', Boolean(dim));
+            node.classList.toggle('is-active', isFocused || id === selectedId);
+            node.setAttribute('aria-pressed', String(id === selectedId));
+          });
+
+          edges.forEach(function (edge) {
+            var from = edge.getAttribute('data-from');
+            var to = edge.getAttribute('data-to');
+            var active = Boolean(focusId && (from === focusId || to === focusId));
+            var fromNode = svg.querySelector('.node[data-id="' + from + '"]');
+            var toNode = svg.querySelector('.node[data-id="' + to + '"]');
+            var filterMatch =
+              activeFilter === 'all' ||
+              (fromNode && nodeMatchesFilter(fromNode)) ||
+              (toNode && nodeMatchesFilter(toNode));
+            var dim = !filterMatch || (Boolean(focusId) && !active);
+            edge.classList.toggle('is-active', active);
+            edge.classList.toggle('is-dim', dim);
+            edge.setAttribute('marker-end', active ? 'url(#arr-active)' : 'url(#arr-base)');
+          });
+
+          edgeLabels.forEach(function (lbl) {
+            var from = lbl.getAttribute('data-from');
+            var to = lbl.getAttribute('data-to');
+            var active = !focusId || from === focusId || to === focusId;
+            lbl.classList.toggle('is-dim', !active);
+          });
+
+          renderDetail();
+        }
+
+        // Box hover, focus, click, and keyboard selection
+        nodes.forEach(function (node) {
+          var id = node.getAttribute('data-id');
+          node.addEventListener('mouseenter', function () {
+            hoveredId = id;
+            renderState();
+          });
+          node.addEventListener('mouseleave', function () {
+            hoveredId = null;
+            renderState();
+          });
+          node.addEventListener('focus', function () {
+            hoveredId = id;
+            renderState();
+          });
+          node.addEventListener('blur', function () {
+            if (hoveredId === id) {
+              hoveredId = null;
+              renderState();
+            }
+          });
+          node.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            selectedId = id;
+            renderState();
+          });
+          node.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              ev.stopPropagation();
+              selectedId = id;
+              renderState();
+            }
+          });
+        });
+
+        // Filter chips
+        filterBtns.forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            activeFilter = btn.getAttribute('data-filter') || 'all';
+            filterBtns.forEach(function (b) {
+              b.setAttribute('aria-pressed', String(b === btn));
+            });
+            renderState();
+          });
+        });
+
+        detailClear.addEventListener('click', function () {
+          selectedId = null;
+          renderState();
+        });
+
+        // Toolbar zoom buttons
+        btnOut.addEventListener('click', function () {
+          zoomAround(state.scale - ZOOM_STEP, { x: 420, y: 163 });
+        });
+        btnIn.addEventListener('click', function () {
+          zoomAround(state.scale + ZOOM_STEP, { x: 420, y: 163 });
+        });
+        btnReset.addEventListener('click', resetView);
+        btnFit.addEventListener('click', resetView);
+
+        // Ctrl/Cmd + wheel zooms around pointer; plain wheel scrolls the page
+        stage.addEventListener(
+          'wheel',
+          function (ev) {
+            if (!ev.ctrlKey && !ev.metaKey) return;
+            if (!ev.deltaY) return;
+            ev.preventDefault();
+            var step = ev.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP;
+            zoomAround(state.scale + step, clientToSvgPoint(ev.clientX, ev.clientY));
+          },
+          { passive: false },
+        );
+
+        // Double-click empty stage space zooms in one step
+        stage.addEventListener('dblclick', function (ev) {
+          if (ev.target && ev.target.closest && ev.target.closest('.node')) return;
+          ev.preventDefault();
+          zoomAround(state.scale + ZOOM_STEP, clientToSvgPoint(ev.clientX, ev.clientY));
+        });
+
+        // Drag empty stage space to pan
+        var drag = { active: false, moved: false, startX: 0, startY: 0, origX: 0, origY: 0 };
+        stage.addEventListener('pointerdown', function (ev) {
+          if (ev.target && ev.target.closest && ev.target.closest('.node')) return;
+          stage.focus({ preventScroll: true });
+          drag = {
+            active: true,
+            moved: false,
+            startX: ev.clientX,
+            startY: ev.clientY,
+            origX: state.x,
+            origY: state.y,
+          };
+          if (stage.setPointerCapture) {
+            try {
+              stage.setPointerCapture(ev.pointerId);
+            } catch (e) {}
+          }
+        });
+        stage.addEventListener('pointermove', function (ev) {
+          if (!drag.active) return;
+          var rect = svg.getBoundingClientRect();
+          var sx = rect.width ? 840 / rect.width : 1;
+          var sy = rect.height ? 326 / rect.height : 1;
+          var dx = (ev.clientX - drag.startX) * sx;
+          var dy = (ev.clientY - drag.startY) * sy;
+          if (Math.abs(dx) > 3 || Math.abs(dy) > 3) drag.moved = true;
+          state.x = drag.origX + dx;
+          state.y = drag.origY + dy;
+          applyTransform();
+        });
+        stage.addEventListener('pointerup', function () {
+          drag.active = false;
+        });
+        stage.addEventListener('pointercancel', function () {
+          drag.active = false;
+        });
+        stage.addEventListener('click', function (ev) {
+          if (drag.moved) {
+            drag.moved = false;
+            return;
+          }
+          if (ev.target && ev.target.closest && ev.target.closest('.node')) return;
+          selectedId = null;
+          renderState();
+        });
+
+        // Keyboard controls when the diagram has focus
+        stage.addEventListener('keydown', function (ev) {
+          if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+          if (ev.key === '+' || ev.key === '=') {
+            ev.preventDefault();
+            zoomAround(state.scale + ZOOM_STEP, { x: 420, y: 163 });
+          } else if (ev.key === '-' || ev.key === '_') {
+            ev.preventDefault();
+            zoomAround(state.scale - ZOOM_STEP, { x: 420, y: 163 });
+          } else if (ev.key === '0' || ev.key === 'f' || ev.key === 'F') {
+            ev.preventDefault();
+            resetView();
+          } else if (
+            ev.key === 'ArrowUp' ||
+            ev.key === 'ArrowDown' ||
+            ev.key === 'ArrowLeft' ||
+            ev.key === 'ArrowRight'
+          ) {
+            ev.preventDefault();
+            var step = ev.shiftKey ? 90 : 30;
+            if (ev.key === 'ArrowLeft') state.x += step;
+            if (ev.key === 'ArrowRight') state.x -= step;
+            if (ev.key === 'ArrowUp') state.y += step;
+            if (ev.key === 'ArrowDown') state.y -= step;
+            applyTransform();
+          }
+        });
+
+        applyTransform();
+        renderState();
+      })();
+    </script>
+  </body>
+</html>

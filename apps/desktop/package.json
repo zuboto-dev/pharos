@@ -1,0 +1,33 @@
+{
+  "name": "@pharos/desktop",
+  "version": "0.3.0",
+  "private": true,
+  "description": "Open-source Electron desktop wrapper for Pharos",
+  "license": "Apache-2.0",
+  "homepage": "https://pharos.zuboto.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zuboto-dev/pharos.git",
+    "directory": "apps/desktop"
+  },
+  "type": "module",
+  "main": "./dist/main.js",
+  "engines": {
+    "node": "^22.13.0 || ^24.0.0 || >=26.0.0",
+    "electron": ">=35.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && tsc -p tsconfig.preload.json && node scripts/finalize-preload.mjs",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.preload.json --noEmit",
+    "test": "vitest run",
+    "stage": "node scripts/stage-desktop.mjs",
+    "stage:check": "node scripts/stage-desktop.mjs --check-only"
+  },
+  "dependencies": {
+    "@pharos/server": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "vitest": "^5.0.3"
+  }
+}

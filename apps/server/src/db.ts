@@ -1,0 +1,4465 @@
+import { randomBytes } from 'node:crypto';
+import {
+  copyFileSync,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import type { Readable } from 'node:stream';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  AnswerDecisionInputSchema,
+  AskDecisionInputSchema,
+  AttachFileInputSchema,
+  CreateDocumentCommentInputSchema,
+  CreateItemCommentInputSchema,
+  CreateProjectInputSchema,
+  CreateRequestInputSchema,
+  DEFAULT_SEARCH_LIMIT,
+  DeclineDecisionInputSchema,
+  DeferDecisionInputSchema,
+  MAX_DOCUMENT_FIELD_KEYS,
+  PublishDocumentInputSchema,
+  RenameSectionInputSchema,
+  RenameTitleInputSchema,
+  RenameTopicInputSchema,
+  SEARCH_RESULT_KINDS,
+  SearchWorkspaceInputSchema,
+  SetArchivedInputSchema,
+  ReorderSidebarInputSchema,
+  ResolveCommentInputSchema,
+  UpdateDocumentFieldsInputSchema,
+  UpdateFileLocationInputSchema,
+  UpdateProjectAppearanceInputSchema,
+  UpdateProjectInputSchema,
+  UpdateProjectParentInputSchema,
+  UpsertProgressInputSchema,
+  WorkspaceDataSchema,
+  computeProjectFolders,
+  computeProjectProgress,
+  computeSubprojectRollup,
+  extractReportReferences,
+  findNextDeadline,
+  inferFileLocationType,
+  isValidDocumentFieldKey,
+  lintVisualReportHtml,
+  normalizeVisualReportHtml,
+  validateFileLocation,
+  validateReportCharts,
+  validateReportDiagrams,
+  validateVisualReportHtml,
+  type AnswerDecisionInput,
+  type AskDecisionInput,
+  type AttachFileInput,
+  type AttachedFile,
+  type CreateDocumentCommentInput,
+  type CreateItemCommentInput,
+  type CreateProjectInput,
+  type CreateRequestInput,
+  type Decision,
+  type DecisionActor,
+  type DecisionComment,
+  type DecisionOption,
+  type DeclineDecisionInput,
+  type DeferDecisionInput,
+  type DocumentComment,
+  type DocumentFieldPrimitive,
+  type DocumentFieldValuesInput,
+  type DocumentFieldValuesMap,
+  type FileLocationType,
+  type FilePreviewSection,
+  type FileType,
+  type Item,
+  type ItemComment,
+  type PharosDocument,
+  type Project,
+  type PublishDocumentInput,
+  type RenameSectionInput,
+  type RenameTitleInput,
+  type RenameTopicInput,
+  type SetArchivedInput,
+  type ReorderSidebarInput,
+  type ReportRequest,
+  type ResolveCommentInput,
+  type SearchResultKind,
+  type SearchWorkspaceInput,
+  type SearchWorkspaceResponse,
+  type SidebarReorderEntry,
+  type Stage,
+  type SubprojectRollup,
+  type UpdateDocumentFieldsInput,
+  type UpdateFileLocationInput,
+  type UpdateProjectAppearanceInput,
+  type UpdateProjectInput,
+  type UpdateProjectParentInput,
+  type UpsertProgressInput,
+  type WorkspaceData,
+  type WorkspaceDataInput,
+} from '@pharos/schema';
+import {
+  ensurePharosDirs,
+  formatBytes,
+  inferFileType,
+  inferMimeType,
+  resolvePharosPaths,
+  resolveSafeStoragePath,
+  sanitizeSegment,
+  slugify,
+  type PharosPaths,
+} from './paths.js';
+import {
+  PharosStoreError,
+  type InboxNoteRow,
+  type PharosStorePort,
+  type ProjectSummaryRow,
+  type ReadyTaskRow,
+  type ResolvedCommentResult,
+  type StoredFileContent,
+  type StoredFileDescriptor,
+} from './store-interface.js';
+import {
+  DocumentTextCache,
+  searchWorkspaceCorpus,
+  type CachedDocumentText,
+  type SearchableCorpus,
+  type SearchableDecision,
+  type SearchableDocument,
+  type SearchableFile,
+  type SearchableItem,
+  type SearchableProject,
+} from './search.js';
+
+export {
+  PharosStoreError,
+  type BackupInfo,
+  type DeleteDocumentResult,
+  type DeleteItemResult,
+  type DeleteProjectResult,
+  type DeleteSectionResult,
+  type InboxDecisionRow,
+  type InboxNoteRow,
+  type InboxRequestRow,
+  type InboxResult,
+  type ListInboxOptions,
+  type ListProjectsSummaryFilter,
+  type MarkDocumentViewedResult,
+  type MarkProjectViewedResult,
+  type MaybePromise,
+  type PharosStorePort,
+  type ProjectParentSummary,
+  type ProjectSnapshot,
+  type ProjectSnapshotDocument,
+  type ProjectSnapshotFile,
+  type ProjectSummaryRow,
+  type PublishDocumentResult,
+  type ReadyTaskRow,
+  type RenamedEntityResult,
+  type RenameSectionResult,
+  type RenameTopicResult,
+  type ReorderSidebarResult,
+  type ResolvedCommentResult,
+  type SetArchivedResult,
+  type StorageHealthSummary,
+  type StoredFileContent,
+  type UpdateDocumentFieldsResult,
+  type UpsertProgressResult,
+} from './store-interface.js';
+
+const MAX_ATTACH_FILE_BYTES = 25 * 1024 * 1024; // 25 MB cap for in-memory base64/text MCP payloads
+const MAX_STREAM_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB cap for streamed binary uploads & local file copies
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function todayDateIso(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}_${randomBytes(4).toString('hex')}`;
+}
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || !raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+/** Names once each, in the order given, blanks dropped. */
+function uniqueNames(names: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const raw of names) {
+    const name = raw.trim();
+    if (name && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+/** The saved reviewer list; a row from before the list keeps its one reviewer. */
+function parseReviewers(json: string | null, legacy: string | null): string[] {
+  const list = safeJsonParse<unknown>(json, null);
+  if (Array.isArray(list)) {
+    return uniqueNames(list.filter((n): n is string => typeof n === 'string'));
+  }
+  return legacy ? [legacy] : [];
+}
+
+interface RawProjectRow {
+  id: string;
+  name: string;
+  slug: string;
+  category: string;
+  summary: string;
+  goal: string;
+  status: string;
+  accent: string;
+  icon: string | null;
+  parent_project_id: string | null;
+  pinned: number;
+  archived_at: string | null;
+  sort_order: number;
+  section_name: string | null;
+  current_stage_id: string | null;
+  is_sample: number;
+  last_viewed_at: string | null;
+  updated_at: string;
+}
+
+interface RawStageRow {
+  id: string;
+  project_id: string;
+  title: string;
+  sort_order: number;
+  status: string;
+  summary: string;
+  target_date: string | null;
+}
+
+interface RawItemRow {
+  id: string;
+  project_id: string;
+  stage_id: string | null;
+  title: string;
+  kind: string;
+  status: string;
+  due_date: string | null;
+  summary: string;
+  done_when: string | null;
+  outcomes_json: string;
+  depends_on_json: string;
+  related_docs_json: string;
+  evidence_json: string;
+  claimed_by: string | null;
+  claimed_at: string | null;
+  assignee: string | null;
+  reviewer: string | null;
+  reviewers_json: string | null;
+  priority: string | null;
+  created_by: string | null;
+  created_at: string | null;
+  started_at: string | null;
+  done_at: string | null;
+  archived_at?: string | null;
+  updated_at: string;
+}
+
+interface RawItemCommentRow {
+  id: string;
+  item_id: string;
+  author: string;
+  recipient: string | null;
+  body: string;
+  requires_ack?: number | null;
+  resolved_at: string | null;
+  resolved_by: string | null;
+  created_at: string;
+}
+
+interface RawDocumentRow {
+  id: string;
+  project_id: string;
+  folder: string;
+  title: string;
+  kind: string;
+  summary: string;
+  takeaway: string;
+  certainty: string;
+  html: string;
+  sources_json: string;
+  warnings_json: string;
+  comments_json: string;
+  pinned: number;
+  last_viewed_at: string | null;
+  archived_at?: string | null;
+  updated_at: string;
+}
+
+interface RawDocumentFieldValueRow {
+  document_id: string;
+  key: string;
+  value_json: string;
+  updated_at: string;
+  updated_by: string;
+}
+
+interface RawRequestRow {
+  id: string;
+  project_id: string;
+  document_id: string | null;
+  target_folder: string;
+  prompt: string;
+  kind: string;
+  status: string;
+  reference_files_json: string;
+  result_document_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawDecisionRow {
+  id: string;
+  project_id: string;
+  document_id: string | null;
+  stage_id: string | null;
+  title: string;
+  context: string;
+  options_json: string;
+  recommendation: string | null;
+  status: string;
+  chosen_option: string | null;
+  decided_by: string | null;
+  owner_note: string | null;
+  sources_json: string;
+  due_date: string | null;
+  comments_json?: string | null;
+  updated_at: string;
+}
+
+interface RawFileRow {
+  id: string;
+  project_id: string;
+  name: string;
+  folder: string;
+  file_type: string;
+  mime_type: string | null;
+  size_bytes: number | null;
+  size_label: string;
+  storage_key: string | null;
+  location_type: string | null;
+  location: string | null;
+  certainty: string;
+  summary: string;
+  preview_sections_json: string;
+  updated_at: string;
+}
+
+export class PharosStore implements PharosStorePort {
+  readonly paths: PharosPaths;
+  private readonly db: DatabaseSync;
+  private readonly documentTextCache = new DocumentTextCache();
+  private closed = false;
+
+  constructor(homeOverride?: string) {
+    this.paths = resolvePharosPaths(homeOverride);
+    ensurePharosDirs(this.paths);
+    this.db = new DatabaseSync(this.paths.dbPath);
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+
+      CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL UNIQUE,
+        category TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        status TEXT NOT NULL,
+        accent TEXT NOT NULL DEFAULT 'blue',
+        icon TEXT,
+        parent_project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        archived_at TEXT,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        section_name TEXT,
+        current_stage_id TEXT,
+        is_sample INTEGER NOT NULL DEFAULT 0,
+        last_viewed_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS stages (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        sort_order INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        target_date TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_stages_project ON stages(project_id, sort_order);
+
+      CREATE TABLE IF NOT EXISTS items (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        stage_id TEXT REFERENCES stages(id) ON DELETE SET NULL,
+        title TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        due_date TEXT,
+        summary TEXT NOT NULL,
+        done_when TEXT,
+        outcomes_json TEXT NOT NULL DEFAULT '[]',
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        related_docs_json TEXT NOT NULL DEFAULT '[]',
+        evidence_json TEXT NOT NULL DEFAULT '[]',
+        claimed_by TEXT,
+        claimed_at TEXT,
+        assignee TEXT,
+        reviewer TEXT,
+        reviewers_json TEXT,
+        priority TEXT,
+        created_by TEXT,
+        created_at TEXT,
+        started_at TEXT,
+        done_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_items_project ON items(project_id);
+
+      CREATE TABLE IF NOT EXISTS item_comments (
+        id TEXT PRIMARY KEY,
+        item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+        author TEXT NOT NULL,
+        recipient TEXT,
+        body TEXT NOT NULL,
+        requires_ack INTEGER NOT NULL DEFAULT 0,
+        resolved_at TEXT,
+        resolved_by TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_item_comments_item ON item_comments(item_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS documents (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        folder TEXT NOT NULL,
+        title TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        takeaway TEXT NOT NULL,
+        certainty TEXT NOT NULL DEFAULT 'sourced',
+        html TEXT NOT NULL,
+        sources_json TEXT NOT NULL DEFAULT '[]',
+        warnings_json TEXT NOT NULL DEFAULT '[]',
+        comments_json TEXT NOT NULL DEFAULT '[]',
+        pinned INTEGER NOT NULL DEFAULT 0,
+        last_viewed_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_documents_project ON documents(project_id, folder);
+
+      CREATE TABLE IF NOT EXISTS document_field_values (
+        document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        key TEXT NOT NULL,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        PRIMARY KEY (document_id, key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_document_field_values_doc ON document_field_values(document_id);
+
+      CREATE TABLE IF NOT EXISTS requests (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        document_id TEXT REFERENCES documents(id) ON DELETE SET NULL,
+        target_folder TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        reference_files_json TEXT NOT NULL DEFAULT '[]',
+        result_document_id TEXT REFERENCES documents(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_requests_project ON requests(project_id, status);
+
+      CREATE TABLE IF NOT EXISTS decisions (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        document_id TEXT REFERENCES documents(id) ON DELETE SET NULL,
+        stage_id TEXT REFERENCES stages(id) ON DELETE SET NULL,
+        title TEXT NOT NULL,
+        context TEXT NOT NULL,
+        options_json TEXT NOT NULL,
+        recommendation TEXT,
+        status TEXT NOT NULL,
+        chosen_option TEXT,
+        decided_by TEXT,
+        owner_note TEXT,
+        sources_json TEXT NOT NULL DEFAULT '[]',
+        due_date TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_decisions_project ON decisions(project_id, status);
+
+      CREATE TABLE IF NOT EXISTS files (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        folder TEXT NOT NULL,
+        file_type TEXT NOT NULL,
+        mime_type TEXT,
+        size_bytes INTEGER,
+        size_label TEXT NOT NULL,
+        storage_key TEXT,
+        location_type TEXT,
+        location TEXT,
+        certainty TEXT NOT NULL DEFAULT 'confirmed',
+        summary TEXT NOT NULL,
+        preview_sections_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_files_project ON files(project_id, folder);
+    `);
+    this.migrateSchema();
+  }
+
+  private migrateSchema(): void {
+    const ensureColumn = (table: string, column: string, definition: string) => {
+      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === column)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      }
+    };
+
+    ensureColumn('projects', 'is_sample', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn('projects', 'last_viewed_at', 'TEXT');
+    ensureColumn('projects', 'icon', 'TEXT');
+    ensureColumn(
+      'projects',
+      'parent_project_id',
+      'TEXT REFERENCES projects(id) ON DELETE SET NULL',
+    );
+    ensureColumn('projects', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn('projects', 'archived_at', 'TEXT');
+    ensureColumn('projects', 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn('projects', 'section_name', 'TEXT');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_projects_parent ON projects(parent_project_id)');
+    ensureColumn('items', 'done_when', 'TEXT');
+    ensureColumn('items', 'claimed_by', 'TEXT');
+    ensureColumn('items', 'claimed_at', 'TEXT');
+    for (const col of [
+      'assignee',
+      'reviewer',
+      'priority',
+      'created_by',
+      'created_at',
+      'started_at',
+      'done_at',
+    ]) {
+      ensureColumn('items', col, 'TEXT');
+    }
+    // One reviewer became a list: copy any older single reviewer into the list once
+    ensureColumn('items', 'reviewers_json', 'TEXT');
+    this.db.exec(
+      `UPDATE items SET reviewers_json = json_array(reviewer)
+       WHERE reviewers_json IS NULL AND reviewer IS NOT NULL AND reviewer <> ''`,
+    );
+    ensureColumn('item_comments', 'recipient', 'TEXT');
+    ensureColumn('item_comments', 'requires_ack', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn('item_comments', 'resolved_at', 'TEXT');
+    ensureColumn('item_comments', 'resolved_by', 'TEXT');
+    ensureColumn('documents', 'warnings_json', "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn('documents', 'comments_json', "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn('documents', 'last_viewed_at', 'TEXT');
+    ensureColumn('decisions', 'decided_by', 'TEXT');
+    ensureColumn('decisions', 'comments_json', "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn('files', 'location_type', 'TEXT');
+    ensureColumn('files', 'location', 'TEXT');
+    // The owner can archive a report or a task: hidden by default, kept, and taken back
+    ensureColumn('documents', 'archived_at', 'TEXT');
+    ensureColumn('items', 'archived_at', 'TEXT');
+  }
+
+  close(): void {
+    if (!this.closed) {
+      this.closed = true;
+      this.documentTextCache.clear();
+      this.db.close();
+    }
+  }
+
+  getDataVersion(): number {
+    const row = this.db.prepare('PRAGMA data_version').get() as
+      { data_version?: number } | undefined;
+    return Number(row?.data_version ?? 0);
+  }
+
+  private withTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
+  }
+
+  // ── Row mappers ────────────────────────────────────────────────────────────
+
+  private mapProject(row: RawProjectRow): Project {
+    return {
+      id: row.id,
+      name: row.name,
+      slug: row.slug,
+      category: row.category,
+      summary: row.summary,
+      goal: row.goal,
+      status: row.status as Project['status'],
+      accent: row.accent as Project['accent'],
+      ...(row.icon ? { icon: row.icon } : {}),
+      ...(row.parent_project_id ? { parentProjectId: row.parent_project_id } : {}),
+      pinned: row.pinned === 1,
+      ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
+      sortOrder: Number(row.sort_order ?? 0),
+      ...(row.section_name ? { sectionName: row.section_name } : {}),
+      currentStageId: row.current_stage_id,
+      isSample: row.is_sample === 1,
+      ...(row.last_viewed_at ? { lastViewedAt: row.last_viewed_at } : {}),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private mapStage(row: RawStageRow): Stage {
+    return {
+      id: row.id,
+      projectId: row.project_id,
+      title: row.title,
+      order: row.sort_order,
+      status: row.status as Stage['status'],
+      summary: row.summary,
+      ...(row.target_date ? { targetDate: row.target_date } : {}),
+    };
+  }
+
+  private mapItemComment(row: RawItemCommentRow): ItemComment {
+    return {
+      id: row.id,
+      itemId: row.item_id,
+      author: row.author,
+      ...(row.recipient ? { to: row.recipient } : {}),
+      body: row.body,
+      ...(row.requires_ack ? { requiresAck: true } : {}),
+      ...(row.resolved_at ? { resolvedAt: row.resolved_at } : {}),
+      ...(row.resolved_by ? { resolvedBy: row.resolved_by } : {}),
+      createdAt: row.created_at,
+    };
+  }
+
+  private mapItem(row: RawItemRow, comments: ItemComment[] = []): Item {
+    return {
+      id: row.id,
+      projectId: row.project_id,
+      ...(row.stage_id ? { stageId: row.stage_id } : {}),
+      title: row.title,
+      kind: row.kind as Item['kind'],
+      status: row.status as Item['status'],
+      ...(row.due_date ? { dueDate: row.due_date } : {}),
+      summary: row.summary,
+      ...(row.done_when ? { doneWhen: row.done_when } : {}),
+      outcomes: safeJsonParse<string[]>(row.outcomes_json, []),
+      dependsOnItemIds: safeJsonParse<string[]>(row.depends_on_json, []),
+      relatedDocumentIds: safeJsonParse<string[]>(row.related_docs_json, []),
+      evidenceFileIds: safeJsonParse<string[]>(row.evidence_json, []),
+      ...(row.claimed_by ? { claimedBy: row.claimed_by } : {}),
+      ...(row.claimed_at ? { claimedAt: row.claimed_at } : {}),
+      ...(row.assignee ? { assignee: row.assignee } : {}),
+      ...(() => {
+        const reviewers = parseReviewers(row.reviewers_json, row.reviewer);
+        return reviewers.length > 0 ? { reviewers } : {};
+      })(),
+      ...(row.priority === 'high' || row.priority === 'normal' || row.priority === 'low'
+        ? { priority: row.priority }
+        : {}),
+      ...(row.created_by ? { createdBy: row.created_by } : {}),
+      ...(row.created_at ? { createdAt: row.created_at } : {}),
+      ...(row.started_at ? { startedAt: row.started_at } : {}),
+      ...(row.done_at ? { doneAt: row.done_at } : {}),
+      ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
+      comments,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private mapDocumentFieldValues(
+    rows: readonly RawDocumentFieldValueRow[],
+  ): Map<string, DocumentFieldValuesMap> {
+    const byDoc = new Map<string, DocumentFieldValuesMap>();
+    for (const row of rows) {
+      if (!isValidDocumentFieldKey(row.key)) continue;
+      const parsed = safeJsonParse<unknown>(row.value_json, undefined);
+      if (typeof parsed !== 'string' && typeof parsed !== 'boolean') continue;
+      let map = byDoc.get(row.document_id);
+      if (!map) {
+        map = {};
+        byDoc.set(row.document_id, map);
+      }
+      map[row.key] = {
+        value: parsed as DocumentFieldPrimitive,
+        updatedAt: row.updated_at,
+        updatedBy: row.updated_by,
+      };
+    }
+    return byDoc;
+  }
+
+  private getDocumentFieldValuesMap(docId: string): DocumentFieldValuesMap | undefined {
+    const rows = this.db
+      .prepare(
+        'SELECT document_id, key, value_json, updated_at, updated_by FROM document_field_values WHERE document_id = ? ORDER BY key ASC',
+      )
+      .all(docId) as unknown as RawDocumentFieldValueRow[];
+    const map = this.mapDocumentFieldValues(rows).get(docId);
+    return map && Object.keys(map).length > 0 ? map : undefined;
+  }
+
+  private mapDocument(row: RawDocumentRow, fieldValues?: DocumentFieldValuesMap): PharosDocument {
+    return {
+      id: row.id,
+      projectId: row.project_id,
+      folder: row.folder,
+      topic: row.folder,
+      title: row.title,
+      kind: row.kind as PharosDocument['kind'],
+      summary: row.summary,
+      takeaway: row.takeaway,
+      certainty: row.certainty as PharosDocument['certainty'],
+      html: row.html,
+      sourceFileIds: safeJsonParse<string[]>(row.sources_json, []),
+      qualityWarnings: safeJsonParse<string[]>(row.warnings_json, []),
+      comments: safeJsonParse<DocumentComment[]>(row.comments_json, []),
+      pinned: row.pinned === 1,
+      ...(fieldValues && Object.keys(fieldValues).length > 0 ? { fieldValues } : {}),
+      ...(row.last_viewed_at ? { lastViewedAt: row.last_viewed_at } : {}),
+      ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private mapRequest(row: RawRequestRow): ReportRequest {
+    return {
+      id: row.id,
+      projectId: row.project_id,
+      ...(row.document_id ? { documentId: row.document_id } : {}),
+      targetFolder: row.target_folder,
+      prompt: row.prompt,
+      kind: row.kind as ReportRequest['kind'],
+      status: row.status as ReportRequest['status'],
+      referenceFileIds: safeJsonParse<string[]>(row.reference_files_json, []),
+      ...(row.result_document_id ? { resultDocumentId: row.result_document_id } : {}),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private mapDecision(row: RawDecisionRow): Decision {
+    return {
+      id: row.id,
+      projectId: row.project_id,
+      ...(row.document_id ? { documentId: row.document_id } : {}),
+      ...(row.stage_id ? { stageId: row.stage_id } : {}),
+      title: row.title,
+      context: row.context,
+      options: safeJsonParse<DecisionOption[]>(row.options_json, []),
+      status: row.status as Decision['status'],
+      ...(row.chosen_option ? { chosenOptionId: row.chosen_option } : {}),
+      ...(row.decided_by ? { decidedBy: row.decided_by as DecisionActor } : {}),
+      ...(row.owner_note ? { ownerNote: row.owner_note } : {}),
+      sourceFileIds: safeJsonParse<string[]>(row.sources_json, []),
+      ...(row.due_date ? { dueDate: row.due_date } : {}),
+      comments: safeJsonParse<DecisionComment[]>(row.comments_json ?? null, []),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private mapFile(row: RawFileRow): AttachedFile {
+    let hasContent = false;
+    if (row.storage_key) {
+      try {
+        hasContent = existsSync(resolveSafeStoragePath(this.paths.filesDir, row.storage_key));
+      } catch {
+        hasContent = false;
+      }
+    }
+    return {
+      id: row.id,
+      projectId: row.project_id,
+      name: row.name,
+      folder: row.folder,
+      topic: row.folder,
+      fileType: row.file_type as AttachedFile['fileType'],
+      ...(row.mime_type ? { mimeType: row.mime_type } : {}),
+      sizeLabel: row.size_label,
+      hasContent,
+      ...(row.location_type
+        ? { locationType: row.location_type as FileLocationType }
+        : hasContent
+          ? { locationType: 'attached' as const }
+          : {}),
+      ...(row.location ? { location: row.location } : {}),
+      certainty: row.certainty as AttachedFile['certainty'],
+      updatedAt: row.updated_at,
+      summary: row.summary,
+      previewSections: safeJsonParse<FilePreviewSection[]>(row.preview_sections_json, []),
+    };
+  }
+
+  // ── Lookups & Full Workspace Read ──────────────────────────────────────────
+
+  countProjects(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM projects').get() as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  resolveProject(idOrSlug: string): Project {
+    const row = this.db
+      .prepare('SELECT * FROM projects WHERE id = ? OR slug = ? LIMIT 1')
+      .get(idOrSlug, idOrSlug) as RawProjectRow | undefined;
+    if (!row) {
+      throw new PharosStoreError(`Project not found: ${idOrSlug}`, 404);
+    }
+    return this.mapProject(row);
+  }
+
+  getWorkspace(): WorkspaceData {
+    const projects = (
+      this.db
+        .prepare('SELECT * FROM projects ORDER BY sort_order ASC, rowid ASC')
+        .all() as unknown as RawProjectRow[]
+    ).map((r) => this.mapProject(r));
+    const stages = (
+      this.db
+        .prepare('SELECT * FROM stages ORDER BY project_id ASC, sort_order ASC')
+        .all() as unknown as RawStageRow[]
+    ).map((r) => this.mapStage(r));
+    const commentRows = this.db
+      .prepare('SELECT * FROM item_comments ORDER BY created_at ASC, rowid ASC')
+      .all() as unknown as RawItemCommentRow[];
+    const commentsByItemId = new Map<string, ItemComment[]>();
+    for (const row of commentRows) {
+      const mapped = this.mapItemComment(row);
+      const list = commentsByItemId.get(mapped.itemId);
+      if (list) list.push(mapped);
+      else commentsByItemId.set(mapped.itemId, [mapped]);
+    }
+    const items = (
+      this.db.prepare('SELECT * FROM items ORDER BY rowid ASC').all() as unknown as RawItemRow[]
+    ).map((r) => this.mapItem(r, commentsByItemId.get(r.id) ?? []));
+    const fieldValueRows = this.db
+      .prepare(
+        'SELECT document_id, key, value_json, updated_at, updated_by FROM document_field_values ORDER BY document_id ASC, key ASC',
+      )
+      .all() as unknown as RawDocumentFieldValueRow[];
+    const fieldValuesByDocId = this.mapDocumentFieldValues(fieldValueRows);
+    const documents = (
+      this.db
+        .prepare('SELECT * FROM documents ORDER BY updated_at DESC, rowid DESC')
+        .all() as unknown as RawDocumentRow[]
+    ).map((r) => this.mapDocument(r, fieldValuesByDocId.get(r.id)));
+    const requests = (
+      this.db
+        .prepare('SELECT * FROM requests ORDER BY created_at DESC, rowid DESC')
+        .all() as unknown as RawRequestRow[]
+    ).map((r) => this.mapRequest(r));
+    const decisions = (
+      this.db
+        .prepare('SELECT * FROM decisions ORDER BY updated_at DESC, rowid DESC')
+        .all() as unknown as RawDecisionRow[]
+    ).map((r) => this.mapDecision(r));
+    const files = (
+      this.db.prepare('SELECT * FROM files ORDER BY rowid ASC').all() as unknown as RawFileRow[]
+    ).map((r) => this.mapFile(r));
+
+    return { projects, stages, items, documents, requests, decisions, files };
+  }
+
+  // ── Seed / Reset ───────────────────────────────────────────────────────────
+
+  seedIfEmpty(
+    data: WorkspaceDataInput,
+    starterFiles?: ReadonlyArray<{ fileId: string; content: string | Buffer }>,
+  ): boolean {
+    if (this.countProjects() > 0) return false;
+    this.replaceWorkspace(data, starterFiles);
+    return true;
+  }
+
+  replaceWorkspace(
+    raw: WorkspaceDataInput,
+    starterFiles?: ReadonlyArray<{ fileId: string; content: string | Buffer }>,
+  ): void {
+    const data = WorkspaceDataSchema.parse(raw);
+    const starterById = new Map((starterFiles ?? []).map((f) => [f.fileId, f.content]));
+
+    this.withTransaction(() => {
+      this.db.exec(`
+        DELETE FROM decisions;
+        DELETE FROM requests;
+        DELETE FROM document_field_values;
+        DELETE FROM documents;
+        DELETE FROM item_comments;
+        DELETE FROM items;
+        DELETE FROM stages;
+        DELETE FROM files;
+        DELETE FROM projects;
+      `);
+
+      // Validate 1-level parent links before inserting (parents first so FK holds in any order)
+      const projById = new Map(data.projects.map((p) => [p.id, p]));
+      for (const p of data.projects) {
+        if (!p.parentProjectId) continue;
+        if (p.parentProjectId === p.id) {
+          throw new PharosStoreError(`Project "${p.id}" cannot be its own parent`, 400);
+        }
+        const parent = projById.get(p.parentProjectId);
+        if (!parent) {
+          throw new PharosStoreError(`Parent project not found: ${p.parentProjectId}`, 404);
+        }
+        if (parent.parentProjectId) {
+          throw new PharosStoreError(
+            `Subprojects cannot be nested deeper than 1 level ("${parent.name}" is already a subproject)`,
+            400,
+          );
+        }
+      }
+      const orderedProjects = [
+        ...data.projects.filter((p) => !p.parentProjectId),
+        ...data.projects.filter((p) => Boolean(p.parentProjectId)),
+      ];
+
+      const insProj = this.db.prepare(`
+        INSERT INTO projects (id, name, slug, category, summary, goal, status, accent, icon, parent_project_id, pinned, archived_at, sort_order, section_name, current_stage_id, is_sample, last_viewed_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const [idx, p] of orderedProjects.entries()) {
+        insProj.run(
+          p.id,
+          p.name,
+          p.slug,
+          p.category,
+          p.summary,
+          p.goal,
+          p.status,
+          p.accent,
+          p.icon ?? null,
+          p.parentProjectId ?? null,
+          p.pinned ? 1 : 0,
+          p.archivedAt ?? null,
+          p.sortOrder ?? idx,
+          p.sectionName ?? null,
+          p.currentStageId,
+          p.isSample ? 1 : 0,
+          p.lastViewedAt ?? null,
+          p.updatedAt,
+        );
+      }
+
+      const insStage = this.db.prepare(`
+        INSERT INTO stages (id, project_id, title, sort_order, status, summary, target_date)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const s of data.stages) {
+        insStage.run(
+          s.id,
+          s.projectId,
+          s.title,
+          s.order,
+          s.status,
+          s.summary,
+          s.targetDate ?? null,
+        );
+      }
+
+      const insItem = this.db.prepare(`
+        INSERT INTO items (id, project_id, stage_id, title, kind, status, due_date, summary, done_when, outcomes_json, depends_on_json, related_docs_json, evidence_json, claimed_by, claimed_at, assignee, reviewer, reviewers_json, priority, created_by, created_at, started_at, done_at, archived_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      const insComment = this.db.prepare(`
+        INSERT INTO item_comments (id, item_id, author, recipient, body, requires_ack, resolved_at, resolved_by, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const i of data.items) {
+        insItem.run(
+          i.id,
+          i.projectId,
+          i.stageId ?? null,
+          i.title,
+          i.kind,
+          i.status,
+          i.dueDate ?? null,
+          i.summary,
+          i.doneWhen ?? null,
+          JSON.stringify(i.outcomes ?? []),
+          JSON.stringify(i.dependsOnItemIds ?? []),
+          JSON.stringify(i.relatedDocumentIds ?? []),
+          JSON.stringify(i.evidenceFileIds ?? []),
+          i.claimedBy ?? null,
+          i.claimedAt ?? null,
+          i.assignee ?? null,
+          i.reviewers?.[0] ?? null,
+          i.reviewers && i.reviewers.length > 0 ? JSON.stringify(i.reviewers) : null,
+          i.priority ?? null,
+          i.createdBy ?? null,
+          i.createdAt ?? null,
+          i.startedAt ?? null,
+          i.doneAt ?? null,
+          i.archivedAt ?? null,
+          i.updatedAt,
+        );
+        for (const c of i.comments ?? []) {
+          insComment.run(
+            c.id,
+            i.id,
+            c.author,
+            c.to ?? null,
+            c.body,
+            c.requiresAck ? 1 : 0,
+            c.resolvedAt ?? null,
+            c.resolvedBy ?? null,
+            c.createdAt,
+          );
+        }
+      }
+
+      const insDoc = this.db.prepare(`
+        INSERT INTO documents (id, project_id, folder, title, kind, summary, takeaway, certainty, html, sources_json, warnings_json, comments_json, pinned, last_viewed_at, archived_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      const insFieldVal = this.db.prepare(`
+        INSERT INTO document_field_values (document_id, key, value_json, updated_at, updated_by)
+        VALUES (?, ?, ?, ?, ?)
+      `);
+      for (const d of data.documents) {
+        const normalizedHtml = normalizeVisualReportHtml(d.html, d.title);
+        const warnings =
+          d.qualityWarnings.length > 0
+            ? d.qualityWarnings
+            : lintVisualReportHtml(normalizedHtml, {
+                takeaway: d.takeaway,
+                sourceFileIds: d.sourceFileIds,
+              }).warnings;
+        insDoc.run(
+          d.id,
+          d.projectId,
+          d.folder,
+          d.title,
+          d.kind,
+          d.summary,
+          d.takeaway,
+          d.certainty,
+          normalizedHtml,
+          JSON.stringify(d.sourceFileIds ?? []),
+          JSON.stringify(warnings),
+          JSON.stringify(d.comments ?? []),
+          d.pinned ? 1 : 0,
+          d.lastViewedAt ?? null,
+          d.archivedAt ?? null,
+          d.updatedAt,
+        );
+        if (d.fieldValues) {
+          for (const [key, entry] of Object.entries(d.fieldValues)) {
+            insFieldVal.run(
+              d.id,
+              key,
+              JSON.stringify(entry.value),
+              entry.updatedAt,
+              entry.updatedBy,
+            );
+          }
+        }
+      }
+
+      const insReq = this.db.prepare(`
+        INSERT INTO requests (id, project_id, document_id, target_folder, prompt, kind, status, reference_files_json, result_document_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const r of data.requests) {
+        insReq.run(
+          r.id,
+          r.projectId,
+          r.documentId ?? null,
+          r.targetFolder,
+          r.prompt,
+          r.kind,
+          r.status,
+          JSON.stringify(r.referenceFileIds ?? []),
+          r.resultDocumentId ?? null,
+          r.createdAt,
+          r.updatedAt,
+        );
+      }
+
+      const insDec = this.db.prepare(`
+        INSERT INTO decisions (id, project_id, document_id, stage_id, title, context, options_json, recommendation, status, chosen_option, decided_by, owner_note, sources_json, due_date, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const d of data.decisions) {
+        const rec = d.options.find((o) => o.recommended)?.id ?? null;
+        insDec.run(
+          d.id,
+          d.projectId,
+          d.documentId ?? null,
+          d.stageId ?? null,
+          d.title,
+          d.context,
+          JSON.stringify(d.options),
+          rec,
+          d.status,
+          d.chosenOptionId ?? null,
+          d.decidedBy ?? null,
+          d.ownerNote ?? null,
+          JSON.stringify(d.sourceFileIds ?? []),
+          d.dueDate ?? null,
+          d.updatedAt,
+        );
+      }
+
+      // Pre-validate every file location before writing any starter bytes to disk
+      const preparedFiles = data.files.map((f) => {
+        const content = starterById.get(f.id);
+        const hasStarterContent = content !== undefined;
+        const location = f.location?.trim() || null;
+        const locationType =
+          f.locationType ??
+          (location
+            ? inferFileLocationType(location, hasStarterContent)
+            : hasStarterContent
+              ? 'attached'
+              : null);
+        if (locationType || location) {
+          const locCheck = validateFileLocation(locationType ?? undefined, location);
+          if (!locCheck.ok) {
+            throw new PharosStoreError(locCheck.error, 400);
+          }
+        }
+        return { f, content, locationType, location };
+      });
+
+      const insFile = this.db.prepare(`
+        INSERT INTO files (id, project_id, name, folder, file_type, mime_type, size_bytes, size_label, storage_key, location_type, location, certainty, summary, preview_sections_json, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const { f, content, locationType, location } of preparedFiles) {
+        let storageKey: string | null = null;
+        let sizeBytes: number | null = null;
+        let sizeLabel = f.sizeLabel;
+        const mimeType = inferMimeType(f.name, f.mimeType);
+        if (content !== undefined) {
+          const buf = typeof content === 'string' ? Buffer.from(content, 'utf-8') : content;
+          storageKey = join(
+            sanitizeSegment(f.projectId, 'project'),
+            `${sanitizeSegment(f.id, 'file')}-${sanitizeSegment(f.name, 'attachment')}`,
+          );
+          const abs = resolveSafeStoragePath(this.paths.filesDir, storageKey);
+          mkdirSync(dirname(abs), { recursive: true, mode: 0o700 });
+          writeFileSync(abs, buf);
+          sizeBytes = buf.byteLength;
+          sizeLabel = formatBytes(sizeBytes);
+        }
+        insFile.run(
+          f.id,
+          f.projectId,
+          f.name,
+          f.topic ?? f.folder,
+          f.fileType,
+          mimeType,
+          sizeBytes,
+          sizeLabel,
+          storageKey,
+          locationType,
+          location,
+          f.certainty,
+          f.summary,
+          JSON.stringify(f.previewSections ?? []),
+          f.updatedAt,
+        );
+      }
+    });
+    this.documentTextCache.clear();
+  }
+
+  // ── MCP Read Tools ─────────────────────────────────────────────────────────
+
+  /** What agents read: the workspace without the reports and tasks the owner archived. */
+  private withoutArchived(ws: WorkspaceData): WorkspaceData {
+    return {
+      ...ws,
+      items: ws.items.filter((i) => !i.archivedAt),
+      documents: ws.documents.filter((d) => !d.archivedAt),
+    };
+  }
+
+  private buildProjectSummaryRows(ws: WorkspaceData): ProjectSummaryRow[] {
+    const today = todayDateIso();
+    const baseRows = ws.projects.map((project) => {
+      const stages = ws.stages.filter((s) => s.projectId === project.id);
+      const items = ws.items.filter((i) => i.projectId === project.id);
+      const docs = ws.documents.filter((d) => d.projectId === project.id);
+      const files = ws.files.filter((f) => f.projectId === project.id);
+      const openDecisions = ws.decisions.filter(
+        (d) => d.projectId === project.id && d.status === 'open',
+      ).length;
+      const openRequests = ws.requests.filter(
+        (r) => r.projectId === project.id && r.status === 'open',
+      ).length;
+      const prog = computeProjectProgress(stages, items);
+      const currentStage =
+        stages.find((s) => s.id === project.currentStageId)?.title ??
+        stages.find((s) => s.status === 'active')?.title ??
+        null;
+      const next = findNextDeadline(items, stages, today);
+
+      return {
+        id: project.id,
+        name: project.name,
+        slug: project.slug,
+        category: project.category,
+        summary: project.summary,
+        goal: project.goal,
+        status: project.status,
+        parentProjectId: project.parentProjectId ?? null,
+        pinned: Boolean(project.pinned),
+        archivedAt: project.archivedAt ?? null,
+        sortOrder: project.sortOrder ?? 0,
+        sectionName: project.sectionName ?? null,
+        subprojectCount: 0,
+        subprojectRollup: null as SubprojectRollup | null,
+        isSample: project.isSample,
+        currentStage,
+        progressPercent: prog.percent,
+        completedStages: prog.completedStages,
+        totalStages: prog.totalStages,
+        openDecisions,
+        openRequests,
+        documentCount: docs.length,
+        fileCount: files.length,
+        nextDeadline: next
+          ? { title: next.title, dueDate: next.dueDate, daysUntil: next.daysUntil }
+          : null,
+        lastViewedAt: project.lastViewedAt ?? null,
+        updatedAt: project.updatedAt,
+      };
+    });
+
+    const childrenByParent = new Map<string, ProjectSummaryRow[]>();
+    for (const row of baseRows) {
+      if (!row.parentProjectId) continue;
+      const list = childrenByParent.get(row.parentProjectId);
+      if (list) list.push(row);
+      else childrenByParent.set(row.parentProjectId, [row]);
+    }
+
+    return baseRows.map((row) => {
+      const children = childrenByParent.get(row.id) ?? [];
+      if (children.length === 0) return row;
+      return {
+        ...row,
+        subprojectCount: children.length,
+        subprojectRollup: computeSubprojectRollup(children),
+      };
+    });
+  }
+
+  listProjectsSummary(filter?: {
+    status?: Project['status'];
+    category?: string;
+    parentProjectId?: string;
+  }): ProjectSummaryRow[] {
+    const ws = this.withoutArchived(this.getWorkspace());
+    let resolvedParentFilter: string | 'root' | undefined;
+    if (filter?.parentProjectId) {
+      const raw = filter.parentProjectId.trim();
+      resolvedParentFilter = raw.toLowerCase() === 'root' ? 'root' : this.resolveProject(raw).id;
+    }
+
+    return this.buildProjectSummaryRows(ws)
+      .filter((p) => !filter?.status || p.status === filter.status)
+      .filter(
+        (p) =>
+          !filter?.category || p.category.toLowerCase() === filter.category.trim().toLowerCase(),
+      )
+      .filter((p) => {
+        if (!resolvedParentFilter) return true;
+        if (resolvedParentFilter === 'root') return p.parentProjectId === null;
+        return p.parentProjectId === resolvedParentFilter;
+      });
+  }
+
+  getProjectSnapshot(idOrSlug: string, opts?: { includeArchived?: boolean }) {
+    const project = this.resolveProject(idOrSlug);
+    const all = this.getWorkspace();
+    const ws = opts?.includeArchived ? all : this.withoutArchived(all);
+    const stages = ws.stages.filter((s) => s.projectId === project.id);
+    const items = ws.items.filter((i) => i.projectId === project.id);
+    const docs = ws.documents.filter((d) => d.projectId === project.id);
+    const files = ws.files.filter((f) => f.projectId === project.id);
+    const requests = ws.requests.filter((r) => r.projectId === project.id);
+    const decisions = ws.decisions.filter((d) => d.projectId === project.id);
+    const progress = computeProjectProgress(stages, items);
+    const folders = computeProjectFolders(docs, files);
+
+    const allSummaries = this.buildProjectSummaryRows(ws);
+    const parentRow = project.parentProjectId
+      ? ws.projects.find((p) => p.id === project.parentProjectId)
+      : undefined;
+    const subprojects = allSummaries.filter((s) => s.parentProjectId === project.id);
+    const subprojectRollup = computeSubprojectRollup(subprojects);
+
+    return {
+      project,
+      parentProject: parentRow
+        ? {
+            id: parentRow.id,
+            name: parentRow.name,
+            slug: parentRow.slug,
+            category: parentRow.category,
+            status: parentRow.status,
+          }
+        : null,
+      subprojects,
+      subprojectRollup,
+      progress,
+      stages,
+      items,
+      folders,
+      topics: folders,
+      documents: docs.map(({ html: _html, ...meta }) => ({
+        ...meta,
+        reportUrl: `/reports/${meta.id}`,
+      })),
+      files: files.map((f) => ({
+        id: f.id,
+        name: f.name,
+        folder: f.folder,
+        topic: f.folder,
+        fileType: f.fileType,
+        sizeLabel: f.sizeLabel,
+        hasContent: Boolean(f.hasContent),
+        locationType: f.locationType ?? 'attached',
+        location: f.location ?? null,
+        certainty: f.certainty,
+        summary: f.summary,
+        updatedAt: f.updatedAt,
+        contentUrl: f.hasContent ? `/api/files/${f.id}/content` : null,
+      })),
+      openRequests: requests.filter((r) => r.status === 'open'),
+      decisions,
+    };
+  }
+
+  listInbox(opts?: { projectId?: string; forAgent?: string; includeResolved?: boolean }) {
+    // Archived reports and tasks stay out; a task still waits on (or is freed by) an archived one
+    const all = this.getWorkspace();
+    const ws = this.withoutArchived(all);
+    let filterProjectId: string | undefined;
+    if (opts?.projectId) {
+      filterProjectId = this.resolveProject(opts.projectId).id;
+    }
+
+    const projectNameById = new Map(ws.projects.map((p) => [p.id, p.name]));
+    const includeResolved = Boolean(opts?.includeResolved);
+    const targetAgent = opts?.forAgent?.trim().toLowerCase() || undefined;
+
+    const requests = ws.requests
+      .filter((r) => !filterProjectId || r.projectId === filterProjectId)
+      .filter((r) => (includeResolved ? true : r.status === 'open'))
+      .map((r) => ({ ...r, projectName: projectNameById.get(r.projectId) ?? r.projectId }));
+
+    const decisions = ws.decisions
+      .filter((d) => !filterProjectId || d.projectId === filterProjectId)
+      .filter((d) => (includeResolved ? true : d.status === 'open'))
+      .map((d) => ({ ...d, projectName: projectNameById.get(d.projectId) ?? d.projectId }));
+
+    const itemById = new Map(all.items.map((i) => [i.id, i]));
+    const stageOrderById = new Map(ws.stages.map((s) => [s.id, s.order]));
+    const cmpText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+    const ready: ReadyTaskRow[] = ws.items
+      .filter((item) => !filterProjectId || item.projectId === filterProjectId)
+      .filter((item) => item.status === 'open')
+      .filter((item) => !item.claimedBy)
+      .filter((item) =>
+        item.dependsOnItemIds.every((depId) => itemById.get(depId)?.status === 'done'),
+      )
+      .sort((a, b) => {
+        const byProject = cmpText(a.projectId, b.projectId);
+        if (byProject !== 0) return byProject;
+        const orderA = a.stageId
+          ? (stageOrderById.get(a.stageId) ?? Number.MAX_SAFE_INTEGER)
+          : Number.MAX_SAFE_INTEGER;
+        const orderB = b.stageId
+          ? (stageOrderById.get(b.stageId) ?? Number.MAX_SAFE_INTEGER)
+          : Number.MAX_SAFE_INTEGER;
+        if (orderA !== orderB) return orderA - orderB;
+        return cmpText(a.id, b.id);
+      })
+      .map((item) => ({
+        id: item.id,
+        projectId: item.projectId,
+        title: item.title,
+        stageId: item.stageId ?? null,
+      }));
+
+    const allNotes: InboxNoteRow[] = [];
+    for (const item of ws.items) {
+      if (filterProjectId && item.projectId !== filterProjectId) continue;
+      for (const c of item.comments ?? []) {
+        allNotes.push({
+          id: c.id,
+          projectId: item.projectId,
+          projectName: projectNameById.get(item.projectId) ?? item.projectId,
+          targetKind: 'item',
+          targetId: item.id,
+          targetTitle: item.title,
+          author: c.author,
+          ...(c.to ? { to: c.to } : {}),
+          body: c.body,
+          ...(c.resolvedAt ? { resolvedAt: c.resolvedAt } : {}),
+          ...(c.resolvedBy ? { resolvedBy: c.resolvedBy } : {}),
+          createdAt: c.createdAt,
+        });
+      }
+    }
+    for (const doc of ws.documents) {
+      if (filterProjectId && doc.projectId !== filterProjectId) continue;
+      for (const c of doc.comments ?? []) {
+        allNotes.push({
+          id: c.id,
+          projectId: doc.projectId,
+          projectName: projectNameById.get(doc.projectId) ?? doc.projectId,
+          targetKind: 'document',
+          targetId: doc.id,
+          targetTitle: doc.title,
+          author: c.author,
+          ...(c.to ? { to: c.to } : {}),
+          body: c.body,
+          ...(c.resolvedAt ? { resolvedAt: c.resolvedAt } : {}),
+          ...(c.resolvedBy ? { resolvedBy: c.resolvedBy } : {}),
+          createdAt: c.createdAt,
+        });
+      }
+    }
+
+    for (const dec of ws.decisions) {
+      if (filterProjectId && dec.projectId !== filterProjectId) continue;
+      for (const c of dec.comments ?? []) {
+        allNotes.push({
+          id: c.id,
+          projectId: dec.projectId,
+          projectName: projectNameById.get(dec.projectId) ?? dec.projectId,
+          targetKind: 'decision',
+          targetId: dec.id,
+          targetTitle: dec.title,
+          author: c.author,
+          ...(c.to ? { to: c.to } : {}),
+          body: c.body,
+          ...(c.resolvedAt ? { resolvedAt: c.resolvedAt } : {}),
+          ...(c.resolvedBy ? { resolvedBy: c.resolvedBy } : {}),
+          createdAt: c.createdAt,
+        });
+      }
+    }
+
+    const notes = allNotes
+      .filter((n) => (includeResolved ? true : !n.resolvedAt))
+      .filter((n) => {
+        if (!targetAgent) return Boolean(n.to);
+        const recipient = n.to?.trim().toLowerCase();
+        if (!recipient) return false;
+        if (recipient === targetAgent) return true;
+        return recipient === 'all' && n.author.trim().toLowerCase() !== targetAgent;
+      })
+      .sort((a, b) => cmpText(b.createdAt, a.createdAt) || cmpText(b.id, a.id));
+
+    return {
+      openRequestCount: requests.filter((r) => r.status === 'open').length,
+      openDecisionCount: decisions.filter((d) => d.status === 'open').length,
+      openNoteCount: notes.filter((n) => !n.resolvedAt).length,
+      requests,
+      decisions,
+      ready,
+      notes,
+    };
+  }
+
+  // ── Cross-Project Global Full-Text Search (REST API only; never an MCP tool) ──
+
+  searchWorkspace(rawInput: SearchWorkspaceInput): SearchWorkspaceResponse {
+    const input = SearchWorkspaceInputSchema.parse(rawInput);
+    const includeArchived = Boolean(input.includeArchived);
+    const limit = input.limit ?? DEFAULT_SEARCH_LIMIT;
+    const kindSet = new Set<SearchResultKind>(input.kinds ?? SEARCH_RESULT_KINDS);
+    const filterProjectId = input.projectId ? this.resolveProject(input.projectId).id : undefined;
+
+    const projectRows = (
+      filterProjectId
+        ? this.db
+            .prepare(
+              'SELECT id, name, slug, category, section_name, summary, goal, archived_at, updated_at FROM projects WHERE id = ?',
+            )
+            .all(filterProjectId)
+        : this.db
+            .prepare(
+              'SELECT id, name, slug, category, section_name, summary, goal, archived_at, updated_at FROM projects',
+            )
+            .all()
+    ) as Array<{
+      id: string;
+      name: string;
+      slug: string;
+      category: string;
+      section_name: string | null;
+      summary: string;
+      goal: string;
+      archived_at: string | null;
+      updated_at: string;
+    }>;
+
+    const projectMetaById = new Map<string, { name: string; archived: boolean }>();
+    const projects: SearchableProject[] = [];
+    for (const row of projectRows) {
+      const archived = Boolean(row.archived_at);
+      projectMetaById.set(row.id, { name: row.name, archived });
+      if (kindSet.has('project') && (includeArchived || !archived)) {
+        projects.push({
+          id: row.id,
+          name: row.name,
+          slug: row.slug,
+          category: row.category,
+          ...(row.section_name ? { sectionName: row.section_name } : {}),
+          summary: row.summary,
+          goal: row.goal,
+          ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
+          updatedAt: row.updated_at,
+        });
+      }
+    }
+
+    // Short-circuit when scoped to a single archived project and includeArchived is false
+    if (filterProjectId && !includeArchived && projectMetaById.get(filterProjectId)?.archived) {
+      return { query: input.q.replace(/\s+/g, ' ').trim(), total: 0, limit, results: [] };
+    }
+
+    const documents: SearchableDocument[] = [];
+    if (kindSet.has('document')) {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      if (filterProjectId) {
+        clauses.push('d.project_id = ?');
+        params.push(filterProjectId);
+      }
+      if (!includeArchived) {
+        clauses.push('d.archived_at IS NULL');
+        clauses.push('p.archived_at IS NULL');
+      }
+      const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
+      // Fetch lightweight metadata + octet_length(d.html) without reading HTML blobs for cached docs
+      const docRows = this.db
+        .prepare(
+          `SELECT d.id, d.project_id, d.folder, d.title, d.summary, d.takeaway, d.comments_json,
+                  d.archived_at, d.updated_at, octet_length(d.html) AS html_bytes
+           FROM documents d
+           INNER JOIN projects p ON p.id = d.project_id${where}`,
+        )
+        .all(...params) as Array<{
+        id: string;
+        project_id: string;
+        folder: string;
+        title: string;
+        summary: string;
+        takeaway: string;
+        comments_json: string;
+        archived_at: string | null;
+        updated_at: string;
+        html_bytes: number;
+      }>;
+
+      const cachedByDocId = new Map<string, CachedDocumentText>();
+      const missingMetaById = new Map<string, { updatedAt: string; htmlBytes: number }>();
+      for (const row of docRows) {
+        const htmlBytes = Number(row.html_bytes ?? 0);
+        const hit = this.documentTextCache.get(row.id, row.updated_at, htmlBytes);
+        if (hit) {
+          cachedByDocId.set(row.id, hit);
+        } else {
+          missingMetaById.set(row.id, { updatedAt: row.updated_at, htmlBytes });
+        }
+      }
+
+      if (missingMetaById.size > 0) {
+        const missingIds = [...missingMetaById.keys()];
+        const BATCH_SIZE = 200;
+        for (let offset = 0; offset < missingIds.length; offset += BATCH_SIZE) {
+          const batch = missingIds.slice(offset, offset + BATCH_SIZE);
+          const placeholders = batch.map(() => '?').join(', ');
+          const htmlRows = this.db
+            .prepare(`SELECT id, html FROM documents WHERE id IN (${placeholders})`)
+            .all(...batch) as Array<{ id: string; html: string }>;
+          for (const hRow of htmlRows) {
+            const meta = missingMetaById.get(hRow.id);
+            if (!meta) continue;
+            cachedByDocId.set(
+              hRow.id,
+              this.documentTextCache.set(hRow.id, meta.updatedAt, meta.htmlBytes, hRow.html),
+            );
+          }
+        }
+      }
+
+      for (const row of docRows) {
+        const cached = cachedByDocId.get(row.id);
+        const comments =
+          row.comments_json === '[]'
+            ? []
+            : safeJsonParse<DocumentComment[]>(row.comments_json, []).map((c) => c.body);
+        documents.push({
+          id: row.id,
+          projectId: row.project_id,
+          folder: row.folder,
+          title: row.title,
+          summary: row.summary,
+          takeaway: row.takeaway,
+          visibleText: cached?.text ?? '',
+          visibleTextLower: cached?.textLower ?? '',
+          comments,
+          ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
+          updatedAt: row.updated_at,
+        });
+      }
+    }
+
+    const items: SearchableItem[] = [];
+    if (kindSet.has('item')) {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      if (filterProjectId) {
+        clauses.push('i.project_id = ?');
+        params.push(filterProjectId);
+      }
+      if (!includeArchived) {
+        clauses.push('i.archived_at IS NULL');
+        clauses.push('p.archived_at IS NULL');
+      }
+      const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
+
+      const itemRows = this.db
+        .prepare(
+          `SELECT i.id, i.project_id, i.title, i.summary, i.done_when, i.outcomes_json, i.assignee, i.reviewer, i.reviewers_json, i.archived_at, i.updated_at
+           FROM items i
+           INNER JOIN projects p ON p.id = i.project_id${where}`,
+        )
+        .all(...params) as Array<{
+        id: string;
+        project_id: string;
+        title: string;
+        summary: string;
+        done_when: string | null;
+        outcomes_json: string;
+        assignee: string | null;
+        reviewer: string | null;
+        reviewers_json: string | null;
+        archived_at: string | null;
+        updated_at: string;
+      }>;
+
+      const commentsByItemId = new Map<string, string[]>();
+      if (itemRows.length > 0) {
+        const commentRows = this.db
+          .prepare(
+            `SELECT ic.item_id, ic.body
+             FROM item_comments ic
+             INNER JOIN items i ON i.id = ic.item_id
+             INNER JOIN projects p ON p.id = i.project_id${where}
+             ORDER BY ic.created_at ASC, ic.rowid ASC`,
+          )
+          .all(...params) as Array<{ item_id: string; body: string }>;
+        for (const c of commentRows) {
+          const list = commentsByItemId.get(c.item_id);
+          if (list) list.push(c.body);
+          else commentsByItemId.set(c.item_id, [c.body]);
+        }
+      }
+
+      for (const row of itemRows) {
+        items.push({
+          id: row.id,
+          projectId: row.project_id,
+          title: row.title,
+          summary: row.summary,
+          ...(row.done_when ? { doneWhen: row.done_when } : {}),
+          outcomes: row.outcomes_json === '[]' ? [] : safeJsonParse<string[]>(row.outcomes_json, []),
+          ...(row.assignee ? { assignee: row.assignee } : {}),
+          reviewers:
+            !row.reviewers_json && !row.reviewer
+              ? []
+              : parseReviewers(row.reviewers_json, row.reviewer),
+          comments: commentsByItemId.get(row.id) ?? [],
+          ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
+          updatedAt: row.updated_at,
+        });
+      }
+    }
+
+    const decisions: SearchableDecision[] = [];
+    if (kindSet.has('decision')) {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      if (filterProjectId) {
+        clauses.push('d.project_id = ?');
+        params.push(filterProjectId);
+      }
+      if (!includeArchived) {
+        clauses.push('p.archived_at IS NULL');
+      }
+      const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
+      const decRows = this.db
+        .prepare(
+          `SELECT d.id, d.project_id, d.title, d.context, d.options_json, d.owner_note, d.comments_json, d.updated_at
+           FROM decisions d
+           INNER JOIN projects p ON p.id = d.project_id${where}`,
+        )
+        .all(...params) as Array<{
+        id: string;
+        project_id: string;
+        title: string;
+        context: string;
+        options_json: string;
+        owner_note: string | null;
+        comments_json: string | null;
+        updated_at: string;
+      }>;
+      for (const row of decRows) {
+        const options = safeJsonParse<DecisionOption[]>(row.options_json, []).map((o) => ({
+          label: o.label,
+          summary: o.summary,
+          ...(o.tradeoff ? { tradeoff: o.tradeoff } : {}),
+        }));
+        const comments = safeJsonParse<DecisionComment[]>(row.comments_json ?? null, []).map(
+          (c) => c.body,
+        );
+        decisions.push({
+          id: row.id,
+          projectId: row.project_id,
+          title: row.title,
+          context: row.context,
+          ...(row.owner_note ? { ownerNote: row.owner_note } : {}),
+          options,
+          comments,
+          updatedAt: row.updated_at,
+        });
+      }
+    }
+
+    const files: SearchableFile[] = [];
+    if (kindSet.has('file')) {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      if (filterProjectId) {
+        clauses.push('f.project_id = ?');
+        params.push(filterProjectId);
+      }
+      if (!includeArchived) {
+        clauses.push('p.archived_at IS NULL');
+      }
+      const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
+      const fileRows = this.db
+        .prepare(
+          `SELECT f.id, f.project_id, f.name, f.folder, f.file_type, f.mime_type, f.location, f.summary, f.preview_sections_json, f.updated_at
+           FROM files f
+           INNER JOIN projects p ON p.id = f.project_id${where}`,
+        )
+        .all(...params) as Array<{
+        id: string;
+        project_id: string;
+        name: string;
+        folder: string;
+        file_type: string;
+        mime_type: string | null;
+        location: string | null;
+        summary: string;
+        preview_sections_json: string;
+        updated_at: string;
+      }>;
+      for (const row of fileRows) {
+        const sections = safeJsonParse<FilePreviewSection[]>(row.preview_sections_json, []);
+        const previewTexts: string[] = [];
+        for (const section of sections) {
+          if (section.heading) previewTexts.push(section.heading);
+          for (const r of section.rows ?? []) {
+            const line = [r.label, r.value, r.badge].filter(Boolean).join(' ');
+            if (line) previewTexts.push(line);
+          }
+        }
+        files.push({
+          id: row.id,
+          projectId: row.project_id,
+          name: row.name,
+          folder: row.folder,
+          fileType: row.file_type,
+          ...(row.mime_type ? { mimeType: row.mime_type } : {}),
+          ...(row.location ? { location: row.location } : {}),
+          summary: row.summary,
+          previewTexts,
+          updatedAt: row.updated_at,
+        });
+      }
+    }
+
+    const corpus: SearchableCorpus = {
+      projectMetaById,
+      projects,
+      documents,
+      items,
+      decisions,
+      files,
+    };
+
+    return searchWorkspaceCorpus(corpus, {
+      ...input,
+      includeArchived,
+      limit,
+    });
+  }
+
+  // ── MCP & API Mutations ────────────────────────────────────────────────────
+
+  private resolveValidParentProjectIdInTx(
+    projectId: string,
+    parentRef: string | null,
+  ): string | null {
+    if (parentRef === null) return null;
+    const parentRow = this.db
+      .prepare('SELECT id, name, parent_project_id FROM projects WHERE id = ? OR slug = ? LIMIT 1')
+      .get(parentRef, parentRef) as
+      { id: string; name: string; parent_project_id: string | null } | undefined;
+    if (!parentRow) {
+      throw new PharosStoreError(`Parent project not found: ${parentRef}`, 404);
+    }
+    if (parentRow.id === projectId) {
+      throw new PharosStoreError('A project cannot be its own parent', 400);
+    }
+    if (parentRow.parent_project_id) {
+      throw new PharosStoreError(
+        `Subprojects cannot be nested deeper than 1 level ("${parentRow.name}" is already a subproject)`,
+        400,
+      );
+    }
+    const childCountRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM projects WHERE parent_project_id = ?')
+      .get(projectId) as { cnt: number };
+    if (Number(childCountRow.cnt) > 0) {
+      throw new PharosStoreError(
+        `Cannot make this project a subproject because it already has ${childCountRow.cnt} subproject(s) (max depth is 1)`,
+        400,
+      );
+    }
+    return parentRow.id;
+  }
+
+  upsertProgress(rawInput: UpsertProgressInput) {
+    const input = UpsertProgressInputSchema.parse(rawInput);
+    const now = nowIso();
+
+    return this.withTransaction(() => {
+      const existing = input.project.id
+        ? (this.db.prepare('SELECT * FROM projects WHERE id = ?').get(input.project.id) as
+            RawProjectRow | undefined)
+        : input.project.slug
+          ? (this.db.prepare('SELECT * FROM projects WHERE slug = ?').get(input.project.slug) as
+              RawProjectRow | undefined)
+          : undefined;
+
+      if (!existing && (!input.project.name || !input.project.summary)) {
+        throw new PharosStoreError(
+          'New projects require both project.name and project.summary',
+          400,
+        );
+      }
+
+      const projectId = existing?.id ?? input.project.id ?? makeId('prj');
+      const projectName = input.project.name ?? existing!.name;
+      const projectSummary = input.project.summary ?? existing!.summary;
+      const baseSlug = input.project.slug ?? existing?.slug ?? slugify(projectName);
+
+      // Ensure slug uniqueness for new projects
+      let slug = baseSlug;
+      if (!existing) {
+        const collision = this.db.prepare('SELECT id FROM projects WHERE slug = ?').get(slug);
+        if (collision) slug = `${baseSlug}-${projectId.slice(-4)}`;
+      }
+
+      const category = input.project.category ?? existing?.category ?? 'General';
+      const status = input.project.status ?? existing?.status ?? 'on_track';
+      const accent = input.project.accent ?? existing?.accent ?? 'blue';
+      const icon = input.project.icon !== undefined ? input.project.icon : (existing?.icon ?? null);
+      const parentProjectId =
+        input.project.parentProjectId !== undefined
+          ? this.resolveValidParentProjectIdInTx(projectId, input.project.parentProjectId)
+          : (existing?.parent_project_id ?? null);
+      const goal = input.project.goal ?? existing?.goal ?? projectSummary;
+      const currentStageId =
+        input.project.currentStageId !== undefined
+          ? input.project.currentStageId
+          : (existing?.current_stage_id ?? null);
+      const isSample =
+        input.project.isSample !== undefined
+          ? input.project.isSample
+            ? 1
+            : 0
+          : (existing?.is_sample ?? 0);
+
+      const nextSortOrder = existing
+        ? Number(existing.sort_order ?? 0)
+        : this.nextProjectSortOrderInTx();
+
+      this.db
+        .prepare(
+          `INSERT INTO projects (id, name, slug, category, summary, goal, status, accent, icon, parent_project_id, sort_order, current_stage_id, is_sample, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             name = excluded.name,
+             slug = excluded.slug,
+             category = excluded.category,
+             summary = excluded.summary,
+             goal = excluded.goal,
+             status = excluded.status,
+             accent = excluded.accent,
+             icon = excluded.icon,
+             parent_project_id = excluded.parent_project_id,
+             current_stage_id = excluded.current_stage_id,
+             is_sample = excluded.is_sample,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          projectId,
+          projectName,
+          slug,
+          category,
+          projectSummary,
+          goal,
+          status,
+          accent,
+          icon,
+          parentProjectId,
+          nextSortOrder,
+          currentStageId,
+          isSample,
+          now,
+        );
+
+      const upsertedStageIds: string[] = [];
+      let autoActiveStageId: string | null = null;
+      if (input.stages) {
+        const findStage = this.db.prepare('SELECT * FROM stages WHERE id = ?');
+        const stmt = this.db.prepare(`
+          INSERT INTO stages (id, project_id, title, sort_order, status, summary, target_date)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            sort_order = excluded.sort_order,
+            status = excluded.status,
+            summary = excluded.summary,
+            target_date = excluded.target_date
+        `);
+        for (const s of input.stages) {
+          const stageId = s.id ?? makeId('stg');
+          const prevStage = s.id ? (findStage.get(s.id) as RawStageRow | undefined) : undefined;
+          const targetDate =
+            s.targetDate !== undefined ? s.targetDate : (prevStage?.target_date ?? null);
+          stmt.run(stageId, projectId, s.title, s.order, s.status, s.summary, targetDate);
+          upsertedStageIds.push(stageId);
+          if (s.status === 'active' && !autoActiveStageId) {
+            autoActiveStageId = stageId;
+          }
+        }
+        if (
+          input.project.currentStageId === undefined &&
+          !existing?.current_stage_id &&
+          autoActiveStageId
+        ) {
+          this.db
+            .prepare('UPDATE projects SET current_stage_id = ? WHERE id = ?')
+            .run(autoActiveStageId, projectId);
+        }
+      }
+
+      const upsertedItemIds: string[] = [];
+      const findItem = this.db.prepare('SELECT * FROM items WHERE id = ?');
+      if (input.items) {
+        const upsertItemStmt = this.db.prepare(`
+          INSERT INTO items (id, project_id, stage_id, title, kind, status, due_date, summary, done_when, outcomes_json, depends_on_json, related_docs_json, evidence_json, claimed_by, claimed_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            stage_id = excluded.stage_id,
+            title = excluded.title,
+            kind = excluded.kind,
+            status = excluded.status,
+            due_date = excluded.due_date,
+            summary = excluded.summary,
+            done_when = excluded.done_when,
+            outcomes_json = excluded.outcomes_json,
+            depends_on_json = excluded.depends_on_json,
+            related_docs_json = excluded.related_docs_json,
+            evidence_json = excluded.evidence_json,
+            claimed_by = excluded.claimed_by,
+            claimed_at = excluded.claimed_at,
+            updated_at = excluded.updated_at
+        `);
+        const claimExistingStmt = this.db.prepare(`
+          UPDATE items SET
+            stage_id = ?,
+            title = ?,
+            kind = ?,
+            status = 'in_progress',
+            due_date = ?,
+            summary = ?,
+            done_when = ?,
+            outcomes_json = ?,
+            depends_on_json = ?,
+            related_docs_json = ?,
+            evidence_json = ?,
+            claimed_by = ?,
+            claimed_at = ?,
+            updated_at = ?
+          WHERE id = ? AND (claimed_by IS NULL OR claimed_by = ?)
+        `);
+        const releaseExistingStmt = this.db.prepare(`
+          UPDATE items SET
+            stage_id = ?,
+            title = ?,
+            kind = ?,
+            status = ?,
+            due_date = ?,
+            summary = ?,
+            done_when = ?,
+            outcomes_json = ?,
+            depends_on_json = ?,
+            related_docs_json = ?,
+            evidence_json = ?,
+            claimed_by = NULL,
+            claimed_at = NULL,
+            updated_at = ?
+          WHERE id = ? AND claimed_by = ?
+        `);
+        // Who, priority and when: only fields sent change; the times follow the status
+        const setTaskFieldsStmt = this.db.prepare(`
+          UPDATE items SET
+            assignee = ?,
+            reviewer = ?,
+            reviewers_json = ?,
+            priority = ?,
+            created_by = ?,
+            created_at = ?,
+            started_at = ?,
+            done_at = ?
+          WHERE id = ?
+        `);
+        for (const item of input.items) {
+          if (item.claim && item.release) {
+            throw new PharosStoreError(
+              `Cannot both claim and release item "${item.id ?? item.title}" in one call`,
+              400,
+            );
+          }
+
+          const itemId = item.id ?? makeId('itm');
+          const prevItem = item.id ? (findItem.get(item.id) as RawItemRow | undefined) : undefined;
+          const stageId = item.stageId !== undefined ? item.stageId : (prevItem?.stage_id ?? null);
+          const dueDate = item.dueDate !== undefined ? item.dueDate : (prevItem?.due_date ?? null);
+          const doneWhen =
+            item.doneWhen !== undefined
+              ? item.doneWhen.trim() || null
+              : (prevItem?.done_when ?? null);
+          const isNewOrConvertedAction =
+            item.kind === 'action' && (!prevItem || prevItem.kind !== 'action');
+          if (isNewOrConvertedAction && !doneWhen) {
+            throw new PharosStoreError(
+              `Action task "${item.title}" must include a non-empty doneWhen criterion.`,
+              400,
+            );
+          }
+          const keep = <T>(sent: T | null | undefined, prev: T | null | undefined): T | null =>
+            sent !== undefined ? sent : (prev ?? null);
+          const finalAssignee = keep(item.assignee, prevItem?.assignee);
+          const finalClaimedBy = item.claim
+            ? item.claim.agent
+            : item.release
+              ? null
+              : item.status === 'done'
+                ? null
+                : (prevItem?.claimed_by ?? null);
+          // reviewers wins over the older one-name reviewer; null or [] clears on non-action items
+          const sentReviewers: string[] | null | undefined =
+            item.reviewers !== undefined
+              ? item.reviewers
+              : item.reviewer !== undefined
+                ? item.reviewer === null
+                  ? null
+                  : [item.reviewer]
+                : undefined;
+          const reviewers =
+            sentReviewers !== undefined
+              ? uniqueNames(sentReviewers ?? [])
+              : parseReviewers(prevItem?.reviewers_json ?? null, prevItem?.reviewer ?? null);
+          const hasPeerReviewer = reviewers.some((r) => r.trim().toLowerCase() !== 'owner');
+          if (isNewOrConvertedAction && !hasPeerReviewer) {
+            throw new PharosStoreError(
+              `Action task "${item.title}" must include at least one independent agent/peer reviewer in reviewers (not empty and not only "owner").`,
+              400,
+            );
+          }
+          if (
+            prevItem &&
+            item.kind === 'action' &&
+            sentReviewers !== undefined &&
+            !hasPeerReviewer
+          ) {
+            throw new PharosStoreError(
+              `Action task "${item.title}" must keep at least one independent agent/peer reviewer (cannot clear reviewers or leave only "owner").`,
+              400,
+            );
+          }
+          if (item.claim && prevItem?.claimed_by && prevItem.claimed_by !== item.claim.agent) {
+            throw new PharosStoreError(
+              `Item "${itemId}" is already claimed by ${prevItem.claimed_by} since ${prevItem.claimed_at ?? 'unknown time'}`,
+              409,
+            );
+          }
+          const reviewerTouchedOrNew =
+            !prevItem ||
+            sentReviewers !== undefined ||
+            item.assignee !== undefined ||
+            item.claim !== undefined;
+          if (reviewerTouchedOrNew && reviewers.length > 0) {
+            if (
+              finalAssignee &&
+              reviewers.some(
+                (r) => r.trim().toLowerCase() === finalAssignee.trim().toLowerCase(),
+              )
+            ) {
+              throw new PharosStoreError(
+                `Task "${item.title}" cannot list assignee "${finalAssignee}" as a reviewer; choose an independent reviewer.`,
+                400,
+              );
+            }
+            if (
+              finalClaimedBy &&
+              reviewers.some(
+                (r) => r.trim().toLowerCase() === finalClaimedBy.trim().toLowerCase(),
+              )
+            ) {
+              throw new PharosStoreError(
+                `Task "${item.title}" cannot list active claimant "${finalClaimedBy}" as a reviewer; choose an independent reviewer.`,
+                400,
+              );
+            }
+          }
+          const outcomesJson =
+            item.outcomes !== undefined
+              ? JSON.stringify(item.outcomes)
+              : (prevItem?.outcomes_json ?? '[]');
+          const dependsJson =
+            item.dependsOnItemIds !== undefined
+              ? JSON.stringify(item.dependsOnItemIds)
+              : (prevItem?.depends_on_json ?? '[]');
+          const relatedDocsJson =
+            item.relatedDocumentIds !== undefined
+              ? JSON.stringify(item.relatedDocumentIds)
+              : (prevItem?.related_docs_json ?? '[]');
+          const evidenceJson =
+            item.evidenceFileIds !== undefined
+              ? JSON.stringify(item.evidenceFileIds)
+              : (prevItem?.evidence_json ?? '[]');
+
+          if (item.claim) {
+            const agent = item.claim.agent;
+            if (prevItem) {
+              const claimedAt =
+                prevItem.claimed_by === agent && prevItem.claimed_at ? prevItem.claimed_at : now;
+              const result = claimExistingStmt.run(
+                stageId,
+                item.title,
+                item.kind,
+                dueDate,
+                item.summary,
+                doneWhen,
+                outcomesJson,
+                dependsJson,
+                relatedDocsJson,
+                evidenceJson,
+                agent,
+                claimedAt,
+                now,
+                itemId,
+                agent,
+              );
+              if (Number(result.changes) === 0) {
+                const current = findItem.get(itemId) as RawItemRow | undefined;
+                throw new PharosStoreError(
+                  `Item "${itemId}" is already claimed by ${current?.claimed_by ?? 'another agent'} since ${current?.claimed_at ?? 'unknown time'}`,
+                  409,
+                );
+              }
+            } else {
+              upsertItemStmt.run(
+                itemId,
+                projectId,
+                stageId,
+                item.title,
+                item.kind,
+                'in_progress',
+                dueDate,
+                item.summary,
+                doneWhen,
+                outcomesJson,
+                dependsJson,
+                relatedDocsJson,
+                evidenceJson,
+                agent,
+                now,
+                now,
+              );
+            }
+          } else if (item.release) {
+            const agent = item.release.agent;
+            if (!prevItem || !prevItem.claimed_by) {
+              throw new PharosStoreError(
+                `Cannot release item "${itemId}": it is not currently claimed`,
+                409,
+              );
+            }
+            const result = releaseExistingStmt.run(
+              stageId,
+              item.title,
+              item.kind,
+              item.status,
+              dueDate,
+              item.summary,
+              doneWhen,
+              outcomesJson,
+              dependsJson,
+              relatedDocsJson,
+              evidenceJson,
+              now,
+              itemId,
+              agent,
+            );
+            if (Number(result.changes) === 0) {
+              const current = findItem.get(itemId) as RawItemRow | undefined;
+              throw new PharosStoreError(
+                `Cannot release item "${itemId}": held by ${current?.claimed_by ?? 'another agent'} since ${current?.claimed_at ?? 'unknown time'}`,
+                409,
+              );
+            }
+          } else {
+            const claimedBy = item.status === 'done' ? null : (prevItem?.claimed_by ?? null);
+            const claimedAt = item.status === 'done' ? null : (prevItem?.claimed_at ?? null);
+            upsertItemStmt.run(
+              itemId,
+              projectId,
+              stageId,
+              item.title,
+              item.kind,
+              item.status,
+              dueDate,
+              item.summary,
+              doneWhen,
+              outcomesJson,
+              dependsJson,
+              relatedDocsJson,
+              evidenceJson,
+              claimedBy,
+              claimedAt,
+              now,
+            );
+          }
+          const finalStatus = item.claim ? 'in_progress' : item.status;
+          setTaskFieldsStmt.run(
+            finalAssignee,
+            reviewers[0] ?? null,
+            reviewers.length > 0 ? JSON.stringify(reviewers) : null,
+            item.priority ?? prevItem?.priority ?? (prevItem ? null : 'normal'),
+            prevItem?.created_by ??
+              item.createdBy ??
+              (prevItem ? null : (item.claim?.agent ?? null)),
+            prevItem?.created_at ?? item.createdAt ?? (prevItem ? null : now),
+            item.startedAt ?? prevItem?.started_at ?? (finalStatus === 'in_progress' ? now : null),
+            finalStatus === 'done'
+              ? (item.doneAt ??
+                  (prevItem?.status === 'done' && prevItem.done_at ? prevItem.done_at : now))
+              : null,
+            itemId,
+          );
+          upsertedItemIds.push(itemId);
+        }
+      }
+
+      const createdCommentIds: string[] = [];
+      const commentWarnings: string[] = [];
+      if (input.comments && input.comments.length > 0) {
+        const insItemComment = this.db.prepare(`
+          INSERT INTO item_comments (id, item_id, author, recipient, body, requires_ack, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `);
+        const findDoc = this.db.prepare(
+          'SELECT id, project_id, comments_json FROM documents WHERE id = ?',
+        );
+        const updateDocComments = this.db.prepare(
+          'UPDATE documents SET comments_json = ? WHERE id = ?',
+        );
+        const findDecision = this.db.prepare(
+          'SELECT id, project_id, comments_json FROM decisions WHERE id = ?',
+        );
+        const updateDecisionComments = this.db.prepare(
+          'UPDATE decisions SET comments_json = ? WHERE id = ?',
+        );
+        for (const c of input.comments) {
+          const commentId = makeId('cmt');
+          if (c.itemId) {
+            const targetItem = findItem.get(c.itemId) as RawItemRow | undefined;
+            if (!targetItem) {
+              throw new PharosStoreError(`Item not found: ${c.itemId}`, 404);
+            }
+            if (targetItem.project_id !== projectId) {
+              throw new PharosStoreError(
+                `Item "${c.itemId}" does not belong to project "${projectId}"`,
+                400,
+              );
+            }
+            insItemComment.run(
+              commentId,
+              c.itemId,
+              c.author,
+              c.to ?? null,
+              c.body,
+              c.requiresAck ? 1 : 0,
+              now,
+            );
+          } else if (c.documentId) {
+            const targetDoc = findDoc.get(c.documentId) as
+              { id: string; project_id: string; comments_json: string } | undefined;
+            if (!targetDoc) {
+              throw new PharosStoreError(`Document not found: ${c.documentId}`, 404);
+            }
+            if (targetDoc.project_id !== projectId) {
+              throw new PharosStoreError(
+                `Document "${c.documentId}" does not belong to project "${projectId}"`,
+                400,
+              );
+            }
+            const existingComments = safeJsonParse<DocumentComment[]>(targetDoc.comments_json, []);
+            const nextComment: DocumentComment = {
+              id: commentId,
+              documentId: c.documentId,
+              author: c.author,
+              ...(c.to ? { to: c.to } : {}),
+              body: c.body,
+              ...(c.requiresAck ? { requiresAck: true } : {}),
+              createdAt: now,
+            };
+            existingComments.push(nextComment);
+            updateDocComments.run(JSON.stringify(existingComments), c.documentId);
+          } else if (c.decisionId) {
+            const target = findDecision.get(c.decisionId) as
+              { id: string; project_id: string; comments_json: string } | undefined;
+            if (!target) {
+              throw new PharosStoreError(`Decision not found: ${c.decisionId}`, 404);
+            }
+            if (target.project_id !== projectId) {
+              throw new PharosStoreError(
+                `Decision "${c.decisionId}" does not belong to project "${projectId}"`,
+                400,
+              );
+            }
+            const existing = safeJsonParse<DecisionComment[]>(target.comments_json, []);
+            existing.push({
+              id: commentId,
+              decisionId: c.decisionId,
+              author: c.author,
+              ...(c.to ? { to: c.to } : {}),
+              body: c.body,
+              ...(c.requiresAck ? { requiresAck: true } : {}),
+              createdAt: now,
+            });
+            updateDecisionComments.run(JSON.stringify(existing), c.decisionId);
+          }
+          createdCommentIds.push(commentId);
+          const trimmed = c.body.trim();
+          const nonEmptyLines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+          if (trimmed.length > 320 || nonEmptyLines > 4) {
+            commentWarnings.push(
+              `Comment ${commentId} is long (${trimmed.length} chars, ${nonEmptyLines} lines). Comment space is narrow — keep comments short and scannable (1–3 sentences, <= 280 chars), and publish a visual report (publish_document) or file (attach_file) linked with [Report Title](doc_…) or [File Name](file_…) for longer details.`,
+            );
+          }
+          // Warn when bare internal Pharos IDs leak into visible comment text (ignore Markdown link targets and URLs)
+          const visibleCommentText = trimmed
+            .replace(/\[([^\]\n]{1,120})\]\([^)\s\n]{1,1000}\)/g, '$1')
+            .replace(/https?:\/\/[^\s<>]+|\/(?:projects|reports|api)\/[^\s<>]+/gi, ' ');
+          const bareIds = [
+            ...new Set(
+              [
+                ...visibleCommentText.matchAll(
+                  /\b(?:prj|stg|itm|doc|file|dec|req|cmt)_[A-Za-z0-9_-]{2,}\b(?!\.[A-Za-z0-9]{2,5}\b)/g,
+                ),
+              ].map((m) => m[0]!),
+            ),
+          ];
+          if (bareIds.length > 0) {
+            commentWarnings.push(
+              `Comment ${commentId} uses raw Pharos ID(s) (${bareIds.slice(0, 3).join(', ')}) in visible text. Speak in human-readable titles instead — link entities as [Human Title](id) or [Human Title](url) so the owner reads natural titles.`,
+            );
+          }
+        }
+      }
+
+      const resolvedCommentIds: string[] = [];
+      if (input.resolveComments && input.resolveComments.length > 0) {
+        for (const r of input.resolveComments) {
+          const resolved = this.resolveCommentInTx(r.commentId, r.resolvedBy, now, projectId);
+          resolvedCommentIds.push(resolved.commentId);
+        }
+      }
+
+      return {
+        project: this.resolveProject(projectId),
+        stageIds: upsertedStageIds,
+        itemIds: upsertedItemIds,
+        commentIds: createdCommentIds,
+        ...(resolvedCommentIds.length > 0 ? { resolvedCommentIds } : {}),
+        ...(commentWarnings.length > 0 ? { commentWarnings } : {}),
+      };
+    });
+  }
+
+  publishDocument(rawInput: PublishDocumentInput): {
+    document: PharosDocument;
+    qualityWarnings: string[];
+    fulfilledRequestId?: string;
+    linkedItemIds: string[];
+    autoLinkedItemIds?: string[];
+    autoLinkedFileIds?: string[];
+    suggestedItems?: Array<{ id: string; title: string; status: Item['status'] }>;
+  } {
+    const input = PublishDocumentInputSchema.parse(rawInput);
+    const project = this.resolveProject(input.projectId);
+
+    const validation = validateVisualReportHtml(input.html);
+    if (!validation.ok) {
+      throw new PharosStoreError(`Invalid HTML visual report: ${validation.errors.join(' ')}`, 400);
+    }
+
+    const diagramValidation = validateReportDiagrams(input.html);
+    if (!diagramValidation.ok) {
+      throw new PharosStoreError(
+        `Invalid declarative diagram in visual report: ${diagramValidation.errors.join(' ')}`,
+        400,
+      );
+    }
+
+    const chartValidation = validateReportCharts(input.html);
+    if (!chartValidation.ok) {
+      throw new PharosStoreError(
+        `Invalid declarative chart in visual report: ${chartValidation.errors.join(' ')}`,
+        400,
+      );
+    }
+
+    const normalizedHtml = normalizeVisualReportHtml(input.html, input.title);
+    const htmlRefs = extractReportReferences(normalizedHtml);
+    const now = nowIso();
+
+    const published = this.withTransaction(() => {
+      const existingAny = input.id
+        ? (this.db
+            .prepare(
+              'SELECT id, project_id, pinned, kind, certainty, sources_json FROM documents WHERE id = ?',
+            )
+            .get(input.id) as
+            | {
+                id: string;
+                project_id: string;
+                pinned: number;
+                kind: string;
+                certainty: string;
+                sources_json: string;
+              }
+            | undefined)
+        : undefined;
+      if (existingAny && existingAny.project_id !== project.id) {
+        throw new PharosStoreError(`Document "${input.id}" belongs to a different project`, 409);
+      }
+      const existing = existingAny;
+
+      let reqRow:
+        | { id: string; document_id: string | null; reference_files_json: string }
+        | undefined;
+      if (input.requestId) {
+        reqRow = this.db
+          .prepare(
+            'SELECT id, document_id, reference_files_json FROM requests WHERE id = ? AND project_id = ?',
+          )
+          .get(input.requestId, project.id) as
+          | { id: string; document_id: string | null; reference_files_json: string }
+          | undefined;
+        if (!reqRow) {
+          throw new PharosStoreError(`Request not found in project: ${input.requestId}`, 404);
+        }
+      }
+
+      const projectFileIds = new Set(
+        (
+          this.db
+            .prepare('SELECT id FROM files WHERE project_id = ?')
+            .all(project.id) as Array<{ id: string }>
+        ).map((r) => r.id),
+      );
+
+      const docId = existing?.id ?? input.id ?? makeId('doc');
+      const kind = input.kind ?? (existing?.kind as PharosDocument['kind'] | undefined) ?? 'report';
+      const certainty =
+        input.certainty ??
+        (existing?.certainty as PharosDocument['certainty'] | undefined) ??
+        'sourced';
+
+      // Build sourceFileIds: explicit (or existing) + auto-extracted HTML data-file-id + owner request reference files
+      const baseFiles =
+        input.sourceFileIds ?? (existing ? safeJsonParse<string[]>(existing.sources_json, []) : []);
+      const sourceFileIds: string[] = [];
+      const seenFiles = new Set<string>();
+      for (const fid of baseFiles) {
+        if (!fid || seenFiles.has(fid)) continue;
+        seenFiles.add(fid);
+        sourceFileIds.push(fid);
+      }
+      const autoLinkedFileIds: string[] = [];
+      const addAutoFile = (fid: string) => {
+        if (!projectFileIds.has(fid) || seenFiles.has(fid)) return;
+        seenFiles.add(fid);
+        sourceFileIds.push(fid);
+        autoLinkedFileIds.push(fid);
+      };
+      for (const fid of htmlRefs.fileIds) addAutoFile(fid);
+      if (input.sourceFileIds === undefined && reqRow) {
+        for (const fid of safeJsonParse<string[]>(reqRow.reference_files_json, [])) {
+          addAutoFile(fid);
+        }
+      }
+
+      const pinned = input.pinned !== undefined ? (input.pinned ? 1 : 0) : (existing?.pinned ?? 0);
+      const lint = lintVisualReportHtml(normalizedHtml, {
+        takeaway: input.takeaway,
+        sourceFileIds,
+      });
+
+      this.db
+        .prepare(
+          `INSERT INTO documents (id, project_id, folder, title, kind, summary, takeaway, certainty, html, sources_json, warnings_json, pinned, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             folder = excluded.folder,
+             title = excluded.title,
+             kind = excluded.kind,
+             summary = excluded.summary,
+             takeaway = excluded.takeaway,
+             certainty = excluded.certainty,
+             html = excluded.html,
+             sources_json = excluded.sources_json,
+             warnings_json = excluded.warnings_json,
+             pinned = excluded.pinned,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          docId,
+          project.id,
+          input.topic ?? input.folder!,
+          input.title,
+          kind,
+          input.summary,
+          input.takeaway,
+          certainty,
+          normalizedHtml,
+          JSON.stringify(sourceFileIds),
+          JSON.stringify(lint.warnings),
+          pinned,
+          now,
+        );
+
+      if (input.fieldValues && Object.keys(input.fieldValues).length > 0) {
+        const updatedBy = input.agent ?? 'agent';
+        this.upsertFieldValuesTx(docId, input.fieldValues, updatedBy, now);
+      }
+
+      let fulfilledRequestId: string | undefined;
+      if (reqRow) {
+        this.db
+          .prepare(
+            `UPDATE requests
+             SET status = 'fulfilled', result_document_id = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(docId, now, reqRow.id);
+        fulfilledRequestId = reqRow.id;
+      }
+
+      // Wire task links atomically: explicit relatedItemIds, HTML data-item-id, requestId source tasks, or single active claimed task
+      const projectItemRows = this.db
+        .prepare(
+          `SELECT id, title, status, related_docs_json, claimed_by, archived_at, updated_at
+           FROM items
+           WHERE project_id = ?`,
+        )
+        .all(project.id) as Array<{
+        id: string;
+        title: string;
+        status: Item['status'];
+        related_docs_json: string;
+        claimed_by: string | null;
+        archived_at: string | null;
+        updated_at: string;
+      }>;
+      const itemRowById = new Map(projectItemRows.map((row) => [row.id, row]));
+
+      const itemsToLink = new Set<string>();
+      const autoLinkedItemIds: string[] = [];
+
+      if (input.relatedItemIds) {
+        for (const itemId of input.relatedItemIds) {
+          if (!itemRowById.has(itemId)) {
+            throw new PharosStoreError(`Item not found in project: ${itemId}`, 404);
+          }
+          itemsToLink.add(itemId);
+        }
+      }
+
+      const addAutoItem = (itemId: string) => {
+        const row = itemRowById.get(itemId);
+        if (!row || row.archived_at || itemsToLink.has(itemId)) return;
+        itemsToLink.add(itemId);
+        const existingDocs = safeJsonParse<string[]>(row.related_docs_json, []);
+        if (!existingDocs.includes(docId)) {
+          autoLinkedItemIds.push(itemId);
+        }
+      };
+
+      // Always honor explicit inline data-item-id citations inside the published HTML
+      for (const itemId of htmlRefs.itemIds) addAutoItem(itemId);
+
+      // Inherit tasks linked to a request's source document when caller omitted explicit relatedItemIds
+      if (input.relatedItemIds === undefined && reqRow?.document_id) {
+        for (const row of projectItemRows) {
+          if (row.archived_at) continue;
+          const docs = safeJsonParse<string[]>(row.related_docs_json, []);
+          if (docs.includes(reqRow.document_id)) {
+            addAutoItem(row.id);
+          }
+        }
+      }
+
+      const alreadyLinkedToDoc = projectItemRows.some(
+        (row) =>
+          !row.archived_at && safeJsonParse<string[]>(row.related_docs_json, []).includes(docId),
+      );
+
+      // Single active claimed task auto-link when caller omitted relatedItemIds and nothing else linked yet
+      if (
+        input.relatedItemIds === undefined &&
+        itemsToLink.size === 0 &&
+        !alreadyLinkedToDoc &&
+        input.agent?.trim()
+      ) {
+        const normalizedAgent = input.agent.trim().toLowerCase();
+        const claimedActive = projectItemRows.filter(
+          (row) =>
+            !row.archived_at &&
+            row.status !== 'done' &&
+            row.claimed_by?.trim().toLowerCase() === normalizedAgent,
+        );
+        if (claimedActive.length === 1) {
+          addAutoItem(claimedActive[0]!.id);
+        }
+      }
+
+      if (itemsToLink.size > 0) {
+        const updateItemDocs = this.db.prepare(
+          'UPDATE items SET related_docs_json = ?, updated_at = ? WHERE id = ?',
+        );
+        for (const itemId of itemsToLink) {
+          const row = itemRowById.get(itemId)!;
+          const docs = safeJsonParse<string[]>(row.related_docs_json, []);
+          if (!docs.includes(docId)) {
+            const nextDocs = [...docs, docId];
+            row.related_docs_json = JSON.stringify(nextDocs);
+            updateItemDocs.run(row.related_docs_json, now, itemId);
+          }
+        }
+      }
+
+      const linkedItemIds = projectItemRows
+        .filter(
+          (row) =>
+            !row.archived_at && safeJsonParse<string[]>(row.related_docs_json, []).includes(docId),
+        )
+        .map((row) => row.id);
+
+      let suggestedItems: Array<{ id: string; title: string; status: Item['status'] }> | undefined;
+      if (linkedItemIds.length === 0) {
+        const statusRank: Record<Item['status'], number> = {
+          in_progress: 0,
+          blocked: 1,
+          open: 2,
+          done: 3,
+        };
+        const candidates = projectItemRows
+          .filter((row) => !row.archived_at && row.status !== 'done')
+          .sort((a, b) => {
+            const diff = statusRank[a.status] - statusRank[b.status];
+            if (diff !== 0) return diff;
+            return b.updated_at.localeCompare(a.updated_at);
+          })
+          .slice(0, 3)
+          .map((row) => ({ id: row.id, title: row.title, status: row.status }));
+        if (candidates.length > 0) {
+          suggestedItems = candidates;
+        }
+      }
+
+      this.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(now, project.id);
+
+      const saved = this.db
+        .prepare('SELECT * FROM documents WHERE id = ?')
+        .get(docId) as unknown as RawDocumentRow;
+      return {
+        document: this.mapDocument(saved, this.getDocumentFieldValuesMap(docId)),
+        qualityWarnings: lint.warnings,
+        ...(fulfilledRequestId ? { fulfilledRequestId } : {}),
+        linkedItemIds,
+        ...(autoLinkedItemIds.length > 0 ? { autoLinkedItemIds } : {}),
+        ...(autoLinkedFileIds.length > 0 ? { autoLinkedFileIds } : {}),
+        ...(suggestedItems ? { suggestedItems } : {}),
+      };
+    });
+    this.documentTextCache.delete(published.document.id);
+    return published;
+  }
+
+  attachFile(rawInput: AttachFileInput): AttachedFile {
+    const input = AttachFileInputSchema.parse(rawInput);
+    const project = this.resolveProject(input.projectId);
+    const fileId = input.id ?? makeId('file');
+    const safeName = sanitizeSegment(input.name, 'attachment');
+    const fileType = inferFileType(input.name, input.fileType);
+    const mimeType = inferMimeType(input.name, input.mimeType);
+    const now = nowIso();
+
+    const willWriteBytes = Boolean(
+      input.sourcePath || input.contentBase64 !== undefined || input.contentText !== undefined,
+    );
+
+    // Pre-validate location before writing any file bytes to disk so rejected calls never overwrite stored proof copies
+    const preExisting = input.id
+      ? (this.db
+          .prepare('SELECT storage_key, location_type, location FROM files WHERE id = ?')
+          .get(input.id) as
+          | { storage_key: string | null; location_type: string | null; location: string | null }
+          | undefined)
+      : undefined;
+    const preHasBytes = Boolean(willWriteBytes || preExisting?.storage_key);
+    const inputLocation = input.location !== undefined ? input.location.trim() || null : undefined;
+    const preLocation =
+      inputLocation !== undefined ? inputLocation : preExisting?.location?.trim() || null;
+    const preLocationType: FileLocationType | null =
+      input.locationType !== undefined
+        ? input.locationType
+        : inputLocation !== undefined
+          ? inferFileLocationType(inputLocation, preHasBytes)
+          : ((preExisting?.location_type as FileLocationType | null) ??
+            (preHasBytes ? 'attached' : null));
+    if (preLocationType || preLocation) {
+      const preLocCheck = validateFileLocation(preLocationType ?? undefined, preLocation);
+      if (!preLocCheck.ok) {
+        throw new PharosStoreError(preLocCheck.error, 400);
+      }
+    }
+
+    let storageKey: string | null = null;
+    let sizeBytes: number | null = null;
+    let sizeLabel = input.sizeLabel ?? '—';
+
+    if (willWriteBytes) {
+      storageKey = join(
+        sanitizeSegment(project.id, 'project'),
+        `${sanitizeSegment(fileId)}-${safeName}`,
+      );
+      const destAbs = resolveSafeStoragePath(this.paths.filesDir, storageKey);
+      mkdirSync(dirname(destAbs), { recursive: true, mode: 0o700 });
+
+      if (input.sourcePath) {
+        if (!existsSync(input.sourcePath)) {
+          throw new PharosStoreError(
+            `Source file not found on the Pharos server host: ${input.sourcePath}. If Pharos is running on a remote host or container, pass contentBase64 or contentText to upload a stored copy instead of sourcePath, or register a Source Map pointer using location and locationType.`,
+            404,
+          );
+        }
+        const st = statSync(input.sourcePath);
+        if (!st.isFile()) {
+          throw new PharosStoreError(`Source path is not a regular file: ${input.sourcePath}`, 400);
+        }
+        if (st.size > MAX_STREAM_UPLOAD_BYTES) {
+          throw new PharosStoreError(
+            `File exceeds ${Math.round(MAX_STREAM_UPLOAD_BYTES / (1024 * 1024))} MB limit`,
+            413,
+          );
+        }
+        copyFileSync(input.sourcePath, destAbs);
+        sizeBytes = st.size;
+        sizeLabel = formatBytes(st.size);
+      } else if (input.contentBase64 !== undefined) {
+        const buf = Buffer.from(input.contentBase64, 'base64');
+        if (buf.byteLength > MAX_ATTACH_FILE_BYTES) {
+          throw new PharosStoreError(
+            `File exceeds ${Math.round(MAX_ATTACH_FILE_BYTES / (1024 * 1024))} MB limit`,
+            413,
+          );
+        }
+        writeFileSync(destAbs, buf);
+        sizeBytes = buf.byteLength;
+        sizeLabel = formatBytes(buf.byteLength);
+      } else if (input.contentText !== undefined) {
+        const buf = Buffer.from(input.contentText, 'utf-8');
+        if (buf.byteLength > MAX_ATTACH_FILE_BYTES) {
+          throw new PharosStoreError(
+            `File exceeds ${Math.round(MAX_ATTACH_FILE_BYTES / (1024 * 1024))} MB limit`,
+            413,
+          );
+        }
+        writeFileSync(destAbs, buf);
+        sizeBytes = buf.byteLength;
+        sizeLabel = formatBytes(buf.byteLength);
+      }
+    }
+
+    return this.withTransaction(() => {
+      const existing = input.id
+        ? (this.db
+            .prepare(
+              'SELECT folder, certainty, preview_sections_json, storage_key, location_type, location FROM files WHERE id = ?',
+            )
+            .get(input.id) as
+            | {
+                folder: string;
+                certainty: string;
+                preview_sections_json: string;
+                storage_key: string | null;
+                location_type: string | null;
+                location: string | null;
+              }
+            | undefined)
+        : undefined;
+      const folder = input.topic ?? input.folder ?? existing?.folder ?? 'Files';
+      const certainty = input.certainty ?? existing?.certainty ?? 'confirmed';
+      const previewSectionsJson =
+        input.previewSections !== undefined
+          ? JSON.stringify(input.previewSections)
+          : (existing?.preview_sections_json ?? '[]');
+      const hasAnyStoredBytes = Boolean(storageKey || existing?.storage_key);
+      const location =
+        inputLocation !== undefined ? inputLocation : existing?.location?.trim() || null;
+      const locationType: FileLocationType | null =
+        input.locationType !== undefined
+          ? input.locationType
+          : inputLocation !== undefined
+            ? inferFileLocationType(inputLocation, hasAnyStoredBytes)
+            : ((existing?.location_type as FileLocationType | null) ??
+              (hasAnyStoredBytes ? 'attached' : null));
+
+      if (locationType || location) {
+        const locCheck = validateFileLocation(locationType ?? undefined, location);
+        if (!locCheck.ok) {
+          throw new PharosStoreError(locCheck.error, 400);
+        }
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO files (id, project_id, name, folder, file_type, mime_type, size_bytes, size_label, storage_key, location_type, location, certainty, summary, preview_sections_json, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             name = excluded.name,
+             folder = excluded.folder,
+             file_type = excluded.file_type,
+             mime_type = excluded.mime_type,
+             size_bytes = COALESCE(excluded.size_bytes, files.size_bytes),
+             size_label = excluded.size_label,
+             storage_key = COALESCE(excluded.storage_key, files.storage_key),
+             location_type = excluded.location_type,
+             location = excluded.location,
+             certainty = excluded.certainty,
+             summary = excluded.summary,
+             preview_sections_json = excluded.preview_sections_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          fileId,
+          project.id,
+          input.name,
+          folder,
+          fileType,
+          mimeType,
+          sizeBytes,
+          sizeLabel,
+          storageKey,
+          locationType,
+          location,
+          certainty,
+          input.summary,
+          previewSectionsJson,
+          now,
+        );
+
+      if (input.linkDocumentId) {
+        const docRow = this.db
+          .prepare('SELECT sources_json FROM documents WHERE id = ? AND project_id = ?')
+          .get(input.linkDocumentId, project.id) as { sources_json: string } | undefined;
+        if (docRow) {
+          const sources = new Set(safeJsonParse<string[]>(docRow.sources_json, []));
+          sources.add(fileId);
+          this.db
+            .prepare('UPDATE documents SET sources_json = ?, updated_at = ? WHERE id = ?')
+            .run(JSON.stringify([...sources]), now, input.linkDocumentId);
+        }
+      }
+
+      if (input.linkItemId) {
+        const itemRow = this.db
+          .prepare('SELECT evidence_json FROM items WHERE id = ? AND project_id = ?')
+          .get(input.linkItemId, project.id) as { evidence_json: string } | undefined;
+        if (itemRow) {
+          const evidence = new Set(safeJsonParse<string[]>(itemRow.evidence_json, []));
+          evidence.add(fileId);
+          this.db
+            .prepare('UPDATE items SET evidence_json = ?, updated_at = ? WHERE id = ?')
+            .run(JSON.stringify([...evidence]), now, input.linkItemId);
+        }
+      }
+
+      this.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(now, project.id);
+
+      const saved = this.db
+        .prepare('SELECT * FROM files WHERE id = ?')
+        .get(fileId) as unknown as RawFileRow;
+      return this.mapFile(saved);
+    });
+  }
+
+  askDecision(rawInput: AskDecisionInput): Decision {
+    const input = AskDecisionInputSchema.parse(rawInput);
+    const project = this.resolveProject(input.projectId);
+    const decId = input.id ?? makeId('dec');
+    const now = nowIso();
+    const rec = input.options.find((o) => o.recommended)?.id ?? null;
+    const status = input.status ?? 'open';
+    const decidedBy = status === 'open' ? null : (input.decidedBy ?? 'agent');
+
+    if (input.chosenOptionId && !input.options.some((o) => o.id === input.chosenOptionId)) {
+      throw new PharosStoreError(`chosenOptionId "${input.chosenOptionId}" is not in options`, 400);
+    }
+
+    return this.withTransaction(() => {
+      const existingAny = input.id
+        ? (this.db
+            .prepare(
+              'SELECT project_id, document_id, stage_id, sources_json, status FROM decisions WHERE id = ?',
+            )
+            .get(input.id) as
+            | {
+                project_id: string;
+                document_id: string | null;
+                stage_id: string | null;
+                sources_json: string;
+                status: string;
+              }
+            | undefined)
+        : undefined;
+      if (existingAny && existingAny.project_id !== project.id) {
+        throw new PharosStoreError(`Decision "${input.id}" belongs to a different project`, 409);
+      }
+      const existing = existingAny;
+
+      const resolvedDocId =
+        input.documentId !== undefined ? input.documentId : (existing?.document_id ?? null);
+
+      const linkedDoc = resolvedDocId
+        ? (this.db
+            .prepare('SELECT id, sources_json FROM documents WHERE id = ? AND project_id = ?')
+            .get(resolvedDocId, project.id) as { id: string; sources_json: string } | undefined)
+        : undefined;
+      if (input.documentId && !linkedDoc) {
+        throw new PharosStoreError(`Document not found in project: ${input.documentId}`, 404);
+      }
+
+      const documentChanged =
+        input.documentId !== undefined && input.documentId !== (existing?.document_id ?? null);
+      const existingSources = existing ? safeJsonParse<string[]>(existing.sources_json, []) : [];
+      let resolvedSources: string[];
+      if (input.sourceFileIds !== undefined) {
+        resolvedSources = input.sourceFileIds;
+      } else if (documentChanged) {
+        resolvedSources = linkedDoc ? safeJsonParse<string[]>(linkedDoc.sources_json, []) : [];
+      } else if (existingSources.length > 0) {
+        resolvedSources = existingSources;
+      } else if (linkedDoc) {
+        resolvedSources = safeJsonParse<string[]>(linkedDoc.sources_json, []);
+      } else {
+        resolvedSources = [];
+      }
+
+      let resolvedStageId: string | null =
+        input.stageId !== undefined ? input.stageId : (existing?.stage_id ?? null);
+      if (input.stageId === undefined && !resolvedStageId && linkedDoc) {
+        const linkedItems = this.db
+          .prepare(
+            'SELECT stage_id, related_docs_json FROM items WHERE project_id = ? AND archived_at IS NULL',
+          )
+          .all(project.id) as Array<{ stage_id: string | null; related_docs_json: string }>;
+        const stageIds = new Set<string>();
+        for (const item of linkedItems) {
+          if (!item.stage_id) continue;
+          const docs = safeJsonParse<string[]>(item.related_docs_json, []);
+          if (docs.includes(linkedDoc.id)) stageIds.add(item.stage_id);
+        }
+        if (stageIds.size === 1) {
+          resolvedStageId = [...stageIds][0]!;
+        }
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO decisions (id, project_id, document_id, stage_id, title, context, options_json, recommendation, status, chosen_option, decided_by, owner_note, sources_json, due_date, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             document_id = excluded.document_id,
+             stage_id = excluded.stage_id,
+             title = excluded.title,
+             context = excluded.context,
+             options_json = excluded.options_json,
+             recommendation = excluded.recommendation,
+             status = excluded.status,
+             chosen_option = excluded.chosen_option,
+             decided_by = excluded.decided_by,
+             owner_note = excluded.owner_note,
+             sources_json = excluded.sources_json,
+             due_date = excluded.due_date,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          decId,
+          project.id,
+          resolvedDocId,
+          resolvedStageId,
+          input.title,
+          input.context,
+          JSON.stringify(input.options),
+          rec,
+          status,
+          input.chosenOptionId ?? null,
+          decidedBy,
+          input.ownerNote ?? null,
+          JSON.stringify(resolvedSources),
+          input.dueDate ?? null,
+          now,
+        );
+
+      this.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(now, project.id);
+
+      const saved = this.db
+        .prepare('SELECT * FROM decisions WHERE id = ?')
+        .get(decId) as unknown as RawDecisionRow;
+      // An agent recording the answer to a decision that was waiting: same rule as the owner's
+      if (existing?.status === 'open' && status !== 'open') {
+        this.resolveOwnerNotesForDecisionInTx(saved, now);
+      }
+      return this.mapDecision(saved);
+    });
+  }
+
+  // ── Viewer Interactive Mutations ───────────────────────────────────────────
+
+  addItemComment(
+    itemId: string,
+    rawInput: CreateItemCommentInput,
+    author = 'owner',
+  ): { comment: ItemComment; projectId: string } {
+    const input = CreateItemCommentInputSchema.parse(rawInput);
+    const itemRow = this.db.prepare('SELECT id, project_id FROM items WHERE id = ?').get(itemId) as
+      { id: string; project_id: string } | undefined;
+    if (!itemRow) {
+      throw new PharosStoreError(`Item not found: ${itemId}`, 404);
+    }
+
+    const id = makeId('cmt');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO item_comments (id, item_id, author, recipient, body, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, itemId, author, input.to ?? null, input.body, now);
+
+    const saved = this.db
+      .prepare('SELECT * FROM item_comments WHERE id = ?')
+      .get(id) as unknown as RawItemCommentRow;
+    return {
+      comment: this.mapItemComment(saved),
+      projectId: itemRow.project_id,
+    };
+  }
+
+  addDocumentComment(
+    documentId: string,
+    rawInput: CreateDocumentCommentInput,
+    author = 'owner',
+  ): { comment: DocumentComment; projectId: string } {
+    const input = CreateDocumentCommentInputSchema.parse(rawInput);
+    return this.withTransaction(() => {
+      const docRow = this.db
+        .prepare('SELECT id, project_id, comments_json FROM documents WHERE id = ?')
+        .get(documentId) as { id: string; project_id: string; comments_json: string } | undefined;
+      if (!docRow) {
+        throw new PharosStoreError(`Document not found: ${documentId}`, 404);
+      }
+
+      const now = nowIso();
+      const comment: DocumentComment = {
+        id: makeId('cmt'),
+        documentId,
+        author,
+        ...(input.to ? { to: input.to } : {}),
+        body: input.body,
+        createdAt: now,
+      };
+      const existing = safeJsonParse<DocumentComment[]>(docRow.comments_json, []);
+      existing.push(comment);
+      this.db
+        .prepare('UPDATE documents SET comments_json = ? WHERE id = ?')
+        .run(JSON.stringify(existing), documentId);
+
+      return { comment, projectId: docRow.project_id };
+    });
+  }
+
+  addDecisionComment(
+    decisionId: string,
+    rawInput: CreateDocumentCommentInput,
+    author = 'owner',
+  ): { comment: DecisionComment; projectId: string } {
+    const input = CreateDocumentCommentInputSchema.parse(rawInput);
+    return this.withTransaction(() => {
+      const row = this.db
+        .prepare('SELECT id, project_id, comments_json FROM decisions WHERE id = ?')
+        .get(decisionId) as { id: string; project_id: string; comments_json: string } | undefined;
+      if (!row) {
+        throw new PharosStoreError(`Decision not found: ${decisionId}`, 404);
+      }
+      const comment: DecisionComment = {
+        id: makeId('cmt'),
+        decisionId,
+        author,
+        ...(input.to ? { to: input.to } : {}),
+        body: input.body,
+        createdAt: nowIso(),
+      };
+      const existing = safeJsonParse<DecisionComment[]>(row.comments_json, []);
+      existing.push(comment);
+      this.db
+        .prepare('UPDATE decisions SET comments_json = ? WHERE id = ?')
+        .run(JSON.stringify(existing), decisionId);
+      return { comment, projectId: row.project_id };
+    });
+  }
+
+  private resolveCommentInTx(
+    commentId: string,
+    resolvedBy: string,
+    now: string,
+    expectedProjectId?: string,
+  ): ResolvedCommentResult {
+    const itemCommentRow = this.db
+      .prepare(
+        `SELECT c.id, c.item_id, c.resolved_at, c.resolved_by, i.project_id
+         FROM item_comments c
+         JOIN items i ON i.id = c.item_id
+         WHERE c.id = ?`,
+      )
+      .get(commentId) as
+      | {
+          id: string;
+          item_id: string;
+          resolved_at: string | null;
+          resolved_by: string | null;
+          project_id: string;
+        }
+      | undefined;
+
+    if (itemCommentRow) {
+      if (expectedProjectId && itemCommentRow.project_id !== expectedProjectId) {
+        throw new PharosStoreError(
+          `Comment "${commentId}" does not belong to project "${expectedProjectId}"`,
+          400,
+        );
+      }
+      const resolvedAt = itemCommentRow.resolved_at ?? now;
+      const resolver = itemCommentRow.resolved_by ?? resolvedBy;
+      this.db
+        .prepare('UPDATE item_comments SET resolved_at = ?, resolved_by = ? WHERE id = ?')
+        .run(resolvedAt, resolver, commentId);
+      return {
+        commentId,
+        targetKind: 'item',
+        targetId: itemCommentRow.item_id,
+        projectId: itemCommentRow.project_id,
+        resolvedAt,
+        resolvedBy: resolver,
+      };
+    }
+
+    const docCandidates = this.db
+      .prepare(
+        'SELECT id, project_id, comments_json FROM documents WHERE instr(comments_json, ?) > 0',
+      )
+      .all(commentId) as unknown as Array<{
+      id: string;
+      project_id: string;
+      comments_json: string;
+    }>;
+
+    for (const docRow of docCandidates) {
+      const comments = safeJsonParse<DocumentComment[]>(docRow.comments_json, []);
+      const idx = comments.findIndex((c) => c.id === commentId);
+      if (idx === -1) continue;
+      if (expectedProjectId && docRow.project_id !== expectedProjectId) {
+        throw new PharosStoreError(
+          `Comment "${commentId}" does not belong to project "${expectedProjectId}"`,
+          400,
+        );
+      }
+      const target = comments[idx]!;
+      const resolvedAt = target.resolvedAt ?? now;
+      const resolver = target.resolvedBy ?? resolvedBy;
+      comments[idx] = { ...target, resolvedAt, resolvedBy: resolver };
+      this.db
+        .prepare('UPDATE documents SET comments_json = ? WHERE id = ?')
+        .run(JSON.stringify(comments), docRow.id);
+      return {
+        commentId,
+        targetKind: 'document',
+        targetId: docRow.id,
+        projectId: docRow.project_id,
+        resolvedAt,
+        resolvedBy: resolver,
+      };
+    }
+
+    const decisionCandidates = this.db
+      .prepare(
+        'SELECT id, project_id, comments_json FROM decisions WHERE instr(comments_json, ?) > 0',
+      )
+      .all(commentId) as unknown as Array<{
+      id: string;
+      project_id: string;
+      comments_json: string;
+    }>;
+    for (const row of decisionCandidates) {
+      const comments = safeJsonParse<DecisionComment[]>(row.comments_json, []);
+      const idx = comments.findIndex((c) => c.id === commentId);
+      if (idx === -1) continue;
+      if (expectedProjectId && row.project_id !== expectedProjectId) {
+        throw new PharosStoreError(
+          `Comment "${commentId}" does not belong to project "${expectedProjectId}"`,
+          400,
+        );
+      }
+      const target = comments[idx]!;
+      const resolvedAt = target.resolvedAt ?? now;
+      const resolver = target.resolvedBy ?? resolvedBy;
+      comments[idx] = { ...target, resolvedAt, resolvedBy: resolver };
+      this.db
+        .prepare('UPDATE decisions SET comments_json = ? WHERE id = ?')
+        .run(JSON.stringify(comments), row.id);
+      return {
+        commentId,
+        targetKind: 'decision',
+        targetId: row.id,
+        projectId: row.project_id,
+        resolvedAt,
+        resolvedBy: resolver,
+      };
+    }
+
+    throw new PharosStoreError(`Comment not found: ${commentId}`, 404);
+  }
+
+  resolveComment(
+    commentId: string,
+    rawInput: ResolveCommentInput = {},
+    defaultResolver = 'owner',
+  ): ResolvedCommentResult {
+    const input = ResolveCommentInputSchema.parse(rawInput);
+    const resolvedBy = input.resolvedBy ?? defaultResolver;
+    const now = nowIso();
+    return this.withTransaction(() => this.resolveCommentInTx(commentId, resolvedBy, now));
+  }
+
+  createRequest(rawInput: CreateRequestInput): ReportRequest {
+    const input = CreateRequestInputSchema.parse(rawInput);
+    const project = this.resolveProject(input.projectId);
+    const id = makeId('req');
+    const now = nowIso();
+
+    this.db
+      .prepare(
+        `INSERT INTO requests (id, project_id, document_id, target_folder, prompt, kind, status, reference_files_json, result_document_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'open', ?, NULL, ?, ?)`,
+      )
+      .run(
+        id,
+        project.id,
+        input.documentId ?? null,
+        input.targetTopic ?? input.targetFolder,
+        input.prompt,
+        input.kind,
+        JSON.stringify(input.referenceFileIds),
+        now,
+        now,
+      );
+
+    const saved = this.db
+      .prepare('SELECT * FROM requests WHERE id = ?')
+      .get(id) as unknown as RawRequestRow;
+    return this.mapRequest(saved);
+  }
+
+  dismissRequest(requestId: string): ReportRequest {
+    const row = this.db.prepare('SELECT * FROM requests WHERE id = ?').get(requestId) as
+      RawRequestRow | undefined;
+    if (!row) throw new PharosStoreError(`Request not found: ${requestId}`, 404);
+    const now = nowIso();
+    this.db
+      .prepare("UPDATE requests SET status = 'dismissed', updated_at = ? WHERE id = ?")
+      .run(now, requestId);
+    const updated = this.db
+      .prepare('SELECT * FROM requests WHERE id = ?')
+      .get(requestId) as unknown as RawRequestRow;
+    return this.mapRequest(updated);
+  }
+
+  /**
+   * When a decision leaves 'open', the owner has done what the notes pointing to it asked: every
+   * unresolved comment addressed to the owner that points to the decision is resolved by 'pharos'
+   * at the same time as the answer. A comment points to it when it is in the decision's own
+   * thread; or it is on a task or report of the same project and its text holds the decision's id
+   * or exact title; or it is on the report the decision is tied to and was written before the
+   * answer. Comments for agents are left alone, and re-opening the decision reopens nothing.
+   */
+  private resolveOwnerNotesForDecisionInTx(decision: RawDecisionRow, now: string): string[] {
+    const resolvedIds: string[] = [];
+    const forOwner = (to: string | null | undefined) => to?.trim().toLowerCase() === 'owner';
+    // A title only counts as a pointer when it is long enough not to match by chance ("Merge" would)
+    const fullTitle = decision.title.trim();
+    const title = fullTitle.length >= 20 && fullTitle.split(/\s+/).length >= 4 ? fullTitle : '';
+    const mentions = (body: string) =>
+      body.includes(decision.id) || (title.length > 0 && body.includes(title));
+
+    // (a) the decision's own thread
+    const ownRow = this.db
+      .prepare('SELECT comments_json FROM decisions WHERE id = ?')
+      .get(decision.id) as { comments_json: string | null } | undefined;
+    const own = safeJsonParse<DecisionComment[]>(ownRow?.comments_json ?? '[]', []);
+    let ownChanged = false;
+    const nextOwn = own.map((c) => {
+      if (c.resolvedAt || !forOwner(c.to)) return c;
+      ownChanged = true;
+      resolvedIds.push(c.id);
+      return { ...c, resolvedAt: now, resolvedBy: 'pharos' };
+    });
+    if (ownChanged) {
+      this.db
+        .prepare('UPDATE decisions SET comments_json = ? WHERE id = ?')
+        .run(JSON.stringify(nextOwn), decision.id);
+    }
+
+    // (b) task comments in any project that name the decision (a merge question can be asked in
+    // another project than the task that waits on it)
+    const itemRows = this.db
+      .prepare(
+        `SELECT id, body, recipient FROM item_comments
+         WHERE resolved_at IS NULL AND (instr(body, ?) > 0 OR (? <> '' AND instr(body, ?) > 0))`,
+      )
+      .all(decision.id, title, title) as unknown as Array<{
+      id: string;
+      body: string;
+      recipient: string | null;
+    }>;
+    const markItem = this.db.prepare(
+      'UPDATE item_comments SET resolved_at = ?, resolved_by = ? WHERE id = ?',
+    );
+    for (const row of itemRows) {
+      if (!forOwner(row.recipient) || !mentions(row.body)) continue;
+      markItem.run(now, 'pharos', row.id);
+      resolvedIds.push(row.id);
+    }
+
+    // (b) report comments in any project that name the decision, and (c) comments on the report
+    // the decision is tied to, written before the answer
+    const docRows = this.db
+      .prepare(
+        `SELECT id, comments_json FROM documents
+         WHERE id = ? OR instr(comments_json, ?) > 0 OR (? <> '' AND instr(comments_json, ?) > 0)`,
+      )
+      // the title as it is written inside the saved JSON (quotes and backslashes escaped)
+      .all(
+        decision.document_id ?? '',
+        decision.id,
+        title,
+        JSON.stringify(title).slice(1, -1),
+      ) as unknown as Array<{
+      id: string;
+      comments_json: string | null;
+    }>;
+    for (const docRow of docRows) {
+      const comments = safeJsonParse<DocumentComment[]>(docRow.comments_json ?? '[]', []);
+      const tied = docRow.id === decision.document_id;
+      let changed = false;
+      const next = comments.map((c) => {
+        if (c.resolvedAt || !forOwner(c.to)) return c;
+        if (!mentions(c.body) && !(tied && c.createdAt <= now)) return c;
+        changed = true;
+        resolvedIds.push(c.id);
+        return { ...c, resolvedAt: now, resolvedBy: 'pharos' };
+      });
+      if (changed) {
+        this.db
+          .prepare('UPDATE documents SET comments_json = ? WHERE id = ?')
+          .run(JSON.stringify(next), docRow.id);
+      }
+    }
+    return resolvedIds;
+  }
+
+  answerDecision(decisionId: string, rawInput: AnswerDecisionInput): Decision {
+    const input = AnswerDecisionInputSchema.parse(rawInput);
+    const row = this.db.prepare('SELECT * FROM decisions WHERE id = ?').get(decisionId) as
+      RawDecisionRow | undefined;
+    if (!row) throw new PharosStoreError(`Decision not found: ${decisionId}`, 404);
+
+    const options = safeJsonParse<DecisionOption[]>(row.options_json, []);
+    if (!options.some((o) => o.id === input.chosenOptionId)) {
+      throw new PharosStoreError(
+        `Option "${input.chosenOptionId}" is not valid for decision ${decisionId}`,
+        400,
+      );
+    }
+
+    const now = nowIso();
+    this.withTransaction(() => {
+      this.db
+        .prepare(
+          `UPDATE decisions
+           SET status = 'decided', chosen_option = ?, decided_by = 'owner', owner_note = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(input.chosenOptionId, input.ownerNote?.trim() || null, now, decisionId);
+      if (row.status === 'open') this.resolveOwnerNotesForDecisionInTx(row, now);
+    });
+
+    const updated = this.db
+      .prepare('SELECT * FROM decisions WHERE id = ?')
+      .get(decisionId) as unknown as RawDecisionRow;
+    return this.mapDecision(updated);
+  }
+
+  deferDecision(decisionId: string, rawInput: DeferDecisionInput): Decision {
+    const input = DeferDecisionInputSchema.parse(rawInput);
+    const row = this.db.prepare('SELECT * FROM decisions WHERE id = ?').get(decisionId) as
+      RawDecisionRow | undefined;
+    if (!row) throw new PharosStoreError(`Decision not found: ${decisionId}`, 404);
+
+    const now = nowIso();
+    this.withTransaction(() => {
+      this.db
+        .prepare(
+          `UPDATE decisions
+           SET status = 'deferred', chosen_option = NULL, decided_by = 'owner', owner_note = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(input.ownerNote?.trim() || null, now, decisionId);
+      if (row.status === 'open') this.resolveOwnerNotesForDecisionInTx(row, now);
+    });
+
+    const updated = this.db
+      .prepare('SELECT * FROM decisions WHERE id = ?')
+      .get(decisionId) as unknown as RawDecisionRow;
+    return this.mapDecision(updated);
+  }
+
+  declineDecision(decisionId: string, rawInput: DeclineDecisionInput): Decision {
+    const input = DeclineDecisionInputSchema.parse(rawInput);
+    const row = this.db.prepare('SELECT * FROM decisions WHERE id = ?').get(decisionId) as
+      RawDecisionRow | undefined;
+    if (!row) throw new PharosStoreError(`Decision not found: ${decisionId}`, 404);
+
+    const now = nowIso();
+    this.withTransaction(() => {
+      this.db
+        .prepare(
+          `UPDATE decisions
+           SET status = 'declined', chosen_option = NULL, decided_by = 'owner', owner_note = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(input.ownerNote?.trim() || null, now, decisionId);
+      if (row.status === 'open') this.resolveOwnerNotesForDecisionInTx(row, now);
+    });
+
+    const updated = this.db
+      .prepare('SELECT * FROM decisions WHERE id = ?')
+      .get(decisionId) as unknown as RawDecisionRow;
+    return this.mapDecision(updated);
+  }
+
+  reopenDecision(decisionId: string): Decision {
+    const row = this.db.prepare('SELECT * FROM decisions WHERE id = ?').get(decisionId) as
+      RawDecisionRow | undefined;
+    if (!row) throw new PharosStoreError(`Decision not found: ${decisionId}`, 404);
+
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE decisions
+         SET status = 'open', chosen_option = NULL, decided_by = NULL, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(now, decisionId);
+
+    const updated = this.db
+      .prepare('SELECT * FROM decisions WHERE id = ?')
+      .get(decisionId) as unknown as RawDecisionRow;
+    return this.mapDecision(updated);
+  }
+
+  markProjectViewed(idOrSlug: string): {
+    projectId: string;
+    previousLastViewedAt: string | null;
+    lastViewedAt: string;
+  } {
+    const project = this.resolveProject(idOrSlug);
+    const previousLastViewedAt = project.lastViewedAt ?? null;
+    const now = nowIso();
+    this.db.prepare('UPDATE projects SET last_viewed_at = ? WHERE id = ?').run(now, project.id);
+    return { projectId: project.id, previousLastViewedAt, lastViewedAt: now };
+  }
+
+  private nextProjectSortOrderInTx(): number {
+    const row = this.db.prepare('SELECT MAX(sort_order) AS max_order FROM projects').get() as
+      { max_order: number | null } | undefined;
+    return row?.max_order === null || row?.max_order === undefined ? 0 : Number(row.max_order) + 1;
+  }
+
+  private uniqueProjectSlugInTx(name: string, projectId: string): string {
+    const base = slugify(name) || `project-${projectId.slice(-4)}`;
+    let candidate = base;
+    let suffix = 0;
+    while (this.db.prepare('SELECT id FROM projects WHERE slug = ?').get(candidate)) {
+      suffix += 1;
+      candidate =
+        suffix === 1
+          ? `${base}-${projectId.slice(-4)}`
+          : `${base}-${projectId.slice(-4)}-${suffix}`;
+    }
+    return candidate;
+  }
+
+  createProject(rawInput: CreateProjectInput): Project {
+    const input = CreateProjectInputSchema.parse(rawInput);
+    const now = nowIso();
+    return this.withTransaction(() => {
+      const id = makeId('prj');
+      const slug = this.uniqueProjectSlugInTx(input.name, id);
+      const parentProjectId =
+        input.parentProjectId !== undefined
+          ? this.resolveValidParentProjectIdInTx(id, input.parentProjectId)
+          : null;
+      const sortOrder = this.nextProjectSortOrderInTx();
+      const summary = input.summary ?? input.name;
+      const goal = input.goal ?? summary;
+      this.db
+        .prepare(
+          `INSERT INTO projects (
+             id, name, slug, category, summary, goal, status, accent, icon,
+             parent_project_id, pinned, archived_at, sort_order, section_name,
+             current_stage_id, is_sample, updated_at
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0, ?)`,
+        )
+        .run(
+          id,
+          input.name,
+          slug,
+          input.category ?? 'General',
+          summary,
+          goal,
+          input.status ?? 'on_track',
+          input.accent ?? 'blue',
+          input.icon ?? null,
+          parentProjectId,
+          input.pinned ? 1 : 0,
+          sortOrder,
+          input.sectionName ?? null,
+          now,
+        );
+      return this.resolveProject(id);
+    });
+  }
+
+  updateProject(idOrSlug: string, rawInput: UpdateProjectInput): Project {
+    const input = UpdateProjectInputSchema.parse(rawInput);
+    const now = nowIso();
+    return this.withTransaction(() => {
+      const existing = this.resolveProject(idOrSlug);
+      const nextParentId =
+        input.parentProjectId !== undefined
+          ? this.resolveValidParentProjectIdInTx(existing.id, input.parentProjectId)
+          : (existing.parentProjectId ?? null);
+
+      const nextArchivedAt =
+        input.archived === undefined
+          ? (existing.archivedAt ?? null)
+          : input.archived
+            ? (existing.archivedAt ?? now)
+            : null;
+      const nextPinned =
+        input.pinned !== undefined
+          ? input.pinned
+            ? 1
+            : 0
+          : input.archived === true
+            ? 0
+            : existing.pinned
+              ? 1
+              : 0;
+      if (nextArchivedAt && nextPinned) {
+        throw new PharosStoreError('Unarchive a project before pinning it', 400);
+      }
+      const nextSectionName =
+        input.sectionName !== undefined ? input.sectionName : (existing.sectionName ?? null);
+      const nextSortOrder =
+        input.sortOrder !== undefined ? input.sortOrder : (existing.sortOrder ?? 0);
+      const nextIcon = input.icon !== undefined ? input.icon : (existing.icon ?? null);
+
+      // Pure sidebar/appearance changes do not bump updatedAt so the owner does not see a false unseen badge.
+      const touchesContent =
+        input.category !== undefined ||
+        input.summary !== undefined ||
+        input.goal !== undefined ||
+        input.status !== undefined ||
+        input.parentProjectId !== undefined;
+      const nextUpdatedAt = touchesContent ? now : existing.updatedAt;
+
+      this.db
+        .prepare(
+          `UPDATE projects
+           SET name = ?, category = ?, summary = ?, goal = ?, status = ?, accent = ?, icon = ?,
+               parent_project_id = ?, pinned = ?, archived_at = ?, sort_order = ?, section_name = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.name ?? existing.name,
+          input.category ?? existing.category,
+          input.summary ?? existing.summary,
+          input.goal ?? existing.goal,
+          input.status ?? existing.status,
+          input.accent ?? existing.accent,
+          nextIcon,
+          nextParentId,
+          nextPinned,
+          nextArchivedAt,
+          nextSortOrder,
+          nextSectionName,
+          nextUpdatedAt,
+          existing.id,
+        );
+      return this.resolveProject(existing.id);
+    });
+  }
+
+  deleteProject(idOrSlug: string): { deletedProjectId: string; detachedSubprojectIds: string[] } {
+    const result = this.withTransaction(() => {
+      const existing = this.resolveProject(idOrSlug);
+      const detachedSubprojectIds = (
+        this.db
+          .prepare('SELECT id FROM projects WHERE parent_project_id = ?')
+          .all(existing.id) as Array<{ id: string }>
+      ).map((r) => r.id);
+      const storageKeys = (
+        this.db
+          .prepare('SELECT storage_key FROM files WHERE project_id = ? AND storage_key IS NOT NULL')
+          .all(existing.id) as Array<{ storage_key: string }>
+      ).map((r) => r.storage_key);
+
+      this.db.prepare('DELETE FROM projects WHERE id = ?').run(existing.id);
+
+      const unreferencedKeys = storageKeys.filter((key) => {
+        const ref = this.db
+          .prepare('SELECT COUNT(*) AS cnt FROM files WHERE storage_key = ?')
+          .get(key) as { cnt: number };
+        return Number(ref.cnt) === 0;
+      });
+      return { deletedProjectId: existing.id, detachedSubprojectIds, unreferencedKeys };
+    });
+    this.documentTextCache.clear();
+
+    for (const key of result.unreferencedKeys) {
+      try {
+        const target = resolveSafeStoragePath(this.paths.filesDir, key);
+        if (existsSync(target)) rmSync(target, { force: true });
+      } catch {
+        // Ignore cleanup failure for missing or invalid paths
+      }
+    }
+    return {
+      deletedProjectId: result.deletedProjectId,
+      detachedSubprojectIds: result.detachedSubprojectIds,
+    };
+  }
+
+  reorderSidebar(rawInput: ReorderSidebarInput): {
+    projects: Project[];
+    previous: SidebarReorderEntry[];
+  } {
+    const input = ReorderSidebarInputSchema.parse(rawInput);
+    return this.withTransaction(() => {
+      const allRows = this.db
+        .prepare('SELECT * FROM projects ORDER BY sort_order ASC, rowid ASC')
+        .all() as unknown as RawProjectRow[];
+      const byId = new Map<string, RawProjectRow>();
+      const bySlug = new Map<string, RawProjectRow>();
+      for (const r of allRows) {
+        byId.set(r.id, r);
+        bySlug.set(r.slug, r);
+      }
+
+      const seenIds = new Set<string>();
+      const resolvedUpdates: Array<{
+        row: RawProjectRow;
+        entry: SidebarReorderEntry;
+        nextParentId: string | null;
+        nextSectionName: string | null;
+        nextPinned: boolean;
+      }> = [];
+
+      for (const entry of input.updates) {
+        const row = byId.get(entry.projectId) ?? bySlug.get(entry.projectId);
+        if (!row) {
+          throw new PharosStoreError(`Project not found: ${entry.projectId}`, 404);
+        }
+        if (seenIds.has(row.id)) {
+          throw new PharosStoreError(`Duplicate project in reorder payload: ${row.id}`, 400);
+        }
+        seenIds.add(row.id);
+
+        let nextParentId = row.parent_project_id;
+        if (entry.parentProjectId !== undefined) {
+          if (entry.parentProjectId === null) {
+            nextParentId = null;
+          } else {
+            const parentRow = byId.get(entry.parentProjectId) ?? bySlug.get(entry.parentProjectId);
+            if (!parentRow) {
+              throw new PharosStoreError(`Parent project not found: ${entry.parentProjectId}`, 404);
+            }
+            nextParentId = parentRow.id;
+          }
+        }
+        const nextSectionName =
+          entry.sectionName !== undefined ? entry.sectionName : row.section_name;
+        const nextPinned = entry.pinned !== undefined ? entry.pinned : row.pinned === 1;
+        if (row.archived_at && entry.pinned === true) {
+          throw new PharosStoreError('Unarchive a project before pinning it', 400);
+        }
+
+        resolvedUpdates.push({ row, entry, nextParentId, nextSectionName, nextPinned });
+      }
+
+      // Validate post-batch 1-level parent hierarchy cleanly (allows simultaneous promote + nest)
+      const nextParentById = new Map<string, string | null>();
+      for (const r of allRows) nextParentById.set(r.id, r.parent_project_id);
+      for (const u of resolvedUpdates) nextParentById.set(u.row.id, u.nextParentId);
+
+      for (const [id, parentId] of nextParentById) {
+        if (!parentId) continue;
+        if (parentId === id) {
+          throw new PharosStoreError('A project cannot be its own parent', 400);
+        }
+        if (nextParentById.get(parentId)) {
+          const parentName = byId.get(parentId)?.name ?? parentId;
+          throw new PharosStoreError(
+            `Subprojects cannot be nested deeper than 1 level ("${parentName}" is already a subproject)`,
+            400,
+          );
+        }
+      }
+
+      const previous: SidebarReorderEntry[] = resolvedUpdates.map(({ row }) => ({
+        projectId: row.id,
+        sortOrder: Number(row.sort_order ?? 0),
+        sectionName: row.section_name ?? null,
+        parentProjectId: row.parent_project_id ?? null,
+        pinned: row.pinned === 1,
+      }));
+
+      const stmt = this.db.prepare(
+        `UPDATE projects
+         SET sort_order = ?, section_name = ?, parent_project_id = ?, pinned = ?
+         WHERE id = ?`,
+      );
+      for (const u of resolvedUpdates) {
+        stmt.run(
+          u.entry.sortOrder,
+          u.nextSectionName,
+          u.nextParentId,
+          u.nextPinned ? 1 : 0,
+          u.row.id,
+        );
+      }
+
+      const projects = (
+        this.db
+          .prepare('SELECT * FROM projects ORDER BY sort_order ASC, rowid ASC')
+          .all() as unknown as RawProjectRow[]
+      ).map((r) => this.mapProject(r));
+
+      return { projects, previous };
+    });
+  }
+
+  renameSection(rawInput: RenameSectionInput): {
+    from: string;
+    to: string;
+    updatedCount: number;
+    previous: SidebarReorderEntry[];
+  } {
+    const input = RenameSectionInputSchema.parse(rawInput);
+    return this.withTransaction(() => {
+      const rows = this.db
+        .prepare('SELECT * FROM projects WHERE section_name = ? ORDER BY sort_order ASC, rowid ASC')
+        .all(input.from) as unknown as RawProjectRow[];
+      const previous: SidebarReorderEntry[] = rows.map((row) => ({
+        projectId: row.id,
+        sortOrder: Number(row.sort_order ?? 0),
+        sectionName: row.section_name ?? null,
+        parentProjectId: row.parent_project_id ?? null,
+        pinned: row.pinned === 1,
+      }));
+      if (rows.length > 0) {
+        this.db
+          .prepare('UPDATE projects SET section_name = ? WHERE section_name = ?')
+          .run(input.to, input.from);
+      }
+      return { from: input.from, to: input.to, updatedCount: rows.length, previous };
+    });
+  }
+
+  deleteSection(rawName: string): {
+    sectionName: string;
+    updatedCount: number;
+    previous: SidebarReorderEntry[];
+  } {
+    const sectionName = rawName.trim();
+    if (!sectionName) {
+      throw new PharosStoreError('Section name cannot be empty', 400);
+    }
+    return this.withTransaction(() => {
+      const rows = this.db
+        .prepare('SELECT * FROM projects WHERE section_name = ? ORDER BY sort_order ASC, rowid ASC')
+        .all(sectionName) as unknown as RawProjectRow[];
+      const previous: SidebarReorderEntry[] = rows.map((row) => ({
+        projectId: row.id,
+        sortOrder: Number(row.sort_order ?? 0),
+        sectionName: row.section_name ?? null,
+        parentProjectId: row.parent_project_id ?? null,
+        pinned: row.pinned === 1,
+      }));
+      if (rows.length > 0) {
+        this.db
+          .prepare('UPDATE projects SET section_name = NULL WHERE section_name = ?')
+          .run(sectionName);
+      }
+      return { sectionName, updatedCount: rows.length, previous };
+    });
+  }
+
+  updateProjectAppearance(idOrSlug: string, rawInput: UpdateProjectAppearanceInput): Project {
+    const input = UpdateProjectAppearanceInputSchema.parse(rawInput);
+    const existing = this.resolveProject(idOrSlug);
+    const nextIcon = input.icon === undefined ? (existing.icon ?? null) : input.icon;
+    const nextAccent = input.accent ?? existing.accent;
+    this.db
+      .prepare('UPDATE projects SET icon = ?, accent = ? WHERE id = ?')
+      .run(nextIcon, nextAccent, existing.id);
+    return this.resolveProject(existing.id);
+  }
+
+  updateProjectParent(idOrSlug: string, rawInput: UpdateProjectParentInput): Project {
+    const input = UpdateProjectParentInputSchema.parse(rawInput);
+    const now = nowIso();
+    return this.withTransaction(() => {
+      const existing = this.resolveProject(idOrSlug);
+      const nextParentId = this.resolveValidParentProjectIdInTx(existing.id, input.parentProjectId);
+      this.db
+        .prepare('UPDATE projects SET parent_project_id = ?, updated_at = ? WHERE id = ?')
+        .run(nextParentId, now, existing.id);
+      return this.resolveProject(existing.id);
+    });
+  }
+
+  updateFileLocation(
+    fileId: string,
+    rawInput: UpdateFileLocationInput,
+  ): { file: AttachedFile; projectId: string } {
+    const input = UpdateFileLocationInputSchema.parse(rawInput);
+    const now = nowIso();
+    return this.withTransaction(() => {
+      const row = this.db.prepare('SELECT * FROM files WHERE id = ?').get(fileId) as
+        RawFileRow | undefined;
+      if (!row) throw new PharosStoreError(`File not found: ${fileId}`, 404);
+
+      const nextFolder = input.topic ?? input.folder ?? row.folder;
+      const nextSummary = input.summary ?? row.summary;
+      const nextLocation =
+        input.location !== undefined
+          ? input.location?.trim() || null
+          : row.location?.trim() || null;
+      const nextLocationType: FileLocationType | null =
+        input.locationType !== undefined
+          ? input.locationType
+          : input.location !== undefined
+            ? nextLocation
+              ? inferFileLocationType(nextLocation, Boolean(row.storage_key))
+              : row.storage_key
+                ? 'attached'
+                : null
+            : ((row.location_type as FileLocationType | null) ??
+              (row.storage_key ? 'attached' : null));
+
+      if (nextLocationType || nextLocation) {
+        const locCheck = validateFileLocation(nextLocationType ?? undefined, nextLocation);
+        if (!locCheck.ok) {
+          throw new PharosStoreError(locCheck.error, 400);
+        }
+      }
+
+      this.db
+        .prepare(
+          `UPDATE files
+           SET folder = ?, summary = ?, location_type = ?, location = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(nextFolder, nextSummary, nextLocationType, nextLocation, now, fileId);
+      this.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(now, row.project_id);
+
+      const saved = this.db
+        .prepare('SELECT * FROM files WHERE id = ?')
+        .get(fileId) as unknown as RawFileRow;
+      return { file: this.mapFile(saved), projectId: row.project_id };
+    });
+  }
+
+  markDocumentViewed(docId: string): {
+    documentId: string;
+    projectId: string;
+    previousLastViewedAt: string | null;
+    lastViewedAt: string;
+  } {
+    const row = this.db.prepare('SELECT * FROM documents WHERE id = ?').get(docId) as
+      RawDocumentRow | undefined;
+    if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
+    const previousLastViewedAt = row.last_viewed_at ?? null;
+    const now = nowIso();
+    this.db.prepare('UPDATE documents SET last_viewed_at = ? WHERE id = ?').run(now, docId);
+    return {
+      documentId: docId,
+      projectId: row.project_id,
+      previousLastViewedAt,
+      lastViewedAt: now,
+    };
+  }
+
+  private upsertFieldValuesTx(
+    docId: string,
+    values: DocumentFieldValuesInput,
+    updatedBy: string,
+    now: string,
+  ): void {
+    const entries = Object.entries(values);
+    if (entries.length === 0) return;
+
+    const existingKeys = new Set(
+      (
+        this.db
+          .prepare('SELECT key FROM document_field_values WHERE document_id = ?')
+          .all(docId) as Array<{ key: string }>
+      ).map((r) => r.key),
+    );
+    let totalKeys = existingKeys.size;
+    for (const [key] of entries) {
+      if (!existingKeys.has(key)) totalKeys += 1;
+    }
+    if (totalKeys > MAX_DOCUMENT_FIELD_KEYS) {
+      throw new PharosStoreError(
+        `Report cannot store more than ${MAX_DOCUMENT_FIELD_KEYS} field values`,
+        400,
+      );
+    }
+
+    const stmt = this.db.prepare(`
+      INSERT INTO document_field_values (document_id, key, value_json, updated_at, updated_by)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(document_id, key) DO UPDATE SET
+        value_json = excluded.value_json,
+        updated_at = excluded.updated_at,
+        updated_by = excluded.updated_by
+    `);
+    for (const [key, value] of entries) {
+      stmt.run(docId, key, JSON.stringify(value), now, updatedBy);
+    }
+  }
+
+  updateDocumentFields(
+    docId: string,
+    rawInput: UpdateDocumentFieldsInput,
+    updatedBy = 'owner',
+  ): {
+    documentId: string;
+    projectId: string;
+    fieldValues: DocumentFieldValuesMap;
+    updatedAt: string;
+  } {
+    const input = UpdateDocumentFieldsInputSchema.parse(rawInput);
+
+    return this.withTransaction(() => {
+      const row = this.db
+        .prepare('SELECT id, project_id, updated_at FROM documents WHERE id = ?')
+        .get(docId) as { id: string; project_id: string; updated_at: string } | undefined;
+      if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
+
+      const keys = Object.keys(input.values);
+      const now = nowIso();
+      if (keys.length > 0) {
+        this.upsertFieldValuesTx(docId, input.values, updatedBy, now);
+        this.db.prepare('UPDATE documents SET updated_at = ? WHERE id = ?').run(now, docId);
+        this.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(now, row.project_id);
+      }
+
+      return {
+        documentId: docId,
+        projectId: row.project_id,
+        fieldValues: this.getDocumentFieldValuesMap(docId) ?? {},
+        updatedAt: keys.length > 0 ? now : row.updated_at,
+      };
+    });
+  }
+
+  togglePinDocument(docId: string): PharosDocument {
+    const row = this.db.prepare('SELECT * FROM documents WHERE id = ?').get(docId) as
+      RawDocumentRow | undefined;
+    if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
+
+    const nextPinned = row.pinned === 1 ? 0 : 1;
+    this.db.prepare('UPDATE documents SET pinned = ? WHERE id = ?').run(nextPinned, docId);
+    const updated = this.db
+      .prepare('SELECT * FROM documents WHERE id = ?')
+      .get(docId) as unknown as RawDocumentRow;
+    return this.mapDocument(updated, this.getDocumentFieldValuesMap(docId));
+  }
+
+  // ── Sandboxed HTML Report & Stored File Retrieval ──────────────────────────
+
+  getDocumentHtml(docId: string): { title: string; html: string } {
+    const row = this.db.prepare('SELECT title, html FROM documents WHERE id = ?').get(docId) as
+      { title: string; html: string } | undefined;
+    if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
+    return {
+      title: row.title,
+      html: normalizeVisualReportHtml(row.html, row.title),
+    };
+  }
+
+  getStoredFileDescriptor(fileId: string): StoredFileDescriptor {
+    const row = this.db.prepare('SELECT * FROM files WHERE id = ?').get(fileId) as
+      RawFileRow | undefined;
+    if (!row) throw new PharosStoreError(`File not found: ${fileId}`, 404);
+    if (!row.storage_key) {
+      throw new PharosStoreError(`File "${row.name}" is metadata-only and has no local bytes`, 404);
+    }
+
+    const absPath = resolveSafeStoragePath(this.paths.filesDir, row.storage_key);
+    if (!existsSync(absPath)) {
+      throw new PharosStoreError(`Stored file missing on disk for "${row.name}"`, 404);
+    }
+
+    const st = statSync(absPath);
+    return {
+      file: this.mapFile(row),
+      mimeType: inferMimeType(row.name, row.mime_type ?? undefined),
+      sizeBytes: st.size,
+      absPath,
+    };
+  }
+
+  getStoredFileContent(fileId: string): StoredFileContent {
+    const desc = this.getStoredFileDescriptor(fileId);
+    return {
+      file: desc.file,
+      mimeType: desc.mimeType,
+      buffer: readFileSync(desc.absPath!),
+    };
+  }
+
+  async writeStoredFileContent(
+    fileId: string,
+    stream: Readable,
+    opts?: { mimeType?: string; maxBytes?: number },
+  ): Promise<{ file: AttachedFile; projectId: string }> {
+    const row = this.db.prepare('SELECT * FROM files WHERE id = ?').get(fileId) as
+      RawFileRow | undefined;
+    if (!row) throw new PharosStoreError(`File not found: ${fileId}`, 404);
+
+    const maxBytes = opts?.maxBytes ?? MAX_STREAM_UPLOAD_BYTES;
+    const safeName = sanitizeSegment(row.name, 'attachment');
+    const storageKey =
+      row.storage_key ??
+      join(sanitizeSegment(row.project_id, 'project'), `${sanitizeSegment(fileId)}-${safeName}`);
+    const destAbs = resolveSafeStoragePath(this.paths.filesDir, storageKey);
+    mkdirSync(dirname(destAbs), { recursive: true, mode: 0o700 });
+    const tmpPath = `${destAbs}.tmp-${randomBytes(6).toString('hex')}`;
+
+    const cleanupTmp = () => {
+      try {
+        if (existsSync(tmpPath)) rmSync(tmpPath, { force: true });
+      } catch {
+        // Ignore temp cleanup failure
+      }
+    };
+
+    let bytesWritten = 0;
+    try {
+      await new Promise<void>((resolveWrite, rejectWrite) => {
+        const ws = createWriteStream(tmpPath, { mode: 0o600 });
+        let settled = false;
+        const fail = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          stream.unpipe(ws);
+          ws.destroy();
+          rejectWrite(err);
+        };
+        ws.on('error', fail);
+        stream.on('error', fail);
+        stream.on('aborted', () => fail(new PharosStoreError('Upload stream aborted', 499)));
+        stream.on('data', (chunk: Buffer | string) => {
+          const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+          bytesWritten += buf.byteLength;
+          if (bytesWritten > maxBytes) {
+            fail(
+              new PharosStoreError(
+                `File exceeds ${Math.round(maxBytes / (1024 * 1024))} MB upload limit`,
+                413,
+              ),
+            );
+          }
+        });
+        ws.on('finish', () => {
+          if (!settled) {
+            settled = true;
+            resolveWrite();
+          }
+        });
+        stream.pipe(ws);
+      });
+
+      if (bytesWritten === 0) {
+        cleanupTmp();
+        throw new PharosStoreError('Upload body is empty', 400);
+      }
+
+      renameSync(tmpPath, destAbs);
+    } catch (err) {
+      cleanupTmp();
+      throw err;
+    }
+
+    const rawMime = opts?.mimeType?.split(';')[0]?.trim();
+    const resolvedMime =
+      rawMime && rawMime !== 'application/octet-stream'
+        ? inferMimeType(row.name, rawMime)
+        : inferMimeType(row.name, row.mime_type ?? undefined);
+    let nextFileType = row.file_type as FileType;
+    if (nextFileType === 'document') {
+      if (resolvedMime.startsWith('video/')) nextFileType = 'video';
+      else if (resolvedMime.startsWith('audio/')) nextFileType = 'audio';
+      else if (resolvedMime.startsWith('image/')) nextFileType = 'image';
+      else if (resolvedMime === 'application/pdf') nextFileType = 'pdf';
+    }
+
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE files
+         SET storage_key = ?, size_bytes = ?, size_label = ?, mime_type = ?, file_type = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(storageKey, bytesWritten, formatBytes(bytesWritten), resolvedMime, nextFileType, now, fileId);
+
+    const updated = this.db.prepare('SELECT * FROM files WHERE id = ?').get(fileId) as unknown as RawFileRow;
+    return { file: this.mapFile(updated), projectId: row.project_id };
+  }
+
+  // ── Owner rename & delete of reports and tasks (web app only, no agent tool) ──
+
+  /** Renames a report. The date stays, so the owner's own rename shows no "changed" mark. */
+  renameDocument(docId: string, rawInput: RenameTitleInput): { id: string; projectId: string; title: string } {
+    const input = RenameTitleInputSchema.parse(rawInput);
+    const row = this.db.prepare('SELECT id, project_id FROM documents WHERE id = ?').get(docId) as
+      { id: string; project_id: string } | undefined;
+    if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
+    this.db.prepare('UPDATE documents SET title = ? WHERE id = ?').run(input.title, docId);
+    return { id: row.id, projectId: row.project_id, title: input.title };
+  }
+
+  /**
+   * Deletes a report for good. Its comments and form answers go with it (cascade); decisions and
+   * requests that named it keep their own rows with the link cleared; tasks stop listing it.
+   */
+  deleteDocument(docId: string): { deletedDocumentId: string; projectId: string } {
+    const deleted = this.withTransaction(() => {
+      const row = this.db.prepare('SELECT id, project_id FROM documents WHERE id = ?').get(docId) as
+        { id: string; project_id: string } | undefined;
+      if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
+      this.dropIdFromItemListsInTx('related_docs_json', row.id);
+      this.db.prepare('DELETE FROM documents WHERE id = ?').run(row.id);
+      return { deletedDocumentId: row.id, projectId: row.project_id };
+    });
+    this.documentTextCache.delete(deleted.deletedDocumentId);
+    return deleted;
+  }
+
+  /** Renames a task. The date stays, as for a report. */
+  renameItem(itemId: string, rawInput: RenameTitleInput): { id: string; projectId: string; title: string } {
+    const input = RenameTitleInputSchema.parse(rawInput);
+    const row = this.db.prepare('SELECT id, project_id FROM items WHERE id = ?').get(itemId) as
+      { id: string; project_id: string } | undefined;
+    if (!row) throw new PharosStoreError(`Item not found: ${itemId}`, 404);
+    this.db.prepare('UPDATE items SET title = ? WHERE id = ?').run(input.title, itemId);
+    return { id: row.id, projectId: row.project_id, title: input.title };
+  }
+
+  /** Deletes a task for good. Its comments go with it; other tasks stop depending on it. */
+  deleteItem(itemId: string): { deletedItemId: string; projectId: string } {
+    return this.withTransaction(() => {
+      const row = this.db.prepare('SELECT id, project_id FROM items WHERE id = ?').get(itemId) as
+        { id: string; project_id: string } | undefined;
+      if (!row) throw new PharosStoreError(`Item not found: ${itemId}`, 404);
+      this.dropIdFromItemListsInTx('depends_on_json', row.id);
+      this.db.prepare('DELETE FROM items WHERE id = ?').run(row.id);
+      return { deletedItemId: row.id, projectId: row.project_id };
+    });
+  }
+
+  /** Archives a report or a task, or brings it back. The date stays, as for a rename. */
+  setArchived(
+    kind: 'document' | 'item',
+    id: string,
+    rawInput: SetArchivedInput,
+  ): { id: string; projectId: string; archivedAt: string | null } {
+    const input = SetArchivedInputSchema.parse(rawInput);
+    const table = kind === 'document' ? 'documents' : 'items';
+    const row = this.db.prepare(`SELECT id, project_id, archived_at FROM ${table} WHERE id = ?`).get(id) as
+      { id: string; project_id: string; archived_at: string | null } | undefined;
+    if (!row) throw new PharosStoreError(`${kind === 'document' ? 'Document' : 'Item'} not found: ${id}`, 404);
+    const next = input.archived ? (row.archived_at ?? nowIso()) : null;
+    this.db.prepare(`UPDATE ${table} SET archived_at = ? WHERE id = ?`).run(next, id);
+    return { id: row.id, projectId: row.project_id, archivedAt: next };
+  }
+
+  /**
+   * Renames a topic within one project: every report and source in it moves to the new name.
+   * A name another topic of the project already has is refused, so Undo can always split them back.
+   */
+  renameTopic(
+    idOrSlug: string,
+    rawInput: RenameTopicInput,
+  ): { projectId: string; from: string; to: string; documents: number; files: number } {
+    const input = RenameTopicInputSchema.parse(rawInput);
+    return this.withTransaction(() => {
+      const project = this.resolveProject(idOrSlug);
+      const count = (table: string, folder: string) =>
+        Number(
+          (this.db
+            .prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE project_id = ? AND folder = ?`)
+            .get(project.id, folder) as { n: number }).n,
+        );
+      if (count('documents', input.from) + count('files', input.from) === 0) {
+        throw new PharosStoreError(`Topic not found: ${input.from}`, 404);
+      }
+      if (count('documents', input.to) + count('files', input.to) > 0) {
+        throw new PharosStoreError(`A topic named "${input.to}" already exists`, 409);
+      }
+      const docs = this.db
+        .prepare('UPDATE documents SET folder = ? WHERE project_id = ? AND folder = ?')
+        .run(input.to, project.id, input.from);
+      const files = this.db
+        .prepare('UPDATE files SET folder = ? WHERE project_id = ? AND folder = ?')
+        .run(input.to, project.id, input.from);
+      return {
+        projectId: project.id,
+        from: input.from,
+        to: input.to,
+        documents: Number(docs.changes),
+        files: Number(files.changes),
+      };
+    });
+  }
+
+  private dropIdFromItemListsInTx(column: 'related_docs_json' | 'depends_on_json', id: string): void {
+    const rows = this.db
+      .prepare(`SELECT id, ${column} AS list FROM items WHERE ${column} LIKE ?`)
+      .all(`%${JSON.stringify(id).slice(1, -1)}%`) as Array<{ id: string; list: string }>;
+    const update = this.db.prepare(`UPDATE items SET ${column} = ? WHERE id = ?`);
+    for (const r of rows) {
+      const list = safeJsonParse<string[]>(r.list, []);
+      if (!list.includes(id)) continue;
+      update.run(JSON.stringify(list.filter((x) => x !== id)), r.id);
+    }
+  }
+
+  // ── Backups & Restore (gap_03) ─────────────────────────────────────────────
+
+  /** Writes a consistent copy of the whole database to `dest` (VACUUM INTO; dest must not exist). */
+  writeSnapshot(dest: string): void {
+    const escaped = dest.replace(/'/g, "''");
+    this.db.exec(`VACUUM INTO '${escaped}'`);
+  }
+
+  /**
+   * Saves a consistent SQLite snapshot using VACUUM INTO under `<PHAROS_HOME>/backups/`
+   * and keeps at most `maxKeep` recent copies.
+   */
+  backupDatabase(maxKeep = 7): string {
+    mkdirSync(this.paths.backupsDir, { recursive: true, mode: 0o700 });
+    const stamp = new Date()
+      .toISOString()
+      .replace(/[-:]/g, '')
+      .replace('T', '-')
+      .replace(/\..+$/, '');
+    const suffix = randomBytes(2).toString('hex');
+    const filename = `pharos-${stamp}-${suffix}.db`;
+    const dest = join(this.paths.backupsDir, filename);
+    this.writeSnapshot(dest);
+
+    const existing = this.listBackups();
+    for (const old of existing.slice(maxKeep)) {
+      try {
+        rmSync(old, { force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    return dest;
+  }
+
+  listBackups(): string[] {
+    if (!existsSync(this.paths.backupsDir)) return [];
+    return readdirSync(this.paths.backupsDir)
+      .filter((f) => f.startsWith('pharos-') && f.endsWith('.db'))
+      .map((f) => join(this.paths.backupsDir, f))
+      .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs || b.localeCompare(a));
+  }
+
+  /**
+   * Restores a SQLite backup cleanly into `<PHAROS_HOME>/pharos.db`, saving a pre-restore copy first.
+   */
+  static restoreDatabase(
+    backupPath: string,
+    homeOverride?: string,
+  ): {
+    restoredFrom: string;
+    safetyBackupPath: string | null;
+  } {
+    if (!existsSync(backupPath)) {
+      throw new PharosStoreError(`Backup file not found: ${backupPath}`, 404);
+    }
+    const probe = new DatabaseSync(backupPath, { readOnly: true });
+    try {
+      const check = probe
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='projects'")
+        .get() as { name?: string } | undefined;
+      if (!check?.name) {
+        throw new PharosStoreError('Backup file is not a valid Pharos database', 400);
+      }
+    } finally {
+      probe.close();
+    }
+
+    const paths = resolvePharosPaths(homeOverride);
+    ensurePharosDirs(paths);
+
+    let safetyBackupPath: string | null = null;
+    if (existsSync(paths.dbPath)) {
+      const existing = new PharosStore(homeOverride);
+      try {
+        if (existing.countProjects() > 0) {
+          safetyBackupPath = existing.backupDatabase(14);
+        }
+      } finally {
+        existing.close();
+      }
+    }
+
+    rmSync(`${paths.dbPath}-wal`, { force: true });
+    rmSync(`${paths.dbPath}-shm`, { force: true });
+    copyFileSync(backupPath, paths.dbPath);
+
+    return { restoredFrom: backupPath, safetyBackupPath };
+  }
+}

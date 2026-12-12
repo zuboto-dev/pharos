@@ -1,0 +1,631 @@
+import { useCallback, useMemo, useState, type ReactNode } from 'react';
+import { ImageIcon, LayoutGrid, List, Pin, Rows3 } from 'lucide-react';
+import { Link } from 'react-router';
+import type { Decision, PharosDocument, Project } from '@pharos/schema';
+import { reportPictureDoc } from './DecisionPicture';
+import { ChangedMark, UnreadMark, WaitingCount } from './Marks';
+import { Spinner } from './WorkingSign';
+import { useDecisionParam } from '../lib/decisionDetails';
+import { changedSinceTooltip, libraryReportMark, UNREAD_TOOLTIP } from '../lib/changes';
+import { countAnswered, hashHtml, loadCountedFields } from '../lib/reportFields';
+import { formatShortDate } from '../lib/theme';
+import { OwnerMenu } from './OwnerMenu';
+import { useWorkspace } from '../state/workspace';
+
+/** How the Library shows reports: one line each, cards, cards with a picture, or rows with a picture. */
+export type LibraryView = 'list' | 'grid' | 'media' | 'rows';
+
+export const LIBRARY_VIEW_KEY = 'pharos-v2-library-view';
+
+const VIEWS: ReadonlyArray<readonly [LibraryView, string, typeof List]> = [
+  ['list', 'Compact list', List],
+  ['grid', 'Cards', LayoutGrid],
+  ['media', 'Cards with pictures', ImageIcon],
+  ['rows', 'List with pictures', Rows3],
+];
+
+function readView(): LibraryView {
+  try {
+    const saved = window.localStorage.getItem(LIBRARY_VIEW_KEY);
+    return saved === 'list' || saved === 'media' || saved === 'rows' ? saved : 'grid';
+  } catch {
+    return 'grid';
+  }
+}
+
+/** The chosen view, remembered per browser. */
+export function useLibraryView(): [LibraryView, (view: LibraryView) => void] {
+  const [view, setView] = useState<LibraryView>(readView);
+  const choose = useCallback((next: LibraryView) => {
+    setView(next);
+    try {
+      window.localStorage.setItem(LIBRARY_VIEW_KEY, next);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+  return [view, choose];
+}
+
+/** Four icon buttons that switch the view. */
+export function LibraryViewSwitch({
+  view,
+  onChange,
+}: {
+  view: LibraryView;
+  onChange: (view: LibraryView) => void;
+}) {
+  return (
+    <div
+      role="group"
+      aria-label="How to show reports"
+      className="inline-flex shrink-0 items-center gap-0.5"
+    >
+      {VIEWS.map(([value, label, Icon]) => {
+        const active = view === value;
+        return (
+          <button
+            key={value}
+            type="button"
+            onClick={() => onChange(value)}
+            aria-pressed={active}
+            aria-label={label}
+            title={label}
+            data-library-view-button={value}
+            className="grid h-ctl-sm w-ctl-sm cursor-pointer place-items-center rounded-ctl transition"
+            style={
+              active ? { background: 'var(--ink)', color: 'var(--bg)' } : { color: 'var(--mute)' }
+            }
+          >
+            <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function PinButton({ doc }: { doc: PharosDocument }) {
+  const { togglePinDocument, isPending } = useWorkspace();
+  const pending = isPending(`pin:${doc.id}`);
+  return (
+    <button
+      type="button"
+      onClick={() => togglePinDocument(doc.id)}
+      disabled={pending}
+      title={doc.pinned ? 'Unpin report' : 'Pin report'}
+      aria-label={doc.pinned ? 'Unpin report' : 'Pin report'}
+      aria-pressed={doc.pinned}
+      className="ph-icon-btn ghost relative z-10"
+      style={{ color: doc.pinned ? 'var(--ink)' : 'var(--faint)' }}
+    >
+      {pending ? (
+        <Spinner label="Saving" />
+      ) : (
+        <Pin className="h-3.5 w-3.5" fill={doc.pinned ? 'currentColor' : 'none'} />
+      )}
+    </button>
+  );
+}
+
+/**
+ * A fill-in report's progress as plain numbers, "answered / total". The total is the field count
+ * the report last showed in this browser; answers come from Pharos.
+ */
+function FillProgress({ doc }: { doc: PharosDocument }) {
+  const keys = useMemo(() => loadCountedFields(doc.id, hashHtml(doc.html)), [doc.id, doc.html]);
+  if (!keys) return null;
+  const total = keys.length;
+  const answered = Math.min(countAnswered(keys, doc.fieldValues), total);
+  const label = `${answered} of ${total} answered`;
+  return (
+    <span
+      data-library-fill={doc.id}
+      title={label}
+      aria-label={label}
+      className="tabular relative z-10 inline-flex shrink-0 items-center text-small"
+      style={{ color: 'var(--mute)' }}
+    >
+      <span aria-hidden="true">
+        {answered} / {total}
+      </span>
+    </span>
+  );
+}
+
+/**
+ * Every row and card keeps the same slots in the same place, filled or empty, so titles,
+ * marks and dates line up from report to report. Each slot carries data-slot with its name.
+ * Only marks that read without a legend have a slot: not opened, changed, fill-in count,
+ * waiting number and pin.
+ */
+function Slot({
+  name,
+  className,
+  children,
+}: {
+  name: string;
+  className: string;
+  children?: ReactNode;
+}) {
+  return (
+    <span
+      data-slot={name}
+      className={`relative z-10 inline-flex shrink-0 items-center ${className}`}
+    >
+      {children}
+    </span>
+  );
+}
+
+/** The mark before the title: "not opened yet", or nothing. `className` sets width and place. */
+function UnreadSlot({ doc, className = 'w-2' }: { doc: PharosDocument; className?: string }) {
+  return (
+    <Slot name="unread" className={`justify-center ${className}`}>
+      {libraryReportMark(doc) === 'unread' && <UnreadMark title={UNREAD_TOOLTIP} />}
+    </Slot>
+  );
+}
+
+/** Beside the date: "changed since you last looked", only for a report opened before. */
+function ChangedSlot({ doc }: { doc: PharosDocument }) {
+  return (
+    <Slot name="changed" className="w-2 justify-center">
+      {libraryReportMark(doc) === 'changed' && (
+        <ChangedMark title={changedSinceTooltip(doc.lastViewedAt!)} />
+      )}
+    </Slot>
+  );
+}
+
+function DateSlot({ doc, className = 'justify-end' }: { doc: PharosDocument; className?: string }) {
+  return (
+    <Slot name="date" className={`tabular text-small ${className}`}>
+      <span data-library-date="" style={{ color: 'var(--mute)' }}>
+        {formatShortDate(doc.updatedAt)}
+      </span>
+    </Slot>
+  );
+}
+
+function FillSlot({ doc }: { doc: PharosDocument }) {
+  return (
+    <Slot name="fill" className="w-12 justify-end">
+      <FillProgress doc={doc} />
+    </Slot>
+  );
+}
+
+function PinSlot({ doc }: { doc: PharosDocument }) {
+  return (
+    <>
+      <Slot name="pin" className="w-ctl-sm justify-center">
+        <PinButton doc={doc} />
+      </Slot>
+      <Slot name="more" className="w-ctl-sm justify-center focus-within:z-30">
+        <OwnerMenu kind="report" id={doc.id} title={doc.title} archived={Boolean(doc.archivedAt)} hoverOnly />
+      </Slot>
+    </>
+  );
+}
+
+/** The one a click opens: the soonest due, then the first in the list. */
+function firstToOpen(decisions: readonly Decision[]): Decision {
+  return [...decisions].sort((a, b) => {
+    if (a.dueDate && b.dueDate) return a.dueDate.localeCompare(b.dueDate);
+    return a.dueDate ? -1 : b.dueDate ? 1 : 0;
+  })[0]!;
+}
+
+/**
+ * The orange number for the report's decisions waiting on the owner; nothing otherwise
+ * (answered decisions need nothing from you). A click opens the decision in the side panel
+ * and stays in the Library.
+ */
+function DecisionSign({ doc }: { doc: PharosDocument }) {
+  const { data } = useWorkspace();
+  const { open } = useDecisionParam();
+  const waiting = data.decisions.filter((d) => d.documentId === doc.id && d.status === 'open');
+  if (waiting.length === 0) return null;
+  const tip =
+    waiting.length === 1 ? '1 decision waiting on you' : `${waiting.length} decisions waiting on you`;
+  return (
+    <button
+      type="button"
+      onClick={() => open(firstToOpen(waiting).id)}
+      aria-label={tip}
+      data-decision-waiting={doc.id}
+      className="ph-icon-btn ghost"
+      style={{ padding: '0 2px' }}
+    >
+      <WaitingCount count={waiting.length} title={tip} />
+    </button>
+  );
+}
+
+function DecisionSlot({ doc }: { doc: PharosDocument }) {
+  return (
+    <Slot name="decision" className="w-8 justify-center">
+      <DecisionSign doc={doc} />
+    </Slot>
+  );
+}
+
+/** Never-opened titles are heavier, as in a mail inbox. */
+function titleWeight(doc: PharosDocument): string {
+  return libraryReportMark(doc) === 'unread' ? 'font-bold' : 'font-normal';
+}
+
+/** The right-hand columns shared by both list views: fill-in, changed, date, decision, pin. */
+function RowEndSlots({ doc }: { doc: PharosDocument }) {
+  return (
+    <>
+      <FillSlot doc={doc} />
+      <ChangedSlot doc={doc} />
+      <DateSlot doc={doc} className="w-12 justify-end" />
+      <DecisionSlot doc={doc} />
+      <PinSlot doc={doc} />
+    </>
+  );
+}
+
+function CompactRow({ doc, project }: { doc: PharosDocument; project: Project }) {
+  return (
+    <div
+      data-library-item={doc.id}
+      data-archived={doc.archivedAt ? '' : undefined}
+      data-library-unread={libraryReportMark(doc) === 'unread' ? '' : undefined}
+      className="group relative flex h-11 items-center gap-2.5 pr-1 transition hover:bg-[var(--surface-2)]"
+    >
+      <UnreadSlot doc={doc} />
+      <Link
+        to={`/projects/${project.id}/docs/${doc.id}`}
+        title={doc.takeaway}
+        data-slot="title"
+        className={`flex min-w-0 flex-1 items-center text-body text-inherit no-underline after:absolute after:inset-0 group-hover:text-[var(--accent)] ${titleWeight(doc)}`}
+      >
+        <span data-library-title="" className="truncate">
+          {doc.title}
+        </span>
+      </Link>
+      <Slot name="topic" className="w-32 justify-end text-small">
+        <span className="truncate" style={{ color: 'var(--mute)' }} title={doc.folder}>
+          {doc.folder}
+        </span>
+      </Slot>
+      <RowEndSlots doc={doc} />
+    </div>
+  );
+}
+
+/** The report's first picture or chart; else a picture among its sources; else a plain grey area. */
+function ReportMedia({ doc, small = false }: { doc: PharosDocument; small?: boolean }) {
+  const { theme, data, connectionMode } = useWorkspace();
+  const pictureDoc = useMemo(() => reportPictureDoc(doc.html, theme), [doc.html, theme]);
+  const imageFile = useMemo(
+    () =>
+      pictureDoc || connectionMode !== 'server'
+        ? undefined
+        : data.files.find(
+            (f) => doc.sourceFileIds.includes(f.id) && f.fileType === 'image' && f.hasContent,
+          ),
+    [connectionMode, data.files, doc.sourceFileIds, pictureDoc],
+  );
+  const kind = pictureDoc ? 'picture' : imageFile ? 'file' : 'none';
+  return (
+    <div
+      data-library-media={kind}
+      title={kind === 'none' ? 'No picture in this report' : undefined}
+      className={
+        small
+          ? 'relative h-20 w-[120px] shrink-0 overflow-hidden'
+          : 'relative aspect-[16/9] w-full overflow-hidden'
+      }
+      style={{ background: 'var(--surface-2)' }}
+    >
+      {pictureDoc ? (
+        <iframe
+          title={`First picture in ${doc.title}`}
+          sandbox=""
+          srcDoc={pictureDoc}
+          tabIndex={-1}
+          aria-hidden="true"
+          className={
+            small
+              ? 'pointer-events-none absolute top-0 left-0 h-[240px] w-[360px] origin-top-left scale-[0.3333] border-0 p-2'
+              : 'pointer-events-none absolute inset-0 h-full w-full border-0 p-2'
+          }
+        />
+      ) : imageFile ? (
+        <img
+          src={`/api/files/${encodeURIComponent(imageFile.id)}/content`}
+          alt=""
+          title={imageFile.name}
+          loading="lazy"
+          className="absolute inset-0 h-full w-full object-cover"
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * A card's title: two lines tall whatever its length, with the "not opened yet" mark in the
+ * card's left gutter, so titles, summaries and footers sit at the same lines across a row.
+ * Not positioned itself: the link's cover still spans the whole card.
+ */
+function CardTitle({
+  doc,
+  project,
+  size,
+  children,
+}: {
+  doc: PharosDocument;
+  project: Project;
+  size: 'body' | 'lead';
+  children?: ReactNode;
+}) {
+  return (
+    <div className="-ml-4 flex items-start">
+      <UnreadSlot doc={doc} className={`w-4 ${size === 'lead' ? 'mt-2' : 'mt-1.5'}`} />
+      <Link
+        to={`/projects/${project.id}/docs/${doc.id}`}
+        title={doc.takeaway}
+        data-slot="title"
+        className="block min-w-0 flex-1 text-inherit no-underline after:absolute after:inset-0"
+      >
+        <h3
+          className={`h-[2lh] leading-snug group-hover:text-[var(--accent)] ${
+            size === 'lead' ? 'text-lead' : 'text-body'
+          } ${titleWeight(doc)}`}
+        >
+          <span data-library-title="" className="line-clamp-2">
+            {doc.title}
+          </span>
+        </h3>
+        {children}
+      </Link>
+    </div>
+  );
+}
+
+/** Cards have no frame: a rule in ink above each one, as in a printed grid. */
+const CARD = 'group relative flex flex-col border-t transition';
+const CARD_STYLE = { borderColor: 'var(--ink)' } as const;
+
+function MediaCard({ doc, project }: { doc: PharosDocument; project: Project }) {
+  return (
+    <div
+      data-library-item={doc.id}
+      data-archived={doc.archivedAt ? '' : undefined}
+      data-library-unread={libraryReportMark(doc) === 'unread' ? '' : undefined}
+      className={`${CARD} pt-3`}
+      style={CARD_STYLE}
+    >
+      <ReportMedia doc={doc} />
+      <div className="flex flex-1 flex-col gap-1.5 pt-2 pl-4">
+        <div className="flex h-ctl-sm items-center justify-between gap-2">
+          <Slot name="topic" className="min-w-0 flex-1 text-small">
+            <span className="truncate" style={{ color: 'var(--mute)' }} title={doc.folder}>
+              {doc.folder}
+            </span>
+          </Slot>
+          <DecisionSlot doc={doc} />
+          <PinSlot doc={doc} />
+        </div>
+        <CardTitle doc={doc} project={project} size="body" />
+        <div className="mt-auto flex h-5 items-center gap-2">
+          <DateSlot doc={doc} className="w-12 justify-start" />
+          <ChangedSlot doc={doc} />
+          <span className="flex-1" />
+          <FillSlot doc={doc} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** One row per report: a small picture on the left, then title, topic and project, date and marks. */
+function PictureRow({ doc, project }: { doc: PharosDocument; project: Project }) {
+  return (
+    <div
+      data-library-item={doc.id}
+      data-archived={doc.archivedAt ? '' : undefined}
+      data-library-unread={libraryReportMark(doc) === 'unread' ? '' : undefined}
+      className="group relative flex h-[100px] items-center gap-2.5 pr-1 transition hover:bg-[var(--surface-2)]"
+    >
+      <Slot name="picture" className="mr-1.5">
+        <ReportMedia doc={doc} small />
+      </Slot>
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <UnreadSlot doc={doc} />
+          <Link
+            to={`/projects/${project.id}/docs/${doc.id}`}
+            title={doc.takeaway}
+            data-slot="title"
+            className={`flex min-w-0 flex-1 items-center text-body leading-snug text-inherit no-underline after:absolute after:inset-0 group-hover:text-[var(--accent)] ${titleWeight(doc)}`}
+          >
+            <span data-library-title="" className="truncate">
+              {doc.title}
+            </span>
+          </Link>
+        </div>
+        <span
+          data-slot="topic"
+          className="flex min-w-0 gap-3 pl-[18px] text-small"
+          style={{ color: 'var(--mute)' }}
+        >
+          <span className="truncate" title="Topic">
+            {doc.folder}
+          </span>
+          <span className="truncate" title="Project">
+            {project.name}
+          </span>
+        </span>
+      </div>
+      <RowEndSlots doc={doc} />
+    </div>
+  );
+}
+
+/** A card with topic, title, takeaway, sources and date. */
+function GridCard({ doc, project }: { doc: PharosDocument; project: Project }) {
+  const sources = doc.sourceFileIds.length;
+  return (
+    <div
+      data-library-item={doc.id}
+      data-archived={doc.archivedAt ? '' : undefined}
+      data-library-unread={libraryReportMark(doc) === 'unread' ? '' : undefined}
+      className={`${CARD} pt-2 pb-3 pl-4`}
+      style={CARD_STYLE}
+    >
+      <div className="flex h-ctl-sm items-center justify-between gap-2">
+        <Slot name="topic" className="min-w-0 flex-1 text-small">
+          <span className="truncate" style={{ color: 'var(--mute)' }} title={doc.folder}>
+            {doc.folder}
+          </span>
+        </Slot>
+        <DecisionSlot doc={doc} />
+        <PinSlot doc={doc} />
+      </div>
+
+      <div className="mt-1">
+        <CardTitle doc={doc} project={project} size="lead">
+          <p
+            data-slot="summary"
+            className="mt-1 h-[3lh] line-clamp-3 text-body leading-relaxed"
+            style={{ color: 'var(--mute)' }}
+          >
+            {doc.takeaway}
+          </p>
+        </CardTitle>
+      </div>
+
+      <div className="mt-3 flex items-center gap-2 text-small" style={{ color: 'var(--mute)' }}>
+        <Slot name="sources" className="tabular">
+          <span title={`${sources} ${sources === 1 ? 'source' : 'sources'}`}>
+            {sources} {sources === 1 ? 'source' : 'sources'}
+          </span>
+        </Slot>
+        <span className="flex-1" />
+        <FillSlot doc={doc} />
+        <ChangedSlot doc={doc} />
+        <DateSlot doc={doc} />
+      </div>
+    </div>
+  );
+}
+
+function GroupLabel({ group, label, count }: { group: string; label: string; count: number }) {
+  return (
+    <div
+      data-library-group-label={group}
+      className="ph-heading mb-3 flex items-baseline gap-2 text-lead"
+    >
+      <span>{label}</span>
+      <span className="tabular font-normal" style={{ color: 'var(--mute)' }}>
+        {count}
+      </span>
+    </div>
+  );
+}
+
+/**
+ * The reports with the pinned ones first, as a "Pinned" group, in the order they come
+ * (the same order as the project page's pinned reports). With nothing pinned, or when the
+ * list is already only pinned reports, it stays one plain list.
+ */
+export function LibraryReportGroups({
+  view,
+  docs,
+  project,
+  groupPinned = true,
+}: {
+  view: LibraryView;
+  docs: readonly PharosDocument[];
+  project: Project;
+  groupPinned?: boolean;
+}) {
+  const pinned = docs.filter((d) => d.pinned);
+  const rest = docs.filter((d) => !d.pinned);
+  if (!groupPinned || pinned.length === 0) {
+    return <LibraryReports view={view} docs={docs} project={project} />;
+  }
+  return (
+    <div className="space-y-8">
+      <section data-library-group="pinned" aria-label="Pinned">
+        <GroupLabel
+          group="pinned"
+          label="Pinned"
+          count={pinned.length}
+        />
+        <LibraryReports view={view} docs={pinned} project={project} />
+      </section>
+      {rest.length > 0 && (
+        <section data-library-group="other" aria-label="Other reports">
+          <GroupLabel
+            group="other"
+            label="Other reports"
+            count={rest.length}
+          />
+          <LibraryReports view={view} docs={rest} project={project} />
+        </section>
+      )}
+    </div>
+  );
+}
+
+/** Reports in the chosen view: one line each, cards, cards with a picture, or rows with a picture. */
+export function LibraryReports({
+  view,
+  docs,
+  project,
+}: {
+  view: LibraryView;
+  docs: readonly PharosDocument[];
+  project: Project;
+}) {
+  if (view === 'grid') {
+    return (
+      <div data-library-layout="grid" className="grid grid-cols-2 gap-x-8 gap-y-6">
+        {docs.map((doc) => (
+          <GridCard key={doc.id} doc={doc} project={project} />
+        ))}
+      </div>
+    );
+  }
+  if (view === 'rows') {
+    return (
+      <div
+        data-library-layout="rows"
+        className="divide-y divide-[var(--line)] border-t border-b"
+        style={{ borderColor: 'var(--ink)' }}
+      >
+        {docs.map((doc) => (
+          <PictureRow key={doc.id} doc={doc} project={project} />
+        ))}
+      </div>
+    );
+  }
+  if (view === 'list') {
+    return (
+      <div
+        data-library-layout="list"
+        className="divide-y divide-[var(--line)] border-t border-b"
+        style={{ borderColor: 'var(--ink)' }}
+      >
+        {docs.map((doc) => (
+          <CompactRow key={doc.id} doc={doc} project={project} />
+        ))}
+      </div>
+    );
+  }
+  return (
+    <div data-library-layout="media" className="grid grid-cols-3 gap-x-8 gap-y-6">
+      {docs.map((doc) => (
+        <MediaCard key={doc.id} doc={doc} project={project} />
+      ))}
+    </div>
+  );
+}

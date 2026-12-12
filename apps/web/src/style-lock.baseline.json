@@ -1,0 +1,81 @@
+{
+  "components/CommentThread.tsx": {
+    "one-off size": ["min-h-[52px]", "w-[170px]"]
+  },
+  "components/DecisionDetails.tsx": {
+    "one-off size": [
+      "h-[200px]",
+      "lg:h-[calc(100vh-165px)]",
+      "lg:top-[69px]",
+      "max-w-[240px]",
+      "max-w-[640px]",
+      "mt-[7px]"
+    ]
+  },
+  "components/FilePreviewDrawer.tsx": {
+    "one-off size": ["max-w-[460px]"]
+  },
+  "components/FirstRunPanel.tsx": {
+    "one-off size": ["max-w-[720px]", "w-[240px]"]
+  },
+  "components/ImageViewer.tsx": {
+    "raw colour": ["#fff", "rgb(0 0 0 / 0.5)", "rgb(24 27 33 / 0.88)", "rgb(6 8 11 / 0.92)"]
+  },
+  "components/LibraryViews.tsx": {
+    "one-off size": ["h-[100px]", "h-[240px]", "pl-[18px]", "w-[120px]", "w-[360px]"]
+  },
+  "components/Picker.tsx": {
+    "raw colour": ["rgb(0 0 0 / 0.14)", "rgb(0 0 0 / 0.14)"],
+    "one-off size": [
+      "bottom-[calc(100%+4px)]",
+      "bottom-[calc(100%+4px)]",
+      "rounded-[3px]",
+      "top-[calc(100%+4px)]",
+      "top-[calc(100%+4px)]"
+    ],
+    "inline literal": ["fontWeight: 600", "fontWeight: 600"]
+  },
+  "components/ProjectHeader.tsx": {
+    "one-off size": ["w-[88px]"]
+  },
+  "components/ProjectIcon.tsx": {
+    "one-off size": ["w-[264px]"]
+  },
+  "components/TaskDetails.tsx": {
+    "one-off size": ["max-w-[105px]"]
+  },
+  "components/TaskList.tsx": {
+    "one-off size": ["min-w-[180px]", "w-[112px]"],
+    "inline literal": ["fontWeight: 400", "fontWeight: 600"]
+  },
+  "components/TopBar.tsx": {
+    "one-off size": ["h-[52px]", "max-w-[1220px]", "max-w-[900px]"]
+  },
+  "components/WaitingMenu.tsx": {
+    "one-off size": ["top-[calc(100%+6px)]", "w-[440px]"]
+  },
+  "components/WorkingSign.tsx": {
+    "one-off size": ["h-[2px]"]
+  },
+  "data/reports/report-frame-shell.ts": {
+    "font weight": ["font-weight:550", "font-weight:650", "font-weight:650", "font-weight:650"]
+  },
+  "pages/NeedsYouPage.tsx": {
+    "one-off size": ["w-[190px]", "w-[220px]"]
+  },
+  "pages/ReportReaderPage.tsx": {
+    "one-off size": [
+      "h-[3px]",
+      "max-h-[calc(100vh-110px)]",
+      "max-w-[760px]",
+      "mt-[3px]",
+      "top-[76px]",
+      "w-[220px]",
+      "w-[280px]"
+    ],
+    "inline literal": ["fontWeight: 400", "fontWeight: 500", "fontWeight: 600", "fontWeight: 600"]
+  },
+  "pages/ReportsLibraryPage.tsx": {
+    "one-off size": ["min-w-[260px]"]
+  }
+}

@@ -3,25 +3,68 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Pharos</title>
-    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2" />
+    <title>Pharos — Visual Progress & Reports Workspace</title>
     <script>
-      // Apply the saved theme before first paint to avoid a flash. Mirrors src/lib/theme.ts.
-      (function () {
-        var theme = 'system';
-        try {
-          theme = localStorage.getItem('pharos-theme') || 'system';
-        } catch (e) {}
-        var dark =
-          theme === 'dark' ||
-          (theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
-        document.documentElement.classList.toggle('dark', dark);
-      })();
+      // Pick the saved theme before anything draws, so the first frame has the right colours.
+      try {
+        if (localStorage.getItem('pharos-v2-m1-theme') === 'dark') {
+          document.documentElement.classList.add('dark');
+        }
+      } catch (e) {}
     </script>
+    <style>
+      /* First-paint working sign: the same thin line the app uses, shown until the app replaces it */
+      html {
+        background: #f6f6f4;
+      }
+      html.dark {
+        background: #0b0d11;
+      }
+      .boot-bar {
+        position: fixed;
+        inset: 0 0 auto 0;
+        height: 2px;
+        overflow: hidden;
+        background: rgba(31, 78, 158, 0.18);
+      }
+      .boot-bar > span {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        left: 0;
+        width: 35%;
+        background: #1f4e9e;
+        animation: boot-move 1s ease-in-out infinite;
+      }
+      html.dark .boot-bar {
+        background: rgba(109, 152, 240, 0.18);
+      }
+      html.dark .boot-bar > span {
+        background: #6d98f0;
+      }
+      @keyframes boot-move {
+        from {
+          transform: translateX(-100%);
+        }
+        to {
+          transform: translateX(290%);
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .boot-bar > span {
+          animation: none;
+          width: 100%;
+        }
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="boot-bar" role="progressbar" aria-label="Loading Pharos" title="Loading Pharos">
+        <span></span>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -1,0 +1,839 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  ChevronDown,
+  CircleHelp,
+  Link2,
+  List,
+  Paperclip,
+  Pin,
+  FolderOpen,
+  Tag,
+} from 'lucide-react';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
+import { computeConnections, type Decision } from '@pharos/schema';
+import { CommentThread } from '../components/CommentThread';
+import { ConnectedStrip, reportHref } from '../components/ConnectedStrip';
+import { copyToClipboard } from '../components/CopyReferenceButton';
+import { DecisionDetailsDrawer } from '../components/DecisionDetails';
+import { DecisionRow } from '../components/DecisionRow';
+import { useOpenFile } from '../components/FilePreviewDrawer';
+import { HtmlReportFrame } from '../components/HtmlReportFrame';
+import { BoardOnReport } from '../components/map/views/board/BoardOnReport';
+import { OwnerMenu } from '../components/OwnerMenu';
+import { FillMark, WaitingCount } from '../components/Marks';
+import { SourceChip } from '../components/SourceChip';
+import { TaskDetailsDrawer } from '../components/TaskDetails';
+import { Spinner } from '../components/WorkingSign';
+import { projectCrumb } from '../components/ProjectHeader';
+import { Chip, PAGE_COLUMN, TopBar } from '../components/TopBar';
+import { DECISION_TONE } from '../lib/counts';
+import { useDecisionParam } from '../lib/decisionDetails';
+import { scrollBehavior } from '../lib/motion';
+import type { FieldSaveStatus } from '../lib/reportFields';
+import {
+  answeredLabel,
+  computeActiveSectionIndex,
+  computeSectionScrollTarget,
+  FIELD_SCROLL_OFFSET_PX,
+  type ReportFieldTotals,
+  type ReportSection,
+} from '../lib/reportToc';
+import { certaintyMeta, formatShortDate } from '../lib/theme';
+import { useWorkspace } from '../state/workspace';
+
+/** One overall line above the section list: a thin bar and "38 / 95"; the word is in the tooltip. */
+function FillOverall({ totals }: { totals: ReportFieldTotals }) {
+  const share = totals.total > 0 ? Math.min(totals.answered / totals.total, 1) : 0;
+  const done = totals.answered >= totals.total;
+  return (
+    <div
+      role="progressbar"
+      aria-label={answeredLabel(totals.answered, totals.total)}
+      aria-valuemin={0}
+      aria-valuemax={totals.total}
+      aria-valuenow={totals.answered}
+      title="answered"
+      data-fill-overall=""
+      className="flex items-center gap-2"
+    >
+      <span
+        className="relative h-[3px] min-w-0 flex-1 overflow-hidden"
+        style={{ background: 'var(--line)' }}
+        aria-hidden="true"
+      >
+        <span
+          className="absolute inset-y-0 left-0 transition-[width] duration-300"
+          style={{ width: `${share * 100}%`, background: done ? 'var(--ok)' : 'var(--accent)' }}
+        />
+      </span>
+      <span
+        className="tabular shrink-0 text-small"
+        style={{ color: 'var(--mute)' }}
+        aria-hidden="true"
+      >
+        {totals.answered} / {totals.total}
+      </span>
+    </div>
+  );
+}
+
+/** The sign slot at the end of a section entry; empty but kept when the section has no fields. */
+function SectionFillSlot({ section }: { section: ReportSection }) {
+  return (
+    <span className="mt-[3px] inline-flex h-3.5 w-3.5 shrink-0">
+      {section.fields && (
+        <FillMark answered={section.fields.answered} total={section.fields.total} />
+      )}
+    </span>
+  );
+}
+
+/** How long the copy-link button shows its tick. */
+const LINK_COPIED_MS = 1800;
+
+/** Puts text on the clipboard; falls back to a hidden text box when the browser has no Clipboard API. */
+async function copyText(text: string): Promise<boolean> {
+  if (await copyToClipboard(text)) return true;
+  if (typeof document.execCommand !== 'function') return false;
+  const box = document.createElement('textarea');
+  box.value = text;
+  box.setAttribute('readonly', '');
+  box.style.position = 'fixed';
+  box.style.opacity = '0';
+  document.body.appendChild(box);
+  try {
+    box.select();
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    box.remove();
+  }
+}
+
+function findScrollableAncestor(el: HTMLElement | null): HTMLElement | null {
+  let cur = el?.parentElement ?? null;
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    const overflowY = window.getComputedStyle(cur).overflowY;
+    if (overflowY === 'auto' || overflowY === 'scroll') {
+      return cur;
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function findActiveScrollContainer(el: HTMLElement | null): HTMLElement | null {
+  let cur = el?.parentElement ?? null;
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    const overflowY = window.getComputedStyle(cur).overflowY;
+    if ((overflowY === 'auto' || overflowY === 'scroll') && cur.scrollHeight > cur.clientHeight) {
+      return cur;
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+export function ReportReaderPage() {
+  const { projectId, docId } = useParams();
+  const { data, getProject, getDocument, togglePinDocument, markDocumentViewed, isPending } =
+    useWorkspace();
+  const navigate = useNavigate();
+
+  const [showSourcesBar, setShowSourcesBar] = useState(false);
+  const [sections, setSections] = useState<ReportSection[]>([]);
+  const [fieldTotals, setFieldTotals] = useState<ReportFieldTotals | null>(null);
+  const [activeSectionIndex, setActiveSectionIndex] = useState(0);
+  const [showTocMenu, setShowTocMenu] = useState(false);
+  const [fieldSaveStatus, setFieldSaveStatus] = useState<FieldSaveStatus>('idle');
+  const [savedFading, setSavedFading] = useState(false);
+  const frameElRef = useRef<HTMLIFrameElement | null>(null);
+  const tocMenuRef = useRef<HTMLDivElement | null>(null);
+  const fadeTimersRef = useRef<{ fade?: number; hide?: number }>({});
+  const [linkCopied, setLinkCopied] = useState(false);
+  const linkTimerRef = useRef<number | undefined>(undefined);
+  const clearLinkTimer = useCallback(() => {
+    if (linkTimerRef.current !== undefined) {
+      window.clearTimeout(linkTimerRef.current);
+      linkTimerRef.current = undefined;
+    }
+  }, []);
+
+  const project = projectId ? getProject(projectId) : undefined;
+  const doc = docId ? getDocument(docId) : undefined;
+  const activeDocId = doc?.id;
+  const hasToc = sections.length >= 2;
+
+  // A link to the report's comments (…/docs/<id>#comments) lands on the thread
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (hash !== '#comments' || !activeDocId) return;
+    document.getElementById('comments')?.scrollIntoView?.({ block: 'start' });
+  }, [hash, activeDocId]);
+
+  const handleFrameElement = useCallback((el: HTMLIFrameElement | null) => {
+    frameElRef.current = el;
+  }, []);
+
+  const getScrollMetrics = useCallback(() => {
+    const iframe = frameElRef.current;
+    if (!iframe) return null;
+    const scroller = findActiveScrollContainer(iframe);
+    if (scroller) {
+      const scrollerRect = scroller.getBoundingClientRect();
+      const iframeRect = iframe.getBoundingClientRect();
+      const scrollY = scroller.scrollTop;
+      return {
+        scroller,
+        scrollY,
+        iframeTop: iframeRect.top - scrollerRect.top + scrollY,
+      };
+    }
+    const scrollY = window.scrollY || window.pageYOffset || 0;
+    return {
+      scroller: null,
+      scrollY,
+      iframeTop: iframe.getBoundingClientRect().top + scrollY,
+    };
+  }, []);
+
+  const clearFadeTimers = useCallback(() => {
+    if (fadeTimersRef.current.fade !== undefined) {
+      window.clearTimeout(fadeTimersRef.current.fade);
+      fadeTimersRef.current.fade = undefined;
+    }
+    if (fadeTimersRef.current.hide !== undefined) {
+      window.clearTimeout(fadeTimersRef.current.hide);
+      fadeTimersRef.current.hide = undefined;
+    }
+  }, []);
+
+  const handleFieldSaveStatusChange = useCallback(
+    (next: FieldSaveStatus) => {
+      clearFadeTimers();
+      setFieldSaveStatus(next);
+      setSavedFading(false);
+      if (next === 'saved') {
+        fadeTimersRef.current.fade = window.setTimeout(() => {
+          setSavedFading(true);
+        }, 1600);
+        fadeTimersRef.current.hide = window.setTimeout(() => {
+          setFieldSaveStatus('idle');
+          setSavedFading(false);
+        }, 2200);
+      }
+    },
+    [clearFadeTimers],
+  );
+
+  // Reset table of contents and field save sign when switching reports
+  useEffect(() => {
+    clearFadeTimers();
+    setSections([]);
+    setFieldTotals(null);
+    setActiveSectionIndex(0);
+    setShowTocMenu(false);
+    setFieldSaveStatus('idle');
+    setSavedFading(false);
+    clearLinkTimer();
+    setLinkCopied(false);
+    return () => {
+      clearFadeTimers();
+      clearLinkTimer();
+    };
+  }, [activeDocId, clearFadeTimers, clearLinkTimer]);
+
+  // Follow scroll and resize (rAF-throttled) to highlight the current section
+  useEffect(() => {
+    if (!hasToc) return;
+    let rafId: number | null = null;
+
+    const updateActive = () => {
+      rafId = null;
+      const metrics = getScrollMetrics();
+      if (!metrics) return;
+      const next = computeActiveSectionIndex({
+        sections,
+        iframeTop: metrics.iframeTop,
+        scrollY: metrics.scrollY,
+      });
+      if (next >= 0) {
+        setActiveSectionIndex((prev) => (prev === next ? prev : next));
+      }
+    };
+
+    const scheduleUpdate = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(updateActive);
+    };
+
+    updateActive();
+
+    const scrollAncestor = findScrollableAncestor(frameElRef.current);
+    window.addEventListener('scroll', scheduleUpdate, { passive: true });
+    window.addEventListener('resize', scheduleUpdate, { passive: true });
+    scrollAncestor?.addEventListener('scroll', scheduleUpdate, { passive: true });
+
+    return () => {
+      window.removeEventListener('scroll', scheduleUpdate);
+      window.removeEventListener('resize', scheduleUpdate);
+      scrollAncestor?.removeEventListener('scroll', scheduleUpdate);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [getScrollMetrics, hasToc, sections]);
+
+  // Close the narrow-screen section menu on outside click or Escape
+  useEffect(() => {
+    if (!showTocMenu) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (tocMenuRef.current && !tocMenuRef.current.contains(ev.target as Node)) {
+        setShowTocMenu(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setShowTocMenu(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showTocMenu]);
+
+  const jumpToSection = useCallback(
+    (index: number, toOpenField = false) => {
+      const section = sections[index];
+      const metrics = getScrollMetrics();
+      if (!section || !metrics) return;
+      // From the section list, an unfinished section opens at its first unanswered field,
+      // which the report outlines briefly; a link to a section still lands at its start
+      const open =
+        toOpenField && section.fields?.openKey !== undefined ? section.fields : undefined;
+      const top = computeSectionScrollTarget({
+        iframeTop: metrics.iframeTop,
+        sectionTop: open?.openTop ?? section.top,
+        offset: open ? FIELD_SCROLL_OFFSET_PX : undefined,
+      });
+      if (open?.openKey) {
+        frameElRef.current?.contentWindow?.postMessage(
+          { type: 'pharos:outline-field', key: open.openKey },
+          '*',
+        );
+      }
+      setActiveSectionIndex(index);
+      setShowTocMenu(false);
+      // No glide when the person asked their system for less motion
+      const behavior = scrollBehavior();
+      if (metrics.scroller) {
+        metrics.scroller.scrollTo({ top, behavior });
+      } else {
+        window.scrollTo({ top, behavior });
+      }
+    },
+    [getScrollMetrics, sections],
+  );
+
+  // ?section=<title> (from a decision's details) opens the report at that section, once
+  const [searchParams, setSearchParams] = useSearchParams();
+  const sectionParam = searchParams.get('section');
+  useEffect(() => {
+    if (!sectionParam || sections.length === 0) return;
+    const index = sections.findIndex((section) => section.title === sectionParam);
+    if (index >= 0) jumpToSection(index);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('section');
+        return next;
+      },
+      { replace: true },
+    );
+  }, [jumpToSection, sectionParam, sections, setSearchParams]);
+  const decisionPanel = useDecisionParam();
+  // ?task=<id> opens a linked task in a drawer over the report; one drawer at a time
+  const taskParam = searchParams.get('task');
+  const openTaskPanel = useCallback(
+    (taskId: string) =>
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.set('task', taskId);
+        next.delete('decision');
+        return next;
+      }),
+    [setSearchParams],
+  );
+  const closeTaskPanel = useCallback(
+    () =>
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('task');
+        return next;
+      }),
+    [setSearchParams],
+  );
+  // Closing a decision also drops a task left under it, so no hidden task drawer pops up after
+  const closeDecisionPanel = useCallback(
+    () =>
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('decision');
+        next.delete('task');
+        return next;
+      }),
+    [setSearchParams],
+  );
+  const decisionHrefFor = useCallback(
+    (dec: Decision) => {
+      const next = new URLSearchParams(searchParams);
+      next.set('decision', dec.id);
+      next.delete('task');
+      return `?${next.toString()}`;
+    },
+    [searchParams],
+  );
+  const openFile = useOpenFile();
+  // The tasks, decisions and sources connected to this report, from the one connection graph
+  const connections = useMemo(
+    () => computeConnections(data, { kind: 'report', id: activeDocId ?? '' }),
+    [data, activeDocId],
+  );
+
+  // Record lastViewedAt when leaving the report or closing the tab (gap_07)
+  useEffect(() => {
+    if (!activeDocId) return;
+    const onPageHide = () => markDocumentViewed(activeDocId);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      markDocumentViewed(activeDocId);
+    };
+  }, [activeDocId, markDocumentViewed]);
+
+  if (!project || !doc) {
+    return (
+      <div className="p-10">
+        <p className="text-lead font-semibold">Report not found.</p>
+        <Link to="/" className="mt-2 inline-block text-body text-[var(--accent)]">
+          ← Back to Portfolio
+        </Link>
+      </div>
+    );
+  }
+
+  const cert = certaintyMeta(doc.certainty);
+  // One connection graph for the Connected strip, the waiting count and the decision rows below
+  const sourceFiles = connections.files;
+  const linkedDecisions = connections.decisions;
+  const openLinked = linkedDecisions.filter((d) => d.status === 'open').length;
+  const panelDecision = decisionPanel.openId
+    ? data.decisions.find((d) => d.id === decisionPanel.openId)
+    : undefined;
+  const panelTask = taskParam ? data.items.find((i) => i.id === taskParam) : undefined;
+  const pinBusy = isPending(`pin:${doc.id}`);
+  // The report's own address, without a panel, section or anchor
+  const copyLink = async () => {
+    const url = new URL(reportHref(doc), window.location.origin).toString();
+    if (!(await copyText(url))) return;
+    clearLinkTimer();
+    setLinkCopied(true);
+    linkTimerRef.current = window.setTimeout(() => {
+      linkTimerRef.current = undefined;
+      setLinkCopied(false);
+    }, LINK_COPIED_MS);
+  };
+  const safeActiveIndex = Math.min(
+    Math.max(activeSectionIndex, 0),
+    Math.max(sections.length - 1, 0),
+  );
+  const currentSection = sections[safeActiveIndex];
+
+  return (
+    <div className="min-h-full">
+      <TopBar
+        crumbs={[
+          { label: 'Portfolio', to: '/' },
+          projectCrumb(project),
+          {
+            label: 'Library',
+            to: `/projects/${project.id}/docs`,
+            title: 'Open the Library',
+          },
+          { label: doc.title },
+        ]}
+        chips={
+          <>
+            <Chip kind="kind" title={`Topic: ${doc.folder}`}>
+              {doc.folder}
+            </Chip>
+            <Chip kind="state" fg={cert.fg} mark={false} title={cert.hint}>
+              {cert.label}
+            </Chip>
+            <Chip kind="date" title={`Written on ${formatShortDate(doc.updatedAt)}`}>
+              {formatShortDate(doc.updatedAt)}
+            </Chip>
+          </>
+        }
+        actions={
+          <>
+            {fieldSaveStatus === 'saving' && (
+              <span
+                data-field-save-status="saving"
+                className="grid h-ctl-sm w-ctl-sm shrink-0 place-items-center rounded-ctl"
+                style={{ color: 'var(--mute)' }}
+              >
+                <Spinner label="Saving" />
+              </span>
+            )}
+            {fieldSaveStatus === 'saved' && (
+              <span
+                role="status"
+                title="Saved"
+                aria-label="Saved"
+                data-field-save-status="saved"
+                className={`grid h-ctl-sm w-ctl-sm shrink-0 place-items-center rounded-ctl transition-opacity duration-500 ${
+                  savedFading ? 'opacity-0' : 'opacity-100'
+                }`}
+                style={{ color: 'var(--ok)' }}
+              >
+                <Check className="h-3.5 w-3.5" aria-hidden="true" />
+              </span>
+            )}
+            {fieldSaveStatus === 'error' && (
+              <span
+                role="status"
+                title="Could not save. Your answers are kept in this browser and sent again every 10 seconds."
+                aria-label="Could not save. Your answers are kept in this browser and sent again every 10 seconds."
+                data-field-save-status="error"
+                className="grid h-ctl-sm w-ctl-sm shrink-0 place-items-center rounded-ctl"
+                style={{ color: 'var(--danger)' }}
+              >
+                <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
+              </span>
+            )}
+
+            {hasToc && currentSection && (
+              <div ref={tocMenuRef} className="relative xl:hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowTocMenu((v) => !v)}
+                  title="Jump to section"
+                  aria-label={`Jump to section, currently ${safeActiveIndex + 1}. ${currentSection.title}`}
+                  aria-expanded={showTocMenu}
+                  aria-haspopup="menu"
+                  data-toc-trigger=""
+                  // A hairline at rest, so it reads as a button and not as more of the path
+                  className="ph-icon-btn inline-flex items-center gap-1.5 border-[var(--line)] px-2 text-body font-normal hover:border-[var(--line-strong)]"
+                  style={
+                    showTocMenu ? { color: 'var(--accent)', borderColor: 'var(--accent)' } : undefined
+                  }
+                >
+                  <List className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="tabular text-small" style={{ color: 'var(--faint)' }}>
+                    {safeActiveIndex + 1}
+                  </span>
+                  {/* The section's name from 768 px; on a phone the number says where you are */}
+                  <span
+                    data-toc-trigger-title=""
+                    className="hidden max-w-36 truncate md:inline"
+                    style={{ color: 'var(--ink)' }}
+                  >
+                    {currentSection.title}
+                  </span>
+                  <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+                </button>
+
+                {showTocMenu && (
+                  <div
+                    role="menu"
+                    aria-label="Jump to section"
+                    className="ph-panel ph-scroll absolute top-full right-0 z-30 mt-1.5 max-h-[60vh] w-[280px] overflow-y-auto p-1.5 ph-pop"
+                  >
+                    {fieldTotals && (
+                      <div className="px-2.5 pt-1 pb-2">
+                        <FillOverall totals={fieldTotals} />
+                      </div>
+                    )}
+                    <ol className="m-0 list-none space-y-0.5 p-0">
+                      {sections.map((section, idx) => {
+                        const isActive = idx === safeActiveIndex;
+                        return (
+                          <li key={`${idx}-${section.title}`}>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              aria-current={isActive ? 'location' : undefined}
+                              onClick={() => jumpToSection(idx, true)}
+                              title={section.title}
+                              className="flex h-ctl-sm w-full cursor-pointer items-center gap-2 rounded-ctl px-2.5 text-left text-body transition"
+                              style={{
+                                background: isActive ? 'var(--surface-2)' : 'transparent',
+                                color: isActive ? 'var(--ink)' : 'var(--mute)',
+                                fontWeight: isActive ? 600 : 400,
+                              }}
+                            >
+                              <span
+                                className="tabular w-4 shrink-0 text-right text-small"
+                                style={{ color: isActive ? 'var(--accent)' : 'var(--faint)' }}
+                              >
+                                {idx + 1}
+                              </span>
+                              <span className="min-w-0 flex-1 truncate">{section.title}</span>
+                              {fieldTotals && <SectionFillSlot section={section} />}
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {openLinked > 0 && (
+              <a
+                href="#report-decision"
+                title={`${openLinked} ${openLinked === 1 ? 'decision' : 'decisions'} to answer, below the report`}
+                aria-label={`${openLinked} ${openLinked === 1 ? 'decision' : 'decisions'} to answer, below the report`}
+                className="ph-icon-btn px-1"
+              >
+                <WaitingCount
+                  count={openLinked}
+                  title={`${openLinked} ${openLinked === 1 ? 'decision' : 'decisions'} waiting on you`}
+                />
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => void copyLink()}
+              title={linkCopied ? 'Report link copied' : 'Copy report link'}
+              aria-label={linkCopied ? 'Report link copied' : 'Copy report link'}
+              data-copy-report-link=""
+              data-copied={linkCopied ? 'true' : undefined}
+              className="ph-icon-btn w-ctl-sm px-0"
+            >
+              {linkCopied ? (
+                <Check className="h-3.5 w-3.5" style={{ color: 'var(--ok)' }} aria-hidden="true" />
+              ) : (
+                <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+            <span className="sr-only" role="status" aria-live="polite">
+              {linkCopied ? 'Report link copied' : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => togglePinDocument(doc.id)}
+              disabled={pinBusy}
+              title={doc.pinned ? 'Unpin report' : 'Pin report'}
+              aria-label={doc.pinned ? 'Unpin report' : 'Pin report'}
+              aria-pressed={doc.pinned}
+              className="ph-icon-btn w-ctl-sm px-0"
+              style={doc.pinned ? { color: 'var(--ink)' } : undefined}
+            >
+              {pinBusy ? (
+                <Spinner label="Saving" />
+              ) : (
+                <Pin className="h-3.5 w-3.5" fill={doc.pinned ? 'currentColor' : 'none'} />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowSourcesBar((v) => !v)}
+              title={`Sources (${sourceFiles.length})`}
+              aria-label={`Sources (${sourceFiles.length})`}
+              aria-expanded={showSourcesBar}
+              className="ph-icon-btn tabular inline-flex items-center gap-1.5 px-2 text-body font-semibold"
+              style={
+                showSourcesBar ? { color: 'var(--accent)', borderColor: 'var(--accent)' } : undefined
+              }
+            >
+              <Paperclip className="h-3.5 w-3.5" aria-hidden="true" /> {sourceFiles.length}
+            </button>
+            <OwnerMenu
+              kind="report"
+              id={doc.id}
+              title={doc.title}
+              archived={Boolean(doc.archivedAt)}
+              buttonClassName="ph-icon-btn w-ctl-sm px-0"
+              onDeleted={() => navigate(`/projects/${project.id}/docs`)}
+            />
+          </>
+        }
+        below={
+          showSourcesBar && (
+            <div
+              className="border-t py-2.5"
+              style={{ borderColor: 'var(--line)', background: 'var(--bg)' }}
+            >
+              <div className={`${PAGE_COLUMN} flex items-start gap-2`} data-sources-row="">
+                {/* The clip sits on the first row; wrapped chips line up under the first chip */}
+                <span className="inline-flex h-ctl-sm shrink-0 items-center">
+                  <Paperclip className="h-3.5 w-3.5 text-[var(--mute)]" aria-label="Sources" />
+                </span>
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                  {sourceFiles.length === 0 ? (
+                    <span
+                      className="inline-flex h-ctl-sm items-center text-body"
+                      style={{ color: 'var(--mute)' }}
+                    >
+                      No sources
+                    </span>
+                  ) : (
+                    sourceFiles.map((file) => <SourceChip key={file.id} file={file} />)
+                  )}
+                </div>
+              </div>
+            </div>
+          )
+        }
+      />
+
+      {/* The report first, in the page's own look; its decision after it */}
+      <div className={`${PAGE_COLUMN} py-6`}>
+        <div className={hasToc ? 'flex items-start gap-8' : undefined}>
+          <div className={hasToc ? 'min-w-0 flex-1 space-y-6' : 'space-y-6'}>
+            {/* What this report connects to, visible at once above the report */}
+            <ConnectedStrip
+              connections={connections}
+              layout="strip"
+              surface="report"
+              hrefForDecision={decisionHrefFor}
+              onOpenFile={openFile}
+              onOpenTask={openTaskPanel}
+              resetKey={doc.id}
+            />
+            <BoardOnReport doc={doc} />
+            <section aria-label={doc.title}>
+              <HtmlReportFrame
+                html={doc.html}
+                title={doc.title}
+                projectId={project.id}
+                documentId={doc.id}
+                version={doc.updatedAt}
+                onSectionsChange={setSections}
+                onFieldTotalsChange={setFieldTotals}
+                onFrameElement={handleFrameElement}
+                onFieldSaveStatusChange={handleFieldSaveStatusChange}
+                onOpenTask={openTaskPanel}
+              />
+            </section>
+
+            {linkedDecisions.length > 0 && (
+              <section
+                id="report-decision"
+                aria-label="Decision on this report"
+                className="scroll-mt-20 space-y-2 border-t pt-6"
+                style={{ borderColor: 'var(--line)' }}
+              >
+                <div className="divide-y divide-[var(--line)]">
+                  {linkedDecisions.map((decision) => (
+                    <DecisionRow
+                      key={decision.id}
+                      decision={decision}
+                      href={decisionHrefFor(decision)}
+                    />
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* The same thread shows in an open linked decision's panel; once is enough */}
+            {panelDecision?.documentId !== doc.id && (
+              <div
+                id="comments"
+                className="scroll-mt-20 border-t pt-6"
+                style={{ borderColor: 'var(--line)' }}
+              >
+                <div className="max-w-[760px]">
+                  <CommentThread
+                    target={{ kind: 'document', id: doc.id }}
+                    comments={doc.comments ?? []}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {hasToc && (
+            <aside
+              className="sticky top-[76px] hidden w-[220px] shrink-0 self-start xl:block"
+              aria-label="Table of contents"
+            >
+              <nav
+                aria-label="Sections"
+                className="ph-scroll max-h-[calc(100vh-110px)] overflow-y-auto"
+              >
+                <div
+                  className="mb-2 pl-3 text-small font-semibold"
+                  style={{ color: 'var(--faint)' }}
+                >
+                  Sections
+                </div>
+                {fieldTotals && (
+                  <div className="mb-2.5 pr-2 pl-3">
+                    <FillOverall totals={fieldTotals} />
+                  </div>
+                )}
+                <ol
+                  className="m-0 list-none space-y-0.5 border-l p-0"
+                  style={{ borderColor: 'var(--line)' }}
+                >
+                  {sections.map((section, idx) => {
+                    const isActive = idx === safeActiveIndex;
+                    return (
+                      <li key={`${idx}-${section.title}`}>
+                        <button
+                          type="button"
+                          aria-current={isActive ? 'location' : undefined}
+                          onClick={() => jumpToSection(idx, true)}
+                          title={section.title}
+                          className="-ml-px flex h-ctl-sm w-full cursor-pointer items-center gap-2 border-l-2 pr-2 pl-3 text-left text-body transition hover:text-[var(--ink)]"
+                          style={{
+                            borderLeftColor: isActive ? 'var(--accent)' : 'transparent',
+                            color: isActive ? 'var(--ink)' : 'var(--mute)',
+                            fontWeight: isActive ? 600 : 400,
+                          }}
+                        >
+                          <span
+                            className="tabular w-4 shrink-0 text-right text-small"
+                            style={{ color: isActive ? 'var(--accent)' : 'var(--faint)' }}
+                          >
+                            {idx + 1}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">{section.title}</span>
+                          {fieldTotals && <SectionFillSlot section={section} />}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ol>
+              </nav>
+            </aside>
+          )}
+        </div>
+      </div>
+      {panelDecision && (
+        <DecisionDetailsDrawer
+          key={panelDecision.id}
+          decision={panelDecision}
+          onClose={closeDecisionPanel}
+          onOpenTask={openTaskPanel}
+        />
+      )}
+      {!panelDecision && panelTask && (
+        <TaskDetailsDrawer
+          key={panelTask.id}
+          item={panelTask}
+          onClose={closeTaskPanel}
+          onSelectItem={openTaskPanel}
+          hrefForDecision={decisionHrefFor}
+        />
+      )}
+    </div>
+  );
+}

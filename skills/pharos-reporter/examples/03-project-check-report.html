@@ -1,0 +1,620 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;"
+    />
+    <title>One vendor sign-off holds up $14.4k a year</title>
+    <style>
+      :root {
+        --ink: #111315;
+        --mute: #5b6370;
+        --faint: #9aa1ad;
+        --rule: #e2e4e8;
+        --accent: #1f4e9e;
+        --accent-soft: #e8eef9;
+        --slip: #b4531f;
+      }
+      html.dark {
+        --ink: #eef0f4;
+        --mute: #9aa3b2;
+        --faint: #677182;
+        --rule: #262c38;
+        --accent: #7aa7ff;
+        --accent-soft: #17233b;
+        --slip: #f0a35c;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        background: transparent;
+        color: var(--ink);
+        font:
+          16px/1.55 -apple-system,
+          BlinkMacSystemFont,
+          'Segoe UI',
+          Roboto,
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+        overflow-wrap: anywhere;
+      }
+      .page {
+        max-width: 1080px;
+        padding: 8px 4px 40px;
+      }
+      .num {
+        font-variant-numeric: tabular-nums;
+      }
+      /* Abstract */
+      h1 {
+        font-size: 42px;
+        line-height: 1.12;
+        letter-spacing: -0.025em;
+        margin: 0;
+        max-width: 860px;
+      }
+      .kpis {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        margin: 28px 0 0;
+        border-top: 1px solid var(--rule);
+        border-bottom: 1px solid var(--rule);
+      }
+      .kpi {
+        padding: 16px 18px 16px 0;
+      }
+      .kpi + .kpi {
+        padding-left: 18px;
+        border-left: 1px solid var(--rule);
+      }
+      .kpi .v {
+        font-size: 34px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        line-height: 1.1;
+      }
+      .kpi .l {
+        font-size: 14px;
+        color: var(--mute);
+        margin-top: 4px;
+      }
+      .kpi .d {
+        font-size: 13px;
+        font-weight: 600;
+        margin-top: 2px;
+        color: var(--mute);
+      }
+      .kpi .d.slip {
+        color: var(--slip);
+      }
+      /* Sections: main column + right margin for notes */
+      section.sec {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 210px;
+        column-gap: 40px;
+        margin-top: 44px;
+        padding-top: 22px;
+        border-top: 1px solid var(--rule);
+      }
+      .sec h2 {
+        grid-column: 1;
+        font-size: 23px;
+        line-height: 1.25;
+        letter-spacing: -0.015em;
+        margin: 0 0 14px;
+      }
+      .sec h2 .n {
+        color: var(--faint);
+        font-weight: 600;
+        margin-right: 8px;
+      }
+      .side {
+        grid-column: 2;
+        grid-row: 1 / span 3;
+        font-size: 13.5px;
+        color: var(--mute);
+        border-left: 1px solid var(--rule);
+        padding-left: 14px;
+        align-self: start;
+      }
+      .side p {
+        margin: 0 0 10px;
+      }
+      .side .warn {
+        color: var(--slip);
+      }
+      .main {
+        grid-column: 1;
+        min-width: 0;
+      }
+      @media (max-width: 760px) {
+        section.sec {
+          grid-template-columns: 1fr;
+        }
+        .side {
+          grid-column: 1;
+          grid-row: auto;
+          margin-top: 12px;
+        }
+        .kpis {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+      /* Figure controls */
+      .bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+        margin-bottom: 10px;
+      }
+      .bar .sp {
+        flex: 1;
+      }
+      .tbtn {
+        font: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--mute);
+        background: transparent;
+        border: 1px solid var(--rule);
+        border-radius: 2px;
+        padding: 3px 10px;
+        cursor: pointer;
+      }
+      .tbtn:hover {
+        color: var(--ink);
+      }
+      .tbtn[aria-pressed='true'] {
+        color: var(--ink);
+        border-color: var(--ink);
+      }
+      figure {
+        margin: 0;
+      }
+      figcaption {
+        font-size: 12.5px;
+        letter-spacing: 0;
+        color: var(--faint);
+        margin-top: 8px;
+        font-variant-numeric: tabular-nums;
+      }
+      figure [data-view='table'] {
+        display: none;
+      }
+      figure.as-table [data-view='table'] {
+        display: table;
+      }
+      figure.as-table [data-view='chart'] {
+        display: none;
+      }
+      svg text {
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        fill: var(--ink);
+      }
+      svg .mute {
+        fill: var(--mute);
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 14.5px;
+        font-variant-numeric: tabular-nums;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 7px 8px;
+        border-bottom: 1px solid var(--rule);
+      }
+      th {
+        font-size: 12.5px;
+        color: var(--mute);
+        font-weight: 600;
+      }
+      .draft-row {
+        display: none;
+      }
+      body.with-drafts .draft-row {
+        display: table-row;
+      }
+      body:not(.with-drafts) .draft-mark {
+        display: none;
+      }
+      /* Phase rows */
+      .phase {
+        display: grid;
+        grid-template-columns: 14px minmax(0, 1fr) 70px 28px;
+        gap: 12px;
+        align-items: center;
+        width: 100%;
+        padding: 11px 0;
+        border: 0;
+        border-bottom: 1px solid var(--rule);
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+      }
+      .phase:hover .pname {
+        color: var(--accent);
+      }
+      .dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+      }
+      .dot.done {
+        background: var(--mute);
+      }
+      .dot.on {
+        background: var(--accent);
+      }
+      .dot.slip {
+        background: var(--slip);
+      }
+      .pct {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        color: var(--mute);
+      }
+      .trend {
+        text-align: center;
+        font-weight: 700;
+      }
+      .trend.up {
+        color: var(--accent);
+      }
+      .trend.flat {
+        color: var(--mute);
+      }
+      .trend.down {
+        color: var(--slip);
+      }
+      .stuck {
+        display: none;
+        margin: 0;
+        padding: 8px 0 12px 26px;
+        font-size: 14.5px;
+        color: var(--mute);
+        border-bottom: 1px solid var(--rule);
+      }
+      .stuck.open {
+        display: block;
+      }
+      .src {
+        font: inherit;
+        font-size: 13px;
+        color: var(--accent);
+        background: none;
+        border: 0;
+        padding: 0;
+        cursor: pointer;
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+      [data-tip] {
+        border-bottom: 1px dotted var(--faint);
+        cursor: help;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="page">
+      <!-- Abstract: the point and 4 numbers with their change. No list of sections: Pharos shows its own table of contents beside the report. -->
+      <h1>One vendor sign-off holds up $14.4k a year in savings; notice is due Dec 16.</h1>
+
+      <div class="kpis">
+        <div class="kpi">
+          <div class="v num">$14.4k</div>
+          <div class="l">yearly savings waiting</div>
+          <div class="d num">same as Dec 1</div>
+        </div>
+        <div class="kpi">
+          <div class="v num">8 days</div>
+          <div class="l">to the notice cutoff</div>
+          <div class="d slip num">7 fewer than Dec 1</div>
+        </div>
+        <div class="kpi">
+          <div class="v num">13.8 mo</div>
+          <div class="l">runway today</div>
+          <div class="d slip num">−0.2 since Dec 1</div>
+        </div>
+        <div class="kpi">
+          <div class="v num">1</div>
+          <div class="l">decision blocking it</div>
+          <div class="d slip num">+1 since Dec 1</div>
+        </div>
+      </div>
+
+      <!-- 1 -->
+      <section class="sec" id="s1" data-section="Two renewals carry 80% of the savings">
+        <h2><span class="n">1</span>Two renewals carry 80% of the savings</h2>
+        <div class="main">
+          <figure id="f1">
+            <div class="bar">
+              <button type="button" class="tbtn" data-show="chart" aria-pressed="true">
+                Chart
+              </button>
+              <button type="button" class="tbtn" data-show="table" aria-pressed="false">
+                Table
+              </button>
+              <button type="button" class="tbtn" data-file-id="file_ops_saas">Sources</button>
+              <span class="sp"></span>
+              <button type="button" class="tbtn" data-drafts="off" aria-pressed="true">
+                Confirmed only
+              </button>
+              <button type="button" class="tbtn" data-drafts="on" aria-pressed="false">
+                Include drafts
+              </button>
+            </div>
+            <svg
+              data-view="chart"
+              viewBox="0 0 640 196"
+              width="100%"
+              role="img"
+              aria-label="Yearly savings by renewal"
+            >
+              <defs>
+                <pattern
+                  id="hatch"
+                  width="6"
+                  height="6"
+                  patternUnits="userSpaceOnUse"
+                  patternTransform="rotate(45)"
+                >
+                  <rect width="6" height="6" fill="var(--accent-soft)" />
+                  <line x1="0" y1="0" x2="0" y2="6" stroke="var(--accent)" stroke-width="2" />
+                </pattern>
+              </defs>
+              <text x="0" y="24" font-size="14">CRM and docs suite</text>
+              <rect x="170" y="10" width="300" height="20" fill="var(--accent)" />
+              <text x="478" y="25" font-size="14" font-weight="700">$7.8k</text>
+
+              <text x="0" y="64" font-size="14">Chat seats</text>
+              <rect x="170" y="50" width="146" height="20" fill="var(--accent)" />
+              <text x="324" y="65" font-size="14" font-weight="700">$3.8k</text>
+
+              <text x="0" y="104" font-size="14">Design tool</text>
+              <rect x="170" y="90" width="108" height="20" fill="var(--accent)" />
+              <text x="286" y="105" font-size="14" font-weight="700">$2.8k</text>
+
+              <g class="draft-mark">
+                <text x="0" y="144" font-size="14" class="mute">Storage tier</text>
+                <rect x="170" y="130" width="84" height="20" fill="url(#hatch)" />
+                <text x="262" y="145" font-size="14" class="mute">$2.2k draft</text>
+              </g>
+              <text x="0" y="186" font-size="13" class="mute">Total confirmed: $14.4k a year</text>
+            </svg>
+            <table data-view="table">
+              <thead>
+                <tr>
+                  <th>Renewal</th>
+                  <th>Yearly saving</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>CRM and docs suite</td>
+                  <td>$7,800</td>
+                  <td>Confirmed</td>
+                </tr>
+                <tr>
+                  <td>Chat seats</td>
+                  <td>$3,800</td>
+                  <td>Confirmed</td>
+                </tr>
+                <tr>
+                  <td>Design tool</td>
+                  <td>$2,800</td>
+                  <td>Confirmed</td>
+                </tr>
+                <tr class="draft-row">
+                  <td>Storage tier</td>
+                  <td>$2,200</td>
+                  <td>Draft</td>
+                </tr>
+              </tbody>
+            </table>
+            <figcaption>FIG. 1 · SaaS renewals · Dec 8, 2026</figcaption>
+          </figure>
+        </div>
+        <aside class="side">
+          <p>
+            Both large savings depend on the same choice: keep the single suite or keep the legacy
+            tools.
+          </p>
+          <p class="warn">Storage tier is a draft quote, not yet confirmed by the vendor.</p>
+          <p>
+            <button type="button" class="src" data-file-id="file_ops_saas">
+              Vendor-Renewal-Terms.pdf
+            </button>
+          </p>
+        </aside>
+      </section>
+
+      <!-- 2 -->
+      <section class="sec" id="s2" data-section="Sending the notice lifts runway to 14.5 months">
+        <h2><span class="n">2</span>Sending the notice lifts runway to 14.5 months</h2>
+        <div class="main">
+          <figure id="f2">
+            <div class="bar">
+              <button type="button" class="tbtn" data-show="chart" aria-pressed="true">
+                Chart
+              </button>
+              <button type="button" class="tbtn" data-show="table" aria-pressed="false">
+                Table
+              </button>
+              <button type="button" class="tbtn" data-file-id="file_ops_ledger">Sources</button>
+            </div>
+            <svg
+              data-view="chart"
+              viewBox="0 0 640 150"
+              width="100%"
+              role="img"
+              aria-label="Runway months before and after the notice"
+            >
+              <line x1="0" y1="120" x2="640" y2="120" stroke="var(--rule)" />
+              <text x="20" y="142" font-size="13" class="mute">Today</text>
+              <text x="560" y="142" font-size="13" class="mute">After notice</text>
+              <line x1="40" y1="78" x2="590" y2="40" stroke="var(--accent)" stroke-width="3" />
+              <circle cx="40" cy="78" r="5" fill="var(--accent)" />
+              <circle cx="590" cy="40" r="5" fill="var(--accent)" />
+              <text x="52" y="72" font-size="15" font-weight="700">13.8 months</text>
+              <text x="470" y="30" font-size="15" font-weight="700">14.5 months</text>
+            </svg>
+            <table data-view="table">
+              <thead>
+                <tr>
+                  <th>When</th>
+                  <th>Runway</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Today</td>
+                  <td>13.8 months</td>
+                </tr>
+                <tr>
+                  <td>After the notice goes out</td>
+                  <td>14.5 months</td>
+                </tr>
+              </tbody>
+            </table>
+            <figcaption>FIG. 2 · Cash runway · Dec 8, 2026</figcaption>
+          </figure>
+        </div>
+        <aside class="side">
+          <p>Assumes current monthly spend and no new hires in Q1.</p>
+          <p>
+            <button type="button" class="src" data-file-id="file_ops_ledger">
+              Q4-Runway-Ledger.xlsx
+            </button>
+          </p>
+        </aside>
+      </section>
+
+      <!-- 3 -->
+      <section class="sec" id="s3" data-section="Phase 2 is slipping on one plan choice">
+        <h2><span class="n">3</span>Phase 2 is slipping on one plan choice</h2>
+        <div class="main">
+          <figure id="f3">
+            <div class="bar">
+              <button type="button" class="tbtn" data-show="chart" aria-pressed="true">
+                Chart
+              </button>
+              <button type="button" class="tbtn" data-show="table" aria-pressed="false">
+                Table
+              </button>
+              <button type="button" class="tbtn" data-file-id="file_ops_saas">Sources</button>
+            </div>
+            <div data-view="chart">
+              <button type="button" class="phase" data-stuck="p1" aria-expanded="false">
+                <span class="dot done" title="Done"></span>
+                <span class="pname">1 · Audit SaaS spend</span>
+                <span class="pct">3 of 3</span>
+                <span class="trend flat" title="Flat since Dec 1">→</span>
+              </button>
+              <p class="stuck" id="p1">Nothing stuck.</p>
+              <button type="button" class="phase" data-stuck="p2" aria-expanded="false">
+                <span class="dot slip" title="Slipping"></span>
+                <span class="pname">2 · Pick the consolidation plan</span>
+                <span class="pct">2 of 3</span>
+                <span class="trend down" title="Slipping since Dec 1">↓</span>
+              </button>
+              <p class="stuck" id="p2">
+                Waiting on you: choose single suite or legacy tools, by Dec 14.
+              </p>
+              <button type="button" class="phase" data-stuck="p3" aria-expanded="false">
+                <span class="dot on" title="On track"></span>
+                <span class="pname">3 · Send the notice</span>
+                <span class="pct">0 of 2</span>
+                <span class="trend flat" title="Flat since Dec 1">→</span>
+              </button>
+              <p class="stuck" id="p3">Starts once phase 2 is decided. Cutoff Dec 16.</p>
+            </div>
+            <table data-view="table">
+              <thead>
+                <tr>
+                  <th>Phase</th>
+                  <th>Tasks done</th>
+                  <th>Since Dec 1</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>1 · Audit SaaS spend</td>
+                  <td>3 of 3</td>
+                  <td>Flat</td>
+                </tr>
+                <tr>
+                  <td>2 · Pick the consolidation plan</td>
+                  <td>2 of 3</td>
+                  <td>Slipping</td>
+                </tr>
+                <tr>
+                  <td>3 · Send the notice</td>
+                  <td>0 of 2</td>
+                  <td>Flat</td>
+                </tr>
+              </tbody>
+            </table>
+            <figcaption>FIG. 3 · Renewal phases · Dec 8, 2026</figcaption>
+          </figure>
+        </div>
+        <aside class="side">
+          <p>Click a phase to see what is stuck.</p>
+          <p>
+            <span
+              tabindex="0"
+              data-tip="Written notice that you will not renew; it must reach the vendor before the renewal date."
+              data-explain="non-renewal notice"
+              >Non-renewal notice</span
+            >
+            must reach the vendor by Dec 16.
+          </p>
+        </aside>
+      </section>
+    </div>
+    <script>
+      (function () {
+        // Chart / Table switch per figure
+        document.querySelectorAll('figure').forEach(function (fig) {
+          fig.querySelectorAll('[data-show]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+              fig.classList.toggle('as-table', btn.dataset.show === 'table');
+              fig.querySelectorAll('[data-show]').forEach(function (b) {
+                b.setAttribute('aria-pressed', String(b === btn));
+              });
+            });
+          });
+        });
+        // Confirmed only / Include drafts
+        document.querySelectorAll('[data-drafts]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            document.body.classList.toggle('with-drafts', btn.dataset.drafts === 'on');
+            document.querySelectorAll('[data-drafts]').forEach(function (b) {
+              b.setAttribute('aria-pressed', String(b === btn));
+            });
+          });
+        });
+        // Phase rows open their stuck tasks
+        document.querySelectorAll('.phase').forEach(function (row) {
+          row.addEventListener('click', function () {
+            var list = document.getElementById(row.dataset.stuck);
+            var open = list.classList.toggle('open');
+            row.setAttribute('aria-expanded', String(open));
+          });
+        });
+      })();
+    </script>
+  </body>
+</html>

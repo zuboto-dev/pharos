@@ -1,30 +1,43 @@
-# Code of conduct
+# Contributor Covenant Code of Conduct
 
-Pharos welcomes people of all backgrounds and experience levels. This code applies to project
-issues, pull requests, discussions, and other spaces maintained by the project.
+## Our Pledge
 
-## Participating
+We as members, contributors, and leaders pledge to make participation in the Pharos community a harassment-free experience for everyone, regardless of age, body size, visible or invisible disability, ethnicity, sex characteristics, gender identity and expression, level of experience, education, socio-economic status, nationality, personal appearance, race, caste, color, religion, or sexual identity and orientation.
 
-- Be respectful, patient, and considerate. Make room for questions and different perspectives.
-- Discuss ideas and behavior without attacking people. Give specific, constructive feedback.
-- Respect boundaries and privacy. Ask before sharing someone else's personal information.
-- Take responsibility for mistakes, accept reasonable feedback, and help resolve disagreements.
+We pledge to act and interact in ways that contribute to an open, welcoming, diverse, inclusive, and healthy community.
 
-Harassment, discrimination, threats, sexualized attention, personal attacks, deliberate disruption,
-and publishing private information without permission are unacceptable.
+## Our Standards
 
-## Reporting and enforcement
+Examples of behavior that contributes to a positive environment for our community include:
 
-Contact a repository maintainer privately using the contact method on their public profile.
-If no private contact method is listed, open an issue asking for a private reporting channel;
-do not include incident details or identifying information in that issue. For abuse on GitHub,
-you may also use GitHub's built-in reporting tools.
+- Demonstrating empathy and kindness toward other people
+- Being respectful of differing opinions, viewpoints, and experiences
+- Giving and gracefully accepting constructive feedback
+- Accepting responsibility and apologizing to those affected by our mistakes, and learning from the experience
+- Focusing on what is best not just for us as individuals, but for the overall community
 
-Include what happened, where it happened, and relevant links or evidence in the private report.
-Maintainers will handle reports discreetly and share information only as needed to investigate
-and respond. Retaliation against someone who reports a concern is unacceptable.
+Examples of unacceptable behavior include:
 
-Maintainers may edit or remove harmful content, issue a warning, restrict participation
-temporarily, or ban participants, depending on the severity and recurrence of the behavior.
-They should explain the reason to the affected participant when practical. A participant may
-request a review privately; a maintainer involved in the incident should not review that report.
+- The use of sexualized language or imagery, and sexual attention or advances of any kind
+- Trolling, insulting or derogatory comments, and personal or political attacks
+- Public or private harassment
+- Publishing others' private information, such as a physical or email address, without their explicit permission
+- Other conduct which could reasonably be considered inappropriate in a professional setting
+
+## Enforcement Responsibilities
+
+Project maintainers are responsible for clarifying and enforcing our standards of acceptable behavior and will take appropriate and fair corrective action in response to any behavior that they deem inappropriate, threatening, offensive, or harmful.
+
+Project maintainers have the right and responsibility to remove, edit, or reject comments, commits, code, wiki edits, issues, and other contributions that are not aligned to this Code of Conduct, and will communicate reasons for moderation decisions when appropriate.
+
+## Scope
+
+This Code of Conduct applies within all community spaces, and also applies when an individual is officially representing the community in public spaces.
+
+## Enforcement
+
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported privately to the project maintainers at **oss@zuboto.com** (or via private communication through `https://github.com/zuboto-dev/pharos`). All complaints will be reviewed and investigated promptly and fairly.
+
+## Attribution
+
+This Code of Conduct is adapted from the [Contributor Covenant](https://www.contributor-covenant.org), version 2.1, available at https://www.contributor-covenant.org/version/2/1/code_of_conduct.html.

@@ -1,0 +1,428 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router';
+import {
+  normalizeVisualReportHtml,
+  withPharosFrameStyle,
+  type DocumentFieldValuesInput,
+} from '@pharos/schema';
+import {
+  clearPendingFields,
+  hashHtml,
+  loadPendingFields,
+  parseReportFieldsPayload,
+  saveCountedFields,
+  savePendingFields,
+  toPlainFieldValues,
+  type FieldSaveStatus,
+} from '../lib/reportFields';
+import {
+  parseReportFieldTotals,
+  parseReportSections,
+  type ReportFieldTotals,
+  type ReportSection,
+} from '../lib/reportToc';
+import { useWorkspace } from '../state/workspace';
+import { taskHref } from './ConnectedStrip';
+import { ImageViewer, isViewerSrc, type ViewerImage } from './ImageViewer';
+import { ThinBar } from './WorkingSign';
+
+/** The page scrolls, never the report: the frame grows to the report's full height (one scroll bar). */
+export const MAX_FRAME_HEIGHT = 200_000;
+
+const FRAME_FOCUS_WINDOW_MS = 1500;
+/** Pixels per line and the largest step for a wheel the report hands to the page. */
+const WHEEL_LINE_PX = 16;
+const WHEEL_MAX_STEP_PX = 4000;
+
+/** The box that scrolls the page around the report: its nearest scrollable ancestor. */
+export function findPageScroller(from: Element | null): HTMLElement {
+  for (let el = from?.parentElement ?? null; el; el = el.parentElement) {
+    const style = window.getComputedStyle(el);
+    if (/(auto|scroll|overlay)/.test(style.overflowY) && el.scrollHeight > el.clientHeight) {
+      return el;
+    }
+  }
+  return (document.scrollingElement as HTMLElement | null) ?? document.documentElement;
+}
+
+/**
+ * Scrolls the page by a wheel the report could not use (`pharos:wheel`), at once, up or down only.
+ * A sideways part is ignored: sideways swipes stay with the browser (back and forward).
+ * Line and page steps (deltaMode 1 and 2) become pixels.
+ */
+export function scrollPageByWheel(
+  frame: HTMLIFrameElement,
+  msg: { deltaY?: unknown; deltaMode?: unknown },
+): void {
+  const dy = typeof msg.deltaY === 'number' && Number.isFinite(msg.deltaY) ? msg.deltaY : 0;
+  if (dy === 0) return;
+  const scroller = findPageScroller(frame);
+  const mode = msg.deltaMode === 1 || msg.deltaMode === 2 ? msg.deltaMode : 0;
+  const unitY = mode === 1 ? WHEEL_LINE_PX : mode === 2 ? scroller.clientHeight || window.innerHeight : 1;
+  const top = Math.max(-WHEEL_MAX_STEP_PX, Math.min(WHEEL_MAX_STEP_PX, dy * unitY));
+  if (typeof scroller.scrollBy === 'function') {
+    scroller.scrollBy({ top, behavior: 'instant' });
+  } else {
+    scroller.scrollTop += top;
+  }
+}
+/** How often answers that could not be saved are sent again. */
+export const FIELD_RETRY_MS = 10_000;
+
+interface HtmlReportFrameProps {
+  html: string;
+  title: string;
+  projectId?: string;
+  documentId?: string;
+  version?: string;
+  onSectionsChange?: (sections: ReportSection[]) => void;
+  /** Answered and total fill-in fields across the report; `null` when it has none. */
+  onFieldTotalsChange?: (totals: ReportFieldTotals | null) => void;
+  onFrameElement?: (el: HTMLIFrameElement | null) => void;
+  onFieldSaveStatusChange?: (status: FieldSaveStatus) => void;
+  /** Opens a task the report points at on this page; without it the task opens on its map. */
+  onOpenTask?: (taskId: string) => void;
+}
+
+/**
+ * Renders a self-contained interactive HTML/SVG report inside a sandboxed iframe.
+ * - Uses the strict CSP `/reports/:docId` route when connected to the local M2 server,
+ *   and falls back to `srcDoc` in static offline mode.
+ * - `sandbox="allow-scripts"` keeps the report isolated from parent DOM/storage/cookies.
+ * - Resizes smoothly to the report's natural height so there are never double scrollbars.
+ * - Syncs light/dark theme live and handles `pharos:open-file`, `pharos:open-item` (a `[data-item-id]`
+ *   click: opens that task in its project's map, only for a task in this workspace),
+ *   `pharos:sections` (with fill-in counts), `pharos:fields-request`, `pharos:fields`, `pharos:wheel`
+ *   messages (`pharos:explain-term` is ignored).
+ */
+export function HtmlReportFrame({
+  html,
+  title,
+  projectId,
+  documentId,
+  onSectionsChange,
+  onFieldTotalsChange,
+  onFrameElement,
+  onFieldSaveStatusChange,
+  onOpenTask,
+}: HtmlReportFrameProps) {
+  const {
+    data,
+    theme,
+    openFilePreview,
+    getDocument,
+    saveDocumentFields,
+    connectionMode,
+  } = useWorkspace();
+  const navigate = useNavigate();
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  // The tasks a report may open; a ref, so task updates do not re-bind the message listener
+  const itemsRef = useRef(data.items);
+  itemsRef.current = data.items;
+  const lastFrameFocusAtRef = useRef(-Infinity);
+  const lastFrameLeftAtRef = useRef(0);
+  const onSectionsChangeRef = useRef(onSectionsChange);
+  onSectionsChangeRef.current = onSectionsChange;
+  const onFieldTotalsChangeRef = useRef(onFieldTotalsChange);
+  onFieldTotalsChangeRef.current = onFieldTotalsChange;
+  const onFieldSaveStatusChangeRef = useRef(onFieldSaveStatusChange);
+  onFieldSaveStatusChangeRef.current = onFieldSaveStatusChange;
+  const onOpenTaskRef = useRef(onOpenTask);
+  onOpenTaskRef.current = onOpenTask;
+  const unsavedFieldsRef = useRef<DocumentFieldValuesInput>({});
+  const saveSeqRef = useRef(0);
+
+  const [height, setHeight] = useState(560);
+  // Growth guard: a report whose content is sized to the frame (e.g. 100vh) would grow forever.
+  // Growth is accepted until it repeats more than 15 times within 2 seconds; then the frame stops growing.
+  const heightRef = useRef(560);
+  const growthTimesRef = useRef<number[]>([]);
+  const frozenRef = useRef(false);
+  const [viewer, setViewer] = useState<{ images: ViewerImage[]; index: number } | null>(null);
+  const [loaded, setLoaded] = useState(false);
+
+  const setFrameRef = useCallback(
+    (el: HTMLIFrameElement | null) => {
+      iframeRef.current = el;
+      onFrameElement?.(el);
+    },
+    [onFrameElement],
+  );
+
+  // Key the server route by HTML content hash so field saves (which bump updatedAt / SSE)
+  // do not reload the iframe while the owner is typing.
+  const htmlKey = useMemo(() => hashHtml(html), [html]);
+  const useServerRoute = connectionMode === 'server' && Boolean(documentId);
+  // Offline (no server) the report is shown from memory: it gets the same bridge the server adds,
+  // so it still reports its height and follows light and dark mode.
+  const srcDocHtml = useMemo(
+    () => (useServerRoute ? '' : withPharosFrameStyle(normalizeVisualReportHtml(html, title))),
+    [html, title, useServerRoute],
+  );
+  const reportSrc = useServerRoute
+    ? `/reports/${encodeURIComponent(documentId!)}?h=${encodeURIComponent(htmlKey)}`
+    : undefined;
+
+  // A different report starts at the base height before its frame is drawn. Set later, the frame
+  // would shrink with its transition while the new report measures itself, and keep that height.
+  const frameKey = `${reportSrc ?? ''}|${htmlKey}`;
+  const [heightKey, setHeightKey] = useState(frameKey);
+  if (heightKey !== frameKey) {
+    setHeightKey(frameKey);
+    setHeight(560);
+  }
+
+  const postTheme = () => {
+    iframeRef.current?.contentWindow?.postMessage({ type: 'pharos:theme', theme }, '*');
+  };
+
+  const postSavedFields = useCallback(() => {
+    if (!documentId || !iframeRef.current?.contentWindow) return;
+    const doc = getDocument(documentId);
+    const values: DocumentFieldValuesInput = {
+      ...toPlainFieldValues(doc?.fieldValues),
+      ...unsavedFieldsRef.current,
+    };
+    iframeRef.current.contentWindow.postMessage({ type: 'pharos:fields-values', values }, '*');
+  }, [documentId, getDocument]);
+
+  const docIdRef = useRef(documentId);
+  docIdRef.current = documentId;
+
+  // Answers not saved yet are kept in this browser per report until the server has them
+  const keepPending = useCallback((docId: string) => {
+    const pending = unsavedFieldsRef.current;
+    if (Object.keys(pending).length > 0) savePendingFields(docId, pending);
+    else clearPendingFields(docId);
+  }, []);
+
+  // Send every unsaved answer; on success drop the keys whose value did not change meanwhile
+  const sendPending = useCallback(
+    (docId: string, showSaving: boolean) => {
+      const sentSnapshot: DocumentFieldValuesInput = { ...unsavedFieldsRef.current };
+      if (Object.keys(sentSnapshot).length === 0) return;
+      keepPending(docId);
+      const seq = ++saveSeqRef.current;
+      if (showSaving) onFieldSaveStatusChangeRef.current?.('saving');
+      void saveDocumentFields(docId, sentSnapshot).then((ok) => {
+        if (docIdRef.current !== docId) return;
+        if (ok) {
+          const remaining: DocumentFieldValuesInput = {};
+          for (const [key, val] of Object.entries(unsavedFieldsRef.current)) {
+            if (sentSnapshot[key] !== val) {
+              remaining[key] = val;
+            }
+          }
+          unsavedFieldsRef.current = remaining;
+          keepPending(docId);
+          if (seq === saveSeqRef.current) {
+            onFieldSaveStatusChangeRef.current?.('saved');
+          }
+        } else if (seq === saveSeqRef.current) {
+          onFieldSaveStatusChangeRef.current?.('error');
+        }
+      });
+    },
+    [keepPending, saveDocumentFields],
+  );
+
+  // Switching reports: start from the answers this browser still holds for the new one
+  useEffect(() => {
+    unsavedFieldsRef.current = documentId ? loadPendingFields(documentId) : {};
+    saveSeqRef.current += 1;
+  }, [documentId]);
+
+  // Retry unsaved answers every 10 s and when the connection comes back
+  useEffect(() => {
+    if (!documentId || connectionMode !== 'server') return;
+    const retry = () => {
+      if (Object.keys(unsavedFieldsRef.current).length > 0) sendPending(documentId, false);
+    };
+    retry();
+    const timer = window.setInterval(retry, FIELD_RETRY_MS);
+    window.addEventListener('online', retry);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('online', retry);
+    };
+  }, [connectionMode, documentId, sendPending]);
+
+  // Show the working sign again and clear stale sections whenever a different report starts loading.
+  useEffect(() => {
+    setLoaded(false);
+    lastFrameFocusAtRef.current = -Infinity;
+    // Each report measures itself from the start: a growth stop left by the previous report
+    // would keep a long report shorter than its content (then it scrolls inside the frame).
+    heightRef.current = 560;
+    growthTimesRef.current = [];
+    frozenRef.current = false;
+    onSectionsChangeRef.current?.([]);
+    onFieldTotalsChangeRef.current?.(null);
+  }, [reportSrc, html]);
+
+  useEffect(() => {
+    postTheme();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [theme, html, reportSrc]);
+
+  // Parent-side check: record when focus moves into this iframe (owner clicked inside the frame).
+  useEffect(() => {
+    const onWindowBlur = () => {
+      if (iframeRef.current && document.activeElement === iframeRef.current) {
+        lastFrameFocusAtRef.current = Date.now();
+      }
+    };
+    // Focus coming back to the page from this frame: remember when, so a debounced save sent just after still counts.
+    const onWindowFocus = () => {
+      if (lastFrameFocusAtRef.current > lastFrameLeftAtRef.current) {
+        lastFrameLeftAtRef.current = Date.now();
+      }
+    };
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('focus', onWindowFocus);
+    return () => {
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('focus', onWindowFocus);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (!iframeRef.current?.contentWindow || event.source !== iframeRef.current.contentWindow) {
+        return;
+      }
+      const msg = event.data as {
+        type?: string;
+        height?: number;
+        deltaX?: unknown;
+        deltaY?: unknown;
+        deltaMode?: unknown;
+        fileId?: string;
+        itemId?: unknown;
+        term?: string;
+        sections?: unknown;
+        fields?: unknown;
+        values?: unknown;
+        src?: unknown;
+        alt?: unknown;
+        index?: unknown;
+        images?: unknown;
+      } | null;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'pharos:wheel') {
+        // The report could not scroll this wheel itself: the page scrolls instead
+        scrollPageByWheel(iframeRef.current, msg);
+      } else if (msg.type === 'pharos:height' && typeof msg.height === 'number' && msg.height > 100) {
+        const next = Math.min(Math.max(Math.ceil(msg.height), 260), MAX_FRAME_HEIGHT);
+        if (next > heightRef.current) {
+          if (frozenRef.current) return;
+          const now = Date.now();
+          const recent = growthTimesRef.current.filter((at) => now - at < 2000);
+          recent.push(now);
+          growthTimesRef.current = recent;
+          if (recent.length > 15) {
+            frozenRef.current = true;
+            return;
+          }
+        }
+        heightRef.current = next;
+        setHeight(next);
+      } else if (msg.type === 'pharos:sections') {
+        const parsed = parseReportSections(msg.sections);
+        if (parsed) {
+          onSectionsChangeRef.current?.(parsed);
+          const totals = parseReportFieldTotals(msg.fields);
+          onFieldTotalsChangeRef.current?.(totals);
+          if (documentId) saveCountedFields(documentId, htmlKey, totals?.keys ?? []);
+        }
+      } else if (msg.type === 'pharos:fields-request') {
+        postSavedFields();
+      } else if (msg.type === 'pharos:fields') {
+        if (!documentId) return;
+        // Answers count as the owner's only while the owner is in the frame (or left it under 2 s ago):
+        // a report's own script cannot save values the owner never typed.
+        const ownerInFrame =
+          document.activeElement === iframeRef.current ||
+          (lastFrameLeftAtRef.current > 0 && Date.now() - lastFrameLeftAtRef.current < 2000);
+        if (!ownerInFrame) return;
+        const parsed = parseReportFieldsPayload(msg.values);
+        if (!parsed) return;
+        unsavedFieldsRef.current = { ...unsavedFieldsRef.current, ...parsed };
+        sendPending(documentId, true);
+      } else if (msg.type === 'pharos:open-image') {
+        // Only right after the owner clicked in this frame (the same check as explain-term),
+        // or while the owner is still in the frame, and only pictures carried in the report.
+        const now = Date.now();
+        const recentFocus = now - lastFrameFocusAtRef.current <= FRAME_FOCUS_WINDOW_MS;
+        const inFrame = document.activeElement === iframeRef.current;
+        if (!recentFocus && !inFrame) return;
+        if (!isViewerSrc(msg.src)) return;
+        const alt = typeof msg.alt === 'string' ? msg.alt.slice(0, 200) : '';
+        const listed: ViewerImage[] = Array.isArray(msg.images)
+          ? (msg.images as unknown[])
+              .slice(0, 60)
+              .filter((it): it is { src: string; alt?: unknown } =>
+                Boolean(it && typeof it === 'object' && isViewerSrc((it as { src?: unknown }).src)),
+              )
+              .map((it) => ({ src: it.src, alt: typeof it.alt === 'string' ? it.alt.slice(0, 200) : '' }))
+          : [];
+        let index = listed.findIndex((it) => it.src === msg.src);
+        const images = index >= 0 ? listed : [{ src: msg.src, alt }];
+        if (index < 0) index = 0;
+        setViewer({ images, index });
+      } else if (msg.type === 'pharos:open-file' && typeof msg.fileId === 'string') {
+        openFilePreview(msg.fileId);
+      } else if (msg.type === 'pharos:open-item' && typeof msg.itemId === 'string') {
+        // Only a task this workspace holds; an unknown id from a report is ignored
+        const item = itemsRef.current.find((i) => i.id === msg.itemId);
+        if (!item) return;
+        if (onOpenTaskRef.current) onOpenTaskRef.current(item.id);
+        else navigate(taskHref(item));
+      }
+      // `pharos:explain-term` (a click on an underlined term) is ignored: Pharos does not ask
+      // agents for reports. The term's hover explanation lives inside the report itself.
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [
+    documentId,
+    getDocument,
+    htmlKey,
+    navigate,
+    openFilePreview,
+    postSavedFields,
+    projectId,
+    sendPending,
+  ]);
+
+  return (
+    <div className="relative" aria-busy={!loaded}>
+      <ThinBar label="Loading report" active={!loaded} />
+      <iframe
+        key={useServerRoute ? reportSrc : 'srcdoc'}
+        ref={setFrameRef}
+        title={title}
+        src={reportSrc}
+        srcDoc={useServerRoute ? undefined : srcDocHtml}
+        sandbox="allow-scripts"
+        onLoad={() => {
+          setLoaded(true);
+          postTheme();
+        }}
+        style={{ height: `${height}px`, opacity: loaded ? 1 : 0 }}
+        className="block w-full border-0 bg-transparent transition-[height,opacity] duration-150"
+      />
+      {viewer && (
+        <ImageViewer
+          images={viewer.images}
+          startIndex={viewer.index}
+          onClose={() => {
+            setViewer(null);
+            // Hand focus back to the page so the next click in the report counts as a new one
+            lastFrameFocusAtRef.current = -Infinity;
+          }}
+        />
+      )}
+    </div>
+  );
+}

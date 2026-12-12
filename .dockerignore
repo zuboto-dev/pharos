@@ -1,0 +1,24 @@
+# VCS & local archive
+.git
+.gitignore
+.old
+.claude
+
+# Dependencies & build output
+node_modules
+**/node_modules
+dist
+**/dist
+build
+.turbo
+
+# Local databases, backups & secrets
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+
+# Editor & OS artifacts
+.DS_Store
+*.log

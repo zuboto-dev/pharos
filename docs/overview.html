@@ -1,0 +1,694 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pharos v2 — Overview</title>
+<style>
+:root{
+  --bg:#f5f6f8; --card:#ffffff; --ink:#141922; --mute:#5b6474; --faint:#99a2b1; --line:#e4e8ee; --line2:#eef1f5;
+  --prod:#2f6bff; --prod-soft:#e8efff; --biz:#d9822b; --biz-soft:#fcf0e3;
+  --ok:#1f9d63; --ok-soft:#e4f5ec; --no:#c2413b; --no-soft:#fbeae9; --vio:#7b5cff; --vio-soft:#efebff;
+  --teal:#0f9aa8; --teal-soft:#e0f4f6; --rose:#d1477a; --rose-soft:#fbe8ef;
+  --shadow:0 1px 2px rgba(20,30,50,.04),0 6px 24px rgba(20,30,50,.05);
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#0d1016; --card:#151a23; --ink:#e9edf4; --mute:#9aa4b5; --faint:#5f6a7b; --line:#252d3a; --line2:#1c232e;
+  --prod:#6f9cff; --prod-soft:#18243d; --biz:#f0a35a; --biz-soft:#30241a;
+  --ok:#4cc58c; --ok-soft:#14301f; --no:#f07a73; --no-soft:#3a1d1c; --vio:#a08cff; --vio-soft:#221d3b;
+  --teal:#4cc9d4; --teal-soft:#12303a; --rose:#f07aa5; --rose-soft:#3a1a27;
+  --shadow:none;
+}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14.5px/1.5 -apple-system,BlinkMacSystemFont,"Inter","Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+.wrap{max-width:1240px;margin:0 auto;padding:36px 44px 72px}
+nav{position:sticky;top:0;z-index:30;background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+nav .in{max-width:1240px;margin:0 auto;padding:11px 44px;display:flex;gap:4px;align-items:center}
+nav a{color:var(--mute);text-decoration:none;padding:5px 12px;border-radius:999px;font-size:13px}
+nav a:hover{background:var(--card);color:var(--ink)}
+nav .brand{font-weight:700;color:var(--ink);margin-right:18px;display:flex;gap:8px;align-items:center}
+.badge{display:inline-flex;align-items:center;gap:7px;font-size:12px;font-weight:600;padding:4px 11px;border-radius:999px;background:var(--vio-soft);color:var(--vio)}
+.badge::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+h1{font-size:34px;line-height:1.15;letter-spacing:-.025em;margin:0;font-weight:700;max-width:860px}
+h1 em{font-style:normal;color:var(--prod)}
+h2{font-size:23px;letter-spacing:-.018em;margin:0;font-weight:700}
+h3{font-size:11.5px;text-transform:uppercase;letter-spacing:.09em;color:var(--mute);margin:0 0 14px;font-weight:650}
+.sub{color:var(--mute);margin:0}
+.small{font-size:12.5px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:22px;box-shadow:var(--shadow)}
+.grid{display:grid;gap:16px}
+.g2{grid-template-columns:1fr 1fr}.g3{grid-template-columns:repeat(3,1fr)}.g4{grid-template-columns:repeat(4,1fr)}.g5{grid-template-columns:repeat(5,1fr)}
+.sec{margin-top:64px;scroll-margin-top:70px}
+.sechead{display:flex;align-items:baseline;gap:12px;margin-bottom:18px}
+.sechead .k{font-size:12px;font-weight:700;color:var(--faint);letter-spacing:.06em}
+.tag{font-size:11.5px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);color:var(--mute);white-space:nowrap}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+svg.i{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+[data-tip]{position:relative;cursor:default}
+[data-tip]:hover::after{content:attr(data-tip);position:absolute;left:50%;bottom:calc(100% + 8px);transform:translateX(-50%);background:var(--ink);color:var(--bg);font-size:12px;line-height:1.4;padding:8px 11px;border-radius:9px;width:max-content;max-width:300px;z-index:40;pointer-events:none;font-weight:450;text-transform:none;letter-spacing:0;white-space:normal;text-align:left}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:12px;padding:3px 10px;border-radius:999px;background:var(--prod-soft);color:var(--prod);font-weight:550;white-space:nowrap}
+.chip.b{background:var(--biz-soft);color:var(--biz)}
+.chip.g{background:var(--ok-soft);color:var(--ok)}
+.chip.x{background:var(--no-soft);color:var(--no);text-decoration:line-through;text-decoration-thickness:1.5px}
+.chip.n{background:var(--line2);color:var(--mute)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+
+/* hero */
+.hero{display:grid;grid-template-columns:1fr auto;gap:30px;align-items:end;margin-bottom:26px}
+.jobs{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+.job{padding:20px;border-radius:16px;background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow)}
+.job .ic{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;margin-bottom:14px}
+.job .ic svg{width:22px;height:22px}
+.job b{display:block;font-size:15.5px;letter-spacing:-.01em}
+.job span{color:var(--mute);font-size:12.5px}
+
+/* changed strip */
+.changes{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+.chg{display:flex;align-items:center;gap:8px;padding:7px 12px;border-radius:11px;background:var(--card);border:1px solid var(--line);font-size:12.5px}
+.chg .was{color:var(--faint);text-decoration:line-through}
+.chg .now{font-weight:650}
+.chg .new{font-size:10.5px;font-weight:700;color:var(--ok);background:var(--ok-soft);padding:1px 6px;border-radius:6px;letter-spacing:.04em}
+
+/* projects */
+.proj{padding:18px;border-radius:14px;background:var(--card);border:1px solid var(--line);position:relative;overflow:hidden}
+.proj::before{content:"";position:absolute;inset:0 0 auto 0;height:4px;background:var(--c)}
+.proj .cat{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-weight:650;color:var(--c)}
+.proj b{display:block;font-size:15px;margin:10px 0 8px}
+.proj .ic{width:36px;height:36px;border-radius:10px;display:grid;place-items:center;background:var(--cs);color:var(--c)}
+
+/* timeline */
+.tl{position:relative}
+.tl-row{display:grid;grid-template-columns:120px 1fr;align-items:center;height:46px}
+.tl-lab{font-size:12.5px;font-weight:650;color:var(--mute)}
+.tl-track{position:relative;height:32px}
+.bar{position:absolute;top:0;height:32px;border-radius:9px;display:flex;align-items:center;padding:0 11px;font-size:12px;font-weight:650;white-space:nowrap;overflow:hidden}
+.bar small{font-weight:450;opacity:.85;margin-left:6px;overflow:hidden;text-overflow:ellipsis}
+.axis{display:grid;grid-template-columns:120px 1fr;margin-top:6px}
+.ticks{position:relative;height:18px;color:var(--faint);font-size:11px}
+.ticks span{position:absolute;transform:translateX(-50%)}
+.gate{position:absolute;top:-8px;bottom:22px;border-left:2px dashed var(--ok)}
+.gate::before{content:"gate";position:absolute;top:-16px;left:-14px;font-size:10px;font-weight:700;color:var(--ok);letter-spacing:.05em;text-transform:uppercase}
+.ms .top{display:flex;justify-content:space-between;align-items:center}
+.ms .n{font-weight:750;font-size:13px;color:var(--prod)}
+.ms b{display:block;font-size:15.5px;margin:10px 0 12px}
+.ms .ok{padding:10px 12px;border-radius:11px;background:var(--ok-soft);font-size:12.5px;display:flex;gap:8px;line-height:1.4}
+.ms .ok svg{color:var(--ok);width:16px;height:16px;margin-top:1px}
+
+/* screens */
+.screen{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--bg)}
+.screen .chrome{display:flex;gap:5px;align-items:center;padding:8px 11px;border-bottom:1px solid var(--line);background:var(--card)}
+.screen .chrome i{width:8px;height:8px;border-radius:50%;background:var(--line)}
+.screen svg{display:block;width:100%;height:auto}
+.scap{display:flex;justify-content:space-between;align-items:flex-start;margin-top:14px;gap:12px}
+.scap b{font-size:16px;display:block}
+.scap .num{width:28px;height:28px;border-radius:9px;background:var(--prod-soft);color:var(--prod);display:grid;place-items:center;font-weight:750;font-size:13px;flex:none}
+
+/* rules */
+.rules{display:grid;grid-template-columns:repeat(7,1fr);gap:10px}
+.rule{display:flex;flex-direction:column;align-items:center;gap:9px;padding:16px 8px;border-radius:13px;border:1px solid var(--line);background:var(--card);text-align:center;font-size:12.5px;font-weight:600}
+.rule .ic{width:38px;height:38px;border-radius:11px;background:var(--prod-soft);color:var(--prod);display:grid;place-items:center}
+
+/* flow */
+.flow{display:grid;grid-template-columns:repeat(5,1fr);gap:0;position:relative}
+.step{position:relative;padding:0 10px;text-align:center}
+.step .dot{width:56px;height:56px;border-radius:18px;display:grid;place-items:center;margin:0 auto 12px;position:relative;z-index:2}
+.step .dot svg{width:24px;height:24px}
+.step b{display:block;font-size:14px}
+.step span{font-size:12px;color:var(--mute)}
+.step:not(:last-child)::after{content:"";position:absolute;top:28px;left:calc(50% + 34px);right:calc(-50% + 34px);border-top:2px dashed var(--faint);z-index:1}
+.who{display:inline-block;margin-top:8px;font-size:10.5px;font-weight:650;padding:2px 8px;border-radius:999px}
+.who.p{background:var(--line2);color:var(--mute)} .who.a{background:var(--vio-soft);color:var(--vio)} .who.y{background:var(--prod-soft);color:var(--prod)}
+
+/* build */
+.cap{display:flex;flex-direction:column;gap:5px}
+.cap .n{font-size:38px;font-weight:750;letter-spacing:-.035em;line-height:1}
+.cap .l{color:var(--mute);font-size:12.5px}
+.cap .was{font-size:11.5px;color:var(--faint)}
+.tool{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:10px;border:1px solid var(--line)}
+.tool .rw{width:22px;height:22px;border-radius:7px;display:grid;place-items:center;font-size:10.5px;font-weight:750}
+.rd{background:var(--ok-soft);color:var(--ok)} .wr{background:var(--biz-soft);color:var(--biz)}
+.tool .newt{margin-left:auto}
+.tbl{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--card)}
+.tbl .th{padding:9px 12px;font-weight:700;font-size:13.5px;display:flex;justify-content:space-between;align-items:center;gap:6px}
+.tbl .kinds{padding:0 12px 8px;display:flex;flex-wrap:wrap;gap:4px}
+.tbl .kinds span{font-size:10.5px;padding:1px 7px;border-radius:6px;background:var(--line2);color:var(--mute)}
+.tbl .cols{border-top:1px solid var(--line);padding:8px 12px;display:flex;flex-wrap:wrap;gap:4px 10px}
+.tbl .cols span{font-size:11px;color:var(--mute);font-family:ui-monospace,Menlo,monospace}
+.tbl .cols span.k{color:var(--prod)}
+
+/* business */
+.contrast{display:grid;grid-template-columns:1fr 60px 1fr;align-items:center}
+.side{padding:20px;border-radius:14px}
+.side .words{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}
+.side .words span{font-size:12.5px;padding:5px 11px;border-radius:9px;background:var(--card);border:1px solid var(--line)}
+.role{display:flex;gap:12px;align-items:center;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
+.role .n{font-family:ui-monospace,Menlo,monospace;font-weight:700;color:var(--biz);font-size:13px}
+.role b{font-size:14px;display:block}
+.split{display:flex;height:34px;border-radius:9px;overflow:hidden;font-size:12px;font-weight:650}
+.split div{display:flex;align-items:center;justify-content:center;color:#fff}
+.persona{display:flex;align-items:center;gap:12px;padding:8px 12px;border-radius:14px;border:1px solid var(--line);background:var(--card)}
+.persona .av{width:34px;height:34px;border-radius:50%;flex:none;display:grid;place-items:center;background:var(--biz-soft);color:var(--biz)}
+.persona .av svg{width:18px;height:18px}
+.persona b{font-size:13.5px}
+
+/* start */
+.switch{display:inline-flex;align-items:center;width:44px;height:24px;border-radius:99px;padding:3px}
+.switch i{width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.2)}
+.src{margin-top:56px;padding-top:18px;border-top:1px solid var(--line);color:var(--faint);font-size:12px;display:flex;gap:22px;flex-wrap:wrap}
+svg text{font-family:-apple-system,BlinkMacSystemFont,"Inter",sans-serif}
+</style>
+</head>
+<body>
+
+<!-- icon set -->
+<svg width="0" height="0" style="position:absolute">
+ <defs>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-ask" viewBox="0 0 24 24"><path d="M12 3l1.8 4.6L18.5 9l-4.7 1.6L12 15l-1.8-4.4L5.5 9l4.7-1.4zM18 15l.8 2.2L21 18l-2.2.8L18 21l-.8-2.2L15 18l2.2-.8z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.8 2.8L16.5 9.5"/></symbol>
+  <symbol id="i-tick" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-source" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></symbol>
+  <symbol id="i-swap" viewBox="0 0 24 24"><path d="M4 7h13l-3-3M20 17H7l3 3"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-shapes" viewBox="0 0 24 24"><circle cx="7" cy="7" r="3.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><path d="M7 14l4 7H3z"/><path d="M14 17h7"/></symbol>
+  <symbol id="i-nojargon" viewBox="0 0 24 24"><path d="M8 9l-3 3 3 3M16 9l3 3-3 3"/><path d="M4 20L20 4"/></symbol>
+  <symbol id="i-building" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="1.5"/><path d="M9 7h.01M15 7h.01M9 11h.01M15 11h.01M10 21v-4h4v4"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></symbol>
+  <symbol id="i-scale" viewBox="0 0 24 24"><path d="M12 4v16M7 20h10M5 8h14M5 8l-3 6a3 3 0 0 0 6 0zM19 8l-3 6a3 3 0 0 0 6 0z"/></symbol>
+  <symbol id="i-compass" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 10l-2 2 2 2M16 10l2 2-2 2M13 9l-2 6"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/></symbol>
+  <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M3 13l3-8h12l3 8v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="M3 13h5l1.5 2.5h5L16 13h5"/></symbol>
+  <symbol id="i-bot" viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01M9 17h6"/></symbol>
+  <symbol id="i-doc" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h3"/></symbol>
+  <symbol id="i-live" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.5"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14"/></symbol>
+  <symbol id="i-hammer" viewBox="0 0 24 24"><path d="M14 6l4 4-9.5 9.5a2 2 0 0 1-2.8 0l-1.2-1.2a2 2 0 0 1 0-2.8zM13 3l8 8-2 2-8-8z"/></symbol>
+  <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/></symbol>
+  <symbol id="i-split" viewBox="0 0 24 24"><path d="M6 3v6a6 6 0 0 0 6 6 6 6 0 0 0 6-6V3M12 15v6"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></symbol>
+ </defs>
+</svg>
+
+<nav><div class="in">
+  <span class="brand">Pharos v2</span>
+  <a href="#plan">Plan</a><a href="#screens">Screens</a><a href="#ask">Ask for a report</a><a href="#mac">On this Mac</a><a href="#build">How it is built</a><a href="#business">Business</a><a href="#start">Before M1</a>
+  <span style="flex:1"></span><span class="badge" data-tip="Both charters say: updated draft for owner sign-off. Nothing is built yet.">Draft v2 · waiting for your sign-off</span>
+</div></div>
+
+<div class="wrap">
+
+<!-- ============ HERO ============ -->
+<div class="hero">
+  <div>
+    <p class="sub small" style="margin-bottom:10px">Pharos v2 · product and business charters</p>
+    <h1>A calm desktop workspace to <em>see progress</em>, <em>find reports</em> and <em>ask for new ones</em></h1>
+  </div>
+  <div class="chips" style="justify-content:flex-end;max-width:300px">
+    <span class="chip">4 screens</span><span class="chip">6 tables + files</span><span class="chip">7 tools</span><span class="chip">&lt; 12k lines</span><span class="chip g">HTML/SVG reports</span><span class="chip b">4 playbooks</span>
+  </div>
+</div>
+
+<div class="jobs">
+  <div class="job"><div class="ic" style="background:var(--prod-soft);color:var(--prod)"><svg class="i"><use href="#i-chart"/></svg></div><b>See all progress</b><span>in 30 seconds, every project</span></div>
+  <div class="job"><div class="ic" style="background:var(--teal-soft);color:var(--teal)"><svg class="i"><use href="#i-folder"/></svg></div><b>Find any report</b><span>in folders, with source files</span></div>
+  <div class="job"><div class="ic" style="background:var(--vio-soft);color:var(--vio)"><svg class="i"><use href="#i-ask"/></svg></div><b>Ask for a report</b><span>from any project or report</span></div>
+  <div class="job"><div class="ic" style="background:var(--ok-soft);color:var(--ok)"><svg class="i"><use href="#i-check"/></svg></div><b>Decide quickly</b><span>options, evidence, one click</span></div>
+</div>
+
+<div class="changes">
+  <span class="sub small" style="align-self:center;margin-right:4px;font-weight:650">Changed since the first draft</span>
+  <span class="chg" data-tip="Audience moved from teams running AI coding agents to non-technical builders and operators."><span class="was">coding teams</span><svg class="i" style="width:14px;height:14px;color:var(--faint)"><use href="#i-swap"/></svg><span class="now">non-technical builders</span></span>
+  <span class="chg"><span class="was">3 screens</span>→<span class="now">4</span><span class="new">+ LIBRARY</span></span>
+  <span class="chg" data-tip="Views became documents that live in folders."><span class="was">views</span>→<span class="now">documents in folders</span></span>
+  <span class="chg"><span class="was">5 tables</span>→<span class="now">6 + files</span></span>
+  <span class="chg"><span class="was">6 tools</span>→<span class="now">7</span></span>
+  <span class="chg" data-tip="Reports are bespoke interactive HTML/CSS/SVG pages like this one — never rendered Markdown or rigid block templates."><span class="was">Markdown / 10 blocks</span>→<span class="now">interactive HTML/SVG</span><span class="new">NEW</span></span>
+  <span class="chg"><span class="new">NEW</span><span class="now">Ask for a report</span></span>
+</div>
+
+<!-- projects -->
+<div class="card" style="margin-top:22px">
+  <h3>The 5 real projects it is tested on</h3>
+  <div class="grid g5" style="gap:12px" id="projects"></div>
+</div>
+
+<!-- ============ PLAN ============ -->
+<section class="sec" id="plan">
+  <div class="sechead"><span class="k">01</span><h2>The plan, day by day</h2></div>
+  <div class="card" style="padding-top:30px">
+    <div class="tl" id="tl"></div>
+    <div style="display:flex;gap:20px;margin-top:14px;font-size:12px;color:var(--mute)">
+      <span><i style="display:inline-block;width:10px;height:10px;border-radius:3px;background:var(--prod)"></i> Product step</span>
+      <span><i style="display:inline-block;width:10px;height:10px;border-radius:3px;background:var(--biz)"></i> Business sprint</span>
+      <span><i style="display:inline-block;width:12px;border-top:2px dashed var(--ok);vertical-align:3px"></i> Daily-use gate: nothing new is built before it passes</span>
+    </div>
+  </div>
+  <div class="grid g4" style="margin-top:16px" id="milestones"></div>
+</section>
+
+<!-- ============ SCREENS ============ -->
+<section class="sec" id="screens">
+  <div class="sechead"><span class="k">02</span><h2>The four screens</h2><span class="tag">desktop only</span></div>
+  <div class="grid g2" style="gap:18px">
+
+    <div class="card">
+      <div class="screen"><div class="chrome"><i></i><i></i><i></i></div>
+      <svg viewBox="0 0 400 210">
+        <rect x="16" y="16" width="130" height="11" rx="3" fill="var(--ink)" opacity=".8"/>
+        <rect x="300" y="13" width="84" height="17" rx="8.5" fill="var(--no-soft)"/><text x="342" y="25" font-size="9" text-anchor="middle" fill="var(--no)" font-weight="700">Needs you · 3</text>
+        <g id="rows"></g>
+      </svg></div>
+      <div class="scap"><div><b>All projects</b><span class="sub small">every project's phase, progress, next deadline, what needs you</span></div><span class="num">1</span></div>
+    </div>
+
+    <div class="card">
+      <div class="screen"><div class="chrome"><i></i><i></i><i></i></div>
+      <svg viewBox="0 0 400 210">
+        <rect x="16" y="14" width="368" height="30" rx="7" fill="var(--card)" stroke="var(--line)"/>
+        <rect x="26" y="25" width="80" height="8" rx="3" fill="var(--ink)" opacity=".75"/>
+        <circle cx="128" cy="29" r="4.5" fill="var(--ok)"/>
+        <rect x="200" y="26" width="90" height="6" rx="3" fill="var(--line)"/><rect x="200" y="26" width="58" height="6" rx="3" fill="var(--prod)"/>
+        <rect x="304" y="20" width="72" height="18" rx="9" fill="var(--vio)"/><text x="340" y="32.5" font-size="8.5" text-anchor="middle" fill="#fff" font-weight="700">✦ Ask for report</text>
+        <line x1="40" y1="78" x2="360" y2="78" stroke="var(--line)" stroke-width="3"/>
+        <line x1="40" y1="78" x2="200" y2="78" stroke="var(--prod)" stroke-width="3"/>
+        <circle cx="40" cy="78" r="9" fill="var(--prod)"/><circle cx="120" cy="78" r="9" fill="var(--prod)"/><circle cx="200" cy="78" r="12" fill="var(--card)" stroke="var(--prod)" stroke-width="3"/><circle cx="280" cy="78" r="9" fill="var(--card)" stroke="var(--line)" stroke-width="2"/><circle cx="360" cy="78" r="9" fill="var(--card)" stroke="var(--line)" stroke-width="2"/>
+        <path d="M268 58 l6 -8 h12 l6 8z" fill="var(--no-soft)"/><text x="280" y="56" font-size="7" text-anchor="middle" fill="var(--no)" font-weight="700">12d</text>
+        <text x="200" y="104" font-size="8.5" fill="var(--mute)" text-anchor="middle">phases and milestones</text>
+        <rect x="16" y="118" width="176" height="78" rx="7" fill="var(--card)" stroke="var(--line)"/>
+        <text x="26" y="134" font-size="8" font-weight="700" fill="var(--mute)">DEADLINES · BLOCKERS</text>
+        <rect x="26" y="144" width="12" height="12" rx="3" fill="var(--no-soft)"/><rect x="44" y="147" width="110" height="6" rx="3" fill="var(--line)"/>
+        <rect x="26" y="162" width="12" height="12" rx="3" fill="var(--biz-soft)"/><rect x="44" y="165" width="90" height="6" rx="3" fill="var(--line)"/>
+        <rect x="26" y="180" width="12" height="12" rx="3" fill="var(--line2)"/><rect x="44" y="183" width="100" height="6" rx="3" fill="var(--line)"/>
+        <rect x="200" y="118" width="184" height="78" rx="7" fill="var(--card)" stroke="var(--line)"/>
+        <text x="210" y="134" font-size="8" font-weight="700" fill="var(--mute)">PINNED · DECISIONS</text>
+        <rect x="210" y="143" width="80" height="44" rx="5" fill="var(--prod-soft)"/><rect x="296" y="143" width="80" height="44" rx="5" fill="var(--vio-soft)"/>
+        <rect x="218" y="152" width="50" height="5" rx="2.5" fill="var(--prod)" opacity=".6"/><rect x="304" y="152" width="50" height="5" rx="2.5" fill="var(--vio)" opacity=".6"/>
+        <rect x="304" y="172" width="20" height="9" rx="3" fill="var(--ok)"/><rect x="328" y="172" width="20" height="9" rx="3" fill="var(--faint)"/>
+      </svg></div>
+      <div class="scap"><div><b>One project</b><span class="sub small">phases, deadlines, blockers, pinned reports, decisions</span></div><span class="num">2</span></div>
+    </div>
+
+    <div class="card" style="outline:2px solid var(--teal);outline-offset:-1px">
+      <div class="screen"><div class="chrome"><i></i><i></i><i></i><span class="chip g" style="margin-left:auto;font-size:10px;padding:1px 7px">NEW</span></div>
+      <svg viewBox="0 0 400 210">
+        <rect x="0" y="0" width="112" height="210" fill="var(--card)"/><line x1="112" y1="0" x2="112" y2="210" stroke="var(--line)"/>
+        <g font-size="9" fill="var(--ink)">
+          <g id="tree"></g>
+        </g>
+        <rect x="126" y="14" width="258" height="20" rx="10" fill="var(--card)" stroke="var(--line)"/>
+        <circle cx="140" cy="24" r="4" fill="none" stroke="var(--faint)" stroke-width="1.5"/><rect x="152" y="21.5" width="70" height="5" rx="2.5" fill="var(--line)"/>
+        <g id="doccards"></g>
+        <rect x="126" y="164" width="258" height="32" rx="8" fill="var(--vio-soft)" stroke="var(--vio)" stroke-dasharray="4 3"/>
+        <text x="138" y="178" font-size="8.5" font-weight="700" fill="var(--vio)">✦ Requested report</text>
+        <text x="138" y="189" font-size="7.5" fill="var(--mute)">waiting for an agent</text>
+        <rect x="318" y="172" width="56" height="16" rx="5" fill="var(--card)" stroke="var(--vio)"/><text x="346" y="183" font-size="7.5" text-anchor="middle" fill="var(--vio)" font-weight="700">Copy brief</text>
+      </svg></div>
+      <div class="scap"><div><b>Reports library</b><span class="sub small">folders, search, source files that open in one click, requested reports</span></div><span class="num" style="background:var(--teal-soft);color:var(--teal)">3</span></div>
+    </div>
+
+    <div class="card">
+      <div class="screen"><div class="chrome"><i></i><i></i><i></i></div>
+      <svg viewBox="0 0 400 210">
+        <rect x="16" y="14" width="220" height="12" rx="3" fill="var(--ink)" opacity=".8"/>
+        <rect x="300" y="11" width="84" height="18" rx="9" fill="var(--card)" stroke="var(--vio)"/><text x="342" y="23.5" font-size="8.5" text-anchor="middle" fill="var(--vio)" font-weight="700">✦ Ask follow-up</text>
+        <g font-weight="750" fill="var(--ink)">
+          <rect x="16" y="38" width="116" height="40" rx="7" fill="var(--card)" stroke="var(--line)"/><text x="28" y="64" font-size="16">18/22</text>
+          <rect x="142" y="38" width="116" height="40" rx="7" fill="var(--card)" stroke="var(--line)"/><text x="154" y="64" font-size="16">14 d</text>
+          <rect x="268" y="38" width="116" height="40" rx="7" fill="var(--card)" stroke="var(--line)"/><text x="280" y="64" font-size="16">92%</text>
+        </g>
+        <rect x="16" y="88" width="210" height="72" rx="7" fill="var(--card)" stroke="var(--line)"/>
+        <g fill="var(--prod)"><rect x="30" y="128" width="18" height="22" rx="2"/><rect x="56" y="116" width="18" height="34" rx="2"/><rect x="82" y="108" width="18" height="42" rx="2"/><rect x="108" y="120" width="18" height="30" rx="2"/><rect x="134" y="102" width="18" height="48" rx="2"/><rect x="160" y="98" width="18" height="52" rx="2" opacity=".5"/><rect x="186" y="98" width="18" height="52" rx="2" opacity=".25"/></g>
+        <rect x="16" y="168" width="210" height="28" rx="7" fill="var(--card)" stroke="var(--line)"/>
+        <g fill="var(--teal)"><rect x="26" y="175" width="12" height="14" rx="2" opacity=".35"/><rect x="44" y="175" width="12" height="14" rx="2" opacity=".35"/><rect x="62" y="175" width="12" height="14" rx="2" opacity=".35"/></g>
+        <text x="84" y="185" font-size="8" fill="var(--mute)">3 source files</text>
+        <rect x="236" y="88" width="148" height="108" rx="8" fill="var(--vio-soft)"/>
+        <rect x="248" y="100" width="90" height="7" rx="3" fill="var(--vio)" opacity=".75"/>
+        <rect x="248" y="116" width="124" height="16" rx="4" fill="var(--card)"/><rect x="248" y="136" width="124" height="16" rx="4" fill="var(--card)" stroke="var(--vio)"/>
+        <rect x="248" y="172" width="38" height="16" rx="5" fill="var(--ok)"/><text x="267" y="183" font-size="7.5" text-anchor="middle" fill="#fff" font-weight="700">Choose</text>
+        <rect x="290" y="172" width="36" height="16" rx="5" fill="var(--faint)"/><text x="308" y="183" font-size="7.5" text-anchor="middle" fill="#fff" font-weight="700">Defer</text>
+        <rect x="330" y="172" width="42" height="16" rx="5" fill="var(--card)"/><text x="351" y="183" font-size="7.5" text-anchor="middle" fill="var(--mute)" font-weight="700">Reply</text>
+      </svg></div>
+      <div class="scap"><div><b>Report and decision</b><span class="sub small">read it, open the sources, decide or ask a follow-up in place</span></div><span class="num">4</span></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:18px">
+    <h3>How reports render · bespoke interactive HTML/SVG (like this page) — never rendered Markdown</h3>
+    <div class="grid g4" style="gap:12px" id="blocks"></div>
+  </div>
+
+  <div style="margin-top:18px">
+    <h3>Taste rules</h3>
+    <div class="rules">
+      <div class="rule" data-tip="No repo, commit, branch, diff, PR, ticket or kanban anywhere on screen. Plain words: Progress, Phases, Deadlines, Documents, Reports, Decisions, Files."><span class="ic"><svg class="i"><use href="#i-nojargon"/></svg></span>No developer words</div>
+      <div class="rule" data-tip="Clean multi-pane desktop layout. No phone layout, no push badges."><span class="ic"><svg class="i"><use href="#i-monitor"/></svg></span>Desktop only</div>
+      <div class="rule" data-tip="Icons, progress bars, status pills and tooltips instead of paragraphs; details behind a click."><span class="ic"><svg class="i"><use href="#i-shapes"/></svg></span>Symbols over sentences</div>
+      <div class="rule" data-tip="Every report opens with one takeaway and 3–5 numbers. No walls of text, no endless scrolling."><span class="ic"><svg class="i"><use href="#i-clock"/></svg></span>30-second glance</div>
+      <div class="rule" data-tip="Never show agent activity logs. Show status, documents, evidence and what needs you."><span class="ic"><svg class="i"><use href="#i-eye"/></svg></span>For the reader</div>
+      <div class="rule" data-tip="Every claim or number shows its source (a file or link) and its certainty: confirmed, sourced or draft."><span class="ic"><svg class="i"><use href="#i-source"/></svg></span>Sources visible</div>
+      <div class="rule" data-tip="One document format. A layout that loses is deleted, not kept beside the winner."><span class="ic"><svg class="i"><use href="#i-swap"/></svg></span>Replace, don't stack</div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ ASK ============ -->
+<section class="sec" id="ask">
+  <div class="sechead"><span class="k">03</span><h2>How “Ask for a report” works</h2><span class="tag">no background workers</span></div>
+  <div class="card" style="padding:30px 22px 24px">
+    <div class="flow">
+      <div class="step"><div class="dot" style="background:var(--prod-soft);color:var(--prod)"><svg class="i"><use href="#i-ask"/></svg></div><b>You ask</b><span>what to explain, compare or update; which folder</span><br><span class="who y">you</span></div>
+      <div class="step"><div class="dot" style="background:var(--line2);color:var(--mute)"><svg class="i"><use href="#i-inbox"/></svg></div><b>Saved at once</b><span>shows in the Requested strip</span><br><span class="who p">program (no AI)</span></div>
+      <div class="step" data-tip="Either you press Copy brief and paste it to any agent, or a connected agent reads open requests itself."><div class="dot" style="background:var(--vio-soft);color:var(--vio)"><svg class="i"><use href="#i-bot"/></svg></div><b>An agent picks it up</b><span>Copy brief, or the agent reads its inbox</span><br><span class="who a">agent (AI)</span></div>
+      <div class="step"><div class="dot" style="background:var(--vio-soft);color:var(--vio)"><svg class="i"><use href="#i-doc"/></svg></div><b>It writes the report</b><span>into the folder you chose</span><br><span class="who a">agent (AI)</span></div>
+      <div class="step"><div class="dot" style="background:var(--ok-soft);color:var(--ok)"><svg class="i"><use href="#i-live"/></svg></div><b>It appears live</b><span>no refresh; request marked done</span><br><span class="who p">program (no AI)</span></div>
+    </div>
+    <div style="display:flex;gap:10px;align-items:center;margin-top:26px;padding-top:18px;border-top:1px solid var(--line);flex-wrap:wrap">
+      <span class="chip n" data-tip="Only if you miss starting an agent from the browser, after the daily-use gate: one small opt-in local command. Never a worker pool or queue program.">Later, maybe: one opt-in local trigger</span>
+      <span class="chip x">worker pool</span><span class="chip x">queue program</span><span class="chip x">runs on other computers</span>
+    </div>
+  </div>
+</section>
+
+<!-- ============ MAC ============ -->
+<section class="sec" id="mac">
+  <div class="sechead"><span class="k">04</span><h2>What runs where</h2><span class="tag">sprints 1 and 2</span></div>
+  <div class="grid" style="grid-template-columns:1.6fr 1fr">
+    <div class="card" style="display:flex;align-items:center">
+      <svg viewBox="0 0 700 262" width="100%">
+        <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--faint)"/></marker></defs>
+        <rect x="6" y="6" width="688" height="250" rx="16" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-dasharray="6 4"/>
+        <rect x="22" y="-2" width="104" height="16" rx="8" fill="var(--card)"/><text x="74" y="10" font-size="11" font-weight="700" fill="var(--ok)" text-anchor="middle">THIS MAC ONLY</text>
+        <!-- sessions -->
+        <rect x="30" y="40" width="190" height="80" rx="12" fill="var(--prod-soft)" stroke="var(--prod)"/>
+        <text x="50" y="68" font-size="14" font-weight="700" fill="var(--ink)">Product session</text>
+        <text x="50" y="88" font-size="11" fill="var(--mute)">builds Pharos with Claude,</text>
+        <text x="50" y="103" font-size="11" fill="var(--mute)">Codex or Antigravity · agent (AI)</text>
+        <rect x="30" y="160" width="190" height="80" rx="12" fill="var(--biz-soft)" stroke="var(--biz)"/>
+        <text x="50" y="188" font-size="14" font-weight="700" fill="var(--ink)">Business session</text>
+        <text x="50" y="208" font-size="11" fill="var(--mute)">runs a playbook when you</text>
+        <text x="50" y="223" font-size="11" fill="var(--mute)">want one · agent (AI)</text>
+        <!-- pharos -->
+        <rect x="290" y="88" width="170" height="104" rx="14" fill="var(--card)" stroke="var(--line)" stroke-width="1.5"/>
+        <text x="375" y="118" font-size="14" font-weight="700" fill="var(--ink)" text-anchor="middle">Pharos v2</text>
+        <text x="375" y="137" font-size="11" fill="var(--mute)" text-anchor="middle">one database + your files</text>
+        <text x="375" y="153" font-size="11" fill="var(--mute)" text-anchor="middle">7 tools · no hooks</text>
+        <text x="375" y="176" font-size="10" fill="var(--faint)" text-anchor="middle">program (no AI)</text>
+        <!-- you -->
+        <rect x="530" y="88" width="140" height="104" rx="14" fill="var(--prod)" />
+        <text x="600" y="128" font-size="15" font-weight="700" fill="#fff" text-anchor="middle">You</text>
+        <text x="600" y="148" font-size="11" fill="#fff" opacity=".85" text-anchor="middle">look · find · ask</text>
+        <text x="600" y="163" font-size="11" fill="#fff" opacity=".85" text-anchor="middle">decide</text>
+        <g stroke="var(--faint)" stroke-width="1.6" fill="none">
+          <path d="M220 80 C260 80 260 120 286 120" marker-end="url(#ar)"/>
+          <path d="M220 200 C260 200 260 160 286 160" marker-end="url(#ar)"/>
+          <path d="M460 128 H526" marker-end="url(#ar)"/>
+          <path d="M526 154 H464" marker-end="url(#ar)"/>
+        </g>
+        <g font-size="10.5" fill="var(--mute)">
+          <text x="493" y="120" text-anchor="middle">live</text>
+          <text x="493" y="172" text-anchor="middle">requests</text>
+          <text x="262" y="74" text-anchor="middle">builds</text>
+          <text x="268" y="236" text-anchor="middle">reports, from M3</text>
+        </g>
+      </svg>
+    </div>
+    <div class="grid" style="gap:12px;align-content:start">
+      <div class="card" style="padding:18px">
+        <h3 style="margin-bottom:10px">How you work</h3>
+        <div class="grid" style="gap:10px">
+          <div style="display:flex;gap:12px;align-items:center" data-tip="Work with an agent in the product folder. Each step opens in your browser on this Mac so you can look right away."><span class="job" style="padding:0;border:0;box-shadow:none"><span class="ic" style="width:36px;height:36px;margin:0;background:var(--prod-soft);color:var(--prod);display:grid;place-items:center;border-radius:10px"><svg class="i"><use href="#i-hammer"/></svg></span></span><div><b style="font-size:13.5px">Days 1–4</b><div class="sub small">build, then look in your browser</div></div></div>
+          <div style="display:flex;gap:12px;align-items:center" data-tip="Add one local Pharos address to Claude, Codex and Antigravity. Press Ask for a report, then tell any agent to handle your open requests."><span class="ic" style="width:36px;height:36px;background:var(--vio-soft);color:var(--vio);display:grid;place-items:center;border-radius:10px"><svg class="i"><use href="#i-plug"/></svg></span><div><b style="font-size:13.5px">Day 4 on</b><div class="sub small">agents connect by one local address</div></div></div>
+          <div style="display:flex;gap:12px;align-items:center" data-tip="Work in separate project workspaces as needed. After M3 any connected agent can publish reports into Pharos."><span class="ic" style="width:36px;height:36px;background:var(--biz-soft);color:var(--biz);display:grid;place-items:center;border-radius:10px"><svg class="i"><use href="#i-split"/></svg></span><div><b style="font-size:13.5px">Any day</b><div class="sub small">each domain in its own session</div></div></div>
+        </div>
+      </div>
+      <div class="card" style="padding:18px;border-style:dashed">
+        <h3 style="margin-bottom:10px">Waits until after the gate</h3>
+        <div class="grid" style="gap:8px">
+          <div style="display:flex;gap:10px;align-items:center;color:var(--mute)" data-tip="No remote deploy, multi-machine sync, or tunnel yet."><svg class="i"><use href="#i-server"/></svg><span class="small">Other computers</span></div>
+          <div style="display:flex;gap:10px;align-items:center;color:var(--mute)" data-tip="Scheduled background night runs stay off until after the daily-use gate."><svg class="i"><use href="#i-moon"/></svg><span class="small">Scheduled night runs</span></div>
+          <div style="display:flex;gap:10px;align-items:center;color:var(--mute)" data-tip="Plain agent tools only: no hooks, merge queue or background program."><svg class="i"><use href="#i-lock"/></svg><span class="small">Agent guards and merge queue</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ BUILD ============ -->
+<section class="sec" id="build">
+  <div class="sechead"><span class="k">05</span><h2>How it is built</h2><span class="tag">small on purpose</span></div>
+  <div class="grid g4">
+    <div class="card cap"><span class="n">4</span><span class="l">desktop screens</span><span class="was">was 3</span></div>
+    <div class="card cap"><span class="n">6<span style="font-size:22px;color:var(--faint)"> + files</span></span><span class="l">fixed tables</span><span class="was">was 5</span></div>
+    <div class="card cap"><span class="n">7</span><span class="l">agent tools, hard limit</span><span class="was">was 6</span></div>
+    <div class="card cap"><span class="n">&lt;12k</span><span class="l">lines of code for v1</span><span class="was">no custom block DSL needed</span></div>
+  </div>
+
+  <div class="grid" style="grid-template-columns:1.55fr 1fr;margin-top:16px">
+    <div class="card">
+      <h3>The 6 tables</h3>
+      <div class="grid g3" style="gap:10px" id="erd"></div>
+      <div style="display:flex;gap:10px;align-items:center;margin-top:12px;font-size:12px;color:var(--mute)">
+        <span class="chip" style="background:var(--teal-soft);color:var(--teal)"><svg class="i" style="width:13px;height:13px"><use href="#i-folder"/></svg> files</span>
+        PDFs, images and notes kept on this Mac, opened in one click
+        <span style="margin-left:auto"><span style="color:var(--prod)" class="mono">↗</span> belongs to a project</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>The 7 agent tools</h3>
+      <div class="grid" style="gap:7px" id="tools"></div>
+      <div style="display:flex;gap:16px;margin-top:12px;font-size:12px;color:var(--mute)"><span><span class="rw rd" style="display:inline-grid;width:17px;height:17px;border-radius:5px;font-size:9px;font-weight:750">R</span> reads</span><span><span class="rw wr" style="display:inline-grid;width:17px;height:17px;border-radius:5px;font-size:9px;font-weight:750">W</span> writes</span></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:16px">
+    <h3>Not built in v2 · frozen until the daily-use gate passes</h3>
+    <div class="grid g3" style="gap:20px">
+      <div><div class="sub small" style="margin-bottom:8px">Running agents</div><div class="chips"><span class="chip x">agent runner</span><span class="chip x">worker pool</span><span class="chip x">scheduler</span><span class="chip x">night runs</span><span class="chip x">auto-answering</span></div></div>
+      <div><div class="sub small" style="margin-bottom:8px">Code flow and guards</div><div class="chips"><span class="chip x">merge queue</span><span class="chip x">AI reviewer</span><span class="chip x">worktree manager</span><span class="chip x">git mirror</span><span class="chip x">agent hooks</span></div></div>
+      <div><div class="sub small" style="margin-bottom:8px">Reach and side apps</div><div class="chips"><span class="chip x">OS users</span><span class="chip x">remote sign-in</span><span class="chip x">sync</span><span class="chip x">phone</span><span class="chip x">push</span><span class="chip x">Bookmarks</span><span class="chip x">Calendar</span><span class="chip x">clip extension</span><span class="chip x">Routines</span><span class="chip x">Crew</span><span class="chip x">Terminal</span></div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ BUSINESS ============ -->
+<section class="sec" id="business">
+  <div class="sechead"><span class="k">06</span><h2>Domain playbooks</h2><span class="tag">separate from product code</span></div>
+
+  <div class="card">
+    <h3>Where Pharos stands apart</h3>
+    <div class="contrast">
+      <div class="side" style="background:var(--line2)">
+        <div style="display:flex;gap:10px;align-items:center;color:var(--mute)"><svg class="i"><use href="#i-code"/></svg><b style="color:var(--ink)">Most AI workspaces</b><span class="small">built for programmers</span></div>
+        <div class="words"><span>repos</span><span>diffs</span><span>terminals</span><span>tickets</span><span>long chat threads</span><span>loose text files</span></div>
+      </div>
+      <div style="text-align:center;color:var(--faint);font-size:22px">→</div>
+      <div class="side" style="background:var(--prod-soft)">
+        <div style="display:flex;gap:10px;align-items:center;color:var(--prod)"><svg class="i"><use href="#i-compass"/></svg><b style="color:var(--ink)">Pharos</b><span class="small" style="color:var(--mute)">for anyone running real projects with AI</span></div>
+        <div class="words"><span>phases</span><span>deadlines</span><span>report folders</span><span>source files</span><span>ask for a report</span><span>decisions</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid" style="grid-template-columns:1fr 1.25fr;margin-top:16px">
+    <div class="card">
+      <h3>4 playbooks, run when you want · no custom software</h3>
+      <div class="grid" style="gap:8px">
+        <div class="role" data-tip="Competitors and landscape, with primary sources and certainty marks."><span class="n">01</span><div><b>Market analyst</b><span class="sub small">competitors, pricing, the gap</span></div></div>
+        <div class="role" data-tip="Customer profiles, interview guide, pain points and demo feedback."><span class="n">02</span><div><b>Customer researcher</b><span class="sub small">who feels the pain most</span></div></div>
+        <div class="role" data-tip="Open-core line, license, open-source rules, plain docs and launch prep."><span class="n">03</span><div><b>Open source and docs</b><span class="sub small">license, rules, plain docs</span></div></div>
+        <div class="role" style="border-color:var(--biz);background:var(--biz-soft)" data-tip="Turns the other three roles' output into Pharos reports, folder updates and decision cards."><span class="n">04</span><div><b>Synthesizer — your lens</b><span class="sub small">turns it into Pharos reports and decisions</span></div></div>
+      </div>
+      <div class="chips" style="margin-top:14px">
+        <span class="chip b" data-tip="One takeaway sentence and 3–5 numbers first">claim first</span>
+        <span class="chip b" data-tip="confirmed · sourced · hypothesis">source + certainty</span>
+        <span class="chip b" data-tip="Raw notes stay in research/; the page shows tables and visuals">no walls of text</span>
+        <span class="chip b" data-tip="2–4 options, trade-offs, a recommendation">ready to decide</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>5 workstreams → first deliverables</h3>
+      <div class="grid" style="gap:8px" id="ws"></div>
+    </div>
+  </div>
+
+  <div class="grid" style="grid-template-columns:1fr 1fr 1fr;margin-top:16px">
+    <div class="card">
+      <h3>3 customer profiles to test</h3>
+      <div class="grid" style="gap:8px">
+        <div class="persona"><div class="av"><svg class="i"><use href="#i-building"/></svg></div><b>Solo founders and operators</b></div>
+        <div class="persona"><div class="av"><svg class="i"><use href="#i-scale"/></svg></div><b>Legal, compliance, case managers</b></div>
+        <div class="persona"><div class="av"><svg class="i"><use href="#i-search"/></svg></div><b>Researchers and consultants</b></div>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Effort per sprint · product / business</h3>
+      <div class="grid" style="gap:12px" id="splits"></div>
+    </div>
+    <div class="card">
+      <h3>When a playbook may be automated</h3>
+      <div style="display:flex;gap:6px;align-items:center;margin:4px 0 14px" id="runs"></div>
+      <p class="sub small">After 5 or more hand runs with steady quality — and only that one playbook.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ START ============ -->
+<section class="sec" id="start">
+  <div class="sechead"><span class="k">07</span><h2>Before M1</h2></div>
+  <div class="grid" style="grid-template-columns:1fr 1.4fr">
+    <div class="card" style="border-color:var(--ok)">
+      <h3 style="color:var(--ok)">Done before M1</h3>
+      <div style="display:flex;align-items:center;gap:16px">
+        <span class="ic" style="width:46px;height:46px;border-radius:13px;background:var(--ok-soft);color:var(--ok);display:grid;place-items:center"><svg class="i" style="width:24px;height:24px"><use href="#i-check"/></svg></span>
+        <div style="flex:1"><b style="font-size:15.5px">Background automation turned off</b><div class="sub small">clean local-first setup with zero background runners</div></div>
+      </div>
+      <div style="display:flex;align-items:center;gap:14px;margin-top:18px;padding:12px 14px;border-radius:12px;background:var(--ok-soft)" data-tip="Zero background daemons or scheduled runners during Sprint 1.">
+        <span class="small" style="font-weight:650;flex:1;color:var(--ok)">Background Runners · OFF</span>
+        <span class="switch" style="background:var(--faint)"><i></i></span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Chosen in charter v2</h3>
+      <div class="grid" style="gap:12px">
+        <div style="display:flex;gap:10px"><svg class="i" style="color:var(--ok)"><use href="#i-check"/></svg><div><b style="font-size:13.5px">Clean repository boundary</b><div class="sub small">product code &amp; fictional examples only</div></div></div>
+        <div style="display:flex;gap:10px"><svg class="i" style="color:var(--ok)"><use href="#i-check"/></svg><div><b style="font-size:13.5px">Non-technical builders first</b><div class="sub small">plain words, folders, sources</div></div></div>
+        <div style="display:flex;gap:10px"><svg class="i" style="color:var(--ok)"><use href="#i-check"/></svg><div><b style="font-size:13.5px">Interactive HTML/SVG reports</b><div class="sub small">like this page — never rendered Markdown</div></div></div>
+        <div style="display:flex;gap:10px"><svg class="i" style="color:var(--ok)"><use href="#i-check"/></svg><div><b style="font-size:13.5px">Local-first user data</b><div class="sub small">stored strictly in ~/.pharos-v2/ outside git</div></div></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div class="src"><span>Source: docs/CHARTER-PRODUCT.md (v2)</span><span>Screen sketches show layout with fictional placeholder examples</span><span>Updated 2026-12-08</span></div>
+</div>
+
+<script>
+const $=s=>document.querySelector(s);
+const v=n=>`var(--${n})`;
+const ic=(n,s='')=>`<svg class="i" ${s}><use href="#i-${n}"/></svg>`;
+
+/* fictional example domains */
+const P=[
+ ['Northstar Ops','Company operations','building','biz','finance · legal · vendors'],
+ ['Accessibility Audit','Compliance','shield','teal','batches · checklists · sources'],
+ ['Studio Permit','Legal and licensing','scale','rose','escrow · lease · filing'],
+ ['Launch Strategy','Strategy','compass','vio','market · customers · docs'],
+ ['Pharos Core','Software','code','prod','screens · database · tools']];
+$('#projects').innerHTML=P.map(p=>`<div class="proj" style="--c:${v(p[3])};--cs:${v(p[3]+'-soft')}">
+ <div style="display:flex;justify-content:space-between;align-items:center"><span class="cat">${p[1]}</span><span class="ic">${ic(p[2])}</span></div>
+ <b>${p[0]}</b><span class="sub" style="font-size:11.5px">${p[4]}</span></div>`).join('');
+
+/* timeline: 15 columns, 15 = week 3+ */
+const D=15,pc=d=>(d-1)/D*100;
+const rows=[
+ {lab:'Product',items:[
+  {a:1,b:3,t:'M1',s:'4 screens',c:'prod',tip:'All 4 screens on fictional example data. No backend.'},
+  {a:3,b:4,t:'M2',c:'prod',tip:'Schema, database and file store wired to the screens.'},
+  {a:4,b:5,t:'M3',c:'prod',tip:'7-tool agent connection and one agent guide with 2 examples.'},
+  {a:5,b:12,t:'M4',s:'a week of real local use',c:'prod',soft:1,tip:'Daily use; only real friction goes into the next list.'}]},
+ {lab:'Playbooks',items:[
+  {a:1,b:6,t:'Sprint 1',s:'top 5 questions, refine playbooks',c:'biz',soft:1,tip:'Heavy research waits for M3 so results land straight in the library.'},
+  {a:6,b:13,t:'Sprint 2',s:'run playbooks into Pharos',c:'biz',tip:'Market, open source and customer playbooks published over MCP.'},
+  {a:13,b:16,t:'Sprint 3',s:'interviews',c:'biz',tip:'Demo interviews, open-core and pricing decisions, public docs and launch kit.'}]},
+ {lab:'Effort',items:[
+  {a:1,b:6,t:'80 / 20',c:'prod',soft:1,tip:'80% product, 20% strategy'},{a:6,b:13,t:'50 / 50',c:'vio',soft:1},{a:13,b:16,t:'50 / 50',c:'vio',soft:1}]}];
+let h='';
+rows.forEach(r=>{h+=`<div class="tl-row"><div class="tl-lab">${r.lab}</div><div class="tl-track">`;
+ r.items.forEach(i=>{const bg=i.soft?v(i.c+'-soft'):v(i.c),fg=i.soft?v(i.c):'#fff';
+  h+=`<div class="bar" ${i.tip?`data-tip="${i.tip}"`:''} style="left:calc(${pc(i.a)}% + 2px);width:calc(${pc(i.b)-pc(i.a)}% - 4px);background:${bg};color:${fg}">${i.t}${i.s?`<small>${i.s}</small>`:''}</div>`});
+ h+=`</div></div>`});
+h+=`<div class="axis"><div></div><div class="ticks">`;
+for(let d=1;d<=15;d++)h+=`<span style="left:${pc(d)+50/D}%">${d<15?'day '+d:'week 3+'}</span>`;
+h+=`</div></div>`;
+$('#tl').innerHTML=h;
+const g=document.createElement('div');g.className='gate';g.dataset.tip='End of day 11: the daily-use gate';
+g.style.left=`calc(120px + (100% - 120px) * ${pc(12)/100})`;$('#tl').appendChild(g);
+
+const MS=[
+ ['M1','Days 1–2','Clickable screens','“This doesn’t look like a dev tool. I see progress, find documents, and can ask for reports.”'],
+ ['M2','Day 3','Saves for real','Asking for a report, opening a file and answering a decision all save and update live.'],
+ ['M3','Day 4','Agents connect','An agent takes your open request and its report appears live in the folder you chose.'],
+ ['M4','Days 5–11','A week of real use','You open Pharos every day to check progress, read reports and ask for new ones.']];
+$('#milestones').innerHTML=MS.map(m=>`<div class="card ms" style="padding:18px"><div class="top"><span class="n">${m[0]}</span><span class="tag">${m[1]}</span></div><b>${m[2]}</b><div class="ok">${ic('tick')}<span>${m[3]}</span></div></div>`).join('');
+
+/* screen 1 rows */
+const pr=[['Northstar Ops',.55,'biz',2,'9d'],['Accessibility Audit',.8,'teal',0,'3d'],['Studio Permit',.35,'rose',1,'21d'],['Launch Strategy',.2,'vio',0,'—'],['Pharos Core',.1,'prod',0,'2d']];
+$('#rows').innerHTML=pr.map((p,i)=>{const y=40+i*33;return `<rect x="16" y="${y}" width="368" height="27" rx="6" fill="var(--card)" stroke="var(--line)"/>
+ <rect x="24" y="${y+8}" width="4" height="11" rx="2" fill="${v(p[2])}"/>
+ <text x="36" y="${y+17}" font-size="9.5" font-weight="650" fill="var(--ink)">${p[0]}</text>
+ <rect x="150" y="${y+10}" width="120" height="7" rx="3.5" fill="var(--line)"/><rect x="150" y="${y+10}" width="${120*p[1]}" height="7" rx="3.5" fill="${v(p[2])}"/>
+ <text x="300" y="${y+17}" font-size="8.5" fill="var(--mute)">${p[4]}</text>
+ ${p[3]?`<circle cx="368" cy="${y+13.5}" r="7.5" fill="var(--no-soft)"/><text x="368" y="${y+16.5}" font-size="8" font-weight="750" text-anchor="middle" fill="var(--no)">${p[3]}</text>`:''}`}).join('');
+
+/* screen 3 tree + cards */
+const tr=['Legal','Financials','Evidence','Filing'];
+$('#tree').innerHTML=`<text x="12" y="22" font-size="8" font-weight="700" fill="var(--mute)">FOLDERS</text>`+tr.map((t,i)=>{const y=34+i*22;const on=i==0;return `${on?`<rect x="6" y="${y-4}" width="100" height="19" rx="5" fill="var(--teal-soft)"/>`:''}<path d="M14 ${y+1.5}h4l1.5 1.5h5v7h-10.5z" fill="${on?'var(--teal)':'var(--faint)'}" opacity=".8"/><text x="30" y="${y+9.5}" font-weight="${on?700:450}" fill="${on?'var(--teal)':'var(--ink)'}">${t}</text>`}).join('')+
+ `<line x1="10" y1="124" x2="102" y2="124" stroke="var(--line)"/><text x="14" y="142" fill="var(--vio)" font-weight="650">✦ Requested 2</text><text x="14" y="162" fill="var(--mute)">Files 14</text>`;
+const dc=[['report','var(--prod)'],['checklist','var(--ok)'],['brief','var(--vio)'],['reference','var(--teal)']];
+$('#doccards').innerHTML=dc.map((d,i)=>{const x=126+(i%2)*132,y=44+Math.floor(i/2)*56;return `<rect x="${x}" y="${y}" width="126" height="48" rx="7" fill="var(--card)" stroke="var(--line)"/>
+ <rect x="${x+8}" y="${y+8}" width="${d[0].length*4.6+10}" height="11" rx="5.5" fill="${d[1]}" opacity=".15"/><text x="${x+13}" y="${y+16.5}" font-size="7" font-weight="700" fill="${d[1]}">${d[0]}</text>
+ <rect x="${x+8}" y="${y+25}" width="96" height="5" rx="2.5" fill="var(--line)"/><rect x="${x+8}" y="${y+35}" width="60" height="5" rx="2.5" fill="var(--line)"/>
+ <text x="${x+118}" y="${y+40}" font-size="7" text-anchor="end" fill="var(--faint)">${[3,5,2,1][i]} src</text>`}).join('');
+
+/* HTML report pillars */
+const BL=[
+  [ic('shapes'),'Bespoke HTML/SVG','Tailored timelines, diagrams, charts, cards & hover tooltips — like this page, never rendered Markdown.'],
+  [ic('lock'),'Sandboxed frame','Served through a locked local CSP route & seamless auto-sizing frame so it feels native and stays safe.'],
+  [ic('source'),'Live files & decisions','Wrapped by Pharos chrome: folder path, clickable PDFs/images, Ask Follow-Up, and inline Decision cards.'],
+  [ic('swap'),'Zero widget DSL','Drops 55k lines of rigid block components; replaced by 1 crisp Visual Report Style Guide + 2 gold examples.']
+];
+$('#blocks').innerHTML=BL.map(b=>`<div style="border:1px solid var(--line);border-radius:12px;padding:14px">
+  <div style="display:flex;align-items:center;gap:8px;color:var(--prod);margin-bottom:6px">${b[0]}<b style="color:var(--ink);font-size:13.5px">${b[1]}</b></div>
+  <div class="sub small">${b[2]}</div></div>`).join('');
+
+/* tables */
+const T=[
+ ['projects','',['category'],['id','name','category','status','current_stage_id']],
+ ['stages','phases',[],['id','project_id','title','order','target_date?']],
+ ['items','',['milestone','action','blocker','deadline'],['id','project_id','stage_id?','due_date?','evidence']],
+ ['documents','in folders',['report','brief','checklist','reference'],['id','project_id','folder','html','sources','pinned']],
+ ['requests','new',['new report','update','question'],['id','project_id','prompt','status','result_document_id?']],
+ ['decisions','',['open','decided','deferred'],['id','project_id','document_id?','options','chosen_option?']]];
+$('#erd').innerHTML=T.map(t=>`<div class="tbl" ${t[1]==='new'?'style="border-color:var(--ok)"':''}><div class="th">${t[0]}${t[1]==='new'?'<span class="chip g" style="font-size:10px;padding:0 7px">new</span>':t[1]?`<span style="font-size:10.5px;color:var(--faint);font-weight:500">${t[1]}</span>`:''}</div>
+ ${t[2].length?`<div class="kinds">${t[2].map(k=>`<span>${k}</span>`).join('')}</div>`:''}
+ <div class="cols">${t[3].map(c=>`<span class="${/_id\??$/.test(c)?'k':''}">${/_id\??$/.test(c)?'↗ ':''}${c}</span>`).join('')}</div></div>`).join('');
+
+/* tools */
+const TO=[['R','list_projects','All projects with phase, progress, open decisions, requests and document counts'],
+ ['R','project_snapshot','One project: phases, deadlines, folders, open requests, decisions'],
+ ['R','list_inbox','Your open report requests and decisions, across projects',1],
+ ['W','upsert_progress','Projects, phases, milestones, deadlines, blockers'],
+ ['W','publish_document','Publish a bespoke interactive HTML/SVG report into a folder; can mark a request done',1],
+ ['W','attach_file','Link a PDF, image or document so it opens in one click',1],
+ ['W','ask_decision','A decision card with options, evidence and a recommendation']];
+$('#tools').innerHTML=TO.map(t=>`<div class="tool" data-tip="${t[2]}"><span class="rw ${t[0]=='R'?'rd':'wr'}">${t[0]}</span><span class="mono">${t[1]}</span>${t[3]?'<span class="chip g newt" style="font-size:10px;padding:0 7px">new</span>':''}</div>`).join('');
+
+/* workstreams */
+const WS=[['Market and competitors','AI workspaces, Notion, Linear, Coda, agent dashboards','Competitor map + 6–8 deep dives'],
+ ['Customers and the problem','who feels text overload most','3 profiles, interview script, demo log'],
+ ['Business model','free local app vs paid','1-page open-core split + prices + decision'],
+ ['Open-source setup','license, rules, privacy','License comparison, release rules, checklist'],
+ ['Docs and message','plain, visual, for non-coders','Positioning page, README, visual tour']];
+$('#ws').innerHTML=WS.map((w,i)=>`<div style="display:grid;grid-template-columns:26px 1fr 1fr;gap:12px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:11px" data-tip="${w[1]}">
+ <span style="width:26px;height:26px;border-radius:8px;background:var(--biz-soft);color:var(--biz);display:grid;place-items:center;font-weight:750;font-size:12px">${i+1}</span>
+ <b style="font-size:13.5px">${w[0]}</b>
+ <div style="font-size:12.5px;display:flex;gap:7px;align-items:center;color:var(--mute)"><span style="color:var(--biz)">→</span>${w[2]}</div></div>`).join('');
+
+/* splits */
+$('#splits').innerHTML=[['Sprint 1','days 1–5',80],['Sprint 2','days 6–12',50],['Sprint 3','week 3+',50]].map(s=>`<div style="display:grid;grid-template-columns:72px 1fr;gap:10px;align-items:center">
+ <div><b style="font-size:13px">${s[0]}</b><div class="sub" style="font-size:11px">${s[1]}</div></div>
+ <div class="split"><div style="width:${s[2]}%;background:var(--prod)">${s[2]}</div><div style="width:${100-s[2]}%;background:var(--biz)">${100-s[2]}</div></div></div>`).join('');
+
+/* runs */
+$('#runs').innerHTML=[1,2,3,4,5].map(n=>`<div style="flex:1;height:40px;border-radius:10px;border:1.5px dashed var(--biz);display:grid;place-items:center;color:var(--biz)">${ic('user','style="width:16px;height:16px"')}</div>`).join('')+
+ `<span style="color:var(--faint)">→</span><div style="flex:1.2;height:40px;border-radius:10px;background:var(--ok-soft);color:var(--ok);display:grid;place-items:center">${ic('bot')}</div>`;
+</script>
+</body>
+</html>

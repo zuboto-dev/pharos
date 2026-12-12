@@ -1,0 +1,85 @@
+#!/usr/bin/env node
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { recordAgentConnection } from './agent-connection.js';
+import { PharosStore } from './db.js';
+import { createPharosMcpServer } from './mcp.js';
+import { isDirectExecution } from './paths.js';
+
+export interface StartPharosMcpStdioOptions {
+  homeDir?: string;
+  registerSignalHandlers?: boolean;
+}
+
+export interface StartedPharosMcpStdio {
+  store: PharosStore;
+  server: McpServer;
+  transport: StdioServerTransport;
+  close: () => Promise<void>;
+}
+
+export async function startPharosMcpStdio(
+  options: StartPharosMcpStdioOptions = {},
+): Promise<StartedPharosMcpStdio> {
+  const store = new PharosStore(options.homeDir);
+  const server = createPharosMcpServer(store);
+  // Lets the first screen see that an agent connected, also over stdio
+  server.server.oninitialized = () => {
+    recordAgentConnection(store.paths.homeDir, server.server.getClientVersion()?.name ?? null);
+  };
+  const transport = new StdioServerTransport();
+
+  let cleanedUp = false;
+  const shutdownSignal = () => {
+    void close().finally(() => {
+      process.exit(0);
+    });
+  };
+
+  const cleanupResources = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (options.registerSignalHandlers !== false) {
+      process.off('SIGINT', shutdownSignal);
+      process.off('SIGTERM', shutdownSignal);
+    }
+    store.close();
+  };
+
+  const close = async () => {
+    if (cleanedUp) return;
+    try {
+      await server.close();
+    } finally {
+      cleanupResources();
+    }
+  };
+
+  if (options.registerSignalHandlers !== false) {
+    process.on('SIGINT', shutdownSignal);
+    process.on('SIGTERM', shutdownSignal);
+  }
+
+  try {
+    await server.connect(transport);
+    const prevOnClose = server.server.onclose;
+    server.server.onclose = () => {
+      prevOnClose?.();
+      cleanupResources();
+    };
+  } catch (err) {
+    await close();
+    throw err;
+  }
+
+  return { store, server, transport, close };
+}
+
+if (isDirectExecution(import.meta.url)) {
+  startPharosMcpStdio().catch((err) => {
+    process.stderr.write(
+      `[pharos-mcp] fatal: ${err instanceof Error ? err.message : String(err)}\n`,
+    );
+    process.exit(1);
+  });
+}

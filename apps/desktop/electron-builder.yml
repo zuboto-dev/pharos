@@ -1,0 +1,81 @@
+# Electron Builder packaging configuration for Pharos Desktop
+#
+# Staging & packaging workflow (run from repository root):
+#   1. pnpm build
+#   2. pnpm desktop:stage   (stages apps/desktop/dist, apps/web/dist,
+#                            apps/server/dist, packages/schema/dist, and
+#                            dereferenced production node_modules into apps/desktop/dist/stage)
+#   3. npx --yes electron-builder@26 --projectDir apps/desktop --config electron-builder.yml
+#
+# Runtime support: Pharos requires Electron 35+ (Node 22.14+ built-in node:sqlite)
+# as a minimum floor and pins actively supported Electron 45.7.0 (Node 24.x,
+# Chromium 156) for security updates and zero native C++ addon rebuilds.
+
+appId: com.zuboto.pharos
+productName: Pharos
+copyright: Copyright (c) Pharos Contributors (Apache-2.0)
+
+# Actively supported Electron release (bundles Node 24.x with built-in node:sqlite)
+electronVersion: "45.7.0"
+asar: true
+npmRebuild: false
+nodeGypRebuild: false
+
+directories:
+  app: dist/stage
+  output: dist/release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - web/**/*
+  - node_modules/**/*
+  - package.json
+  - LICENSE
+  - "!**/*.map"
+  - "!**/*.test.*"
+
+mac:
+  category: public.app-category.productivity
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  artifactName: Pharos-${version}-mac-${arch}.${ext}
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+
+dmg:
+  artifactName: Pharos-${version}-mac-${arch}.${ext}
+  title: Pharos ${version}
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+
+nsis:
+  artifactName: Pharos-${version}-win-${arch}-setup.${ext}
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  perMachine: false
+  deleteAppDataOnUninstall: false
+
+linux:
+  category: Office
+  maintainer: Pharos Contributors <https://pharos.zuboto.com>
+  synopsis: Calm, local-first progress board and visual report library
+  target:
+    - target: AppImage
+      arch:
+        - x64
+        - arm64
+  artifactName: Pharos-${version}-linux-${arch}.${ext}
+
+publish: null

@@ -1,0 +1,250 @@
+import { useMemo, useState, type ReactNode } from 'react';
+import { useSearchParams } from 'react-router';
+import { Check, CircleHelp, CornerDownRight, MessageSquareText } from 'lucide-react';
+import { DecisionDetailsPanel } from '../components/DecisionDetails';
+import { EmptyLine } from '../components/EmptyLine';
+import { DecisionRow } from '../components/DecisionRow';
+import { COMMENT_TONE, CommentRow } from '../components/InboxRows';
+import { Picker } from '../components/Picker';
+import { ProjectIcon } from '../components/ProjectIcon';
+import { PAGE_COLUMN, TopBar } from '../components/TopBar';
+import { buildSidebarTree } from '../lib/sidebarTree';
+import { DECISION_TONE, ownerComments, waitingCounts, waitingTooltip } from '../lib/counts';
+import { useDecisionParam } from '../lib/decisionDetails';
+import { useWorkspace } from '../state/workspace';
+
+type Show = 'all' | 'decisions' | 'comments';
+
+function Section({
+  label,
+  count,
+  countKey,
+  color,
+  icon,
+  children,
+}: {
+  label: string;
+  count: number;
+  countKey?: string;
+  /** Kept for callers; headings are ink, the orange is on the row that waits. */
+  color?: string;
+  icon?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <section className="space-y-3" aria-label={label}>
+      <h2 className="ph-heading flex items-baseline gap-2 text-lead">
+        {label}
+        <span className="tabular font-normal" style={{ color: 'var(--mute)' }} data-count={countKey}>
+          {count}
+        </span>
+      </h2>
+      {children}
+    </section>
+  );
+}
+
+function RowList({ children }: { children: ReactNode }) {
+  return (
+    <div
+      className="divide-y divide-[var(--line)] border-t border-b"
+      style={{ borderColor: 'var(--ink)' }}
+    >
+      {children}
+    </div>
+  );
+}
+
+/**
+ * The Inbox is the one list of what waits on the owner across projects: decisions as rows
+ * (each opens its details panel beside the list) and comments agents addressed to the owner.
+ * Report requests are not shown: Pharos does not ask agents for reports.
+ */
+export function NeedsYouPage() {
+  const { data } = useWorkspace();
+  const tree = useMemo(() => buildSidebarTree(data.projects), [data.projects]);
+  const [show, setShow] = useState<Show>('all');
+  // One project only (?project=<id>), as the project header's waiting count links here
+  const [params, setParams] = useSearchParams();
+  const projectParam = params.get('project');
+  const project = projectParam ? data.projects.find((p) => p.id === projectParam) : undefined;
+  const projectId = project?.id;
+  const setProject = (id: string) =>
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (id) next.set('project', id);
+        else next.delete('project');
+        return next;
+      },
+      { replace: true },
+    );
+  const inProject = (thing: { projectId: string }) => !projectId || thing.projectId === projectId;
+  // Counts for one project carry its id, so they never mix with the all-projects counts
+  const countKey = (key: string) => (projectId ? `${key}:${projectId}` : key);
+
+  const openDecisions = data.decisions.filter((d) => d.status === 'open' && inProject(d));
+  const resolvedDecisions = data.decisions.filter((d) => d.status !== 'open' && inProject(d));
+  const comments = ownerComments(data, projectId);
+  const waiting = waitingCounts(data, projectId);
+  const { openId, close } = useDecisionParam();
+  const selected = openId ? data.decisions.find((d) => d.id === openId) : undefined;
+  const shows = (kind: Show) => show === 'all' || show === kind;
+  // Nothing at all to show: one quiet line instead of two empty sections
+  const allEmpty =
+    show === 'all' &&
+    openDecisions.length === 0 &&
+    comments.length === 0 &&
+    resolvedDecisions.length === 0;
+
+  return (
+    <>
+      <TopBar crumbs={[{ label: 'Portfolio', to: '/' }, { label: 'Inbox' }]} />
+      <div className={`${PAGE_COLUMN} space-y-8 py-7`}>
+        <div className="flex items-center gap-4">
+          <h1 className="ph-title flex flex-1 items-baseline gap-3" title={waitingTooltip(waiting)}>
+            Inbox
+            <span
+              data-count={countKey('waiting')}
+              className="tabular font-normal"
+              style={{ color: 'var(--mute)' }}
+            >
+              {waiting.total}
+            </span>
+          </h1>
+          <Picker
+            label="Project"
+            value={projectId ?? ''}
+            onChange={setProject}
+            className="w-[220px]"
+            options={[
+              { value: '', label: 'All projects' },
+              // In the sidebar's order: Pinned, then sections, each sub-project right under its
+              // parent and set in a little, then the archived projects
+              ...[
+                ...tree.pinned,
+                ...tree.sections.flatMap((s) => s.entries),
+                ...tree.archived.map((project) => ({ project, children: [] })),
+              ].flatMap((e) => [
+                {
+                  value: e.project.id,
+                  label: e.project.name,
+                  icon: <ProjectIcon project={e.project} size="sm" />,
+                },
+                ...e.children.map((c) => ({
+                  value: c.id,
+                  label: c.name,
+                  icon: (
+                    <span
+                      data-picker-child
+                      className="inline-flex shrink-0 items-center gap-1 pl-2"
+                    >
+                      <CornerDownRight
+                        className="h-3 w-3"
+                        style={{ color: 'var(--faint)' }}
+                        aria-label={`Sub-project of ${e.project.name}`}
+                      />
+                      <ProjectIcon project={c} size="sm" />
+                    </span>
+                  ),
+                })),
+              ]),
+            ]}
+          />
+          <Picker
+            label="Show"
+            value={show}
+            onChange={(v) => setShow(v as Show)}
+            className="w-[190px]"
+            options={[
+              { value: 'all', label: 'All' },
+              {
+                value: 'decisions',
+                label: 'Decisions',
+                icon: <CircleHelp className="h-3.5 w-3.5" style={{ color: DECISION_TONE.fg }} />,
+              },
+              {
+                value: 'comments',
+                label: 'Comments',
+                icon: (
+                  <MessageSquareText className="h-3.5 w-3.5" style={{ color: COMMENT_TONE.fg }} />
+                ),
+              },
+            ]}
+          />
+        </div>
+
+        <div
+          className={
+            selected
+              ? 'grid items-start gap-6 lg:grid-cols-[minmax(420px,560px)_minmax(0,1fr)]'
+              : 'block'
+          }
+        >
+          <div className="min-w-0 space-y-6">
+            {allEmpty && (
+              <div data-inbox-empty>
+                <EmptyLine text="Nothing waiting on you" />
+              </div>
+            )}
+            {!allEmpty && shows('decisions') && (
+              <Section
+                label="Decisions"
+                count={openDecisions.length}
+                countKey={countKey('decisions')}
+                color={DECISION_TONE.fg}
+              >
+                {openDecisions.length === 0 ? (
+                  <EmptyLine text="No decisions to answer" />
+                ) : (
+                  <RowList>
+                    {openDecisions.map((dec) => (
+                      <DecisionRow key={dec.id} decision={dec} showProject />
+                    ))}
+                  </RowList>
+                )}
+              </Section>
+            )}
+
+            {!allEmpty && shows('comments') && (
+              <Section
+                label="Comments"
+                count={comments.length}
+                countKey={countKey('comments')}
+                color={COMMENT_TONE.fg}
+              >
+                {comments.length === 0 ? (
+                  <EmptyLine text="No comments for you" />
+                ) : (
+                  <RowList>
+                    {comments.map((c) => (
+                      <CommentRow key={c.id} comment={c} />
+                    ))}
+                  </RowList>
+                )}
+              </Section>
+            )}
+
+            {shows('decisions') && resolvedDecisions.length > 0 && (
+              <Section
+                label="Answered"
+                count={resolvedDecisions.length}
+                color="var(--mute)"
+              >
+                <RowList>
+                  {resolvedDecisions.map((dec) => (
+                    <DecisionRow key={dec.id} decision={dec} showProject />
+                  ))}
+                </RowList>
+              </Section>
+            )}
+          </div>
+
+          {selected && (
+            <DecisionDetailsPanel key={selected.id} decision={selected} onClose={close} />
+          )}
+        </div>
+      </div>
+    </>
+  );
+}

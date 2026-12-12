@@ -1,0 +1,557 @@
+import { z } from 'zod';
+import {
+  AccentColorSchema,
+  CertaintySchema,
+  DecisionActorSchema,
+  DecisionOptionSchema,
+  DecisionStatusSchema,
+  DocumentFieldValuesInputSchema,
+  DocumentKindSchema,
+  FileLocationTypeSchema,
+  FilePreviewSectionSchema,
+  FileTypeSchema,
+  ItemKindSchema,
+  ItemPrioritySchema,
+  ItemStatusSchema,
+  ProjectIconSchema,
+  ProjectStatusSchema,
+  RequestKindSchema,
+  StageStatusSchema,
+} from './entities.js';
+
+// ── REST API inputs (used by desktop viewer) ─────────────────────────────────
+
+export const CreateRequestInputSchema = z.object({
+  projectId: z.string().min(1),
+  documentId: z.string().min(1).optional(),
+  targetFolder: z.string().trim().min(1).default('General'),
+  targetTopic: z.string().trim().min(1).optional(),
+  prompt: z.string().trim().min(1).max(4000),
+  kind: RequestKindSchema.default('new_report'),
+  referenceFileIds: z.array(z.string().min(1)).default([]),
+});
+export type CreateRequestInput = z.infer<typeof CreateRequestInputSchema>;
+
+export const AnswerDecisionInputSchema = z.object({
+  chosenOptionId: z.string().min(1),
+  ownerNote: z.string().max(2000).optional(),
+});
+export type AnswerDecisionInput = z.infer<typeof AnswerDecisionInputSchema>;
+
+export const DeferDecisionInputSchema = z.object({
+  ownerNote: z.string().max(2000).optional(),
+});
+export type DeferDecisionInput = z.infer<typeof DeferDecisionInputSchema>;
+
+export const DeclineDecisionInputSchema = z.object({
+  ownerNote: z.string().max(2000).optional(),
+});
+export type DeclineDecisionInput = z.infer<typeof DeclineDecisionInputSchema>;
+
+export const CreateItemCommentInputSchema = z.object({
+  body: z.string().trim().min(1).max(4000),
+  to: z.string().trim().min(1).max(120).optional(),
+});
+export type CreateItemCommentInput = z.infer<typeof CreateItemCommentInputSchema>;
+
+export const UpdateProjectAppearanceInputSchema = z
+  .object({
+    icon: ProjectIconSchema.nullable().optional(),
+    accent: AccentColorSchema.optional(),
+  })
+  .refine((v) => v.icon !== undefined || v.accent !== undefined, {
+    message: 'Provide icon or accent to update',
+  });
+export type UpdateProjectAppearanceInput = z.infer<typeof UpdateProjectAppearanceInputSchema>;
+
+export const UpdateDocumentFieldsInputSchema = z.object({
+  values: DocumentFieldValuesInputSchema,
+});
+export type UpdateDocumentFieldsInput = z.infer<typeof UpdateDocumentFieldsInputSchema>;
+
+export const CreateDocumentCommentInputSchema = z.object({
+  body: z.string().trim().min(1).max(4000),
+  to: z.string().trim().min(1).max(120).optional(),
+});
+export type CreateDocumentCommentInput = z.infer<typeof CreateDocumentCommentInputSchema>;
+
+export const ResolveCommentInputSchema = z.object({
+  resolvedBy: z.string().trim().min(1).max(120).optional(),
+});
+export type ResolveCommentInput = z.infer<typeof ResolveCommentInputSchema>;
+
+export const UpdateFileLocationInputSchema = z
+  .object({
+    locationType: FileLocationTypeSchema.optional(),
+    location: z.string().trim().min(1).max(2000).nullable().optional(),
+    topic: z.string().trim().min(1).optional(),
+    folder: z.string().trim().min(1).optional(),
+    summary: z.string().trim().min(1).optional(),
+  })
+  .refine(
+    (v) =>
+      v.locationType !== undefined ||
+      v.location !== undefined ||
+      v.topic !== undefined ||
+      v.folder !== undefined ||
+      v.summary !== undefined,
+    { message: 'Provide locationType, location, topic, folder, or summary to update.' },
+  );
+export type UpdateFileLocationInput = z.infer<typeof UpdateFileLocationInputSchema>;
+
+export const UpdateProjectParentInputSchema = z.object({
+  parentProjectId: z.string().trim().min(1).nullable(),
+});
+export type UpdateProjectParentInput = z.infer<typeof UpdateProjectParentInputSchema>;
+
+const OptionalSectionNameSchema = z.preprocess(
+  (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
+  z.string().trim().min(1).max(80).nullable(),
+);
+
+export const CreateProjectInputSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  category: z.string().trim().min(1).max(80).optional(),
+  summary: z.string().trim().min(1).max(500).optional(),
+  goal: z.string().trim().min(1).max(500).optional(),
+  status: ProjectStatusSchema.optional(),
+  accent: AccentColorSchema.optional(),
+  icon: ProjectIconSchema.optional(),
+  parentProjectId: z.string().trim().min(1).nullable().optional(),
+  sectionName: OptionalSectionNameSchema.optional(),
+  pinned: z.boolean().optional(),
+});
+export type CreateProjectInput = z.infer<typeof CreateProjectInputSchema>;
+
+export const UpdateProjectInputSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120).optional(),
+    category: z.string().trim().min(1).max(80).optional(),
+    summary: z.string().trim().min(1).max(500).optional(),
+    goal: z.string().trim().min(1).max(500).optional(),
+    status: ProjectStatusSchema.optional(),
+    accent: AccentColorSchema.optional(),
+    icon: ProjectIconSchema.nullable().optional(),
+    parentProjectId: z.string().trim().min(1).nullable().optional(),
+    pinned: z.boolean().optional(),
+    archived: z.boolean().optional(),
+    sectionName: OptionalSectionNameSchema.optional(),
+    sortOrder: z.number().int().optional(),
+  })
+  .refine(
+    (v) =>
+      v.name !== undefined ||
+      v.category !== undefined ||
+      v.summary !== undefined ||
+      v.goal !== undefined ||
+      v.status !== undefined ||
+      v.accent !== undefined ||
+      v.icon !== undefined ||
+      v.parentProjectId !== undefined ||
+      v.pinned !== undefined ||
+      v.archived !== undefined ||
+      v.sectionName !== undefined ||
+      v.sortOrder !== undefined,
+    { message: 'Provide at least one project field to update.' },
+  );
+export type UpdateProjectInput = z.infer<typeof UpdateProjectInputSchema>;
+
+export const SidebarReorderEntrySchema = z.object({
+  projectId: z.string().trim().min(1),
+  sortOrder: z.number().int(),
+  sectionName: OptionalSectionNameSchema.optional(),
+  parentProjectId: z.string().trim().min(1).nullable().optional(),
+  pinned: z.boolean().optional(),
+});
+export type SidebarReorderEntry = z.infer<typeof SidebarReorderEntrySchema>;
+
+export const ReorderSidebarInputSchema = z.object({
+  updates: z.array(SidebarReorderEntrySchema).min(1).max(200),
+});
+export type ReorderSidebarInput = z.infer<typeof ReorderSidebarInputSchema>;
+
+export const RenameSectionInputSchema = z
+  .object({
+    from: z.string().trim().min(1).max(80),
+    to: z.string().trim().min(1).max(80),
+  })
+  .refine((v) => v.from !== v.to, { message: 'New section name must differ from current name.' });
+export type RenameSectionInput = z.infer<typeof RenameSectionInputSchema>;
+
+/** The owner renames a report or a task from the web app (HTTP only; no agent tool). */
+export const RenameTitleInputSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+});
+export type RenameTitleInput = z.infer<typeof RenameTitleInputSchema>;
+
+/** The owner archives or brings back a report or a task (HTTP only; no agent tool). */
+export const SetArchivedInputSchema = z.object({ archived: z.boolean() });
+export type SetArchivedInput = z.infer<typeof SetArchivedInputSchema>;
+
+/** The owner renames a topic within one project: its reports and sources move with it. */
+export const RenameTopicInputSchema = z
+  .object({
+    from: z.string().trim().min(1).max(120),
+    to: z.string().trim().min(1).max(120),
+  })
+  .refine((v) => v.from !== v.to, { message: 'New topic name must differ from current name.' });
+export type RenameTopicInput = z.infer<typeof RenameTopicInputSchema>;
+
+// ── Cross-Project Global Search (REST API only; never an MCP tool) ───────────
+
+export const SEARCH_RESULT_KINDS = ['project', 'document', 'item', 'decision', 'file'] as const;
+export const SearchResultKindSchema = z.enum(SEARCH_RESULT_KINDS);
+export type SearchResultKind = z.infer<typeof SearchResultKindSchema>;
+
+export const MAX_SEARCH_QUERY_CHARS = 200;
+export const DEFAULT_SEARCH_LIMIT = 30;
+export const MAX_SEARCH_LIMIT = 100;
+
+export const SearchWorkspaceInputSchema = z.object({
+  q: z.string().trim().min(1).max(MAX_SEARCH_QUERY_CHARS),
+  projectId: z.string().trim().min(1).optional(),
+  kinds: z.array(SearchResultKindSchema).min(1).optional(),
+  includeArchived: z.boolean().optional(),
+  limit: z.number().int().min(1).max(MAX_SEARCH_LIMIT).optional(),
+});
+export type SearchWorkspaceInput = z.infer<typeof SearchWorkspaceInputSchema>;
+
+export const SearchResultSchema = z.object({
+  kind: SearchResultKindSchema,
+  id: z.string().min(1),
+  projectId: z.string().min(1),
+  projectName: z.string().min(1),
+  title: z.string().min(1),
+  snippet: z.string(),
+  score: z.number().finite().nonnegative(),
+  archived: z.boolean(),
+  updatedAt: z.string().min(1),
+  routeHint: z.string().min(1),
+});
+export type SearchResult = z.infer<typeof SearchResultSchema>;
+
+export const SearchWorkspaceResponseSchema = z.object({
+  query: z.string(),
+  total: z.number().int().nonnegative(),
+  limit: z.number().int().min(1).max(MAX_SEARCH_LIMIT),
+  results: z.array(SearchResultSchema),
+});
+export type SearchWorkspaceResponse = z.infer<typeof SearchWorkspaceResponseSchema>;
+
+// ── 7 MCP Tool Contracts (Hard Cap = 7 Tools per Charter §4) ─────────────────
+
+export const MCP_TOOL_NAMES = [
+  'list_projects',
+  'project_snapshot',
+  'list_inbox',
+  'upsert_progress',
+  'publish_document',
+  'attach_file',
+  'ask_decision',
+] as const;
+export type McpToolName = (typeof MCP_TOOL_NAMES)[number];
+
+export const ListProjectsInputSchema = z.object({
+  status: ProjectStatusSchema.optional(),
+  category: z.string().min(1).optional(),
+  parentProjectId: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe('Filter by parent project ID or slug, or "root" for top-level projects only'),
+});
+export type ListProjectsInput = z.infer<typeof ListProjectsInputSchema>;
+
+export const ProjectSnapshotInputSchema = z.object({
+  projectId: z
+    .string()
+    .min(1)
+    .describe('Project ID or slug (e.g. "prj_permit" or "studio-permit-launch")'),
+});
+export type ProjectSnapshotInput = z.infer<typeof ProjectSnapshotInputSchema>;
+
+export const ListInboxInputSchema = z.object({
+  projectId: z.string().min(1).optional().describe('Optional filter by project ID or slug'),
+  forAgent: z
+    .string()
+    .trim()
+    .min(1)
+    .max(120)
+    .optional()
+    .describe(
+      'Filter addressed notes/handoffs for a specific recipient (e.g. "claude", "gemini", "codex", "owner"); matches notes addressed to that recipient or "all" (case-insensitive)',
+    ),
+  includeResolved: z
+    .boolean()
+    .optional()
+    .describe(
+      'Include recently fulfilled requests, decided/deferred decisions, and resolved notes',
+    ),
+});
+export type ListInboxInput = z.infer<typeof ListInboxInputSchema>;
+
+// Note: optional fields omit `.default(...)` so partial updates preserve existing SQLite values (gap_20).
+export const UpsertStageInputSchema = z.object({
+  id: z.string().min(1).optional(),
+  title: z.string().trim().min(1),
+  order: z.number().int().nonnegative(),
+  status: StageStatusSchema,
+  summary: z.string().trim().min(1),
+  targetDate: z.string().optional(),
+});
+
+export const ItemClaimInputSchema = z.object({
+  agent: z.string().trim().min(1).max(120),
+});
+export type ItemClaimInput = z.infer<typeof ItemClaimInputSchema>;
+
+export const UpsertItemCommentInputSchema = z
+  .object({
+    itemId: z.string().min(1).optional(),
+    documentId: z.string().min(1).optional(),
+    decisionId: z.string().min(1).optional(),
+    author: z.string().trim().min(1).max(120),
+    to: z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .optional()
+      .describe(
+        'Optional recipient (e.g. "claude", "gemini", "codex", "owner", "all") so the note surfaces in list_inbox',
+      ),
+    body: z.string().trim().min(1).max(4000),
+    requiresAck: z
+      .boolean()
+      .optional()
+      .describe(
+        'Set true ONLY when the owner must explicitly confirm reading or checking this note (shows a Confirm button until clicked). Omit or false for normal comments, which clear automatically like blue unread dots when the owner opens the thread.',
+      ),
+  })
+  .refine((c) => [c.itemId, c.documentId, c.decisionId].filter(Boolean).length === 1, {
+    message: 'Provide exactly one of itemId, documentId or decisionId for each comment.',
+  });
+export type UpsertItemCommentInput = z.infer<typeof UpsertItemCommentInputSchema>;
+
+export const ResolveCommentActionSchema = z.object({
+  commentId: z.string().min(1),
+  resolvedBy: z.string().trim().min(1).max(120),
+});
+export type ResolveCommentAction = z.infer<typeof ResolveCommentActionSchema>;
+
+export const UpsertItemInputSchema = z.object({
+  id: z.string().min(1).optional(),
+  stageId: z.string().optional(),
+  title: z.string().trim().min(1),
+  kind: ItemKindSchema,
+  status: ItemStatusSchema,
+  dueDate: z.string().optional(),
+  summary: z.string().trim().min(1),
+  doneWhen: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      'Observable criterion for when this task counts as done (required when creating a new action task)',
+    ),
+  outcomes: z.array(z.string().trim().min(1)).optional(),
+  dependsOnItemIds: z.array(z.string().min(1)).optional(),
+  relatedDocumentIds: z.array(z.string().min(1)).optional(),
+  evidenceFileIds: z.array(z.string().min(1)).optional(),
+  claim: ItemClaimInputSchema.optional(),
+  release: ItemClaimInputSchema.optional(),
+  assignee: z
+    .string()
+    .trim()
+    .min(1)
+    .max(120)
+    .nullable()
+    .optional()
+    .describe('Who should do it (person or agent name); null clears it'),
+  reviewers: z
+    .array(z.string().trim().min(1).max(120))
+    .max(20)
+    .nullable()
+    .optional()
+    .describe(
+      'Who checks it when done (required on action tasks: at least one independent agent/peer reviewer besides "owner", never matching assignee or active claimant; on non-action kinds, [] or null clears them)',
+    ),
+  reviewer: z
+    .string()
+    .trim()
+    .min(1)
+    .max(120)
+    .nullable()
+    .optional()
+    .describe(
+      'Older form of reviewers: one name saved as a one-name list (subject to independent peer reviewer rules on action tasks; on non-action kinds, null clears)',
+    ),
+  priority: ItemPrioritySchema.optional().describe('high, normal or low; a new task is normal'),
+  createdBy: z
+    .string()
+    .trim()
+    .min(1)
+    .max(120)
+    .optional()
+    .describe('Who asked for it ("owner" or your agent name); saved only when the task is created'),
+  createdAt: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Only to record an older task; otherwise set automatically on create'),
+  startedAt: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      'Only to record history; otherwise set automatically the first time it is in progress',
+    ),
+  doneAt: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      'Only to record history; otherwise set automatically when it is done, cleared when reopened',
+    ),
+});
+
+export const UpsertProgressInputSchema = z.object({
+  project: z
+    .object({
+      id: z.string().min(1).optional(),
+      slug: z.string().trim().min(1).optional(),
+      name: z.string().trim().min(1).optional(),
+      category: z.string().trim().min(1).optional(),
+      summary: z.string().trim().min(1).optional(),
+      goal: z.string().trim().min(1).optional(),
+      status: ProjectStatusSchema.optional(),
+      accent: AccentColorSchema.optional(),
+      icon: ProjectIconSchema.optional(),
+      parentProjectId: z
+        .string()
+        .trim()
+        .min(1)
+        .nullable()
+        .optional()
+        .describe(
+          'Optional parent project ID or slug (strict max depth = 1; pass null to make top-level)',
+        ),
+      currentStageId: z.string().nullable().optional(),
+      isSample: z.boolean().optional(),
+    })
+    .refine((p) => Boolean(p.id || p.slug || (p.name && p.summary)), {
+      message:
+        'Provide project.id or project.slug (for updates) or project.name and project.summary (for new projects).',
+    }),
+  stages: z.array(UpsertStageInputSchema).optional(),
+  items: z.array(UpsertItemInputSchema).optional(),
+  comments: z.array(UpsertItemCommentInputSchema).optional(),
+  resolveComments: z.array(ResolveCommentActionSchema).optional(),
+});
+export type UpsertProgressInput = z.infer<typeof UpsertProgressInputSchema>;
+
+export const PublishDocumentInputSchema = z
+  .object({
+    id: z.string().min(1).optional(),
+    projectId: z.string().min(1),
+    folder: z.string().trim().min(1).optional(),
+    topic: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe('Topic label in the project Library (preferred alias for folder)'),
+    title: z.string().trim().min(1),
+    kind: DocumentKindSchema.optional(),
+    summary: z.string().trim().min(1),
+    takeaway: z.string().trim().min(1),
+    certainty: CertaintySchema.optional(),
+    html: z.string().min(1),
+    sourceFileIds: z.array(z.string().min(1)).optional(),
+    relatedItemIds: z
+      .array(z.string().min(1))
+      .optional()
+      .describe(
+        'Optional task/item IDs in the same project to link to this report atomically (Pharos also auto-links HTML data-item-id citations, requestId source tasks, and an agent’s single active claimed task)',
+      ),
+    pinned: z.boolean().optional(),
+    fieldValues: DocumentFieldValuesInputSchema.optional().describe(
+      'Optional map of fill-in field values keyed by data-field name to prefill or update',
+    ),
+    agent: z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .optional()
+      .describe('Optional agent name stamped as updatedBy on fieldValues (defaults to "agent")'),
+    requestId: z
+      .string()
+      .min(1)
+      .optional()
+      .describe('Optional open report request ID to mark fulfilled upon publishing'),
+  })
+  .refine((v) => Boolean(v.topic || v.folder), {
+    message: 'Provide topic (or folder) for the report.',
+  });
+export type PublishDocumentInput = z.infer<typeof PublishDocumentInputSchema>;
+
+export const AttachFileInputSchema = z.object({
+  id: z.string().min(1).optional(),
+  projectId: z.string().min(1),
+  name: z.string().trim().min(1),
+  folder: z.string().trim().min(1).optional(),
+  topic: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe('Topic label in the project Library (preferred alias for folder)'),
+  fileType: FileTypeSchema.optional(),
+  mimeType: z.string().min(1).optional(),
+  locationType: FileLocationTypeSchema.optional().describe(
+    'Where the real file lives: "attached", "local", "cloud", "remote", or "web"',
+  ),
+  location: z
+    .string()
+    .trim()
+    .min(1)
+    .max(2000)
+    .optional()
+    .describe(
+      'Real file path or http(s) URL (local path, cloud link, remote host:/path, or web page); optional frozen copy can also be stored via sourcePath/contentBase64/contentText',
+    ),
+  certainty: CertaintySchema.optional(),
+  summary: z.string().trim().min(1),
+  sourcePath: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Absolute local path to copy into ~/.pharos-v2/files/'),
+  contentBase64: z.string().optional().describe('Base64-encoded file bytes to store locally'),
+  contentText: z.string().optional().describe('UTF-8 text content to store locally'),
+  sizeLabel: z.string().optional(),
+  previewSections: z.array(FilePreviewSectionSchema).optional(),
+  linkDocumentId: z.string().min(1).optional(),
+  linkItemId: z.string().min(1).optional(),
+});
+export type AttachFileInput = z.infer<typeof AttachFileInputSchema>;
+
+export const AskDecisionInputSchema = z.object({
+  id: z.string().min(1).optional(),
+  projectId: z.string().min(1),
+  documentId: z.string().min(1).nullable().optional(),
+  stageId: z.string().min(1).nullable().optional(),
+  title: z.string().trim().min(1),
+  context: z.string().trim().min(1),
+  options: z.array(DecisionOptionSchema).min(2),
+  sourceFileIds: z.array(z.string().min(1)).optional(),
+  dueDate: z.string().optional(),
+  status: DecisionStatusSchema.optional(),
+  chosenOptionId: z.string().min(1).optional(),
+  decidedBy: DecisionActorSchema.optional(),
+  ownerNote: z.string().max(2000).optional(),
+});
+export type AskDecisionInput = z.infer<typeof AskDecisionInputSchema>;

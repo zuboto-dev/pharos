@@ -1,84 +1,276 @@
-import { ENTITIES, type Entity, type EntityType } from './entities.js';
+import type { AttachedFile, Decision, Item, PharosDocument, Stage } from './entities.js';
+
+export type ConnectionEntityKind = 'task' | 'report' | 'decision' | 'file';
+
+export interface ConnectionTarget {
+  kind: ConnectionEntityKind;
+  id: string;
+}
+
+export interface ConnectionInput {
+  stages: readonly Stage[];
+  items: readonly Item[];
+  documents: readonly PharosDocument[];
+  decisions: readonly Decision[];
+  files: readonly AttachedFile[];
+}
+
+export interface ComputeConnectionsOptions {
+  /** Include archived tasks and reports in connected lists (defaults to false). */
+  includeArchived?: boolean;
+}
+
+export interface EntityConnections {
+  target: ConnectionTarget;
+  projectId: string | null;
+  stage: Stage | null;
+  /** Direct upstream blockers/dependencies (populated when target.kind === 'task'). */
+  upstreamTasks: Item[];
+  /** Direct downstream dependents (populated when target.kind === 'task'). */
+  downstreamTasks: Item[];
+  /** Connected tasks (populated for report, decision, and file targets). */
+  tasks: Item[];
+  reports: PharosDocument[];
+  decisions: Decision[];
+  files: AttachedFile[];
+  totalCount: number;
+}
+
+export interface ExtractedReportReferences {
+  fileIds: string[];
+  itemIds: string[];
+}
+
+const HTML_OPEN_TAG_RE = /<[a-zA-Z][a-zA-Z0-9:-]*(?:\s[^>]*)?>/g;
+const DATA_FILE_ID_RE = /\bdata-file-id\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+const DATA_ITEM_ID_RE = /\bdata-item-id\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
 
 /**
- * How an object hangs together with the rest of its project (the owner, 2026-10-23: "objects
- * living in Pharos better be organically connected"): what points at it through a reference
- * field, the pages that show it, and the text that mentions it. What it points at itself is
- * already in its own fields.
+ * Extracts explicit `data-file-id` and `data-item-id` attributes from real HTML tags
+ * (ignoring comments, `<script>`, `<style>`, `<pre>`, `<code>`, `<textarea>`, and `<template>`
+ * so documentation examples or prose never create phantom links).
  */
-export type Connection = {
-  /** Why they're connected, from this object's side: "Tasks serving it", "Shown on". */
-  label: string;
-  id: string;
-  type: EntityType;
-};
+export function extractReportReferences(html: string): ExtractedReportReferences {
+  const cleaned = html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(script|style|pre|code|textarea|template)\b[\s\S]*?<\/\1>/gi, '');
 
-/** Phrases for incoming references, by the referring type and field. */
-const INCOMING: Partial<Record<string, string>> = {
-  'task.stageId': 'Tasks in this stage',
-  'task.goalIds': 'Tasks serving it',
-  'task.dependsOn': 'Tasks waiting on it',
-  'task.assigneeId': 'Assigned tasks',
-  'goal.parentId': 'Sub-goals',
-  'artifact.taskId': 'Its deliverables',
-  'artifact.stageId': 'Deliverables',
-  'decision.dependsOn': 'Decisions building on it',
-  'decision.decidedById': 'Decisions made',
-  'claim.sourceIds': 'Findings from it',
-  'claim.quoteSourceId': 'Findings quoting it',
-  'claim.aboutId': 'Findings about it',
-  'claim.confirmedById': 'Findings it confirms',
-  'claim.authorId': 'Findings written',
-  'term.sourceId': 'Terms explained by it',
-  'term.taskIds': 'Terms used in',
-};
+  const fileIds: string[] = [];
+  const itemIds: string[] = [];
+  const seenFiles = new Set<string>();
+  const seenItems = new Set<string>();
 
-const typeLabel = (type: EntityType) =>
-  type.charAt(0).toUpperCase() + type.slice(1).replace('_', ' ');
-
-/** The text fields an entity carries (where mentions are looked for). */
-const TEXT_FIELDS = ['description', 'body', 'detail', 'notes', 'content', 'rationale'];
-
-export function connectionsOf(entity: Entity, all: Entity[]): Connection[] {
-  const out: Connection[] = [];
-  const seen = new Set<string>();
-  const add = (label: string, other: Entity) => {
-    const key = `${label}:${other.id}`;
-    if (other.id === entity.id || seen.has(key)) return;
-    seen.add(key);
-    out.push({ label, id: other.id, type: other.type });
+  const collectInTag = (tag: string, re: RegExp, target: string[], seen: Set<string>) => {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(tag)) !== null) {
+      const val = (m[1] ?? m[2] ?? '').trim();
+      if (!val || seen.has(val)) continue;
+      seen.add(val);
+      target.push(val);
+    }
   };
-  for (const other of all) {
-    if (other.id === entity.id) continue;
-    const refs = ENTITIES[other.type]?.refs ?? {};
-    const data = other.data as Record<string, unknown>;
-    for (const [field, spec] of Object.entries(refs)) {
-      if (field === 'projectId' || spec.type !== entity.type) continue;
-      const value = data[field];
-      const hit = Array.isArray(value) ? value.includes(entity.id) : value === entity.id;
-      if (hit)
-        add(INCOMING[`${other.type}.${field}`] ?? `${typeLabel(other.type)}s (${field})`, other);
-    }
-    if (other.type === 'view') {
-      // A page (board, document or report page) that shows it by id.
-      const page = JSON.stringify([data.spec, data.doc, data.page]);
-      if (page.includes(`"${entity.id}"`)) add('Shown on', other);
-      continue;
-    }
-    for (const field of TEXT_FIELDS) {
-      const text = data[field];
-      if (typeof text === 'string' && text.includes(entity.id)) {
-        add('Mentioned in', other);
-        break;
-      }
-    }
+
+  HTML_OPEN_TAG_RE.lastIndex = 0;
+  let tagMatch: RegExpExecArray | null;
+  while ((tagMatch = HTML_OPEN_TAG_RE.exec(cleaned)) !== null) {
+    const tag = tagMatch[0];
+    collectInTag(tag, DATA_FILE_ID_RE, fileIds, seenFiles);
+    collectInTag(tag, DATA_ITEM_ID_RE, itemIds, seenItems);
+  }
+
+  return { fileIds, itemIds };
+}
+
+function uniqueById<T extends { id: string }>(entries: readonly T[]): T[] {
+  const out: T[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (seen.has(entry.id)) continue;
+    seen.add(entry.id);
+    out.push(entry);
   }
   return out;
 }
 
-/** Connections grouped by label, in the order they first appear. */
-export function groupConnections(list: Connection[]): { label: string; ids: string[] }[] {
-  const groups = new Map<string, string[]>();
-  for (const c of list) groups.set(c.label, [...(groups.get(c.label) ?? []), c.id]);
-  return [...groups].map(([label, ids]) => ({ label, ids }));
+function emptyConnections(target: ConnectionTarget): EntityConnections {
+  return {
+    target,
+    projectId: null,
+    stage: null,
+    upstreamTasks: [],
+    downstreamTasks: [],
+    tasks: [],
+    reports: [],
+    decisions: [],
+    files: [],
+    totalCount: 0,
+  };
+}
+
+function resolveSingleStage(
+  stageIds: readonly (string | undefined)[],
+  stageById: ReadonlyMap<string, Stage>,
+): Stage | null {
+  const unique = new Set<string>();
+  for (const id of stageIds) {
+    if (id && stageById.has(id)) unique.add(id);
+  }
+  if (unique.size !== 1) return null;
+  const onlyId = [...unique][0]!;
+  return stageById.get(onlyId) ?? null;
+}
+
+/**
+ * Computes the unified bidirectional connection graph for any task, report, decision, or file
+ * so every Pharos surface (Roadmap, Report Reader, Decision panel, File preview, Task details)
+ * agrees on what connects to what.
+ */
+export function computeConnections(
+  input: ConnectionInput,
+  target: ConnectionTarget,
+  options?: ComputeConnectionsOptions,
+): EntityConnections {
+  const includeArchived = options?.includeArchived ?? false;
+
+  const taskTarget =
+    target.kind === 'task' ? input.items.find((i) => i.id === target.id) : undefined;
+  const reportTarget =
+    target.kind === 'report' ? input.documents.find((d) => d.id === target.id) : undefined;
+  const decisionTarget =
+    target.kind === 'decision' ? input.decisions.find((d) => d.id === target.id) : undefined;
+  const fileTarget =
+    target.kind === 'file' ? input.files.find((f) => f.id === target.id) : undefined;
+
+  const projectId =
+    taskTarget?.projectId ??
+    reportTarget?.projectId ??
+    decisionTarget?.projectId ??
+    fileTarget?.projectId ??
+    null;
+
+  if (!projectId) return emptyConnections(target);
+
+  const projectStages = input.stages.filter((s) => s.projectId === projectId);
+  const stageById = new Map(projectStages.map((s) => [s.id, s]));
+
+  const visibleItems = input.items.filter(
+    (i) => i.projectId === projectId && (includeArchived || !i.archivedAt),
+  );
+  const itemById = new Map(visibleItems.map((i) => [i.id, i]));
+
+  const visibleDocs = input.documents.filter(
+    (d) => d.projectId === projectId && (includeArchived || !d.archivedAt),
+  );
+  const docById = new Map(visibleDocs.map((d) => [d.id, d]));
+
+  const projectDecisions = input.decisions.filter((d) => d.projectId === projectId);
+  const projectFiles = input.files.filter((f) => f.projectId === projectId);
+  const fileById = new Map(projectFiles.map((f) => [f.id, f]));
+
+  const pickFiles = (ids: readonly string[]): AttachedFile[] =>
+    uniqueById(ids.map((id) => fileById.get(id)).filter((f): f is AttachedFile => Boolean(f)));
+
+  let stage: Stage | null = null;
+  let upstreamTasks: Item[] = [];
+  let downstreamTasks: Item[] = [];
+  let tasks: Item[] = [];
+  let reports: PharosDocument[] = [];
+  let decisions: Decision[] = [];
+  let files: AttachedFile[] = [];
+
+  if (taskTarget) {
+    stage = taskTarget.stageId ? (stageById.get(taskTarget.stageId) ?? null) : null;
+    upstreamTasks = uniqueById(
+      (taskTarget.dependsOnItemIds ?? [])
+        .filter((id) => id !== taskTarget.id)
+        .map((id) => itemById.get(id))
+        .filter((i): i is Item => Boolean(i)),
+    );
+    downstreamTasks = uniqueById(
+      visibleItems.filter(
+        (i) => i.id !== taskTarget.id && (i.dependsOnItemIds ?? []).includes(taskTarget.id),
+      ),
+    );
+    const relatedDocIds = new Set(taskTarget.relatedDocumentIds ?? []);
+    reports = uniqueById(
+      (taskTarget.relatedDocumentIds ?? [])
+        .map((id) => docById.get(id))
+        .filter((d): d is PharosDocument => Boolean(d)),
+    );
+    decisions = uniqueById(
+      projectDecisions.filter((d) => Boolean(d.documentId && relatedDocIds.has(d.documentId))),
+    );
+    files = pickFiles(taskTarget.evidenceFileIds ?? []);
+  } else if (reportTarget) {
+    tasks = uniqueById(
+      visibleItems.filter((i) => (i.relatedDocumentIds ?? []).includes(reportTarget.id)),
+    );
+    decisions = uniqueById(projectDecisions.filter((d) => d.documentId === reportTarget.id));
+    files = pickFiles([
+      ...(reportTarget.sourceFileIds ?? []),
+      ...decisions.flatMap((d) => d.sourceFileIds ?? []),
+    ]);
+    stage = resolveSingleStage(
+      [...tasks.map((t) => t.stageId), ...decisions.map((d) => d.stageId)],
+      stageById,
+    );
+  } else if (decisionTarget) {
+    const linkedReport = decisionTarget.documentId
+      ? docById.get(decisionTarget.documentId)
+      : undefined;
+    reports = linkedReport ? [linkedReport] : [];
+    tasks = decisionTarget.documentId
+      ? uniqueById(
+          visibleItems.filter((i) =>
+            (i.relatedDocumentIds ?? []).includes(decisionTarget.documentId!),
+          ),
+        )
+      : [];
+    files = pickFiles([
+      ...(decisionTarget.sourceFileIds ?? []),
+      ...(linkedReport?.sourceFileIds ?? []),
+    ]);
+    stage =
+      (decisionTarget.stageId ? stageById.get(decisionTarget.stageId) : undefined) ??
+      resolveSingleStage(
+        tasks.map((t) => t.stageId),
+        stageById,
+      );
+  } else if (fileTarget) {
+    reports = uniqueById(
+      visibleDocs.filter((d) => (d.sourceFileIds ?? []).includes(fileTarget.id)),
+    );
+    tasks = uniqueById(
+      visibleItems.filter((i) => (i.evidenceFileIds ?? []).includes(fileTarget.id)),
+    );
+    decisions = uniqueById(
+      projectDecisions.filter((d) => (d.sourceFileIds ?? []).includes(fileTarget.id)),
+    );
+    stage = resolveSingleStage(
+      [...tasks.map((t) => t.stageId), ...decisions.map((d) => d.stageId)],
+      stageById,
+    );
+  }
+
+  const totalCount =
+    upstreamTasks.length +
+    downstreamTasks.length +
+    tasks.length +
+    reports.length +
+    decisions.length +
+    files.length;
+
+  return {
+    target,
+    projectId,
+    stage,
+    upstreamTasks,
+    downstreamTasks,
+    tasks,
+    reports,
+    decisions,
+    files,
+    totalCount,
+  };
 }

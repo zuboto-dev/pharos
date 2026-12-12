@@ -1,0 +1,1075 @@
+import { createReadStream, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { dirname, extname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import {
+  buildReportCspHeader,
+  MCP_TOOL_NAMES,
+  normalizeVisualReportHtml,
+  withPharosFrameStyle,
+} from '@pharos/schema';
+import { ZodError } from 'zod';
+import {
+  normalizeCommitSha,
+  normalizeEnvLabel,
+  verifyTokenAuth,
+  type PharosAuthContext,
+  type PharosAuthHook,
+  type PharosAuthScope,
+} from './auth.js';
+import {
+  PharosStoreError,
+  type PharosStorePort,
+  type StorageHealthSummary,
+} from './store-interface.js';
+import { SseHub } from './events.js';
+import {
+  initializeClientName,
+  readAgentConnection,
+  recordAgentConnection,
+  type AgentConnection,
+} from './agent-connection.js';
+import { createPharosMcpServer } from './mcp.js';
+import { parseSearchQueryParams } from './search.js';
+
+const MAX_JSON_BODY_BYTES = 35 * 1024 * 1024; // Supports 25 MB base64 file uploads
+const MAX_BINARY_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB raw binary stream uploads (e.g. MP4/WebM)
+
+type ParsedByteRange =
+  | { kind: 'range'; start: number; end: number }
+  | { kind: 'unsatisfiable' }
+  | null;
+
+/**
+ * Parses a single RFC 9110 HTTP byte range header (e.g. "bytes=0-1023", "bytes=512-", "bytes=-500").
+ * Multi-range headers fall back to null (full 200 response per RFC 9110 §14.1.2).
+ */
+function parseSingleByteRange(header: string | undefined, size: number): ParsedByteRange {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!trimmed.toLowerCase().startsWith('bytes=')) return null;
+  const spec = trimmed.slice(6).trim();
+  if (!spec || spec.includes(',')) return null;
+  const dash = spec.indexOf('-');
+  if (dash < 0) return null;
+  if (size <= 0) return { kind: 'unsatisfiable' };
+
+  const startStr = spec.slice(0, dash).trim();
+  const endStr = spec.slice(dash + 1).trim();
+
+  if (startStr === '') {
+    if (!/^\d+$/.test(endStr)) return { kind: 'unsatisfiable' };
+    const suffix = Number(endStr);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { kind: 'unsatisfiable' };
+    const start = Math.max(0, size - suffix);
+    return { kind: 'range', start, end: size - 1 };
+  }
+
+  if (!/^\d+$/.test(startStr)) return { kind: 'unsatisfiable' };
+  const start = Number(startStr);
+  if (!Number.isSafeInteger(start) || start >= size) return { kind: 'unsatisfiable' };
+
+  if (endStr === '') {
+    return { kind: 'range', start, end: size - 1 };
+  }
+  if (!/^\d+$/.test(endStr)) return { kind: 'unsatisfiable' };
+  const rawEnd = Number(endStr);
+  if (!Number.isSafeInteger(rawEnd) || rawEnd < start) return { kind: 'unsatisfiable' };
+  return { kind: 'range', start, end: Math.min(rawEnd, size - 1) };
+}
+const __serverDir = dirname(fileURLToPath(import.meta.url));
+
+export function readServerPackageVersion(): string {
+  try {
+    const pkgPath = resolve(__serverDir, '../package.json');
+    const parsed = JSON.parse(readFileSync(pkgPath, 'utf-8')) as { version?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // Fall back when bundled without adjacent package.json
+  }
+  return '0.3.0';
+}
+
+export interface PharosServerOptions {
+  store: PharosStorePort;
+  staticDir?: string;
+  /** Optional shared secret protecting /mcp (Bearer) and, when authScope is "all", UI/API routes (Bearer or Basic). */
+  authToken?: string;
+  /** Which routes built-in authToken guards: "all" (default) or "mcp" (for deployments behind SSO reverse proxies). */
+  authScope?: PharosAuthScope;
+  /** Optional custom authentication hook; when provided, overrides built-in authToken checks. */
+  authenticate?: PharosAuthHook;
+  /** Optional environment label (e.g. "staging", "dev") surfaced on /api/health and prefixed onto served HTML <title>. */
+  envLabel?: string;
+  /** Optional version override surfaced on /api/health (defaults to @pharos/server package.json version). */
+  version?: string;
+  /** Optional build commit SHA surfaced on /api/health. */
+  commitSha?: string;
+  /** Optional extra http(s)://host[:port] origins allowed in `/reports/:docId` CSP frame-ancestors. */
+  reportFrameAncestors?: readonly string[];
+}
+
+export interface PharosHttpServerHandle {
+  server: Server;
+  sseHub: SseHub;
+  listen: (port?: number, host?: string) => Promise<{ port: number; host: string; url: string }>;
+  close: () => Promise<void>;
+}
+
+const STATIC_MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+  '.woff2': 'font/woff2',
+};
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
+
+function sendError(res: ServerResponse, err: unknown): void {
+  if (err instanceof PharosStoreError) {
+    sendJson(res, err.statusCode, { error: err.message });
+    return;
+  }
+  if (err instanceof ZodError) {
+    sendJson(res, 400, {
+      error: 'Validation failed',
+      issues: err.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
+    });
+    return;
+  }
+  const msg = err instanceof Error ? err.message : 'Internal server error';
+  sendJson(res, 500, { error: msg });
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer);
+    total += buf.byteLength;
+    if (total > MAX_JSON_BODY_BYTES) {
+      throw new PharosStoreError('Request payload too large', 413);
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf-8').trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new PharosStoreError('Malformed JSON body', 400);
+  }
+}
+
+/** pharos-backup-YYYY-MM-DD-HHMM.db, in the server's local time. */
+export function backupFileName(at: Date): string {
+  const two = (n: number) => String(n).padStart(2, '0');
+  return `pharos-backup-${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}-${two(at.getHours())}${two(at.getMinutes())}.db`;
+}
+
+function formatInlineContentDisposition(name: string): string {
+  const asciiFallback =
+    name
+      .replace(/["\\\r\n]/g, '_')
+      .replace(/[^\x20-\x7e]/g, '_')
+      .replace(/_+/g, '_')
+      .trim() || 'file';
+  if (asciiFallback === name) {
+    return `inline; filename="${asciiFallback}"`;
+  }
+  const utf8Encoded = encodeURIComponent(name).replace(
+    /['()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `inline; filename="${asciiFallback}"; filename*=UTF-8''${utf8Encoded}`;
+}
+
+function escapeHtmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function serveHtmlIndex(
+  indexHtmlPath: string,
+  meta: { envLabel?: string; version?: string; commitSha?: string },
+  res: ServerResponse,
+): void {
+  const { envLabel, version, commitSha } = meta;
+  const headers = {
+    'Content-Type': 'text/html; charset=utf-8',
+    'X-Frame-Options': 'SAMEORIGIN',
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'no-cache',
+  };
+  let html = readFileSync(indexHtmlPath, 'utf-8');
+  if (envLabel) {
+    const safePrefix = `[${escapeHtmlText(envLabel)}] `;
+    html = html.replace(
+      /<title>([^<]*)<\/title>/i,
+      (_match, inner: string) =>
+        inner.startsWith(safePrefix)
+          ? `<title>${inner}</title>`
+          : `<title>${safePrefix}${inner}</title>`,
+    );
+  }
+  const attrs: string[] = [];
+  if (version) attrs.push(`data-version="${escapeHtmlText(version)}"`);
+  if (commitSha) attrs.push(`data-commit="${escapeHtmlText(commitSha)}"`);
+  if (envLabel) attrs.push(`data-env="${escapeHtmlText(envLabel)}"`);
+  if (attrs.length > 0) {
+    const tag = `    <meta name="pharos-build" ${attrs.join(' ')} />\n  </head>`;
+    html = html.replace(/<\/head>/i, tag);
+  }
+  res.writeHead(200, headers);
+  res.end(html);
+}
+
+function tryServeStatic(
+  staticDir: string,
+  pathname: string,
+  meta: { envLabel?: string; version?: string; commitSha?: string },
+  res: ServerResponse,
+): boolean {
+  if (!existsSync(staticDir)) return false;
+  const root = resolve(staticDir);
+  const relReq = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  const candidate = resolve(root, relReq);
+  const rel = relative(root, candidate);
+
+  if (!rel.startsWith('..') && existsSync(candidate) && statSync(candidate).isFile()) {
+    if (rel === 'index.html') {
+      serveHtmlIndex(candidate, meta, res);
+      return true;
+    }
+    const ext = extname(candidate).toLowerCase();
+    const headers: Record<string, string> = {
+      'Content-Type': STATIC_MIME[ext] ?? 'application/octet-stream',
+      'X-Content-Type-Options': 'nosniff',
+    };
+    if (rel === 'favicon.svg') {
+      headers['Cache-Control'] = 'no-cache';
+    }
+    res.writeHead(200, headers);
+    res.end(readFileSync(candidate));
+    return true;
+  }
+
+  // SPA client-side route fallback
+  const indexHtml = join(root, 'index.html');
+  if (existsSync(indexHtml)) {
+    serveHtmlIndex(indexHtml, meta, res);
+    return true;
+  }
+
+  return false;
+}
+
+export function createPharosHttpServer(options: PharosServerOptions): PharosHttpServerHandle {
+  const { store, staticDir } = options;
+  const normalizedAuthToken = options.authToken?.trim() || undefined;
+  const authScope: PharosAuthScope = options.authScope ?? 'all';
+  const customAuth = options.authenticate;
+  const authEnabled = Boolean(normalizedAuthToken || customAuth);
+  const envLabel = normalizeEnvLabel(options.envLabel);
+  const commitSha = normalizeCommitSha(options.commitSha);
+  const version = options.version?.trim() || readServerPackageVersion();
+  const reportCspHeader = buildReportCspHeader(options.reportFrameAncestors);
+  const sseHub = new SseHub(store);
+  const hasCustomAgentConnection = Boolean(
+    store.readAgentConnection && store.recordAgentConnection,
+  );
+  let fallbackAgentConnection: AgentConnection = { lastConnectedAt: null, client: null };
+
+  async function isRequestAuthorized(
+    req: IncomingMessage,
+    ctx: PharosAuthContext,
+  ): Promise<boolean> {
+    if (!authEnabled) return true;
+    if (customAuth) {
+      return Boolean(await customAuth(req, ctx));
+    }
+    if (!normalizedAuthToken) return true;
+    if (ctx.isMcp) {
+      return verifyTokenAuth(req, normalizedAuthToken, false);
+    }
+    if (authScope === 'mcp') {
+      return true;
+    }
+    return verifyTokenAuth(req, normalizedAuthToken, true);
+  }
+
+  function sendUnauthorized(res: ServerResponse, pathname: string, isMcp: boolean): void {
+    if (isMcp) {
+      res.writeHead(401, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'WWW-Authenticate': 'Bearer realm="Pharos MCP"',
+        'Cache-Control': 'no-store',
+      });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          error: {
+            code: -32001,
+            message: 'Unauthorized: provide Authorization: Bearer <PHAROS_AUTH_TOKEN>',
+          },
+          id: null,
+        }),
+      );
+      return;
+    }
+    const headers: Record<string, string> = {
+      'WWW-Authenticate': 'Basic realm="Pharos", charset="UTF-8"',
+      'Cache-Control': 'no-store',
+    };
+    if (pathname.startsWith('/api/')) {
+      headers['Content-Type'] = 'application/json; charset=utf-8';
+      res.writeHead(401, headers);
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    headers['Content-Type'] = 'text/plain; charset=utf-8';
+    res.writeHead(401, headers);
+    res.end('Unauthorized');
+  }
+
+  const server = createServer((req, res) => {
+    void handleRequest(req, res).catch((err) => {
+      if (!res.headersSent) {
+        sendError(res, err);
+      } else {
+        res.end();
+      }
+    });
+  });
+
+  async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const method = (req.method ?? 'GET').toUpperCase();
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const pathname = url.pathname;
+    const isMcp = pathname === '/mcp';
+    const isHealth = pathname === '/api/health' && method === 'GET';
+    const authCtx: PharosAuthContext = { pathname, method, isMcp, isHealth };
+
+    if (!isHealth) {
+      const authorized = await isRequestAuthorized(req, authCtx);
+      if (!authorized) {
+        sendUnauthorized(res, pathname, isMcp);
+        return;
+      }
+    }
+
+    // ── MCP Streamable HTTP endpoint (/mcp) ─────────────────────────────────
+    if (isMcp) {
+      if (method !== 'POST') {
+        res.writeHead(405, { Allow: 'POST', 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            error: { code: -32000, message: 'Method not allowed; use POST /mcp' },
+            id: null,
+          }),
+        );
+        return;
+      }
+
+      const body = await readJsonBody(req);
+      const connectingClient = initializeClientName(body);
+      if (connectingClient !== undefined) {
+        if (hasCustomAgentConnection && store.recordAgentConnection) {
+          try {
+            await store.recordAgentConnection(connectingClient);
+          } catch {
+            // Best-effort tracking; never fail MCP initialize on connection-log write error
+          }
+        } else if (store.paths?.homeDir) {
+          recordAgentConnection(store.paths.homeDir, connectingClient);
+        } else {
+          fallbackAgentConnection = {
+            lastConnectedAt: new Date().toISOString(),
+            client: connectingClient,
+          };
+        }
+        sseHub.broadcast('agent_connected');
+      }
+      const mcpServer = createPharosMcpServer(store, (reason, meta) => {
+        sseHub.broadcast(reason, meta);
+      });
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+      });
+      res.on('close', () => {
+        void transport.close();
+        void mcpServer.close();
+      });
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res, body);
+      return;
+    }
+
+    // ── Sandboxed CSP Visual Report Route (/reports/:docId) ─────────────────
+    const reportMatch = pathname.match(/^\/reports\/([^/]+)$/);
+    if (reportMatch && method === 'GET') {
+      const docId = decodeURIComponent(reportMatch[1]!);
+      const { title, html } = await store.getDocumentHtml(docId);
+      const normalizedHtml = normalizeVisualReportHtml(html, title);
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': reportCspHeader,
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Cache-Control': 'no-store',
+      });
+      res.end(withPharosFrameStyle(normalizedHtml));
+      return;
+    }
+
+    // ── Health & Live SSE ───────────────────────────────────────────────────
+    if (isHealth) {
+      let healthAuthorized = false;
+      try {
+        healthAuthorized = await isRequestAuthorized(req, authCtx);
+      } catch {
+        // Keep liveness checks healthy (200 redacted) even if a custom auth hook throws
+        healthAuthorized = false;
+      }
+      const baseHealth = {
+        ok: true,
+        version,
+        ...(commitSha ? { commitSha } : {}),
+        ...(envLabel ? { envLabel } : {}),
+        authRequired: authEnabled,
+        ...(authEnabled && !customAuth ? { authScope } : {}),
+        mcpEndpoint: '/mcp',
+        toolCount: MCP_TOOL_NAMES.length,
+      };
+      if (!healthAuthorized) {
+        sendJson(res, 200, baseHealth);
+        return;
+      }
+      // Where the workspace lives and its saved copies, for the Settings page (read only)
+      let storageHealth: StorageHealthSummary | undefined;
+      if (store.getStorageHealth) {
+        try {
+          storageHealth = await store.getStorageHealth();
+        } catch {
+          // Keep health probe green even if storage metadata is temporarily unavailable
+        }
+      }
+
+      const paths = store.paths;
+      const homeDir = storageHealth?.homeDir ?? paths?.homeDir;
+      const dbPath = storageHealth?.dbPath ?? paths?.dbPath;
+      const filesDir = storageHealth?.filesDir ?? paths?.filesDir;
+      const backupsDir = storageHealth?.backupsDir ?? paths?.backupsDir;
+
+      let backupCount: number | undefined = storageHealth?.backups?.count;
+      let latestBackupAt: string | null | undefined = storageHealth?.backups?.latestAt;
+      if (backupCount === undefined && store.listBackups) {
+        backupCount = 0;
+        latestBackupAt = null;
+        try {
+          const backups = await store.listBackups();
+          backupCount = backups.length;
+          if (backups[0]) {
+            try {
+              latestBackupAt = statSync(backups[0]).mtime.toISOString();
+            } catch {
+              latestBackupAt = null;
+            }
+          }
+        } catch {
+          // A folder that cannot be read shows as no saved copies
+        }
+      }
+
+      sendJson(res, 200, {
+        ...baseHealth,
+        ...(storageHealth?.backend ? { storageBackend: storageHealth.backend } : {}),
+        ...(homeDir ? { homeDir } : {}),
+        ...(dbPath ? { dbPath } : {}),
+        ...(filesDir ? { filesDir } : {}),
+        ...(backupsDir ? { backupsDir } : {}),
+        ...(backupCount !== undefined
+          ? { backupCount, latestBackupAt: latestBackupAt ?? null }
+          : {}),
+        tools: MCP_TOOL_NAMES,
+        sseClients: sseHub.clientCount,
+      });
+      return;
+    }
+
+    if (pathname === '/api/agent-connection' && method === 'GET') {
+      if (hasCustomAgentConnection && store.readAgentConnection) {
+        try {
+          sendJson(res, 200, await store.readAgentConnection());
+        } catch {
+          sendJson(res, 200, { lastConnectedAt: null, client: null });
+        }
+        return;
+      }
+      if (store.paths?.homeDir) {
+        sendJson(res, 200, readAgentConnection(store.paths.homeDir));
+        return;
+      }
+      sendJson(res, 200, fallbackAgentConnection);
+      return;
+    }
+
+    if (pathname === '/api/events' && method === 'GET') {
+      sseHub.attach(res);
+      return;
+    }
+
+    // ── Full Workspace Snapshot ─────────────────────────────────────────────
+    if (pathname === '/api/workspace' && method === 'GET') {
+      sendJson(res, 200, await store.getWorkspace());
+      return;
+    }
+
+    // ── Item Comments ───────────────────────────────────────────────────────
+    const itemCommentMatch = pathname.match(/^\/api\/items\/([^/]+)\/comments$/);
+    if (itemCommentMatch && method === 'POST') {
+      const itemId = decodeURIComponent(itemCommentMatch[1]!);
+      const body = await readJsonBody(req);
+      const { comment, projectId } = await store.addItemComment(itemId, body as never, 'owner');
+      sseHub.broadcast('item_comment_created', { projectId, entityId: comment.id });
+      sendJson(res, 201, { comment });
+      return;
+    }
+
+    const docCommentMatch = pathname.match(/^\/api\/documents\/([^/]+)\/comments$/);
+    if (docCommentMatch && method === 'POST') {
+      const docId = decodeURIComponent(docCommentMatch[1]!);
+      const body = await readJsonBody(req);
+      const { comment, projectId } = await store.addDocumentComment(docId, body as never, 'owner');
+      sseHub.broadcast('document_comment_created', { projectId, entityId: comment.id });
+      sendJson(res, 201, { comment });
+      return;
+    }
+
+    const decisionCommentMatch = pathname.match(/^\/api\/decisions\/([^/]+)\/comments$/);
+    if (decisionCommentMatch && method === 'POST') {
+      const decisionId = decodeURIComponent(decisionCommentMatch[1]!);
+      const body = await readJsonBody(req);
+      const { comment, projectId } = await store.addDecisionComment(
+        decisionId,
+        body as never,
+        'owner',
+      );
+      sseHub.broadcast('decision_comment_created', { projectId, entityId: comment.id });
+      sendJson(res, 201, { comment });
+      return;
+    }
+
+    const resolveCommentMatch = pathname.match(/^\/api\/comments\/([^/]+)\/resolve$/);
+    if (resolveCommentMatch && method === 'POST') {
+      const commentId = decodeURIComponent(resolveCommentMatch[1]!);
+      const body = await readJsonBody(req);
+      const resolved = await store.resolveComment(commentId, body as never, 'owner');
+      sseHub.broadcast('comment_resolved', {
+        projectId: resolved.projectId,
+        entityId: resolved.commentId,
+      });
+      sendJson(res, 200, { resolved });
+      return;
+    }
+
+    // ── Inbox Query (requests, decisions, ready tasks, addressed notes) ─────
+    if (pathname === '/api/inbox' && method === 'GET') {
+      const projectId = url.searchParams.get('projectId') || undefined;
+      const forAgent = url.searchParams.get('forAgent') || undefined;
+      const includeResolved = url.searchParams.get('includeResolved') === 'true';
+      sendJson(res, 200, await store.listInbox({ projectId, forAgent, includeResolved }));
+      return;
+    }
+
+    // ── Cross-Project Global Full-Text Search (REST API only) ───────────────
+    if (pathname === '/api/search' && method === 'GET') {
+      if (!store.searchWorkspace) {
+        sendJson(res, 501, {
+          error: 'Workspace search is not supported by this storage adapter',
+        });
+        return;
+      }
+      const parsed = parseSearchQueryParams(url.searchParams);
+      if (!parsed.ok) {
+        throw new PharosStoreError(parsed.error, 400);
+      }
+      sendJson(res, 200, await store.searchWorkspace(parsed.value));
+      return;
+    }
+
+    // ── Report Requests ─────────────────────────────────────────────────────
+    if (pathname === '/api/requests' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const created = await store.createRequest(body as never);
+      sseHub.broadcast('request_created', { projectId: created.projectId, entityId: created.id });
+      sendJson(res, 201, { request: created });
+      return;
+    }
+
+    const reqIdMatch = pathname.match(/^\/api\/requests\/([^/]+)$/);
+    if (reqIdMatch && method === 'DELETE') {
+      const requestId = decodeURIComponent(reqIdMatch[1]!);
+      const dismissed = await store.dismissRequest(requestId);
+      sseHub.broadcast('request_dismissed', {
+        projectId: dismissed.projectId,
+        entityId: dismissed.id,
+      });
+      sendJson(res, 200, { request: dismissed });
+      return;
+    }
+
+    // ── Decisions ───────────────────────────────────────────────────────────
+    const decActionMatch = pathname.match(
+      /^\/api\/decisions\/([^/]+)\/(answer|defer|decline|reopen)$/,
+    );
+    if (decActionMatch && method === 'POST') {
+      const decisionId = decodeURIComponent(decActionMatch[1]!);
+      const action = decActionMatch[2]!;
+      const body = await readJsonBody(req);
+      const updated =
+        action === 'answer'
+          ? await store.answerDecision(decisionId, body as never)
+          : action === 'defer'
+            ? await store.deferDecision(decisionId, body as never)
+            : action === 'decline'
+              ? await store.declineDecision(decisionId, body as never)
+              : await store.reopenDecision(decisionId);
+      sseHub.broadcast(`decision_${action}`, {
+        projectId: updated.projectId,
+        entityId: updated.id,
+      });
+      sendJson(res, 200, { decision: updated });
+      return;
+    }
+
+    // ── Project CRUD, Sidebar Reorder & Custom Sections ─────────────────────
+    if (pathname === '/api/projects' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const created = await store.createProject(body as never);
+      sseHub.broadcast('project_created', { projectId: created.id, entityId: created.id });
+      sendJson(res, 201, { project: created });
+      return;
+    }
+
+    if (pathname === '/api/projects/reorder' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await store.reorderSidebar(body as never);
+      sseHub.broadcast('projects_reordered');
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (pathname === '/api/sections/rename' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await store.renameSection(body as never);
+      sseHub.broadcast('section_renamed');
+      sendJson(res, 200, result);
+      return;
+    }
+
+    const sectionDeleteMatch = pathname.match(/^\/api\/sections\/([^/]+)$/);
+    if (sectionDeleteMatch && method === 'DELETE') {
+      let sectionName: string;
+      try {
+        sectionName = decodeURIComponent(sectionDeleteMatch[1]!);
+      } catch {
+        throw new PharosStoreError('Invalid percent-encoding in section name', 400);
+      }
+      const result = await store.deleteSection(sectionName);
+      sseHub.broadcast('section_deleted');
+      sendJson(res, 200, result);
+      return;
+    }
+
+    const projectIdMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+    if (projectIdMatch && method === 'PATCH') {
+      const projectId = decodeURIComponent(projectIdMatch[1]!);
+      const body = await readJsonBody(req);
+      const updated = await store.updateProject(projectId, body as never);
+      sseHub.broadcast('project_updated', { projectId: updated.id, entityId: updated.id });
+      sendJson(res, 200, { project: updated });
+      return;
+    }
+
+    if (projectIdMatch && method === 'DELETE') {
+      const projectId = decodeURIComponent(projectIdMatch[1]!);
+      const deleted = await store.deleteProject(projectId);
+      sseHub.broadcast('project_deleted', {
+        projectId: deleted.deletedProjectId,
+        entityId: deleted.deletedProjectId,
+      });
+      sendJson(res, 200, deleted);
+      return;
+    }
+
+    // ── Project Appearance & Parent Subproject Link ─────────────────────────
+    const projectAppearanceMatch = pathname.match(/^\/api\/projects\/([^/]+)\/appearance$/);
+    if (projectAppearanceMatch && method === 'PATCH') {
+      const projectId = decodeURIComponent(projectAppearanceMatch[1]!);
+      const body = await readJsonBody(req);
+      const updated = await store.updateProjectAppearance(projectId, body as never);
+      sseHub.broadcast('project_appearance_updated', {
+        projectId: updated.id,
+        entityId: updated.id,
+      });
+      sendJson(res, 200, { project: updated });
+      return;
+    }
+
+    const projectParentMatch = pathname.match(/^\/api\/projects\/([^/]+)\/parent$/);
+    if (projectParentMatch && method === 'PATCH') {
+      const projectId = decodeURIComponent(projectParentMatch[1]!);
+      const body = await readJsonBody(req);
+      const updated = await store.updateProjectParent(projectId, body as never);
+      sseHub.broadcast('project_parent_updated', {
+        projectId: updated.id,
+        entityId: updated.id,
+      });
+      sendJson(res, 200, { project: updated });
+      return;
+    }
+
+    // ── Seen / Last-Viewed Tracking (gap_07) ────────────────────────────────
+    const projectSeenMatch = pathname.match(/^\/api\/projects\/([^/]+)\/seen$/);
+    if (projectSeenMatch && method === 'POST') {
+      const projectId = decodeURIComponent(projectSeenMatch[1]!);
+      sendJson(res, 200, await store.markProjectViewed(projectId));
+      return;
+    }
+
+    const docSeenMatch = pathname.match(/^\/api\/documents\/([^/]+)\/seen$/);
+    if (docSeenMatch && method === 'POST') {
+      const docId = decodeURIComponent(docSeenMatch[1]!);
+      sendJson(res, 200, await store.markDocumentViewed(docId));
+      return;
+    }
+
+    // ── Document Form Field Values ──────────────────────────────────────────
+    const docFieldsMatch = pathname.match(/^\/api\/documents\/([^/]+)\/fields$/);
+    if (docFieldsMatch && method === 'PUT') {
+      const docId = decodeURIComponent(docFieldsMatch[1]!);
+      const body = await readJsonBody(req);
+      const result = await store.updateDocumentFields(docId, body as never, 'owner');
+      sseHub.broadcast('document_fields_updated', {
+        projectId: result.projectId,
+        entityId: result.documentId,
+      });
+      sendJson(res, 200, {
+        documentId: result.documentId,
+        fieldValues: result.fieldValues,
+        updatedAt: result.updatedAt,
+      });
+      return;
+    }
+
+    // ── Documents Pin Toggle ────────────────────────────────────────────────
+    const pinMatch = pathname.match(/^\/api\/documents\/([^/]+)\/pin$/);
+    if (pinMatch && method === 'POST') {
+      const docId = decodeURIComponent(pinMatch[1]!);
+      const updated = await store.togglePinDocument(docId);
+      sseHub.broadcast('document_pin_toggled', {
+        projectId: updated.projectId,
+        entityId: updated.id,
+      });
+      const { html: _html, ...meta } = updated;
+      sendJson(res, 200, { document: meta });
+      return;
+    }
+
+    // ── Local File Attachments & Source Map ─────────────────────────────────
+    if (pathname === '/api/files' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const file = await store.attachFile(body as never);
+      sseHub.broadcast('file_attached', { projectId: file.projectId, entityId: file.id });
+      sendJson(res, 201, {
+        file,
+        contentUrl: file.hasContent ? `/api/files/${file.id}/content` : null,
+      });
+      return;
+    }
+
+    const filePatchMatch = pathname.match(/^\/api\/files\/([^/]+)$/);
+    if (filePatchMatch && method === 'PATCH') {
+      const fileId = decodeURIComponent(filePatchMatch[1]!);
+      const body = await readJsonBody(req);
+      const { file, projectId } = await store.updateFileLocation(fileId, body as never);
+      sseHub.broadcast('file_updated', { projectId, entityId: file.id });
+      sendJson(res, 200, {
+        file,
+        contentUrl: file.hasContent ? `/api/files/${file.id}/content` : null,
+      });
+      return;
+    }
+
+    const fileContentMatch = pathname.match(/^\/api\/files\/([^/]+)\/content$/);
+    if (fileContentMatch && method === 'PUT') {
+      if (!store.writeStoredFileContent) {
+        sendJson(res, 501, {
+          error: 'Direct binary file upload is not supported by this storage adapter',
+        });
+        return;
+      }
+      const fileId = decodeURIComponent(fileContentMatch[1]!);
+      const rawContentType =
+        typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined;
+      const { file, projectId } = await store.writeStoredFileContent(fileId, req, {
+        ...(rawContentType ? { mimeType: rawContentType } : {}),
+        maxBytes: MAX_BINARY_UPLOAD_BYTES,
+      });
+      sseHub.broadcast('file_updated', { projectId, entityId: file.id });
+      sendJson(res, 200, {
+        file,
+        contentUrl: file.hasContent ? `/api/files/${file.id}/content` : null,
+      });
+      return;
+    }
+
+    if (fileContentMatch && (method === 'GET' || method === 'HEAD')) {
+      const fileId = decodeURIComponent(fileContentMatch[1]!);
+      const resolvedDesc: {
+        file: { name: string };
+        mimeType: string;
+        sizeBytes: number;
+        absPath?: string;
+        buffer?: Buffer;
+      } = store.getStoredFileDescriptor
+        ? await store.getStoredFileDescriptor(fileId)
+        : await Promise.resolve(store.getStoredFileContent(fileId)).then((c) => ({
+            file: c.file,
+            mimeType: c.mimeType,
+            sizeBytes: c.buffer.byteLength,
+            buffer: c.buffer,
+          }));
+      const totalSize = resolvedDesc.sizeBytes;
+      const rangeHeader =
+        typeof req.headers['range'] === 'string' ? req.headers['range'] : undefined;
+      const parsedRange = parseSingleByteRange(rangeHeader, totalSize);
+
+      if (parsedRange?.kind === 'unsatisfiable') {
+        res.writeHead(416, {
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes */${totalSize}`,
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, no-cache',
+        });
+        res.end();
+        return;
+      }
+
+      const baseHeaders: Record<string, string> = {
+        'Content-Type': resolvedDesc.mimeType,
+        'Accept-Ranges': 'bytes',
+        'Content-Disposition': formatInlineContentDisposition(resolvedDesc.file.name),
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Cache-Control': 'private, no-cache',
+      };
+
+      const isPartial = parsedRange?.kind === 'range';
+      const start = isPartial ? parsedRange.start : 0;
+      const end = isPartial ? parsedRange.end : Math.max(0, totalSize - 1);
+      const length = totalSize === 0 ? 0 : end - start + 1;
+
+      if (isPartial) {
+        baseHeaders['Content-Range'] = `bytes ${start}-${end}/${totalSize}`;
+      }
+      baseHeaders['Content-Length'] = String(length);
+      res.writeHead(isPartial ? 206 : 200, baseHeaders);
+
+      if (method === 'HEAD' || length === 0) {
+        res.end();
+        return;
+      }
+
+      if (resolvedDesc.absPath) {
+        const stream = createReadStream(resolvedDesc.absPath, { start, end });
+        stream.on('error', () => {
+          if (!res.headersSent) res.writeHead(500);
+          res.destroy();
+        });
+        res.on('close', () => {
+          stream.destroy();
+        });
+        stream.pipe(res);
+        return;
+      }
+
+      const buf = resolvedDesc.buffer!;
+      res.end(isPartial ? buf.subarray(start, end + 1) : buf);
+      return;
+    }
+
+    // ── Owner rename & delete of reports and tasks (HTTP only, never an agent tool) ──
+    // A delete runs only with ?confirm=1: the web app sends it after the owner said yes.
+    const ownerDocMatch = pathname.match(/^\/api\/documents\/([^/]+)$/);
+    const ownerItemMatch = pathname.match(/^\/api\/items\/([^/]+)$/);
+    if ((ownerDocMatch || ownerItemMatch) && (method === 'PATCH' || method === 'DELETE')) {
+      const id = decodeURIComponent((ownerDocMatch ?? ownerItemMatch)![1]!);
+      const isDoc = Boolean(ownerDocMatch);
+      if (method === 'PATCH') {
+        const body = await readJsonBody(req);
+        const renamed = isDoc
+          ? await store.renameDocument(id, body as never)
+          : await store.renameItem(id, body as never);
+        sseHub.broadcast(isDoc ? 'document_renamed' : 'item_renamed', {
+          projectId: renamed.projectId,
+          entityId: renamed.id,
+        });
+        sendJson(res, 200, renamed);
+        return;
+      }
+      if (url.searchParams.get('confirm') !== '1') {
+        throw new PharosStoreError('Delete needs the owner to confirm first (confirm=1)', 428);
+      }
+      if (isDoc) {
+        const deleted = await store.deleteDocument(id);
+        sseHub.broadcast('document_deleted', {
+          projectId: deleted.projectId,
+          entityId: deleted.deletedDocumentId,
+        });
+        sendJson(res, 200, deleted);
+      } else {
+        const deleted = await store.deleteItem(id);
+        sseHub.broadcast('item_deleted', {
+          projectId: deleted.projectId,
+          entityId: deleted.deletedItemId,
+        });
+        sendJson(res, 200, deleted);
+      }
+      return;
+    }
+
+    // ── Owner archive of reports and tasks, and topic rename (HTTP only) ────
+    const archiveMatch = pathname.match(/^\/api\/(documents|items)\/([^/]+)\/archive$/);
+    if (archiveMatch && method === 'POST') {
+      const kind = archiveMatch[1] === 'documents' ? 'document' : 'item';
+      const id = decodeURIComponent(archiveMatch[2]!);
+      const body = await readJsonBody(req);
+      const result = await store.setArchived(kind, id, body as never);
+      sseHub.broadcast(kind === 'document' ? 'document_archived' : 'item_archived', {
+        projectId: result.projectId,
+        entityId: result.id,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    const topicRenameMatch = pathname.match(/^\/api\/projects\/([^/]+)\/topics\/rename$/);
+    if (topicRenameMatch && method === 'POST') {
+      const projectId = decodeURIComponent(topicRenameMatch[1]!);
+      const body = await readJsonBody(req);
+      const result = await store.renameTopic(projectId, body as never);
+      sseHub.broadcast('topic_renamed', {
+        projectId: result.projectId,
+        entityId: result.projectId,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // ── Workspace backup download: one consistent copy of the database ──────
+    if (pathname === '/api/backup' && method === 'GET') {
+      if (!store.writeSnapshot) {
+        sendJson(res, 501, {
+          error: 'Database snapshot download is not supported by this storage adapter',
+        });
+        return;
+      }
+      const dir = mkdtempSync(join(tmpdir(), 'pharos-backup-'));
+      const tmpPath = join(dir, 'pharos.db');
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        try {
+          rmSync(dir, { recursive: true, force: true });
+        } catch {
+          // Ignore temp cleanup failure
+        }
+      };
+      let size: number;
+      try {
+        await store.writeSnapshot(tmpPath);
+        size = statSync(tmpPath).size;
+      } catch (err) {
+        cleanup();
+        throw err;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.sqlite3',
+        'Content-Length': String(size),
+        'Content-Disposition': `attachment; filename="${backupFileName(new Date())}"`,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+      });
+      const stream = createReadStream(tmpPath);
+      stream.on('close', cleanup);
+      stream.on('error', () => {
+        cleanup();
+        res.destroy();
+      });
+      res.on('close', () => {
+        stream.destroy();
+        cleanup();
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    // ── Static Desktop Web App (Production) ─────────────────────────────────
+    if (staticDir && method === 'GET' && !pathname.startsWith('/api/')) {
+      if (tryServeStatic(staticDir, pathname, { envLabel, version, commitSha }, res)) return;
+    }
+
+    sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
+  }
+
+  return {
+    server,
+    sseHub,
+    listen(port = 4310, host = '127.0.0.1') {
+      return new Promise((resolveListen, rejectListen) => {
+        server.once('error', rejectListen);
+        server.listen(port, host, () => {
+          server.removeListener('error', rejectListen);
+          const addr = server.address();
+          const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+          resolveListen({
+            port: actualPort,
+            host,
+            url: `http://${host}:${actualPort}`,
+          });
+        });
+      });
+    },
+    close() {
+      sseHub.close();
+      return new Promise((resolveClose, rejectClose) => {
+        server.close((err) => (err ? rejectClose(err) : resolveClose()));
+      });
+    },
+  };
+}

@@ -1,0 +1,50 @@
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { App } from './App';
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+function setup() {
+  window.history.pushState({}, '', '/projects/prj_permit/docs/doc_prm_escrow');
+  render(<App />);
+  const iframe = screen.getByTitle('Escrow & Permit Readiness') as HTMLIFrameElement;
+  const frameWindow = iframe.contentWindow ?? ({} as Window);
+  if (!iframe.contentWindow) {
+    Object.defineProperty(iframe, 'contentWindow', { value: frameWindow, configurable: true });
+  }
+  const height = (h: number) => {
+    const event = new MessageEvent('message', { data: { type: 'pharos:height', height: h } });
+    Object.defineProperty(event, 'source', { value: frameWindow });
+    fireEvent(window, event);
+  };
+  return { iframe, height };
+}
+
+describe('A report has one scroll bar: the page', () => {
+  it('grows the frame to a long report’s full height, well past the old 4,200 px limit', () => {
+    const { iframe, height } = setup();
+    height(9800);
+    expect(iframe.style.height).toBe('9800px');
+    height(23000);
+    expect(iframe.style.height).toBe('23000px');
+    // shrinking still follows the report
+    height(7000);
+    expect(iframe.style.height).toBe('7000px');
+  });
+
+  it('stops growing when a report keeps growing with its frame (content sized to the window)', () => {
+    vi.useFakeTimers();
+    const { iframe, height } = setup();
+    let h = 1000;
+    for (let i = 0; i < 30; i += 1) {
+      h += 500;
+      height(h);
+    }
+    const frozen = Number.parseInt(iframe.style.height, 10);
+    expect(frozen).toBeLessThan(h);
+    expect(frozen).toBeGreaterThanOrEqual(1000 + 15 * 500);
+  });
+});

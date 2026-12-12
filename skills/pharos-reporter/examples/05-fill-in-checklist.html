@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;"
+    />
+    <title>Six documents needed before filing the home renovation permit</title>
+    <style>
+      :root {
+        --ink: #111315;
+        --mute: #5b6370;
+        --faint: #8e96a3;
+        --rule: #e2e4e8;
+        --accent: #1f4e9e;
+        --accent-soft: #e8eef9;
+        --slip: #b4531f;
+        --field-bg: #ffffff;
+        --field-line: #cfd3da;
+      }
+      html.dark {
+        --ink: #eef0f4;
+        --mute: #9aa3b2;
+        --faint: #6b7586;
+        --rule: #262c38;
+        --accent: #7aa7ff;
+        --accent-soft: #17233b;
+        --slip: #f0a35c;
+        --field-bg: #161a22;
+        --field-line: #343c4c;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        background: transparent;
+        color: var(--ink);
+        font:
+          16px/1.55 -apple-system,
+          BlinkMacSystemFont,
+          'Segoe UI',
+          Roboto,
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+        overflow-wrap: anywhere;
+      }
+      .page {
+        max-width: 1080px;
+        padding: 8px 4px 40px;
+      }
+      .num {
+        font-variant-numeric: tabular-nums;
+      }
+      h1 {
+        font-size: 40px;
+        line-height: 1.14;
+        letter-spacing: -0.025em;
+        margin: 0;
+        max-width: 840px;
+      }
+      .kpis {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        margin: 26px 0 0;
+        border-top: 1px solid var(--rule);
+        border-bottom: 1px solid var(--rule);
+      }
+      .kpi {
+        padding: 16px 18px 16px 0;
+      }
+      .kpi + .kpi {
+        padding-left: 18px;
+        border-left: 1px solid var(--rule);
+      }
+      .kpi .v {
+        font-size: 34px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        line-height: 1.1;
+      }
+      .kpi .l {
+        font-size: 14px;
+        color: var(--mute);
+        margin-top: 4px;
+      }
+      .kpi .d {
+        font-size: 13px;
+        font-weight: 600;
+        margin-top: 2px;
+        color: var(--mute);
+      }
+      .kpi .d.accent {
+        color: var(--accent);
+      }
+      section.sec {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 210px;
+        column-gap: 40px;
+        margin-top: 40px;
+        padding-top: 22px;
+        border-top: 1px solid var(--rule);
+      }
+      .sec h2 {
+        grid-column: 1;
+        font-size: 22px;
+        line-height: 1.25;
+        letter-spacing: -0.015em;
+        margin: 0 0 14px;
+      }
+      .sec h2 .n {
+        color: var(--faint);
+        font-weight: 600;
+        margin-right: 8px;
+      }
+      .side {
+        grid-column: 2;
+        grid-row: 1 / span 3;
+        font-size: 13.5px;
+        color: var(--mute);
+        border-left: 1px solid var(--rule);
+        padding-left: 14px;
+        align-self: start;
+      }
+      .side p {
+        margin: 0 0 10px;
+      }
+      .main {
+        grid-column: 1;
+        min-width: 0;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 14.5px;
+      }
+      th,
+      td {
+        text-align: left;
+        vertical-align: middle;
+        padding: 10px 8px;
+        border-bottom: 1px solid var(--rule);
+      }
+      th {
+        font-size: 12.5px;
+        color: var(--mute);
+        font-weight: 600;
+      }
+      .done-col {
+        width: 64px;
+        text-align: center;
+        white-space: nowrap;
+      }
+      .item-name {
+        font-weight: 600;
+        color: var(--ink);
+      }
+      .item-sub {
+        display: block;
+        font-size: 13px;
+        color: var(--mute);
+        margin-top: 2px;
+      }
+      .field-stack {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+      input[type='checkbox'],
+      input[type='radio'] {
+        width: 16px;
+        height: 16px;
+        accent-color: var(--accent);
+        cursor: pointer;
+      }
+      input[type='text'],
+      input[type='date'],
+      select,
+      textarea {
+        font: inherit;
+        font-size: 14px;
+        color: var(--ink);
+        background: var(--field-bg);
+        border: 1px solid var(--field-line);
+        border-radius: 2px;
+        padding: 6px 9px;
+      }
+      input[type='text'] {
+        width: 100%;
+        min-width: 160px;
+      }
+      input[type='text']:focus,
+      input[type='date']:focus,
+      select:focus,
+      textarea:focus {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+        border-color: var(--accent);
+      }
+      .pref-grid {
+        display: grid;
+        gap: 18px;
+        max-width: 620px;
+      }
+      .pref-row {
+        display: grid;
+        gap: 6px;
+      }
+      .pref-label {
+        font-size: 13.5px;
+        font-weight: 600;
+        color: var(--mute);
+      }
+      .radio-group {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 16px;
+      }
+      .radio-opt {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 14.5px;
+        cursor: pointer;
+      }
+      textarea {
+        width: 100%;
+        min-height: 76px;
+        resize: vertical;
+      }
+      @media (max-width: 760px) {
+        section.sec {
+          grid-template-columns: 1fr;
+        }
+        .side {
+          grid-column: 1;
+          grid-row: auto;
+          margin-top: 12px;
+        }
+        .kpis {
+          grid-template-columns: 1fr;
+        }
+        .kpi + .kpi {
+          padding-left: 0;
+          border-left: 0;
+          border-top: 1px solid var(--rule);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <h1>Six documents must be confirmed before filing the kitchen renovation permit</h1>
+
+      <div class="kpis">
+        <div class="kpi">
+          <div class="v num" id="kpi-ready">0 of 6</div>
+          <div class="l">Documents ready</div>
+          <div class="d accent" id="kpi-remaining">6 remaining</div>
+        </div>
+        <div class="kpi">
+          <div class="v num">10 days</div>
+          <div class="l">Typical city review</div>
+          <div class="d">Starts when packet is complete</div>
+        </div>
+        <div class="kpi">
+          <div class="v num">$420</div>
+          <div class="l">Estimated filing fee</div>
+          <div class="d">Paid at submission</div>
+        </div>
+      </div>
+
+      <section class="sec" data-section="Documents needed">
+        <h2><span class="n">01</span>Documents needed for the permit packet</h2>
+        <div class="main">
+          <table>
+            <thead>
+              <tr>
+                <th class="done-col">Done</th>
+                <th>Document</th>
+                <th>Details and notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="done-col">
+                  <input
+                    type="checkbox"
+                    aria-label="Site plan drawing done"
+                    data-field="site_plan_done"
+                  />
+                </td>
+                <td>
+                  <span class="item-name">Site plan drawing</span>
+                  <span class="item-sub">Scaled floor layout showing removed wall and outlets</span>
+                </td>
+                <td>
+                  <input
+                    type="text"
+                    aria-label="Site plan drawing note"
+                    data-field="site_plan_note"
+                    placeholder="Sheet number or architect status"
+                  />
+                </td>
+              </tr>
+              <tr>
+                <td class="done-col">
+                  <input
+                    type="checkbox"
+                    aria-label="Contractor license copy done"
+                    data-field="contractor_license_done"
+                  />
+                </td>
+                <td>
+                  <span class="item-name">Contractor license copy</span>
+                  <span class="item-sub">Active state license and liability certificate</span>
+                </td>
+                <td>
+                  <input
+                    type="text"
+                    aria-label="Contractor license note"
+                    data-field="contractor_license_note"
+                    placeholder="License number or expiry date"
+                  />
+                </td>
+              </tr>
+              <tr>
+                <td class="done-col">
+                  <input
+                    type="checkbox"
+                    aria-label="Signed owner authorization done"
+                    data-field="owner_auth_done"
+                  />
+                </td>
+                <td>
+                  <span class="item-name">Signed owner authorization</span>
+                  <span class="item-sub">Allows the contractor to submit on your behalf</span>
+                </td>
+                <td>
+                  <input
+                    type="text"
+                    aria-label="Signed owner authorization note"
+                    data-field="owner_auth_note"
+                    placeholder="Signed copy status"
+                  />
+                </td>
+              </tr>
+              <tr>
+                <td class="done-col">
+                  <input
+                    type="checkbox"
+                    aria-label="Structural beam calculation done"
+                    data-field="beam_calc_done"
+                  />
+                </td>
+                <td>
+                  <span class="item-name">Structural beam calculation</span>
+                  <span class="item-sub">Engineer stamp for the new kitchen opening</span>
+                </td>
+                <td>
+                  <input
+                    type="text"
+                    aria-label="Structural beam calculation note"
+                    data-field="beam_calc_note"
+                    placeholder="Engineer name or expected return"
+                  />
+                </td>
+              </tr>
+              <tr>
+                <td class="done-col">
+                  <input
+                    type="checkbox"
+                    aria-label="HOA approval letter done"
+                    data-field="hoa_letter_done"
+                  />
+                </td>
+                <td>
+                  <span class="item-name">HOA approval letter</span>
+                  <span class="item-sub">Written clearance if exterior vent work is included</span>
+                </td>
+                <td>
+                  <div class="field-stack">
+                    <select aria-label="HOA review status" data-field="hoa_status">
+                      <option value="waiting">Waiting on HOA</option>
+                      <option value="approved">Approved</option>
+                      <option value="not_required">Not required</option>
+                    </select>
+                    <input
+                      type="text"
+                      aria-label="HOA approval note"
+                      data-field="hoa_letter_note"
+                      placeholder="Board contact or reference"
+                    />
+                  </div>
+                </td>
+              </tr>
+              <tr>
+                <td class="done-col">
+                  <input
+                    type="checkbox"
+                    aria-label="Utility shutoff schedule done"
+                    data-field="utility_shutoff_done"
+                  />
+                </td>
+                <td>
+                  <span class="item-name">Utility shutoff schedule</span>
+                  <span class="item-sub">Planned gas and water disconnect window</span>
+                </td>
+                <td>
+                  <div class="field-stack">
+                    <input
+                      type="date"
+                      aria-label="Utility shutoff date"
+                      data-field="utility_shutoff_date"
+                    />
+                    <input
+                      type="text"
+                      aria-label="Utility shutoff note"
+                      data-field="utility_shutoff_note"
+                      placeholder="Plumber or utility confirmation"
+                    />
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <aside class="side">
+          <p>
+            Every checkbox, note, choice, and date saves automatically. Your agent reads these
+            answers before assembling the final packet.
+          </p>
+        </aside>
+      </section>
+
+      <section class="sec" data-section="Filing method and target date">
+        <h2><span class="n">02</span>Choose how to file and set the target date</h2>
+        <div class="main">
+          <div class="pref-grid">
+            <div class="pref-row">
+              <span class="pref-label">Submission method</span>
+              <div class="radio-group" role="radiogroup" aria-label="Submission method">
+                <label class="radio-opt">
+                  <input type="radio" name="filing_method" data-field="filing_method" value="online" />
+                  Online city portal
+                </label>
+                <label class="radio-opt">
+                  <input type="radio" name="filing_method" data-field="filing_method" value="counter" />
+                  In-person permit counter
+                </label>
+                <label class="radio-opt">
+                  <input type="radio" name="filing_method" data-field="filing_method" value="expeditor" />
+                  Licensed expeditor
+                </label>
+              </div>
+            </div>
+
+            <div class="pref-row">
+              <label class="pref-label" for="target-filing-date">Target filing date</label>
+              <input id="target-filing-date" type="date" data-field="target_filing_date" />
+            </div>
+
+            <div class="pref-row">
+              <label class="pref-label" for="filing-notes">Extra notes for the filing packet</label>
+              <textarea
+                id="filing-notes"
+                data-field="filing_notes"
+                placeholder="Any timing constraints, contractor details, or questions"
+              ></textarea>
+            </div>
+          </div>
+        </div>
+        <aside class="side">
+          <p>Online filing usually saves two days of counter intake time.</p>
+        </aside>
+      </section>
+    </main>
+
+    <script>
+      (function () {
+        var boxes = document.querySelectorAll('tbody input[type="checkbox"][data-field]');
+        var readyEl = document.getElementById('kpi-ready');
+        var remEl = document.getElementById('kpi-remaining');
+        function refreshCounts() {
+          var done = 0;
+          for (var i = 0; i < boxes.length; i++) {
+            if (boxes[i].checked) done++;
+          }
+          var total = boxes.length;
+          if (readyEl) readyEl.textContent = done + ' of ' + total;
+          if (remEl) {
+            var left = total - done;
+            remEl.textContent = left === 0 ? 'Ready to file' : left + ' remaining';
+          }
+        }
+        document.addEventListener('change', refreshCounts, true);
+        refreshCounts();
+      })();
+    </script>
+  </body>
+</html>

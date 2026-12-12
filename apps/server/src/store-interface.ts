@@ -1,0 +1,489 @@
+import type { Readable } from 'node:stream';
+import type {
+  AnswerDecisionInput,
+  AskDecisionInput,
+  AttachFileInput,
+  AttachedFile,
+  CreateDocumentCommentInput,
+  CreateItemCommentInput,
+  CreateProjectInput,
+  CreateRequestInput,
+  Decision,
+  DecisionComment,
+  DeclineDecisionInput,
+  DeferDecisionInput,
+  DocumentComment,
+  DocumentFieldValuesMap,
+  FileLocationType,
+  FolderSummary,
+  Item,
+  ItemComment,
+  PharosDocument,
+  Project,
+  ProjectProgressSummary,
+  PublishDocumentInput,
+  RenameSectionInput,
+  RenameTitleInput,
+  RenameTopicInput,
+  ReorderSidebarInput,
+  ReportRequest,
+  ResolveCommentInput,
+  SearchWorkspaceInput,
+  SearchWorkspaceResponse,
+  SetArchivedInput,
+  SidebarReorderEntry,
+  Stage,
+  SubprojectRollup,
+  UpdateDocumentFieldsInput,
+  UpdateFileLocationInput,
+  UpdateProjectAppearanceInput,
+  UpdateProjectInput,
+  UpdateProjectParentInput,
+  UpsertProgressInput,
+  WorkspaceData,
+} from '@pharos/schema';
+import type { AgentConnection } from './agent-connection.js';
+import type { PharosPaths } from './paths.js';
+
+/**
+ * Storage port return helper allowing both synchronous backends (such as the default
+ * `node:sqlite` `PharosStore`) and asynchronous backends (such as Postgres + S3/R2)
+ * to implement `PharosStorePort` cleanly.
+ */
+export type MaybePromise<T> = T | Promise<T>;
+
+/**
+ * Domain error thrown by `PharosStorePort` implementations and mapped directly to
+ * HTTP status codes by `createPharosHttpServer`.
+ */
+export class PharosStoreError extends Error {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = 'PharosStoreError';
+    this.statusCode = statusCode;
+  }
+}
+
+export interface StoredFileContent {
+  file: AttachedFile;
+  mimeType: string;
+  buffer: Buffer;
+}
+
+/**
+ * Lightweight descriptor for streaming stored file bytes (including HTTP 206 byte ranges)
+ * without buffering large media files in memory.
+ */
+export interface StoredFileDescriptor {
+  file: AttachedFile;
+  mimeType: string;
+  sizeBytes: number;
+  absPath?: string;
+  buffer?: Buffer;
+}
+
+export interface ProjectSummaryRow {
+  id: string;
+  name: string;
+  slug: string;
+  category: string;
+  summary: string;
+  goal: string;
+  status: Project['status'];
+  parentProjectId: string | null;
+  pinned: boolean;
+  archivedAt: string | null;
+  sortOrder: number;
+  sectionName: string | null;
+  subprojectCount: number;
+  subprojectRollup: SubprojectRollup | null;
+  isSample: boolean;
+  currentStage: string | null;
+  progressPercent: number;
+  completedStages: number;
+  totalStages: number;
+  openDecisions: number;
+  openRequests: number;
+  documentCount: number;
+  fileCount: number;
+  nextDeadline: { title: string; dueDate: string; daysUntil: number } | null;
+  lastViewedAt: string | null;
+  updatedAt: string;
+}
+
+export interface ListProjectsSummaryFilter {
+  status?: Project['status'];
+  category?: string;
+  parentProjectId?: string;
+}
+
+export type ProjectParentSummary = Pick<Project, 'id' | 'name' | 'slug' | 'category' | 'status'>;
+
+export type ProjectSnapshotDocument = Omit<PharosDocument, 'html'> & {
+  reportUrl: string;
+};
+
+export interface ProjectSnapshotFile {
+  id: string;
+  name: string;
+  folder: string;
+  topic: string;
+  fileType: AttachedFile['fileType'];
+  sizeLabel: string;
+  hasContent: boolean;
+  locationType: FileLocationType;
+  location: string | null;
+  certainty: AttachedFile['certainty'];
+  summary: string;
+  updatedAt: string;
+  contentUrl: string | null;
+}
+
+export interface ProjectSnapshot {
+  project: Project;
+  parentProject: ProjectParentSummary | null;
+  subprojects: ProjectSummaryRow[];
+  subprojectRollup: SubprojectRollup | null;
+  progress: ProjectProgressSummary;
+  stages: Stage[];
+  items: Item[];
+  folders: FolderSummary[];
+  topics: FolderSummary[];
+  documents: ProjectSnapshotDocument[];
+  files: ProjectSnapshotFile[];
+  openRequests: ReportRequest[];
+  decisions: Decision[];
+}
+
+export interface ListInboxOptions {
+  projectId?: string;
+  forAgent?: string;
+  includeResolved?: boolean;
+}
+
+export type InboxRequestRow = ReportRequest & { projectName: string };
+export type InboxDecisionRow = Decision & { projectName: string };
+
+export interface ReadyTaskRow {
+  id: string;
+  projectId: string;
+  title: string;
+  stageId: string | null;
+}
+
+export interface InboxNoteRow {
+  id: string;
+  projectId: string;
+  projectName: string;
+  targetKind: 'item' | 'document' | 'decision';
+  targetId: string;
+  targetTitle: string;
+  author: string;
+  to?: string;
+  body: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+  createdAt: string;
+}
+
+export interface InboxResult {
+  openRequestCount: number;
+  openDecisionCount: number;
+  openNoteCount: number;
+  requests: InboxRequestRow[];
+  decisions: InboxDecisionRow[];
+  ready: ReadyTaskRow[];
+  notes: InboxNoteRow[];
+}
+
+export interface UpsertProgressResult {
+  project: Project;
+  stageIds: string[];
+  itemIds: string[];
+  commentIds: string[];
+  resolvedCommentIds?: string[];
+  /** Non-blocking hints when a newly posted comment is too long for narrow side panels. */
+  commentWarnings?: string[];
+}
+
+export interface PublishDocumentResult {
+  document: PharosDocument;
+  qualityWarnings: string[];
+  fulfilledRequestId?: string;
+  linkedItemIds: string[];
+  autoLinkedItemIds?: string[];
+  autoLinkedFileIds?: string[];
+  suggestedItems?: Array<{ id: string; title: string; status: Item['status'] }>;
+}
+
+export interface ResolvedCommentResult {
+  commentId: string;
+  targetKind: 'item' | 'document' | 'decision';
+  targetId: string;
+  projectId: string;
+  resolvedAt: string;
+  resolvedBy: string;
+}
+
+export interface MarkProjectViewedResult {
+  projectId: string;
+  previousLastViewedAt: string | null;
+  lastViewedAt: string;
+}
+
+export interface MarkDocumentViewedResult {
+  documentId: string;
+  projectId: string;
+  previousLastViewedAt: string | null;
+  lastViewedAt: string;
+}
+
+export interface UpdateDocumentFieldsResult {
+  documentId: string;
+  projectId: string;
+  fieldValues: DocumentFieldValuesMap;
+  updatedAt: string;
+}
+
+export interface DeleteProjectResult {
+  deletedProjectId: string;
+  detachedSubprojectIds: string[];
+}
+
+export interface ReorderSidebarResult {
+  projects: Project[];
+  previous: SidebarReorderEntry[];
+}
+
+export interface RenameSectionResult {
+  from: string;
+  to: string;
+  updatedCount: number;
+  previous: SidebarReorderEntry[];
+}
+
+export interface DeleteSectionResult {
+  sectionName: string;
+  updatedCount: number;
+  previous: SidebarReorderEntry[];
+}
+
+export interface RenamedEntityResult {
+  id: string;
+  projectId: string;
+  title: string;
+}
+
+export interface DeleteDocumentResult {
+  deletedDocumentId: string;
+  projectId: string;
+}
+
+export interface DeleteItemResult {
+  deletedItemId: string;
+  projectId: string;
+}
+
+export interface SetArchivedResult {
+  id: string;
+  projectId: string;
+  archivedAt: string | null;
+}
+
+export interface RenameTopicResult {
+  projectId: string;
+  from: string;
+  to: string;
+  documents: number;
+  files: number;
+}
+
+/** Optional backup metadata surfaced on authenticated `/api/health` responses. */
+export interface BackupInfo {
+  count: number;
+  latestAt: string | null;
+}
+
+/**
+ * Optional storage metadata returned by non-filesystem or custom storage adapters
+ * for authenticated `/api/health` responses.
+ */
+export interface StorageHealthSummary {
+  backend?: string;
+  homeDir?: string;
+  dbPath?: string;
+  filesDir?: string;
+  backupsDir?: string;
+  backups?: BackupInfo;
+}
+
+/**
+ * Storage-agnostic port consumed by `createPharosHttpServer`, `createPharosMcpServer`,
+ * and `SseHub`.
+ *
+ * Implementations should validate mutation payloads against the corresponding
+ * `@pharos/schema` `*InputSchema` definitions (throwing `ZodError` for invalid inputs
+ * and `PharosStoreError` for domain/HTTP errors such as 404/409/428), and run
+ * `validateVisualReportHtml` / `normalizeVisualReportHtml` inside `publishDocument`
+ * for any non-MCP writes. The MCP `publish_document` handler also enforces
+ * `validateVisualReportHtml` and `GET /reports/:docId` normalizes and frames served HTML
+ * as defense in depth.
+ */
+export interface PharosStorePort {
+  /**
+   * Optional local filesystem paths (set by local disk-backed stores such as SQLite).
+   * Non-filesystem adapters should omit this property.
+   */
+  readonly paths?: PharosPaths;
+
+  /** Releases database connections or handles on server shutdown. */
+  close(): MaybePromise<void>;
+
+  /**
+   * Synchronous change counter polled by `SseHub` for cross-process live updates
+   * (e.g. SQLite `PRAGMA data_version`). Non-SQLite adapters can return an in-memory
+   * monotonic counter or `0` when pushing updates via `sseHub.broadcast(...)`.
+   */
+  getDataVersion(): number;
+
+  // ── Read Queries ──────────────────────────────────────────────────────────
+
+  getWorkspace(): MaybePromise<WorkspaceData>;
+  listProjectsSummary(filter?: ListProjectsSummaryFilter): MaybePromise<ProjectSummaryRow[]>;
+  getProjectSnapshot(
+    idOrSlug: string,
+    opts?: { includeArchived?: boolean },
+  ): MaybePromise<ProjectSnapshot>;
+  listInbox(opts?: ListInboxOptions): MaybePromise<InboxResult>;
+  getDocumentHtml(docId: string): MaybePromise<{ title: string; html: string }>;
+  getStoredFileContent(fileId: string): MaybePromise<StoredFileContent>;
+  /** Optional zero-buffer descriptor for streaming reads and HTTP 206 byte-range requests. */
+  getStoredFileDescriptor?(fileId: string): MaybePromise<StoredFileDescriptor>;
+  /** Optional streaming raw binary upload for an already-registered file (e.g. MP4/WebM up to 100 MB). */
+  writeStoredFileContent?(
+    fileId: string,
+    stream: Readable,
+    opts?: { mimeType?: string; maxBytes?: number },
+  ): Promise<{ file: AttachedFile; projectId: string }>;
+
+  // ── MCP & Shared Mutations ────────────────────────────────────────────────
+
+  upsertProgress(rawInput: UpsertProgressInput): MaybePromise<UpsertProgressResult>;
+  publishDocument(rawInput: PublishDocumentInput): MaybePromise<PublishDocumentResult>;
+  attachFile(rawInput: AttachFileInput): MaybePromise<AttachedFile>;
+  askDecision(rawInput: AskDecisionInput): MaybePromise<Decision>;
+
+  // ── Viewer Interactive Mutations ──────────────────────────────────────────
+
+  addItemComment(
+    itemId: string,
+    rawInput: CreateItemCommentInput,
+    author?: string,
+  ): MaybePromise<{ comment: ItemComment; projectId: string }>;
+  addDocumentComment(
+    documentId: string,
+    rawInput: CreateDocumentCommentInput,
+    author?: string,
+  ): MaybePromise<{ comment: DocumentComment; projectId: string }>;
+  addDecisionComment(
+    decisionId: string,
+    rawInput: CreateDocumentCommentInput,
+    author?: string,
+  ): MaybePromise<{ comment: DecisionComment; projectId: string }>;
+  resolveComment(
+    commentId: string,
+    rawInput?: ResolveCommentInput,
+    defaultResolver?: string,
+  ): MaybePromise<ResolvedCommentResult>;
+
+  createRequest(rawInput: CreateRequestInput): MaybePromise<ReportRequest>;
+  dismissRequest(requestId: string): MaybePromise<ReportRequest>;
+
+  answerDecision(decisionId: string, rawInput: AnswerDecisionInput): MaybePromise<Decision>;
+  deferDecision(decisionId: string, rawInput: DeferDecisionInput): MaybePromise<Decision>;
+  declineDecision(decisionId: string, rawInput: DeclineDecisionInput): MaybePromise<Decision>;
+  reopenDecision(decisionId: string): MaybePromise<Decision>;
+
+  markProjectViewed(idOrSlug: string): MaybePromise<MarkProjectViewedResult>;
+  markDocumentViewed(docId: string): MaybePromise<MarkDocumentViewedResult>;
+  updateDocumentFields(
+    docId: string,
+    rawInput: UpdateDocumentFieldsInput,
+    updatedBy?: string,
+  ): MaybePromise<UpdateDocumentFieldsResult>;
+  togglePinDocument(docId: string): MaybePromise<PharosDocument>;
+
+  createProject(rawInput: CreateProjectInput): MaybePromise<Project>;
+  updateProject(idOrSlug: string, rawInput: UpdateProjectInput): MaybePromise<Project>;
+  deleteProject(idOrSlug: string): MaybePromise<DeleteProjectResult>;
+  reorderSidebar(rawInput: ReorderSidebarInput): MaybePromise<ReorderSidebarResult>;
+  renameSection(rawInput: RenameSectionInput): MaybePromise<RenameSectionResult>;
+  deleteSection(rawName: string): MaybePromise<DeleteSectionResult>;
+  updateProjectAppearance(
+    idOrSlug: string,
+    rawInput: UpdateProjectAppearanceInput,
+  ): MaybePromise<Project>;
+  updateProjectParent(idOrSlug: string, rawInput: UpdateProjectParentInput): MaybePromise<Project>;
+  updateFileLocation(
+    fileId: string,
+    rawInput: UpdateFileLocationInput,
+  ): MaybePromise<{ file: AttachedFile; projectId: string }>;
+
+  // ── Owner Controls (HTTP-only, never exposed as MCP tools) ────────────────
+
+  renameDocument(docId: string, rawInput: RenameTitleInput): MaybePromise<RenamedEntityResult>;
+  deleteDocument(docId: string): MaybePromise<DeleteDocumentResult>;
+  renameItem(itemId: string, rawInput: RenameTitleInput): MaybePromise<RenamedEntityResult>;
+  deleteItem(itemId: string): MaybePromise<DeleteItemResult>;
+  setArchived(
+    kind: 'document' | 'item',
+    id: string,
+    rawInput: SetArchivedInput,
+  ): MaybePromise<SetArchivedResult>;
+  renameTopic(idOrSlug: string, rawInput: RenameTopicInput): MaybePromise<RenameTopicResult>;
+
+  // ── Optional Backend-Specific Capabilities ────────────────────────────────
+
+  /**
+   * Optional cross-project full-text search for `GET /api/search` (REST-only).
+   * Adapters that omit this method cause `GET /api/search` to return HTTP `501 Not Implemented`.
+   */
+  searchWorkspace?(rawInput: SearchWorkspaceInput): MaybePromise<SearchWorkspaceResponse>;
+
+  /**
+   * Optional local backup file paths (used by authenticated `/api/health` when
+   * `getStorageHealth` does not supply `backups`). Omit when backups are managed externally.
+   */
+  listBackups?(): MaybePromise<string[]>;
+
+  /**
+   * Optional consistent SQLite snapshot writer for `GET /api/backup` (streamed as
+   * `application/vnd.sqlite3` with a `.db` filename). Non-SQLite backends using
+   * external backups or cloud PITR should omit this method so `GET /api/backup`
+   * responds with HTTP `501 Not Implemented`.
+   */
+  writeSnapshot?(dest: string): MaybePromise<void>;
+
+  /**
+   * Optional custom storage metadata surfaced on authenticated `/api/health` responses.
+   */
+  getStorageHealth?(): MaybePromise<StorageHealthSummary>;
+
+  /**
+   * Optional persistence seam for `GET /api/agent-connection` (implement together with
+   * `recordAgentConnection` so reads and writes use the same backing store). When either
+   * method is omitted, `createPharosHttpServer` falls back to `store.paths.homeDir` if
+   * present, or an in-memory record for the lifetime of the server.
+   */
+  readAgentConnection?(): MaybePromise<AgentConnection>;
+
+  /**
+   * Optional persistence seam invoked when an MCP client sends `initialize` (implement
+   * together with `readAgentConnection`). When either method is omitted,
+   * `createPharosHttpServer` falls back to `store.paths.homeDir` if present, or an
+   * in-memory record for the lifetime of the server.
+   */
+  recordAgentConnection?(client: string | null): MaybePromise<AgentConnection>;
+}

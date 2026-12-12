@@ -1,33 +1,48 @@
 {
   "name": "pharos",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "license": "MIT",
+  "license": "Apache-2.0",
+  "homepage": "https://pharos.zuboto.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zuboto-dev/pharos.git"
+  },
+  "bugs": {
+    "url": "https://github.com/zuboto-dev/pharos/issues"
+  },
   "type": "module",
   "packageManager": "pnpm@12.9.1",
   "engines": {
     "node": "^22.13.0 || ^24.0.0 || >=26.0.0"
   },
   "scripts": {
-    "dev": "pnpm --recursive --parallel --stream run dev",
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "pnpm --filter @pharos/server dev",
+    "dev:web": "pnpm --filter @pharos/web dev",
+    "start": "pnpm --filter @pharos/server start",
+    "pharos": "node apps/server/dist/cli.js",
+    "mcp:stdio": "pnpm --filter @pharos/server mcp:stdio",
+    "build:mcpb": "node scripts/build-mcpb.mjs",
+    "desktop:check": "node apps/desktop/scripts/stage-desktop.mjs --check-only",
+    "desktop:stage": "node apps/desktop/scripts/stage-desktop.mjs",
+    "desktop:build": "pnpm build && node apps/desktop/scripts/stage-desktop.mjs",
+    "desktop:pack:mac": "pnpm desktop:build && npx --yes electron-builder@26 --projectDir apps/desktop --config electron-builder.yml --mac --publish never",
+    "desktop:pack:win": "pnpm desktop:build && npx --yes electron-builder@26 --projectDir apps/desktop --config electron-builder.yml --win --publish never",
+    "desktop:pack:linux": "pnpm desktop:build && npx --yes electron-builder@26 --projectDir apps/desktop --config electron-builder.yml --linux --publish never",
+    "db:backup": "node scripts/db-manage.mjs backup",
+    "db:backups": "node scripts/db-manage.mjs list",
+    "db:restore": "node scripts/db-manage.mjs restore",
+    "db:reset": "node scripts/db-manage.mjs reset",
     "build": "pnpm --recursive run build",
     "typecheck": "pnpm --recursive run typecheck",
-    "lint": "eslint .",
-    "format": "prettier --write .",
-    "format:check": "prettier --check .",
     "test": "pnpm --recursive run test",
-    "service": "bash scripts/pharos-service.sh",
-    "agents": "node scripts/agents-setup.mjs"
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
   },
   "devDependencies": {
-    "@eslint/js": "^10.0.1",
-    "eslint": "^10.12.0",
-    "eslint-plugin-react-hooks": "^7.1.1",
-    "globals": "^17.13.0",
-    "pnpm": "12.9.1",
     "prettier": "^3.9.9",
     "typescript": "~6.0.3",
-    "typescript-eslint": "^8.71.0",
     "vitest": "^5.0.3"
   }
 }

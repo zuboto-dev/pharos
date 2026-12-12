@@ -1,0 +1,116 @@
+import { ArrowRight, Crosshair, Eye, Plug, Search, X } from 'lucide-react';
+import { Link, useNavigate } from 'react-router';
+import { CopyBlock, FIRST_PROJECT_PROMPT } from '../components/FirstRunPanel';
+import {
+  ProjectStatusLegend,
+  TaskMarksLegend,
+  TaskStatusLegend,
+} from '../components/MarkLegends';
+import { MorePage, MoreRow, MoreSection } from '../components/MorePage';
+import { useWorkspace } from '../state/workspace';
+
+function Keys({ keys }: { keys: string[] }) {
+  return (
+    <span className="inline-flex items-center gap-1">
+      {keys.map((k) => (
+        <kbd
+          key={k}
+          className="tabular inline-grid h-6 min-w-6 place-items-center rounded-ctl border px-1.5 text-small font-semibold"
+          style={{ borderColor: 'var(--line-strong)', background: 'var(--surface-2)', color: 'var(--ink)' }}
+        >
+          {k}
+        </kbd>
+      ))}
+    </span>
+  );
+}
+
+/** How to use Pharos, from what the app already has: its keys, the first prompt, its marks. */
+export function GuidesPage() {
+  const { exampleProjectId, setSamplesHidden } = useWorkspace();
+  const navigate = useNavigate();
+
+  return (
+    <MorePage title="Guides">
+      <MoreSection title="Keyboard">
+        <MoreRow
+          icon={<Search className="h-4 w-4" />}
+          label="Find anything"
+          value={<Keys keys={['⌘', 'K']} />}
+          dataAttrs={{ 'data-guide': 'find' }}
+        />
+        <MoreRow
+          icon={<Crosshair className="h-4 w-4" />}
+          label="Copy a reference"
+          value={<Keys keys={['⌘', '⇧', 'X']} />}
+          dataAttrs={{ 'data-guide': 'pick' }}
+        />
+        <MoreRow
+          icon={<X className="h-4 w-4" />}
+          label="Stop or close"
+          value={<Keys keys={['Esc']} />}
+          dataAttrs={{ 'data-guide': 'escape' }}
+        />
+      </MoreSection>
+
+      <MoreSection title="Start a project">
+        <div className="py-3">
+          <CopyBlock text={FIRST_PROJECT_PROMPT} where="Paste into your agent" label="Copy" />
+        </div>
+        <MoreRow
+          icon={<Plug className="h-4 w-4" />}
+          label="Connect an agent"
+          actions={
+            <Link
+              to="/settings#connect"
+              title="Open Settings: connect an agent"
+              aria-label="Open Settings: connect an agent"
+              className="ph-icon-btn"
+            >
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
+          }
+        />
+        {exampleProjectId && (
+          <MoreRow
+            icon={<Eye className="h-4 w-4" />}
+            label="An example project"
+            actions={
+              <button
+                type="button"
+                title="Look at an example"
+                aria-label="Look at an example"
+                className="ph-icon-btn"
+                onClick={() => {
+                  setSamplesHidden(false);
+                  void navigate(`/projects/${exampleProjectId}`);
+                }}
+              >
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            }
+          />
+        )}
+      </MoreSection>
+
+      <section aria-label="What the marks mean" className="space-y-3">
+        <h2 className="ph-heading text-lead">What the marks mean</h2>
+        <div
+          className="grid grid-cols-1 gap-6 border-t pt-4 md:grid-cols-3"
+          style={{ borderColor: 'var(--line)' }}
+        >
+          {/* Each legend in its own box, so none draws the rule meant to sit between legends */}
+          <div>
+            <ProjectStatusLegend />
+          </div>
+          <div>
+            <TaskStatusLegend />
+          </div>
+          <div>
+            <TaskMarksLegend />
+          </div>
+        </div>
+      </section>
+    </MorePage>
+  );
+}

@@ -1,0 +1,309 @@
+name: Release Pharos Desktop
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag matching package.json version (leave blank to use v<package.json version>)'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as a pre-release (auto-enabled for tags containing "-")'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: 'Publish as a draft GitHub Release for review before making public'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate, Build & Package MCPB
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Resolve and validate release metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          DESKTOP_VERSION="$(node -p "require('./apps/desktop/package.json').version")"
+          SERVER_VERSION="$(node -p "require('./apps/server/package.json').version")"
+
+          if [ "$VERSION" != "$DESKTOP_VERSION" ] || [ "$VERSION" != "$SERVER_VERSION" ]; then
+            echo "::error::Workspace version mismatch (root=$VERSION, server=$SERVER_VERSION, desktop=$DESKTOP_VERSION)."
+            exit 1
+          fi
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="v${VERSION}"
+          fi
+
+          if [ "$TAG" != "v${VERSION}" ]; then
+            echo "::error::Release tag '${TAG}' must match package.json version 'v${VERSION}' so installer filenames and tag match."
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          if [ "${INPUT_PRERELEASE}" = "true" ] || [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          IS_DRAFT="false"
+          if [ "${INPUT_DRAFT}" = "true" ]; then
+            IS_DRAFT="true"
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "is_draft=${IS_DRAFT}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Prepared release metadata: tag=${TAG}, version=${VERSION}, prerelease=${IS_PRERELEASE}, draft=${IS_DRAFT}"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build, typecheck & verify workspace
+        run: |
+          pnpm build
+          pnpm typecheck
+          pnpm desktop:check
+
+      - name: Build & verify Claude Desktop .mcpb bundle
+        run: pnpm build:mcpb
+
+      - name: Upload .mcpb release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: pharos-mcpb
+          path: dist/mcpb/pharos-*.mcpb
+          if-no-files-found: error
+          retention-days: 7
+
+  build-desktop:
+    name: Build Desktop (${{ matrix.label }})
+    needs: [prepare]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: macos
+            label: macOS arm64 + x64
+            os: macos-latest
+            eb_args: --mac --arm64 --x64 --publish never
+            artifact_path: |
+              apps/desktop/dist/release/Pharos-*.dmg
+              apps/desktop/dist/release/Pharos-*.zip
+          - id: windows
+            label: Windows x64
+            os: windows-latest
+            eb_args: --win --x64 --publish never
+            artifact_path: |
+              apps/desktop/dist/release/Pharos-*.exe
+          - id: linux
+            label: Linux x64 + arm64
+            os: ubuntu-latest
+            eb_args: --linux AppImage --x64 --arm64 --publish never
+            artifact_path: |
+              apps/desktop/dist/release/Pharos-*.AppImage
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Build & stage Pharos Desktop bundle
+        shell: bash
+        run: pnpm desktop:build
+
+      - name: Package installers with electron-builder
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CSC_LINK:-}" ]; then
+            unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+          fi
+          if [ -z "${WIN_CSC_LINK:-}" ]; then
+            unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD
+          fi
+          if [ -z "${CSC_LINK:-}" ] && [ -z "${WIN_CSC_LINK:-}" ]; then
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+          fi
+          npx --yes electron-builder@26 \
+            --projectDir apps/desktop \
+            --config electron-builder.yml \
+            ${{ matrix.eb_args }}
+          ls -lh apps/desktop/dist/release/
+
+      - name: Upload platform installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.id }}
+          path: ${{ matrix.artifact_path }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify expected release assets and generate SHA256SUMS.txt
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          expected=(
+            "Pharos-${VERSION}-mac-arm64.dmg"
+            "Pharos-${VERSION}-mac-x64.dmg"
+            "Pharos-${VERSION}-mac-arm64.zip"
+            "Pharos-${VERSION}-mac-x64.zip"
+            "Pharos-${VERSION}-win-x64-setup.exe"
+            "Pharos-${VERSION}-linux-x86_64.AppImage"
+            "Pharos-${VERSION}-linux-arm64.AppImage"
+            "pharos-${VERSION}.mcpb"
+          )
+          for f in "${expected[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing expected release artifact: $f"
+              ls -la
+              exit 1
+            fi
+          done
+          LC_ALL=C sha256sum "${expected[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate release notes
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          cat <<EOF > release-notes.md
+          ## Pharos ${TAG}
+
+          Standalone native installers for **Pharos Desktop** (bundled with the local SQLite viewer, REST API, live SSE stream, sandboxed report reader, and 7-tool Streamable HTTP MCP server — zero Node.js setup required) plus the one-click **Claude Desktop \`.mcpb\`** bundle.
+
+          ### Downloads
+
+          | Platform | Architecture | File |
+          | :------- | :----------- | :--- |
+          | **macOS** | Apple Silicon (M1–M4) | \`Pharos-${VERSION}-mac-arm64.dmg\` (or \`.zip\`) |
+          | **macOS** | Intel | \`Pharos-${VERSION}-mac-x64.dmg\` (or \`.zip\`) |
+          | **Windows** | 64-bit (\`x64\`) | \`Pharos-${VERSION}-win-x64-setup.exe\` |
+          | **Linux** | 64-bit (\`x86_64\`) | \`Pharos-${VERSION}-linux-x86_64.AppImage\` |
+          | **Linux** | ARM64 (\`arm64\`) | \`Pharos-${VERSION}-linux-arm64.AppImage\` |
+          | **Claude Desktop** | MCP Extension | \`pharos-${VERSION}.mcpb\` |
+          | **Checksums** | SHA-256 | \`SHA256SUMS.txt\` |
+
+          ### First-launch note (unsigned open-source builds)
+
+          Open-source builds are unsigned unless code-signing secrets are configured on this repository:
+
+          - **macOS:** Drag **Pharos.app** to \`/Applications\`. On first launch, right-click **Pharos.app → Open** (or allow under **System Settings → Privacy & Security → Open Anyway**).
+          - **Windows:** If SmartScreen prompts, choose **More info → Run anyway**.
+          - **Linux:** Run \`chmod +x Pharos-${VERSION}-linux-*.AppImage\` and launch directly.
+
+          ### Shared local workspace
+
+          Pharos Desktop shares \`~/.pharos-v2\` with \`pnpm pharos\` and the Claude Desktop \`.mcpb\` bundle. If a local Pharos server is already running on \`127.0.0.1:4310\`, Desktop attaches cleanly without spawning a duplicate process.
+
+          Full guide: https://pharos.zuboto.com/docs/getting-started/desktop-app/
+          EOF
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          IS_DRAFT: ${{ needs.prepare.outputs.is_draft }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; uploading assets with --clobber and updating notes."
+            gh release upload "$TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --notes-file release-notes.md --repo "$GITHUB_REPOSITORY"
+          else
+            flags=()
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              flags+=(--prerelease)
+            fi
+            if [ "$IS_DRAFT" = "true" ]; then
+              flags+=(--draft)
+            fi
+            gh release create "$TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Pharos ${TAG}" \
+              --notes-file release-notes.md \
+              "${flags[@]}"
+          fi

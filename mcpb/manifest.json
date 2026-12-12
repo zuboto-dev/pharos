@@ -1,0 +1,76 @@
+{
+  "manifest_version": "0.3",
+  "name": "pharos",
+  "display_name": "Pharos",
+  "version": "0.3.0",
+  "description": "Local-first progress board, visual report library, and 7-tool MCP workspace for AI agents.",
+  "long_description": "Connect Claude Desktop directly to your local Pharos SQLite workspace (~/.pharos-v2/pharos.db) over stdio. Track multi-phase projects and tasks, publish self-contained visual HTML/SVG reports, map source files, and capture structured owner decisions with an exact 7-tool MCP surface.",
+  "author": {
+    "name": "Pharos Contributors"
+  },
+  "homepage": "https://pharos.zuboto.com",
+  "documentation": "https://pharos.zuboto.com/docs",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zuboto-dev/pharos.git"
+  },
+  "license": "Apache-2.0",
+  "keywords": ["mcp", "project-tracking", "visual-reports", "local-first", "sqlite", "decisions"],
+  "compatibility": {
+    "claude_desktop": ">=0.10.0",
+    "platforms": ["darwin", "win32", "linux"],
+    "runtimes": {
+      "node": ">=22.13.0"
+    }
+  },
+  "server": {
+    "type": "node",
+    "entry_point": "server/mcp-stdio.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/mcp-stdio.js"],
+      "env": {
+        "PHAROS_HOME": "${user_config.pharos_home}"
+      }
+    }
+  },
+  "user_config": {
+    "pharos_home": {
+      "type": "directory",
+      "title": "Pharos Workspace Directory",
+      "description": "Optional directory storing pharos.db, files/, and backups/. Leave default to use ~/.pharos-v2.",
+      "default": "${HOME}/.pharos-v2",
+      "required": false
+    }
+  },
+  "tools": [
+    {
+      "name": "list_projects",
+      "description": "List Pharos projects with current stage, progress percent, open decisions, open report requests, document and file counts, nearest deadline, and optional subproject roll-ups."
+    },
+    {
+      "name": "project_snapshot",
+      "description": "Read a compact snapshot of one project including phases, tasks, deadlines, blockers, topics, reports, mapped source files, open requests, and decisions."
+    },
+    {
+      "name": "list_inbox",
+      "description": "View open report requests, open and answered decisions, ready unclaimed tasks, and addressed agent/owner notes across projects."
+    },
+    {
+      "name": "upsert_progress",
+      "description": "Create or update projects, phases, tasks, task claims, reviewers, and addressed comments."
+    },
+    {
+      "name": "publish_document",
+      "description": "Publish a self-contained CSP-safe visual HTML/SVG report under a project topic with automated anti-slop quality checks."
+    },
+    {
+      "name": "attach_file",
+      "description": "Map a project source file location (local, cloud, remote, or web) and optionally store a frozen local proof copy."
+    },
+    {
+      "name": "ask_decision",
+      "description": "Post a structured decision card with options, trade-offs, recommendation, and linked evidence or report."
+    }
+  ]
+}

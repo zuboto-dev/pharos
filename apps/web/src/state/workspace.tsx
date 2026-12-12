@@ -1,0 +1,982 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import type {
+  AccentColor,
+  AttachedFile,
+  Decision,
+  DocumentFieldValuesInput,
+  DocumentFieldValuesMap,
+  Item,
+  ItemComment,
+  PharosDocument,
+  Project,
+  WorkspaceData,
+} from '@pharos/schema';
+import { WorkspaceDataSchema } from '@pharos/schema';
+import { INITIAL_WORKSPACE, REFERENCE_TODAY } from '../data/fixtures';
+
+export type ThemeMode = 'light' | 'dark';
+export type ConnectionMode = 'server' | 'offline';
+
+/** How long to wait before opening the live-update stream again after the browser gave up on it. */
+export const STREAM_RETRY_MS = 3000;
+
+/**
+ * Opens the live-update stream and keeps it open. The browser retries a dropped stream by
+ * itself, but gives up for good when a retry gets an error page (a proxy answering 502 while
+ * the server restarts); then this opens a new stream after STREAM_RETRY_MS. Returns a stop.
+ */
+export function openLiveStream(handlers: {
+  onConnected: () => void;
+  onUpdate: () => void;
+  onDrop: () => void;
+  url?: string;
+  retryMs?: number;
+}): () => void {
+  const { url = '/api/events', retryMs = STREAM_RETRY_MS } = handlers;
+  let es: EventSource | null = null;
+  let retry: number | undefined;
+  let stopped = false;
+  const open = () => {
+    if (stopped) return;
+    const stream = new EventSource(url);
+    es = stream;
+    stream.addEventListener('connected', handlers.onConnected);
+    stream.addEventListener('workspace_updated', handlers.onUpdate);
+    stream.onerror = () => {
+      if (stopped || es !== stream) return;
+      handlers.onDrop();
+      if (stream.readyState === EventSource.CLOSED) {
+        stream.close();
+        window.clearTimeout(retry);
+        retry = window.setTimeout(open, retryMs);
+      }
+    };
+  };
+  open();
+  return () => {
+    stopped = true;
+    window.clearTimeout(retry);
+    es?.close();
+  };
+}
+/** One comment in a report's or decision's thread, as the panel shows it. */
+export interface ThreadComment {
+  id: string;
+  author: string;
+  to?: string;
+  body: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+  createdAt: string;
+}
+
+
+interface ToastMessage {
+  id: number;
+  text: string;
+  tone: 'ok' | 'info';
+}
+
+interface WorkspaceContextValue {
+  /** The workspace as shown: without the sample projects when the owner hid them. */
+  data: WorkspaceData;
+  /** Sample projects in the workspace, shown or hidden. */
+  sampleProjectCount: number;
+  samplesHidden: boolean;
+  setSamplesHidden: (hidden: boolean) => void;
+  /** Projects that are the person's own (not samples). Zero means the first screen shows. */
+  ownProjectCount: number;
+  /** The first sample project, for the "Look at an example" link. */
+  exampleProjectId: string | null;
+  /** When an agent last connected over MCP, as the server recorded it; null when never. */
+  agentConnectedAt: string | null;
+  /** The name the connected agent gave, when it gave one. */
+  agentClient: string | null;
+  today: string;
+  theme: ThemeMode;
+  connectionMode: ConnectionMode;
+  hydrating: boolean;
+  sseConnected: boolean;
+  revision: number;
+  toggleTheme: () => void;
+  resetDemo: () => void;
+
+  // Lookups
+  getProject: (id: string) => Project | undefined;
+  getFile: (id: string) => AttachedFile | undefined;
+  getDocument: (id: string) => PharosDocument | undefined;
+
+  // Interactive mutations (persisted to local SQLite when connected; localStorage fallback offline)
+  togglePinDocument: (docId: string) => void;
+  answerDecision: (decisionId: string, optionId: string, note?: string) => void;
+  deferDecision: (decisionId: string, note?: string) => void;
+  declineDecision: (decisionId: string, note?: string) => void;
+  reopenDecision: (decisionId: string) => void;
+  markProjectViewed: (projectId: string) => void;
+  markDocumentViewed: (docId: string) => void;
+  saveDocumentFields: (docId: string, values: DocumentFieldValuesInput) => Promise<boolean>;
+  updateProjectAppearance: (
+    projectId: string,
+    patch: { icon?: string | null; accent?: AccentColor },
+  ) => void;
+  /** `to` marks who the comment is for ('owner', 'all' for any agent, or an agent's name). */
+  addItemComment: (itemId: string, body: string, to?: string) => Promise<ItemComment | null>;
+  /** A comment on a report or a decision, saved in that report's or decision's thread. */
+  addThreadComment: (
+    target: { kind: 'document' | 'decision'; id: string },
+    body: string,
+    to?: string,
+  ) => Promise<ThreadComment | null>;
+  /** Marks a comment (on a task, report or decision) resolved, so it leaves the Inbox. */
+  resolveComment: (commentId: string) => void;
+
+  // Global drawers & modals
+  previewFileId: string | null;
+  openFilePreview: (fileId: string) => void;
+  closeFilePreview: () => void;
+
+  // Working signs: keys of server writes still on their way (e.g. 'decision:<id>')
+  pending: ReadonlySet<string>;
+  isPending: (key: string) => boolean;
+
+  // Sidebar project tree: change the workspace as shown at once, then read the server's copy again
+  editWorkspace: (fn: (data: WorkspaceData) => WorkspaceData) => void;
+  refreshWorkspace: () => Promise<boolean>;
+
+  // Toasts
+  toasts: ToastMessage[];
+  pushToast: (text: string, tone?: 'ok' | 'info') => void;
+}
+
+const LEGACY_STORAGE_KEYS = ['pharos-v2-m1-workspace-v1'];
+const STORAGE_KEY = 'pharos-v2-m1-workspace-v2';
+const THEME_KEY = 'pharos-v2-m1-theme';
+const HIDE_SAMPLES_KEY = 'pharos-v2-hide-samples';
+
+/** '1' hidden, '0' shown, null when the person has not chosen (hidden until they have a project). */
+function loadSamplesChoice(): '1' | '0' | null {
+  try {
+    const v = window.localStorage.getItem(HIDE_SAMPLES_KEY);
+    return v === '1' || v === '0' ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Drops the sample projects and everything that belongs to them. */
+export function withoutSamples(data: WorkspaceData): WorkspaceData {
+  const sampleIds = new Set(data.projects.filter((p) => p.isSample).map((p) => p.id));
+  if (sampleIds.size === 0) return data;
+  const keep = <T extends { projectId: string }>(rows: T[]) =>
+    rows.filter((r) => !sampleIds.has(r.projectId));
+  return {
+    projects: data.projects.filter((p) => !sampleIds.has(p.id)),
+    stages: keep(data.stages),
+    items: keep(data.items),
+    documents: keep(data.documents),
+    requests: keep(data.requests),
+    decisions: keep(data.decisions),
+    files: keep(data.files),
+  };
+}
+
+function loadInitialData(): WorkspaceData {
+  try {
+    for (const oldKey of LEGACY_STORAGE_KEYS) {
+      window.localStorage.removeItem(oldKey);
+    }
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return INITIAL_WORKSPACE;
+    const parsed: unknown = JSON.parse(raw);
+    const validated = WorkspaceDataSchema.safeParse(parsed);
+    if (validated.success && validated.data.projects.length > 0) {
+      return validated.data;
+    }
+    window.localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Fall back to clean fixtures
+  }
+  return INITIAL_WORKSPACE;
+}
+
+function loadInitialTheme(): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem(THEME_KEY);
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'light';
+}
+
+const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
+
+export interface WorkspaceProviderProps {
+  children: ReactNode;
+  initialData?: WorkspaceData;
+  initialConnectionMode?: ConnectionMode;
+  /** How often to ask the server whether an agent connected while none has (tests shorten it). */
+  agentPollMs?: number;
+}
+
+export function WorkspaceProvider({
+  children,
+  initialData,
+  initialConnectionMode,
+  agentPollMs = 4000,
+}: WorkspaceProviderProps) {
+  const isTest = import.meta.env.MODE === 'test';
+  const [data, setData] = useState<WorkspaceData>(() => initialData ?? loadInitialData());
+  const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
+  const [samplesChoice, setSamplesChoice] = useState<'1' | '0' | null>(loadSamplesChoice);
+  const setSamplesHidden = useCallback((hidden: boolean) => {
+    const v = hidden ? '1' : '0';
+    setSamplesChoice(v);
+    try {
+      window.localStorage.setItem(HIDE_SAMPLES_KEY, v);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+  const ownProjectCount = useMemo(
+    () => data.projects.filter((p) => !p.isSample).length,
+    [data.projects],
+  );
+  // With no project of their own, samples stay out of the way unless asked for.
+  const samplesHidden = samplesChoice === '1' || (samplesChoice === null && ownProjectCount === 0);
+  const [agentConnectedAt, setAgentConnectedAt] = useState<string | null>(null);
+  const [agentClient, setAgentClient] = useState<string | null>(null);
+  const [connectionMode, setConnectionMode] = useState<ConnectionMode>(
+    initialConnectionMode ?? 'offline',
+  );
+  const [hydrating, setHydrating] = useState(!isTest);
+  const [sseConnected, setSseConnected] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [previewFileId, setPreviewFileId] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
+
+  // Marks a server write as in progress so its button can show the working sign until it lands.
+  const track = useCallback((key: string, work: Promise<unknown>) => {
+    setPending((prev) => new Set(prev).add(key));
+    void work
+      .catch(() => undefined)
+      .finally(() => {
+        setPending((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      });
+  }, []);
+  const isPending = useCallback((key: string) => pending.has(key), [pending]);
+
+  const modeRef = useRef<ConnectionMode>(connectionMode);
+  modeRef.current = connectionMode;
+
+  const pushToast = useCallback((text: string, tone: 'ok' | 'info' = 'ok') => {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev.slice(-2), { id, text, tone }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3200);
+  }, []);
+
+  const refreshFromServer = useCallback(async (signal?: AbortSignal): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/workspace', {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+        signal,
+      });
+      if (!res.ok) return false;
+      const json: unknown = await res.json();
+      const parsed = WorkspaceDataSchema.safeParse(json);
+      if (!parsed.success) return false;
+      setData(parsed.data);
+      setConnectionMode('server');
+      setRevision((r) => r + 1);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  // Connect to live local M2 server & SSE stream when available (skipped in unit test mode)
+  useEffect(() => {
+    if (isTest) return;
+    const controller = new AbortController();
+    let closeStream: () => void = () => undefined;
+    let active = true;
+
+    void refreshFromServer(controller.signal).then((connected) => {
+      if (!active) return;
+      setHydrating(false);
+      if (!connected || typeof EventSource === 'undefined') return;
+      let dropped = false;
+      closeStream = openLiveStream({
+        onConnected: () => {
+          if (!active) return;
+          setSseConnected(true);
+          // Changes made while the stream was down sent no event: read them now.
+          if (dropped) void refreshFromServer();
+          dropped = false;
+        },
+        onUpdate: () => {
+          if (active) void refreshFromServer();
+        },
+        onDrop: () => {
+          if (!active) return;
+          dropped = true;
+          setSseConnected(false);
+        },
+      });
+    });
+
+    return () => {
+      active = false;
+      controller.abort();
+      closeStream();
+    };
+  }, [isTest, refreshFromServer]);
+
+  // Keep the samples hidden after the first own project lands, unless the person chose otherwise.
+  useEffect(() => {
+    if (!hydrating && samplesChoice === null && ownProjectCount === 0) setSamplesHidden(true);
+  }, [hydrating, samplesChoice, ownProjectCount, setSamplesHidden]);
+
+  // Only the first screen needs it: ask the server when an agent last connected, on load,
+  // on every live update, and on a slow timer (an agent over stdio sends no event).
+  useEffect(() => {
+    if (connectionMode !== 'server' || agentConnectedAt || ownProjectCount > 0) return;
+    let active = true;
+    const check = () => {
+      fetch('/api/agent-connection', { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((json: unknown) => {
+          if (!active || !json || typeof json !== 'object') return;
+          const { lastConnectedAt: at, client } = json as {
+            lastConnectedAt?: unknown;
+            client?: unknown;
+          };
+          if (typeof at !== 'string') return;
+          setAgentClient(typeof client === 'string' ? client : null);
+          setAgentConnectedAt(at);
+        })
+        .catch(() => undefined);
+    };
+    check();
+    const timer = window.setInterval(check, agentPollMs);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [connectionMode, agentConnectedAt, revision, ownProjectCount, agentPollMs]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      window.localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    if (connectionMode === 'server') return;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [connectionMode, data]);
+
+  const today = useMemo(
+    () => (connectionMode === 'server' ? new Date().toISOString().slice(0, 10) : REFERENCE_TODAY),
+    [connectionMode],
+  );
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  const resetDemo = useCallback(() => {
+    // Live SQLite DB cannot be wiped from the UI (gap_02); use `pnpm db:reset` CLI with automatic backup.
+    if (modeRef.current === 'server') return;
+
+    setPreviewFileId(null);
+
+    setData(INITIAL_WORKSPACE);
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+    pushToast('Sample workspace reset', 'info');
+  }, [pushToast]);
+
+  const getProject = useCallback(
+    (id: string) => data.projects.find((p) => p.id === id),
+    [data.projects],
+  );
+  const getFile = useCallback((id: string) => data.files.find((f) => f.id === id), [data.files]);
+  const getDocument = useCallback(
+    (id: string) => data.documents.find((d) => d.id === id),
+    [data.documents],
+  );
+
+  const togglePinDocument = useCallback(
+    (docId: string) => {
+      setData((prev) => ({
+        ...prev,
+        documents: prev.documents.map((d) => (d.id === docId ? { ...d, pinned: !d.pinned } : d)),
+      }));
+      pushToast('Pinned state updated', 'info');
+      if (modeRef.current === 'server') {
+        track(
+          `pin:${docId}`,
+          fetch(`/api/documents/${encodeURIComponent(docId)}/pin`, { method: 'POST' }).then(() =>
+            refreshFromServer(),
+          ),
+        );
+      }
+    },
+    [pushToast, refreshFromServer, track],
+  );
+
+  const answerDecision = useCallback(
+    (decisionId: string, optionId: string, note?: string) => {
+      const now = new Date().toISOString();
+      setData((prev) => ({
+        ...prev,
+        decisions: prev.decisions.map((d): Decision =>
+          d.id === decisionId
+            ? {
+                ...d,
+                status: 'decided',
+                chosenOptionId: optionId,
+                decidedBy: 'owner',
+                ownerNote: note?.trim() || undefined,
+                updatedAt: now,
+              }
+            : d,
+        ),
+      }));
+      pushToast('Decision recorded');
+      if (modeRef.current === 'server') {
+        track(
+          `decision:${decisionId}`,
+          fetch(`/api/decisions/${encodeURIComponent(decisionId)}/answer`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chosenOptionId: optionId,
+              ownerNote: note?.trim() || undefined,
+            }),
+          }).then(() => refreshFromServer()),
+        );
+      }
+    },
+    [pushToast, refreshFromServer, track],
+  );
+
+  const deferDecision = useCallback(
+    (decisionId: string, note?: string) => {
+      const now = new Date().toISOString();
+      setData((prev) => ({
+        ...prev,
+        decisions: prev.decisions.map((d): Decision =>
+          d.id === decisionId
+            ? {
+                ...d,
+                status: 'deferred',
+                chosenOptionId: undefined,
+                decidedBy: 'owner',
+                ownerNote: note?.trim() || undefined,
+                updatedAt: now,
+              }
+            : d,
+        ),
+      }));
+      pushToast('Decision deferred for later', 'info');
+      if (modeRef.current === 'server') {
+        track(
+          `decision:${decisionId}`,
+          fetch(`/api/decisions/${encodeURIComponent(decisionId)}/defer`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ownerNote: note?.trim() || undefined }),
+          }).then(() => refreshFromServer()),
+        );
+      }
+    },
+    [pushToast, refreshFromServer, track],
+  );
+
+  const declineDecision = useCallback(
+    (decisionId: string, note?: string) => {
+      const now = new Date().toISOString();
+      setData((prev) => ({
+        ...prev,
+        decisions: prev.decisions.map((d): Decision =>
+          d.id === decisionId
+            ? {
+                ...d,
+                status: 'declined',
+                chosenOptionId: undefined,
+                decidedBy: 'owner',
+                ownerNote: note?.trim() || undefined,
+                updatedAt: now,
+              }
+            : d,
+        ),
+      }));
+      pushToast('Decision declined', 'info');
+      if (modeRef.current === 'server') {
+        track(
+          `decision:${decisionId}`,
+          fetch(`/api/decisions/${encodeURIComponent(decisionId)}/decline`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ownerNote: note?.trim() || undefined }),
+          }).then(() => refreshFromServer()),
+        );
+      }
+    },
+    [pushToast, refreshFromServer, track],
+  );
+
+  const reopenDecision = useCallback(
+    (decisionId: string) => {
+      const now = new Date().toISOString();
+      setData((prev) => ({
+        ...prev,
+        decisions: prev.decisions.map((d): Decision =>
+          d.id === decisionId
+            ? {
+                ...d,
+                status: 'open',
+                chosenOptionId: undefined,
+                decidedBy: undefined,
+                updatedAt: now,
+              }
+            : d,
+        ),
+      }));
+      pushToast('Decision reopened', 'info');
+      if (modeRef.current === 'server') {
+        track(
+          `decision:${decisionId}`,
+          fetch(`/api/decisions/${encodeURIComponent(decisionId)}/reopen`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+          }).then(() => refreshFromServer()),
+        );
+      }
+    },
+    [pushToast, refreshFromServer, track],
+  );
+
+  const markProjectViewed = useCallback((projectId: string) => {
+    const now = new Date().toISOString();
+    setData((prev) => ({
+      ...prev,
+      projects: prev.projects.map((p) => (p.id === projectId ? { ...p, lastViewedAt: now } : p)),
+    }));
+    if (modeRef.current === 'server') {
+      void fetch(`/api/projects/${encodeURIComponent(projectId)}/seen`, {
+        method: 'POST',
+        keepalive: true,
+      }).catch(() => {});
+    }
+  }, []);
+
+  const markDocumentViewed = useCallback((docId: string) => {
+    const now = new Date().toISOString();
+    setData((prev) => ({
+      ...prev,
+      documents: prev.documents.map((d) => (d.id === docId ? { ...d, lastViewedAt: now } : d)),
+    }));
+    if (modeRef.current === 'server') {
+      void fetch(`/api/documents/${encodeURIComponent(docId)}/seen`, {
+        method: 'POST',
+        keepalive: true,
+      }).catch(() => {});
+    }
+  }, []);
+
+  const saveDocumentFields = useCallback(
+    async (docId: string, values: DocumentFieldValuesInput): Promise<boolean> => {
+      const now = new Date().toISOString();
+      const applyLocally = (nextFieldValues?: DocumentFieldValuesMap, updatedAt = now) => {
+        setData((prev) => {
+          const targetDoc = prev.documents.find((d) => d.id === docId);
+          if (!targetDoc) return prev;
+          const merged: DocumentFieldValuesMap = nextFieldValues ?? {
+            ...(targetDoc.fieldValues ?? {}),
+          };
+          if (!nextFieldValues) {
+            for (const [k, v] of Object.entries(values)) {
+              merged[k] = { value: v, updatedAt, updatedBy: 'owner' };
+            }
+          }
+          return {
+            ...prev,
+            projects: prev.projects.map((p) =>
+              p.id === targetDoc.projectId ? { ...p, updatedAt } : p,
+            ),
+            documents: prev.documents.map((d) =>
+              d.id === docId ? { ...d, fieldValues: merged, updatedAt } : d,
+            ),
+          };
+        });
+      };
+
+      if (modeRef.current === 'server') {
+        try {
+          const res = await fetch(`/api/documents/${encodeURIComponent(docId)}/fields`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ values }),
+          });
+          if (!res.ok) return false;
+          const json = (await res.json()) as {
+            fieldValues?: DocumentFieldValuesMap;
+            updatedAt?: string;
+          };
+          applyLocally(json.fieldValues, json.updatedAt ?? now);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+
+      applyLocally();
+      return true;
+    },
+    [],
+  );
+
+  const updateProjectAppearance = useCallback(
+    (projectId: string, patch: { icon?: string | null; accent?: AccentColor }) => {
+      setData((prev) => ({
+        ...prev,
+        projects: prev.projects.map((p) => {
+          if (p.id !== projectId) return p;
+          const next = { ...p };
+          if (patch.accent !== undefined) next.accent = patch.accent;
+          if (patch.icon === null) {
+            delete next.icon;
+          } else if (patch.icon !== undefined) {
+            next.icon = patch.icon;
+          }
+          return next;
+        }),
+      }));
+      if (modeRef.current === 'server') {
+        track(
+          `appearance:${projectId}`,
+          fetch(`/api/projects/${encodeURIComponent(projectId)}/appearance`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(patch),
+          }).then(() => refreshFromServer()),
+        );
+      }
+    },
+    [refreshFromServer, track],
+  );
+
+  const addItemComment = useCallback(
+    async (itemId: string, body: string, to?: string): Promise<ItemComment | null> => {
+      const trimmed = body.trim();
+      if (!trimmed) return null;
+      const recipient = to?.trim() || undefined;
+      const fallback: ItemComment = {
+        id: `cmt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        itemId,
+        author: 'owner',
+        ...(recipient ? { to: recipient } : {}),
+        body: trimmed,
+        createdAt: new Date().toISOString(),
+      };
+
+      const appendComment = (saved: ItemComment) => {
+        setData((prev) => ({
+          ...prev,
+          items: prev.items.map((item) => {
+            if (item.id !== itemId) return item;
+            const existing = item.comments ?? [];
+            if (existing.some((c) => c.id === saved.id)) return item;
+            return { ...item, comments: [...existing, saved] };
+          }),
+        }));
+      };
+
+      if (modeRef.current === 'server') {
+        try {
+          const res = await fetch(`/api/items/${encodeURIComponent(itemId)}/comments`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(recipient ? { body: trimmed, to: recipient } : { body: trimmed }),
+          });
+          if (!res.ok) {
+            pushToast('Could not save comment', 'info');
+            return null;
+          }
+          const json = (await res.json()) as { comment?: ItemComment };
+          const saved = json.comment ?? fallback;
+          appendComment(saved);
+          void refreshFromServer();
+          return saved;
+        } catch {
+          pushToast('Could not save comment', 'info');
+          return null;
+        }
+      }
+
+      appendComment(fallback);
+      return fallback;
+    },
+    [pushToast, refreshFromServer],
+  );
+
+  const addThreadComment = useCallback(
+    async (
+      target: { kind: 'document' | 'decision'; id: string },
+      body: string,
+      to?: string,
+    ): Promise<ThreadComment | null> => {
+      const trimmed = body.trim();
+      if (!trimmed) return null;
+      const recipient = to?.trim() || undefined;
+      const now = new Date().toISOString();
+      const localId = `cmt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const append = (saved: ThreadComment) => {
+        setData((prev) =>
+          target.kind === 'document'
+            ? {
+                ...prev,
+                documents: prev.documents.map((doc) => {
+                  if (doc.id !== target.id) return doc;
+                  const existing = doc.comments ?? [];
+                  if (existing.some((c) => c.id === saved.id)) return doc;
+                  return { ...doc, comments: [...existing, { ...saved, documentId: doc.id }] };
+                }),
+              }
+            : {
+                ...prev,
+                decisions: prev.decisions.map((dec) => {
+                  if (dec.id !== target.id) return dec;
+                  const existing = dec.comments ?? [];
+                  if (existing.some((c) => c.id === saved.id)) return dec;
+                  return { ...dec, comments: [...existing, { ...saved, decisionId: dec.id }] };
+                }),
+              },
+        );
+      };
+      const fallback: ThreadComment = {
+        id: localId,
+        author: 'owner',
+        ...(recipient ? { to: recipient } : {}),
+        body: trimmed,
+        createdAt: now,
+      };
+      if (modeRef.current === 'server') {
+        const path = target.kind === 'document' ? 'documents' : 'decisions';
+        try {
+          const res = await fetch(`/api/${path}/${encodeURIComponent(target.id)}/comments`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(recipient ? { body: trimmed, to: recipient } : { body: trimmed }),
+          });
+          if (!res.ok) {
+            pushToast('Could not save comment', 'info');
+            return null;
+          }
+          const json = (await res.json()) as { comment?: ThreadComment };
+          const saved = json.comment ?? fallback;
+          append(saved);
+          void refreshFromServer();
+          return saved;
+        } catch {
+          pushToast('Could not save comment', 'info');
+          return null;
+        }
+      }
+      append(fallback);
+      return fallback;
+    },
+    [pushToast, refreshFromServer],
+  );
+
+  const resolveComment = useCallback(
+    (commentId: string) => {
+      const now = new Date().toISOString();
+      const mark = <C extends { id: string; resolvedAt?: string; resolvedBy?: string }>(
+        list: C[] | undefined,
+      ): C[] | undefined =>
+        list?.some((c) => c.id === commentId)
+          ? list.map((c) =>
+              c.id === commentId && !c.resolvedAt ? { ...c, resolvedAt: now, resolvedBy: 'owner' } : c,
+            )
+          : list;
+      setData((prev) => ({
+        ...prev,
+        items: prev.items.map((i) => {
+          const comments = mark(i.comments);
+          return comments === i.comments ? i : { ...i, comments };
+        }),
+        documents: prev.documents.map((d) => {
+          const comments = mark(d.comments);
+          return comments === d.comments ? d : { ...d, comments };
+        }),
+        decisions: prev.decisions.map((d) => {
+          const comments = mark(d.comments);
+          return comments === d.comments ? d : { ...d, comments };
+        }),
+      }));
+      if (modeRef.current === 'server') {
+        track(
+          `comment:${commentId}`,
+          fetch(`/api/comments/${encodeURIComponent(commentId)}/resolve`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+          })
+            .then((res) => {
+              if (!res.ok) pushToast('Could not mark the comment resolved', 'info');
+            })
+            .then(() => refreshFromServer()),
+        );
+      }
+    },
+    [pushToast, refreshFromServer, track],
+  );
+
+  const shownData = useMemo(
+    () => (samplesHidden ? withoutSamples(data) : data),
+    [data, samplesHidden],
+  );
+  const sampleProjectCount = useMemo(
+    () => data.projects.filter((p) => p.isSample).length,
+    [data.projects],
+  );
+  const exampleProjectId = useMemo(
+    () => data.projects.find((p) => p.isSample)?.id ?? null,
+    [data.projects],
+  );
+
+  const editWorkspace = useCallback((fn: (prev: WorkspaceData) => WorkspaceData) => {
+    setData((prev) => fn(prev));
+  }, []);
+  const refreshWorkspace = useCallback(() => refreshFromServer(), [refreshFromServer]);
+
+  const value = useMemo<WorkspaceContextValue>(
+    () => ({
+      data: shownData,
+      sampleProjectCount,
+      samplesHidden,
+      setSamplesHidden,
+      ownProjectCount,
+      exampleProjectId,
+      agentConnectedAt,
+      agentClient,
+      today,
+      theme,
+      connectionMode,
+      hydrating,
+      sseConnected,
+      revision,
+      toggleTheme,
+      resetDemo,
+      getProject,
+      getFile,
+      getDocument,
+      togglePinDocument,
+      answerDecision,
+      deferDecision,
+      declineDecision,
+      reopenDecision,
+      markProjectViewed,
+      markDocumentViewed,
+      saveDocumentFields,
+      updateProjectAppearance,
+      addItemComment,
+      addThreadComment,
+      resolveComment,
+      previewFileId,
+      openFilePreview: (fileId) => setPreviewFileId(fileId),
+      closeFilePreview: () => setPreviewFileId(null),
+      pending,
+      isPending,
+      editWorkspace,
+      refreshWorkspace,
+      toasts,
+      pushToast,
+    }),
+    [
+      shownData,
+      sampleProjectCount,
+      samplesHidden,
+      setSamplesHidden,
+      ownProjectCount,
+      exampleProjectId,
+      agentConnectedAt,
+      agentClient,
+      today,
+      theme,
+      connectionMode,
+      hydrating,
+      sseConnected,
+      revision,
+      toggleTheme,
+      resetDemo,
+      getProject,
+      getFile,
+      getDocument,
+      togglePinDocument,
+      answerDecision,
+      deferDecision,
+      declineDecision,
+      reopenDecision,
+      markProjectViewed,
+      markDocumentViewed,
+      saveDocumentFields,
+      updateProjectAppearance,
+      addItemComment,
+      addThreadComment,
+      resolveComment,
+      previewFileId,
+      pending,
+      isPending,
+      editWorkspace,
+      refreshWorkspace,
+      toasts,
+      pushToast,
+    ],
+  );
+
+  return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
+}
+
+export function useWorkspace(): WorkspaceContextValue {
+  const ctx = useContext(WorkspaceContext);
+  if (!ctx) throw new Error('useWorkspace must be used inside WorkspaceProvider');
+  return ctx;
+}
+
+export function findItem(items: readonly Item[], id: string | null): Item | undefined {
+  if (!id) return undefined;
+  return items.find((i) => i.id === id);
+}

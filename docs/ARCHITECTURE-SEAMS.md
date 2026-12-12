@@ -1,0 +1,160 @@
+# Pharos Architecture Extension Seams
+
+Pharos ships as a single local-first Node.js server backed by SQLite, while exposing three narrow extension seams in `@pharos/server` and `@pharos/schema`. Custom deployments (self-hosted reverse proxies, embedded integrations, or multi-tenant cloud backends backed by PostgreSQL and object storage) can reuse the HTTP API, live SSE hub, sandboxed report viewer, and 7-tool Streamable HTTP MCP server without duplicating protocol logic or importing `node:sqlite`.
+
+---
+
+## Package Entrypoints
+
+| Import Path                 | Purpose                                                                                                                                             | Loads `node:sqlite`? |
+| :-------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------- |
+| `@pharos/server`            | Storage-agnostic server engine (`createPharosHttpServer`, `createPharosMcpServer`, `SseHub`, `PharosStorePort`, `PharosStoreError`, auth & CSP API) | No                   |
+| `@pharos/server/server-api` | Explicit alias for the SQLite-free server engine barrel (`apps/server/src/server-api.ts`)                                                           | No                   |
+| `@pharos/server/sqlite`     | Default local SQLite implementation (`PharosStore implements PharosStorePort`, `apps/server/src/db.ts`)                                             | Yes                  |
+| `@pharos/schema`            | Shared Zod entity & input schemas, HTML report validator/normalizer/linter, connection helpers, and `buildReportCspHeader`                          | No                   |
+
+---
+
+## Seam 1: Storage Port (`PharosStorePort`)
+
+`createPharosHttpServer`, `createPharosMcpServer`, and `SseHub` depend only on the `PharosStorePort` TypeScript interface (`apps/server/src/store-interface.ts`) rather than the concrete SQLite `PharosStore` class.
+
+### Sync and Async Backends (`MaybePromise<T>`)
+
+Every read and write method on `PharosStorePort` returns `MaybePromise<T>` (`T | Promise<T>`):
+
+- **Synchronous local adapters** (such as the built-in `node:sqlite` `PharosStore`) return plain values directly without breaking existing callers.
+- **Asynchronous remote adapters** (such as PostgreSQL + S3/R2 object storage) return `Promise<T>`, and every HTTP route and MCP tool handler awaits the store method cleanly.
+
+`getDataVersion(): number` remains synchronous because `SseHub` reads it in its constructor, on broadcasts, and during lightweight change polling. Non-SQLite adapters can return an in-memory monotonic counter or constant `0` and call `handle.sseHub.broadcast(reason, meta)` whenever external changes arrive (for example from a database pub/sub listener).
+
+### Required Surface
+
+A `PharosStorePort` implementation provides:
+
+- **Reads:** `getWorkspace`, `listProjectsSummary`, `getProjectSnapshot`, `listInbox`, `getDocumentHtml`, `getStoredFileContent`
+- **MCP / Shared Mutations:** `upsertProgress`, `publishDocument`, `attachFile`, `askDecision`
+- **Viewer Mutations:** `addItemComment`, `addDocumentComment`, `addDecisionComment`, `resolveComment`, `createRequest`, `dismissRequest`, `answerDecision`, `deferDecision`, `declineDecision`, `reopenDecision`, `markProjectViewed`, `markDocumentViewed`, `updateDocumentFields`, `togglePinDocument`, `createProject`, `updateProject`, `deleteProject`, `reorderSidebar`, `renameSection`, `deleteSection`, `updateProjectAppearance`, `updateProjectParent`, `updateFileLocation`
+- **HTTP-Only Owner Controls:** `renameDocument`, `deleteDocument`, `renameItem`, `deleteItem`, `setArchived`, `renameTopic`
+- **Lifecycle & Live Updates:** `close`, `getDataVersion`
+
+### Optional Capabilities & Graceful Degradation
+
+Filesystem- and SQLite-specific capabilities are optional on `PharosStorePort` so hosted backends do not need to emulate local disk layout:
+
+| Optional Member                                             | Behavior When Provided                                                                                                      | Behavior When Omitted                                                                                                                    |
+| :---------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------- |
+| `paths?: PharosPaths`                                       | Authenticated `/api/health` surfaces `homeDir`, `dbPath`, `filesDir`, `backupsDir`; agent connections use `paths.homeDir`.  | Local path fields are omitted from `/api/health`; agent connections fall back to in-memory state.                                        |
+| `getStorageHealth?()`                                       | Authenticated `/api/health` surfaces `storageBackend`, any returned paths, and `backups` (`backupCount`, `latestBackupAt`). | Falls back to `paths` and `listBackups()` when present; otherwise omits storage-specific fields.                                         |
+| `listBackups?()`                                            | Authenticated `/api/health` counts local backup files and reads the newest file's `mtime`.                                  | `backupCount` and `latestBackupAt` are omitted unless supplied by `getStorageHealth()`.                                                  |
+| `writeSnapshot?(dest)`                                      | `GET /api/backup` writes a consistent SQLite snapshot and streams it as `application/vnd.sqlite3` (`pharos-backup-*.db`).   | `GET /api/backup` returns HTTP `501 Not Implemented` (recommended for non-SQLite backends using external backups or managed cloud PITR). |
+| `readAgentConnection?()` & `recordAgentConnection?(client)` | Implement both together to persist MCP client connection metadata in your backend (e.g., database or cache).                | If either method is omitted, falls back to `<paths.homeDir>/agent-connection.json` when `paths` exists, or server-lifetime memory.       |
+
+### Validation & Error Mapping Contract
+
+`createPharosHttpServer` maps errors thrown by a `PharosStorePort` implementation as follows:
+
+- `PharosStoreError(message, statusCode)` → JSON `{ "error": message }` with HTTP `statusCode` (`400`, `404`, `409`, `428`, etc.).
+- `ZodError` (from validating payloads with `@pharos/schema` `*InputSchema.parse(...)`) → JSON `{ "error": "Validation failed", "issues": [...] }` with HTTP `400`.
+- Any other thrown error → JSON `{ "error": message }` with HTTP `500`.
+
+Inside MCP tool handlers, thrown errors are caught and returned as structured MCP tool error results (`isError: true`).
+
+### Embedding Example
+
+```ts
+import {
+  createPharosHttpServer,
+  PharosStoreError,
+  type PharosStorePort,
+} from '@pharos/server/server-api';
+
+const store: PharosStorePort = createMyCustomStore();
+
+const handle = createPharosHttpServer({
+  store,
+  reportFrameAncestors: ['https://app.example.com'],
+  authenticate: async (req, ctx) => verifySessionOrApiKey(req, ctx),
+});
+
+const { url } = await handle.listen(4310, '127.0.0.1');
+console.log(`Pharos server engine listening at ${url}`);
+```
+
+---
+
+## Seam 2: Authentication (`PharosAuthHook` & `PHAROS_AUTH_TOKEN`)
+
+Pharos supports two authentication layers in `createPharosHttpServer`:
+
+### 1. Built-In Shared Secret (`PHAROS_AUTH_TOKEN` + `PHAROS_AUTH_SCOPE`)
+
+For self-hosted deployments using the default CLI (`apps/server/src/index.ts`):
+
+- `PHAROS_AUTH_TOKEN`: enables constant-time SHA-256 token verification (`constantTimeTokenEquals`).
+- `PHAROS_AUTH_SCOPE=all` _(default)_: protects `/mcp` (`Authorization: Bearer <token>` only — Basic is rejected on `/mcp`) plus UI, `/api/*`, and `/reports/*` (`Bearer` or browser HTTP Basic with password = token).
+- `PHAROS_AUTH_SCOPE=mcp`: protects `/mcp` (`Bearer`) only, allowing an upstream SSO reverse proxy to handle browser routes.
+
+### 2. Custom Auth Hook (`PharosAuthHook`)
+
+Pass `authenticate` to `createPharosHttpServer` to integrate custom identity providers, session cookies, JWTs, or per-tenant API keys:
+
+```ts
+export interface PharosAuthContext {
+  pathname: string;
+  method: string;
+  isMcp: boolean;
+  isHealth: boolean;
+}
+
+export type PharosAuthHook = (
+  req: IncomingMessage,
+  ctx: PharosAuthContext,
+) => boolean | Promise<boolean>;
+```
+
+When `authenticate` is supplied, it overrides built-in `authToken` checks for every route. Returning `false` yields:
+
+- HTTP `401` JSON-RPC error (`-32001`) with `WWW-Authenticate: Bearer realm="Pharos MCP"` on `/mcp`.
+- HTTP `401` JSON `{ "error": "Unauthorized" }` on `/api/*` and plain text `Unauthorized` on UI/report routes with `WWW-Authenticate: Basic realm="Pharos", charset="UTF-8"`.
+
+### `/api/health` Liveness & Redaction Contract
+
+`GET /api/health` always responds with HTTP `200` so container health checks and uptime probes succeed without credentials:
+
+- **Unauthenticated callers** (or when a custom `authenticate` hook throws) receive only non-sensitive liveness metadata: `ok`, `version`, optional `commitSha` / `envLabel`, `authRequired`, optional `authScope`, `mcpEndpoint`, and `toolCount`.
+- **Authenticated callers** additionally receive storage metadata (`storageBackend`, optional local paths and backup counts), `tools`, and `sseClients`.
+
+---
+
+## Seam 3: Report Embedding & CSP (`buildReportCspHeader` & `PHAROS_REPORT_FRAME_ANCESTORS`)
+
+Visual reports served from `/reports/:docId` are isolated with a strict Content Security Policy:
+
+```text
+default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; frame-ancestors 'self' http://localhost:* http://127.0.0.1:*;
+```
+
+When the web UI and report sandbox are served from distinct origins (for example a dedicated report origin for stronger iframe isolation), extend `frame-ancestors` explicitly:
+
+- **CLI / Environment:** set `PHAROS_REPORT_FRAME_ANCESTORS` to a space- or comma-separated list of origins (e.g., `https://app.example.com,https://preview.example.com:8443`).
+- **Programmatic:** pass `reportFrameAncestors: ['https://app.example.com']` to `createPharosHttpServer`, or call `buildReportCspHeader(origins)` directly from `@pharos/schema` or `@pharos/server`.
+
+### Origin Validation Rules
+
+`buildReportCspHeader` validates every entry strictly and throws at startup if any origin is malformed:
+
+- Only explicit `http://` or `https://` `scheme://host[:port]` origins are accepted (including bracketed IPv6 literals).
+- Wildcards (`*`), paths (`/app`), query strings, non-HTTP schemes (`javascript:`), CSP delimiter characters (`;`), and ports outside `1–65535` are rejected.
+- Trailing slashes are stripped and duplicate origins are deduplicated automatically.
+
+---
+
+## Invariants Preserved Across All Adapters
+
+Regardless of which storage backend, auth hook, or CSP origins you configure:
+
+1. **Fixed 7-tool MCP surface:** `list_projects`, `project_snapshot`, `list_inbox`, `upsert_progress`, `publish_document`, `attach_file`, and `ask_decision` (zero `.default(...)` on published MCP input schemas).
+2. **Owner read-state privacy:** `lastViewedAt` and `previousLastViewedAt` are stripped from all MCP tool responses (`OWNER_READ_STATE_KEYS`).
+3. **Owner-only destructive actions:** renaming, archiving, and deleting reports or tasks remain HTTP-only routes (`DELETE` requires `?confirm=1`) and are never exposed as MCP tools.
+4. **Report safety:** the MCP `publish_document` handler validates every submitted report with `validateVisualReportHtml` before calling the store, and `GET /reports/:docId` normalizes via `normalizeVisualReportHtml`, wraps with `withPharosFrameStyle`, and sends `buildReportCspHeader` regardless of storage backend (custom adapters that also accept out-of-band report writes should run `validateVisualReportHtml` in `publishDocument` as well).

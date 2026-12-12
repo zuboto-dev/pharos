@@ -25,7 +25,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-desktop-${{ github.ref }}
+  group: release-desktop
   cancel-in-progress: false
 
 jobs:
@@ -42,7 +42,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Setup pnpm
@@ -64,6 +64,16 @@ jobs:
           INPUT_DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
+          # Refresh tags so existing-tag checks reflect remote truth, not a stale checkout snapshot
+          git fetch origin --tags --force
+
+          # If manually dispatched for an already-created tag, check out that exact tag commit
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
+            if git rev-parse -q --verify "refs/tags/${INPUT_TAG}^{commit}" >/dev/null; then
+              git checkout --detach "refs/tags/${INPUT_TAG}^{commit}"
+            fi
+          fi
+
           VERSION="$(node -p "require('./package.json').version")"
           SCHEMA_VERSION="$(node -p "require('./packages/schema/package.json').version")"
           SERVER_VERSION="$(node -p "require('./apps/server/package.json').version")"

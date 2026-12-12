@@ -28,6 +28,7 @@ const REQUIRED_SERVER_DIST_FILES = [
   'auth.js',
   'db.js',
   'events.js',
+  'friction-ledger.js',
   'http.js',
   'index.js',
   'mcp.js',

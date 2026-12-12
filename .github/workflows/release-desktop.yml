@@ -67,10 +67,12 @@ jobs:
           # Refresh tags so existing-tag checks reflect remote truth, not a stale checkout snapshot
           git fetch origin --tags --force
 
-          # If manually dispatched for an already-created tag, check out that exact tag commit
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
-            if git rev-parse -q --verify "refs/tags/${INPUT_TAG}^{commit}" >/dev/null; then
-              git checkout --detach "refs/tags/${INPUT_TAG}^{commit}"
+          # If manually dispatched (with explicit tag or blank tag defaulting to v<package.json version>),
+          # check out that exact tag commit when the tag already exists on remote
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TARGET_TAG="${INPUT_TAG:-v$(node -p "require('./package.json').version")}"
+            if git rev-parse -q --verify "refs/tags/${TARGET_TAG}^{commit}" >/dev/null; then
+              git checkout --detach "refs/tags/${TARGET_TAG}^{commit}"
             fi
           fi
 
@@ -117,11 +119,20 @@ jobs:
           fi
 
           # Fail fast if a published (non-draft) GitHub Release already exists for this tag
-          if EXISTING_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+          RELEASE_ERR="$(mktemp)"
+          if EXISTING_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>"$RELEASE_ERR")"; then
+            rm -f "$RELEASE_ERR"
             if [ "$EXISTING_DRAFT" != "true" ]; then
               echo "::error::Release ${TAG} is already published. Refusing to rebuild or overwrite published binaries; bump package versions for a new tag instead."
               exit 1
             fi
+          elif ! grep -qi "release not found" "$RELEASE_ERR"; then
+            cat "$RELEASE_ERR" >&2
+            rm -f "$RELEASE_ERR"
+            echo "::error::Unable to query existing release state for ${TAG}; failing closed."
+            exit 1
+          else
+            rm -f "$RELEASE_ERR"
           fi
 
           COMMIT_SHA="$(git rev-parse HEAD)"
@@ -346,7 +357,9 @@ jobs:
           IS_DRAFT: ${{ needs.prepare.outputs.is_draft }}
         run: |
           set -euo pipefail
-          if EXISTING_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+          RELEASE_ERR="$(mktemp)"
+          if EXISTING_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>"$RELEASE_ERR")"; then
+            rm -f "$RELEASE_ERR"
             if [ "$EXISTING_DRAFT" != "true" ]; then
               echo "::error::Release ${TAG} is already published. Refusing to overwrite published binaries and checksums; cut a new patch version instead."
               exit 1
@@ -355,7 +368,13 @@ jobs:
             gh release upload "$TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
             edit_flags=(--target "$COMMIT_SHA" --notes-file release-notes.md --prerelease="$IS_PRERELEASE" --draft="$IS_DRAFT")
             gh release edit "$TAG" "${edit_flags[@]}" --repo "$GITHUB_REPOSITORY"
+          elif ! grep -qi "release not found" "$RELEASE_ERR"; then
+            cat "$RELEASE_ERR" >&2
+            rm -f "$RELEASE_ERR"
+            echo "::error::Unable to query existing release state for ${TAG}; failing closed."
+            exit 1
           else
+            rm -f "$RELEASE_ERR"
             flags=()
             if [ "$IS_PRERELEASE" = "true" ]; then
               flags+=(--prerelease)

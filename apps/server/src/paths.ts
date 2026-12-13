@@ -1,4 +1,13 @@
-import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  realpathSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -315,13 +324,15 @@ const MIME_BY_EXT: Record<string, string> = {
   '.xhtml': 'text/plain; charset=utf-8',
 };
 
+export function sanitizeExplicitMimeType(explicit?: string): string | undefined {
+  if (!explicit) return undefined;
+  const cleaned = explicit.replace(/[\r\n\0]+/g, '').trim();
+  return cleaned || undefined;
+}
+
 export function inferMimeType(filename: string, explicit?: string): string {
-  if (explicit && explicit.trim()) {
-    const cleaned = explicit.replace(/[\r\n\0]+/g, '').trim();
-    if (!cleaned) {
-      const ext = extname(filename).toLowerCase();
-      return MIME_BY_EXT[ext] ?? 'application/octet-stream';
-    }
+  const cleaned = sanitizeExplicitMimeType(explicit);
+  if (cleaned) {
     // Prevent active HTML/JS execution through raw file downloads
     if (/text\/html|application\/xhtml|javascript|ecmascript/i.test(cleaned)) {
       return 'text/plain; charset=utf-8';
@@ -391,11 +402,54 @@ export interface FileDeliveryPolicy {
  * - Safe inline preview formats (raster images, video, audio, PDF, plain text/data)
  *   retain inline viewing with strict Content-Security-Policy headers.
  */
-export function classifyFileDeliveryPolicy(filename: string, mimeType: string): FileDeliveryPolicy {
+export interface OpenedRegularFile {
+  fd: number;
+  size: number;
+}
+
+/**
+ * Opens an existing file read-only without following symlinks (`O_NOFOLLOW`) and without
+ * blocking on named pipes/FIFOs (`O_NONBLOCK`), then verifies `fstatSync(fd).isFile()` on the
+ * same open file descriptor so callers read/stream from `fd` with zero TOCTOU reopen.
+ */
+export function openRegularFileReadOnlyNoFollow(absPath: string): OpenedRegularFile {
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const nonBlock = fsConstants.O_NONBLOCK ?? 0;
+  const fd = openSync(absPath, fsConstants.O_RDONLY | noFollow | nonBlock);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      const err = new Error(`Refusing to open non-regular file: ${absPath}`) as NodeJS.ErrnoException;
+      err.code = 'ENOTREG';
+      throw err;
+    }
+    return { fd, size: st.size };
+  } catch (err) {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close failure
+    }
+    throw err;
+  }
+}
+
+export function classifyFileDeliveryPolicy(
+  filename: string,
+  mimeType: string,
+  rawMimeType?: string,
+): FileDeliveryPolicy {
   const mediaType = (mimeType.split(';')[0] ?? '').trim().toLowerCase();
+  const rawMediaType = ((rawMimeType ?? '').split(';')[0] ?? '').trim().toLowerCase();
   const ext = extname(filename).toLowerCase();
 
-  if (ACTIVE_MEDIA_TYPES.has(mediaType) || ACTIVE_EXTENSIONS.has(ext) || mediaType.includes('svg')) {
+  const isActiveMime = (mt: string) =>
+    Boolean(mt) &&
+    (ACTIVE_MEDIA_TYPES.has(mt) ||
+      mt.includes('svg') ||
+      /text\/html|application\/xhtml|javascript|ecmascript/i.test(mt));
+
+  if (isActiveMime(mediaType) || isActiveMime(rawMediaType) || ACTIVE_EXTENSIONS.has(ext)) {
     return {
       disposition: 'attachment',
       csp: "default-src 'none'; sandbox",

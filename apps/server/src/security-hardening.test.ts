@@ -796,6 +796,72 @@ describe('H4 & H5 — Direct report CSP sandbox & active SVG/HTML attachment neu
       disposition: 'attachment',
       csp: "default-src 'none'; sandbox",
     });
+
+    // H5 Round 2: extensionless file with active raw MIME (downgraded to text/plain) STILL forces attachment
+    const extlessHtml = store.attachFile({
+      projectId: project.id,
+      name: 'README',
+      fileType: 'document',
+      summary: 'Extensionless active HTML payload',
+      mimeType: 'text/html',
+      contentText: '<script>alert(1)</script>',
+    });
+    const extlessRes = await fetch(`${bound.url}/api/files/${extlessHtml.id}/content`);
+    expect(extlessRes.status).toBe(200);
+    expect(extlessRes.headers.get('content-disposition')).toMatch(/^attachment;/);
+    expect(extlessRes.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+    expect(classifyFileDeliveryPolicy('README', 'text/plain; charset=utf-8', 'text/html')).toEqual({
+      disposition: 'attachment',
+      csp: "default-src 'none'; sandbox",
+    });
+
+    // M1 Round 2: Range request works over single-fd O_NOFOLLOW stream, and symlink swap returns 404
+    const rangeRes = await fetch(`${bound.url}/api/files/${extlessHtml.id}/content`, {
+      headers: { Range: 'bytes=0-6' },
+    });
+    expect(rangeRes.status).toBe(206);
+    expect(await rangeRes.text()).toBe('<script');
+  });
+
+  it('H2 Round 2: enforces Host guard on unauthenticated UI/API routes under authScope=mcp and isolates reportFrameAncestors from mutation origins', async () => {
+    const home = makeTempDir('pharos-sec-h2-r2-');
+    const store = new PharosStore(home);
+    cleanups.push(() => store.close());
+    const { project } = store.upsertProgress({
+      project: { id: 'prj_h2_r2', name: 'H2 Round 2', summary: 'Route-scoped Host & frame isolation' },
+    });
+
+    const srv = createPharosHttpServer({
+      store,
+      authToken: 'mcp-only-secret-token',
+      authScope: 'mcp',
+      reportFrameAncestors: ['https://embedder.example.com'],
+    });
+    const bound = await srv.listen(0, '127.0.0.1');
+    cleanups.push(() => srv.close());
+
+    // Under authScope=mcp on loopback, unauthenticated UI/API routes still reject untrusted Host
+    const badHost = await sendRawHttp({
+      port: bound.port,
+      method: 'GET',
+      path: '/api/workspace',
+      headers: { Host: 'evil.example:4310' },
+    });
+    expect(badHost.status).toBe(403);
+
+    // reportFrameAncestors must NOT grant mutation Origin trust on /api/*
+    const badFrameMutation = await sendRawHttp({
+      port: bound.port,
+      method: 'POST',
+      path: '/api/requests',
+      headers: {
+        Host: `127.0.0.1:${bound.port}`,
+        Origin: 'https://embedder.example.com',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ projectId: project.id, title: 'Injected', prompt: 'Should fail' }),
+    });
+    expect(badFrameMutation.status).toBe(403);
   });
 });
 

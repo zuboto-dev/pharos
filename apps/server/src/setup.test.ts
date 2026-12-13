@@ -530,4 +530,67 @@ describe('runSetupCommand', () => {
     expect(text).toContain('antigravity|claude|codex|cursor|all');
     expect(text).not.toContain('npx pharos');
   });
+
+  it('H6 & M6 Round 2: rejects inherited remote plaintext HTTP credentials on URL-only update and rejects symlinked managed skill dirs', () => {
+    const fakeHome = makeTempDir('pharos-setup-r2-');
+    mkdirSync(join(fakeHome, '.claude'), { recursive: true });
+    mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+
+    // Pre-existing remote plaintext HTTP config with Bearer token (JSON + Codex TOML)
+    writeFileSync(
+      join(fakeHome, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          pharos: {
+            type: 'http',
+            url: 'http://remote.example.com/mcp',
+            headers: { Authorization: 'Bearer leaked-token' },
+          },
+        },
+      }),
+    );
+    expect(() =>
+      runSetupCommand({
+        userHome: fakeHome,
+        agents: ['claude'],
+        url: 'http://remote.example.com/mcp?v=2',
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/https:\/\//i);
+
+    writeFileSync(
+      join(fakeHome, '.codex', 'config.toml'),
+      [
+        '# pharos:mcp:begin',
+        '[mcp_servers.pharos]',
+        'url = "http://remote.example.com/mcp"',
+        '',
+        '[mcp_servers.pharos.http_headers]',
+        'Authorization = "Bearer leaked-token"',
+        '# pharos:mcp:end',
+        '',
+      ].join('\n'),
+    );
+    expect(() =>
+      runSetupCommand({
+        userHome: fakeHome,
+        agents: ['codex'],
+        url: 'http://remote.example.com/mcp?v=2',
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/https:\/\//i);
+
+    // Symlinked managed skill directory must be refused instead of followed/deleted
+    const decoyDir = makeTempDir('pharos-skill-decoy-');
+    mkdirSync(join(fakeHome, '.claude', 'skills'), { recursive: true });
+    symlinkSync(decoyDir, join(fakeHome, '.claude', 'skills', 'pharos-reporter'));
+    expect(() =>
+      runSetupCommand({
+        userHome: fakeHome,
+        agents: ['claude'],
+        url: 'http://127.0.0.1:4310/mcp',
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/symlink/i);
+  });
 });

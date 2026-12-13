@@ -422,8 +422,19 @@ function writeAtomicTextFile(
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
       if (code === 'EEXIST') {
-        // Keep existing non-symlink backup intact; reject if someone planted a symlink there.
+        // Keep existing non-symlink backup intact, ensure regular file, and tighten mode to 0600.
         assertNotSymlink(bakPath, options?.boundaryDir);
+        const bakStat = lstatSync(bakPath);
+        if (!bakStat.isFile()) {
+          throw new Error(`Refusing to use non-regular backup file: ${bakPath}`);
+        }
+        if (process.platform !== 'win32') {
+          try {
+            chmodSync(bakPath, 0o600);
+          } catch {
+            /* ignore chmod errors on unsupported filesystems */
+          }
+        }
       } else {
         throw err;
       }
@@ -458,7 +469,11 @@ function writeAtomicTextFile(
 }
 
 function isPharosManagedDir(dir: string): boolean {
-  return existsSync(join(dir, MANAGED_SKILL_MARKER));
+  assertNotSymlink(dir);
+  const marker = join(dir, MANAGED_SKILL_MARKER);
+  assertNotSymlink(marker);
+  if (!pathExistsNoFollow(marker)) return false;
+  return lstatSync(marker).isFile();
 }
 
 function syncManagedSkillCopy(
@@ -468,7 +483,8 @@ function syncManagedSkillCopy(
   dryRun: boolean,
   actions: SetupActionRecord[],
 ): void {
-  const existed = existsSync(targetDir);
+  assertNotSymlink(targetDir);
+  const existed = pathExistsNoFollow(targetDir);
   if (existed && !isPharosManagedDir(targetDir)) {
     actions.push({
       client,
@@ -482,6 +498,7 @@ function syncManagedSkillCopy(
 
   if (!dryRun) {
     mkdirSync(dirname(targetDir), { recursive: true });
+    assertNotSymlink(targetDir);
     rmSync(targetDir, { recursive: true, force: true });
     cpSync(sourceDir, targetDir, { recursive: true, dereference: true });
     writeFileSync(
@@ -505,7 +522,8 @@ function removeManagedSkillDir(
   actions: SetupActionRecord[],
   label: string,
 ): void {
-  if (!existsSync(targetDir)) return;
+  assertNotSymlink(targetDir);
+  if (!pathExistsNoFollow(targetDir)) return;
   if (!isPharosManagedDir(targetDir)) {
     actions.push({
       client,
@@ -515,7 +533,10 @@ function removeManagedSkillDir(
     });
     return;
   }
-  if (!dryRun) rmSync(targetDir, { recursive: true, force: true });
+  if (!dryRun) {
+    assertNotSymlink(targetDir);
+    rmSync(targetDir, { recursive: true, force: true });
+  }
   actions.push({
     client,
     action: 'remove',
@@ -619,6 +640,9 @@ function upsertMcpJsonConfig(options: {
   const hasAuthHeader = Boolean(
     nextEntry.headers || nextEntry.http_headers || nextEntry.bearer_token_env_var,
   );
+  if (hasAuthHeader) {
+    assertSafeCredentialUrl(targetUrl);
+  }
   writeAtomicTextFile(configPath, `${JSON.stringify(doc, null, 2)}\n`, dryRun, {
     mode: 0o600,
     backupOnce: existed,
@@ -752,6 +776,9 @@ function upsertCodexMcpToml(options: {
     configPath,
   );
   const hasAuth = Boolean(authValue || bearerTokenEnvVar);
+  if (hasAuth) {
+    assertSafeCredentialUrl(targetUrl);
+  }
   if (merged.changed) {
     writeAtomicTextFile(configPath, merged.content, dryRun, {
       mode: 0o600,
@@ -774,6 +801,34 @@ function upsertCodexMcpToml(options: {
   }
 }
 
+function prevalidateJsonMcpCredTransport(
+  doc: Record<string, unknown>,
+  options: { url?: string; token?: string },
+): void {
+  const servers = doc.mcpServers as Record<string, Record<string, unknown>> | undefined;
+  const entry = servers && typeof servers.pharos === 'object' && servers.pharos !== null ? servers.pharos : undefined;
+  const existingUrl = typeof entry?.url === 'string' ? entry.url : DEFAULT_MCP_URL;
+  const targetUrl = options.url ? validateMcpUrl(options.url) : existingUrl;
+  if (options.token) {
+    assertSafeCredentialUrl(targetUrl);
+    return;
+  }
+  if (!options.url || !entry) return;
+  const existingOrigin = typeof entry.url === 'string' ? extractUrlOrigin(entry.url) : null;
+  const targetOrigin = extractUrlOrigin(targetUrl);
+  const sameOrigin = Boolean(existingOrigin && targetOrigin && existingOrigin === targetOrigin);
+  const hasExistingCreds = Boolean(
+    (typeof entry.headers === 'object' && entry.headers !== null && !Array.isArray(entry.headers)) ||
+      (typeof entry.http_headers === 'object' &&
+        entry.http_headers !== null &&
+        !Array.isArray(entry.http_headers)) ||
+      (typeof entry.bearer_token_env_var === 'string' && entry.bearer_token_env_var.trim()),
+  );
+  if (sameOrigin && hasExistingCreds) {
+    assertSafeCredentialUrl(targetUrl);
+  }
+}
+
 function prevalidateTargets(
   userHome: string,
   targetClients: readonly SupportedAgentClient[],
@@ -792,21 +847,11 @@ function prevalidateTargets(
       if (client === 'antigravity') {
         const mcpPath = join(userHome, '.gemini', 'config', 'mcp_config.json');
         const doc = safeParseJsonConfig(mcpPath, userHome);
-        if (options.token && !options.url) {
-          const servers = doc.mcpServers as Record<string, { url?: unknown }> | undefined;
-          const existingUrl =
-            typeof servers?.pharos?.url === 'string' ? servers.pharos.url : DEFAULT_MCP_URL;
-          assertSafeCredentialUrl(existingUrl);
-        }
+        prevalidateJsonMcpCredTransport(doc, options);
       } else if (client === 'claude') {
         const claudeJson = join(userHome, '.claude.json');
         const doc = safeParseJsonConfig(claudeJson, userHome);
-        if (options.token && !options.url) {
-          const servers = doc.mcpServers as Record<string, { url?: unknown }> | undefined;
-          const existingUrl =
-            typeof servers?.pharos?.url === 'string' ? servers.pharos.url : DEFAULT_MCP_URL;
-          assertSafeCredentialUrl(existingUrl);
-        }
+        prevalidateJsonMcpCredTransport(doc, options);
         const claudeMd = join(userHome, '.claude', 'CLAUDE.md');
         assertNotSymlink(claudeMd, userHome);
         if (pathExistsNoFollow(claudeMd)) {
@@ -835,12 +880,25 @@ function prevalidateTargets(
         if (pathExistsNoFollow(tomlPath)) {
           const rawToml = readNonSymlinkTextFile(tomlPath, userHome);
           upsertManagedBlock(rawToml, CODEX_MCP_BEGIN, CODEX_MCP_END, '', tomlPath);
-          if (options.token && !options.url && rawToml.includes(CODEX_MCP_BEGIN)) {
+          if (rawToml.includes(CODEX_MCP_BEGIN)) {
             const start = rawToml.indexOf(CODEX_MCP_BEGIN);
             const end = rawToml.indexOf(CODEX_MCP_END);
             const slice = end > start ? rawToml.slice(start, end) : '';
-            const urlMatch = slice.match(/^\s*url\s*=\s*"([^"]+)"/m);
-            assertSafeCredentialUrl(urlMatch?.[1] ?? DEFAULT_MCP_URL);
+            const existingUrl = slice.match(/^\s*url\s*=\s*"([^"]+)"/m)?.[1] ?? DEFAULT_MCP_URL;
+            const targetUrl = options.url ? validateMcpUrl(options.url) : existingUrl;
+            if (options.token) {
+              assertSafeCredentialUrl(targetUrl);
+            } else if (options.url) {
+              const existingOrigin = extractUrlOrigin(existingUrl);
+              const targetOrigin = extractUrlOrigin(targetUrl);
+              const hasExistingCreds = Boolean(
+                /^\s*Authorization\s*=\s*"[^"]+"/m.test(slice) ||
+                  /^\s*bearer_token_env_var\s*=\s*"[^"]+"/m.test(slice),
+              );
+              if (existingOrigin && targetOrigin && existingOrigin === targetOrigin && hasExistingCreds) {
+                assertSafeCredentialUrl(targetUrl);
+              }
+            }
           }
         }
       } else if (client === 'cursor') {
@@ -848,12 +906,7 @@ function prevalidateTargets(
         assertNotSymlink(rulePath, userHome);
         const mcpPath = join(userHome, '.cursor', 'mcp.json');
         const doc = safeParseJsonConfig(mcpPath, userHome);
-        if (options.token && !options.url) {
-          const servers = doc.mcpServers as Record<string, { url?: unknown }> | undefined;
-          const existingUrl =
-            typeof servers?.pharos?.url === 'string' ? servers.pharos.url : DEFAULT_MCP_URL;
-          assertSafeCredentialUrl(existingUrl);
-        }
+        prevalidateJsonMcpCredTransport(doc, options);
       }
     }
   } else {

@@ -1,4 +1,12 @@
-import { createReadStream, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  createReadStream,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { dirname, extname, join, relative, resolve } from 'node:path';
@@ -40,7 +48,11 @@ import {
   type AgentConnection,
 } from './agent-connection.js';
 import { createPharosMcpServer } from './mcp.js';
-import { classifyFileDeliveryPolicy, parseImportRoots } from './paths.js';
+import {
+  classifyFileDeliveryPolicy,
+  openRegularFileReadOnlyNoFollow,
+  parseImportRoots,
+} from './paths.js';
 import { parseSearchQueryParams } from './search.js';
 
 const MAX_JSON_BODY_BYTES = 35 * 1024 * 1024; // Supports 25 MB base64 file uploads
@@ -403,11 +415,6 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       ? options.allowedOrigins.map((entry) => normalizeAllowedOrigin(entry))
       : parseAllowedOrigins(process.env['PHAROS_ALLOWED_ORIGINS']),
   );
-  const allAllowedOrigins = new Set<string>(explicitAllowedOrigins);
-  for (const ancestor of options.reportFrameAncestors ?? []) {
-    const trimmed = ancestor.trim();
-    if (trimmed) allAllowedOrigins.add(normalizeAllowedOrigin(trimmed));
-  }
   const importRoots =
     options.importRoots !== undefined
       ? [...options.importRoots]
@@ -512,7 +519,12 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     const authCtx: PharosAuthContext = { pathname, method, isMcp, isHealth };
 
     // ── H2: DNS Rebinding Guard (Host header validation) ────────────────────
-    const enforceHostCheck = allowedHosts.length > 0 || (!authEnabled && isLoopbackHost(boundHost));
+    // Base Host enforcement on whether THIS route requires built-in auth (under authScope='mcp',
+    // UI/API routes remain unauthenticated locally and must still reject untrusted Host headers).
+    const routeAuthRequired =
+      Boolean(customAuth) || (Boolean(normalizedAuthToken) && (isMcp || authScope === 'all'));
+    const enforceHostCheck =
+      allowedHosts.length > 0 || (!routeAuthRequired && isLoopbackHost(boundHost));
     if (enforceHostCheck) {
       const rawHost = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
       if (!isAllowedHostHeader(rawHost, allowedHosts)) {
@@ -547,7 +559,8 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       if (rawOrigin !== undefined) {
         if (
           !parsedOrigin ||
-          (!allAllowedOrigins.has(parsedOrigin) && !isOriginMatchingRequestHost(req, parsedOrigin))
+          (!explicitAllowedOrigins.has(parsedOrigin) &&
+            !isOriginMatchingRequestHost(req, parsedOrigin))
         ) {
           sendForbidden(res, isMcp, 'Forbidden: cross-origin state-changing request rejected.');
           return;
@@ -1074,6 +1087,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const resolvedDesc: {
         file: { name: string };
         mimeType: string;
+        rawMimeType?: string;
         sizeBytes: number;
         absPath?: string;
         buffer?: Buffer;
@@ -1082,74 +1096,123 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         : await Promise.resolve(store.getStoredFileContent(fileId)).then((c) => ({
             file: c.file,
             mimeType: c.mimeType,
+            ...(c.rawMimeType ? { rawMimeType: c.rawMimeType } : {}),
             sizeBytes: c.buffer.byteLength,
             buffer: c.buffer,
           }));
-      const totalSize = resolvedDesc.sizeBytes;
-      const rangeHeader =
-        typeof req.headers['range'] === 'string' ? req.headers['range'] : undefined;
-      const parsedRange = parseSingleByteRange(rangeHeader, totalSize);
 
-      if (parsedRange?.kind === 'unsatisfiable') {
-        res.writeHead(416, {
-          'Accept-Ranges': 'bytes',
-          'Content-Range': `bytes */${totalSize}`,
-          'X-Content-Type-Options': 'nosniff',
-          'Cache-Control': 'private, no-cache',
-        });
-        res.end();
-        return;
-      }
-
-      const deliveryPolicy = classifyFileDeliveryPolicy(
-        resolvedDesc.file.name,
-        resolvedDesc.mimeType,
-      );
-      const baseHeaders: Record<string, string> = {
-        'Content-Type': resolvedDesc.mimeType,
-        'Accept-Ranges': 'bytes',
-        'Content-Disposition': formatContentDisposition(
-          resolvedDesc.file.name,
-          deliveryPolicy.disposition,
-        ),
-        'Content-Security-Policy': deliveryPolicy.csp,
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-        'Cache-Control': 'private, no-cache',
+      // M1: Open and verify regular non-symlink file once via O_NOFOLLOW|O_NONBLOCK, then consume that exact fd.
+      let openedFd: number | null = null;
+      let totalSize = resolvedDesc.sizeBytes;
+      const closeOpenedFd = () => {
+        if (openedFd !== null) {
+          const toClose = openedFd;
+          openedFd = null;
+          try {
+            closeSync(toClose);
+          } catch {
+            // Ignore close failure
+          }
+        }
       };
 
-      const isPartial = parsedRange?.kind === 'range';
-      const start = isPartial ? parsedRange.start : 0;
-      const end = isPartial ? parsedRange.end : Math.max(0, totalSize - 1);
-      const length = totalSize === 0 ? 0 : end - start + 1;
-
-      if (isPartial) {
-        baseHeaders['Content-Range'] = `bytes ${start}-${end}/${totalSize}`;
-      }
-      baseHeaders['Content-Length'] = String(length);
-      res.writeHead(isPartial ? 206 : 200, baseHeaders);
-
-      if (method === 'HEAD' || length === 0) {
-        res.end();
-        return;
-      }
-
       if (resolvedDesc.absPath) {
-        const stream = createReadStream(resolvedDesc.absPath, { start, end });
-        stream.on('error', () => {
-          if (!res.headersSent) res.writeHead(500);
-          res.destroy();
-        });
-        res.on('close', () => {
-          stream.destroy();
-        });
-        stream.pipe(res);
-        return;
+        try {
+          const opened = openRegularFileReadOnlyNoFollow(resolvedDesc.absPath);
+          openedFd = opened.fd;
+          totalSize = opened.size;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if (code === 'ENOENT') {
+            throw new PharosStoreError(
+              `Stored file missing on disk for "${resolvedDesc.file.name}"`,
+              404,
+            );
+          }
+          if (code === 'ELOOP' || code === 'ENOTREG') {
+            throw new PharosStoreError(
+              `Refusing to serve non-regular or symlinked file for "${resolvedDesc.file.name}"`,
+              403,
+            );
+          }
+          throw err;
+        }
       }
 
-      const buf = resolvedDesc.buffer!;
-      res.end(isPartial ? buf.subarray(start, end + 1) : buf);
-      return;
+      try {
+        const rangeHeader =
+          typeof req.headers['range'] === 'string' ? req.headers['range'] : undefined;
+        const parsedRange = parseSingleByteRange(rangeHeader, totalSize);
+
+        if (parsedRange?.kind === 'unsatisfiable') {
+          closeOpenedFd();
+          res.writeHead(416, {
+            'Accept-Ranges': 'bytes',
+            'Content-Range': `bytes */${totalSize}`,
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, no-cache',
+          });
+          res.end();
+          return;
+        }
+
+        const deliveryPolicy = classifyFileDeliveryPolicy(
+          resolvedDesc.file.name,
+          resolvedDesc.mimeType,
+          resolvedDesc.rawMimeType,
+        );
+        const baseHeaders: Record<string, string> = {
+          'Content-Type': resolvedDesc.mimeType,
+          'Accept-Ranges': 'bytes',
+          'Content-Disposition': formatContentDisposition(
+            resolvedDesc.file.name,
+            deliveryPolicy.disposition,
+          ),
+          'Content-Security-Policy': deliveryPolicy.csp,
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'Cache-Control': 'private, no-cache',
+        };
+
+        const isPartial = parsedRange?.kind === 'range';
+        const start = isPartial ? parsedRange.start : 0;
+        const end = isPartial ? parsedRange.end : Math.max(0, totalSize - 1);
+        const length = totalSize === 0 ? 0 : end - start + 1;
+
+        if (isPartial) {
+          baseHeaders['Content-Range'] = `bytes ${start}-${end}/${totalSize}`;
+        }
+        baseHeaders['Content-Length'] = String(length);
+        res.writeHead(isPartial ? 206 : 200, baseHeaders);
+
+        if (method === 'HEAD' || length === 0) {
+          closeOpenedFd();
+          res.end();
+          return;
+        }
+
+        if (openedFd !== null) {
+          const fdToStream = openedFd;
+          openedFd = null; // Ownership transferred to createReadStream (autoClose: true)
+          const stream = createReadStream('', { fd: fdToStream, start, end, autoClose: true });
+          stream.on('error', () => {
+            if (!res.headersSent) res.writeHead(500);
+            res.destroy();
+          });
+          res.on('close', () => {
+            stream.destroy();
+          });
+          stream.pipe(res);
+          return;
+        }
+
+        const buf = resolvedDesc.buffer!;
+        res.end(isPartial ? buf.subarray(start, end + 1) : buf);
+        return;
+      } catch (err) {
+        closeOpenedFd();
+        throw err;
+      }
     }
 
     // ── Owner rename & delete of reports and tasks (HTTP only, never an agent tool) ──

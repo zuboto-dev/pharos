@@ -2942,32 +2942,168 @@ function isCspMetaTag(metaTag: string): boolean {
   return false;
 }
 
+const HTML_RAW_TEXT_TAGS = new Set([
+  'script',
+  'style',
+  'title',
+  'textarea',
+  'xmp',
+  'iframe',
+  'noembed',
+  'noframes',
+  'noscript',
+]);
+
+interface ScannedHtmlTag {
+  name: string;
+  isClosing: boolean;
+  start: number;
+  end: number;
+  raw: string;
+}
+
 /**
- * Strips any author-supplied `<meta http-equiv="Content-Security-Policy" ...>` tags
- * so an untrusted report can never suppress or weaken Pharos's own trusted CSP meta tag.
+ * Lightweight HTML5-aware scanner for document-structure tags (`<html>`, `<head>`, `<meta>`,
+ * `<body>`). Skips comments, declarations, quoted attribute values, and raw-text/RCDATA
+ * element bodies (`<title>`, `<script>`, `<style>`, `<textarea>`, etc.) so `<head>` or `<meta>`
+ * inside titles, comments, scripts, or attribute values cannot fool CSP stripping or injection.
+ */
+function scanHtmlTags(doc: string): ScannedHtmlTag[] {
+  const tags: ScannedHtmlTag[] = [];
+  const len = doc.length;
+  let i = 0;
+
+  while (i < len) {
+    const lt = doc.indexOf('<', i);
+    if (lt === -1) break;
+
+    // HTML comment: <!-- ... -->
+    if (doc.startsWith('<!--', lt)) {
+      const endComment = doc.indexOf('-->', lt + 4);
+      i = endComment === -1 ? len : endComment + 3;
+      continue;
+    }
+
+    // Declaration / bogus comment / processing instruction: <!doctype ...>, <![CDATA[...]]>, <?...?>
+    const next = doc[lt + 1];
+    if (next === '!' || next === '?') {
+      if (doc.startsWith('<![CDATA[', lt)) {
+        const endCdata = doc.indexOf(']]>', lt + 9);
+        i = endCdata === -1 ? len : endCdata + 3;
+        continue;
+      }
+      const gt = doc.indexOf('>', lt + 2);
+      i = gt === -1 ? len : gt + 1;
+      continue;
+    }
+
+    // Check for opening or closing tag name: <[ / ]ASCII-alpha...
+    let pos = lt + 1;
+    let isClosing = false;
+    if (doc[pos] === '/') {
+      isClosing = true;
+      pos += 1;
+    }
+
+    const nameStart = pos;
+    if (pos >= len || !/[A-Za-z]/.test(doc[pos]!)) {
+      i = lt + 1;
+      continue;
+    }
+    while (pos < len && /[A-Za-z0-9:-]/.test(doc[pos]!)) {
+      pos += 1;
+    }
+    const name = doc.slice(nameStart, pos).toLowerCase();
+
+    // Advance to closing `>` while respecting single- and double-quoted attribute values
+    let quote: '"' | "'" | null = null;
+    while (pos < len) {
+      const ch = doc[pos]!;
+      if (quote) {
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        break;
+      }
+      pos += 1;
+    }
+    if (pos >= len) break;
+
+    const end = pos + 1;
+    const raw = doc.slice(lt, end);
+    tags.push({ name, isClosing, start: lt, end, raw });
+    i = end;
+
+    // Skip entire body of raw-text / RCDATA elements until their matching closing tag
+    if (!isClosing && HTML_RAW_TEXT_TAGS.has(name) && !/\/\s*>$/.test(raw)) {
+      const closeRe = new RegExp(`</${name}(?:[\\s/>]|$)`, 'gi');
+      closeRe.lastIndex = end;
+      const closeMatch = closeRe.exec(doc);
+      if (!closeMatch) {
+        i = len;
+      } else {
+        const closeGt = doc.indexOf('>', closeMatch.index + 2 + name.length);
+        i = closeGt === -1 ? len : closeGt + 1;
+      }
+    }
+  }
+
+  return tags;
+}
+
+/**
+ * Strips any author-supplied `<meta http-equiv="Content-Security-Policy" ...>` tags using
+ * HTML-aware tokenization so an untrusted report can never suppress or weaken Pharos's CSP.
  */
 function stripAuthorCspMetaTags(doc: string): string {
-  return doc.replace(
-    /<meta\b(?:[^>"']|"[^"]*"|'[^']*')*>[ \t]*\r?\n?/gi,
-    (tag) => (isCspMetaTag(tag) ? '' : tag),
-  );
+  const tags = scanHtmlTags(doc);
+  const rangesToRemove: Array<{ start: number; end: number }> = [];
+  for (const tag of tags) {
+    if (!tag.isClosing && tag.name === 'meta' && isCspMetaTag(tag.raw)) {
+      let end = tag.end;
+      while (end < doc.length && (doc[end] === ' ' || doc[end] === '\t')) end += 1;
+      if (doc[end] === '\r' && doc[end + 1] === '\n') end += 2;
+      else if (doc[end] === '\n') end += 1;
+      rangesToRemove.push({ start: tag.start, end });
+    }
+  }
+  if (rangesToRemove.length === 0) return doc;
+  let out = '';
+  let cursor = 0;
+  for (const r of rangesToRemove) {
+    out += doc.slice(cursor, r.start);
+    cursor = r.end;
+  }
+  out += doc.slice(cursor);
+  return out;
 }
 
 function injectCspMetaAtTopOfHead(doc: string, cspTag: string): string {
-  const headScanner = /<!--[\s\S]*?-->|<head\b[^>]*>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = headScanner.exec(doc)) !== null) {
-    if (match[0].startsWith('<!--')) continue;
-    const insertAt = match.index + match[0].length;
+  const tags = scanHtmlTags(doc);
+  let firstHead: ScannedHtmlTag | undefined;
+  let firstHtml: ScannedHtmlTag | undefined;
+  let firstBody: ScannedHtmlTag | undefined;
+
+  for (const tag of tags) {
+    if (tag.isClosing) continue;
+    if (!firstHtml && tag.name === 'html') firstHtml = tag;
+    if (!firstBody && tag.name === 'body') firstBody = tag;
+    if (!firstHead && tag.name === 'head' && !firstBody) {
+      firstHead = tag;
+      break;
+    }
+  }
+
+  if (firstHead) {
+    const insertAt = firstHead.end;
     const nextChar = doc[insertAt];
     const trailing = nextChar === '\n' || nextChar === '\r' ? '' : '\n';
     return `${doc.slice(0, insertAt)}\n${cspTag}${trailing}${doc.slice(insertAt)}`;
   }
 
-  const htmlScanner = /<!--[\s\S]*?-->|<html\b[^>]*>/gi;
-  while ((match = htmlScanner.exec(doc)) !== null) {
-    if (match[0].startsWith('<!--')) continue;
-    const insertAt = match.index + match[0].length;
+  if (firstHtml) {
+    const insertAt = firstHtml.end;
     const nextChar = doc[insertAt];
     const trailing = nextChar === '\n' || nextChar === '\r' ? '' : '\n';
     return `${doc.slice(0, insertAt)}\n<head>\n${cspTag}\n</head>${trailing}${doc.slice(insertAt)}`;
@@ -2978,7 +3114,7 @@ function injectCspMetaAtTopOfHead(doc: string, cspTag: string): string {
 
 export function normalizeVisualReportHtml(html: string, title: string): string {
   let doc = stripAuthorCspMetaTags(html.trim());
-  const hasHtmlRoot = /<html\b/i.test(doc);
+  const hasHtmlRoot = scanHtmlTags(doc).some((t) => !t.isClosing && t.name === 'html');
   const cspTag = `<meta http-equiv="Content-Security-Policy" content="${REPORT_CSP_META}" />`;
 
   if (!hasHtmlRoot) {

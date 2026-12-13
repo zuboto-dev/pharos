@@ -93,4 +93,23 @@ describe('Report CSP sandbox header (H4) and unbypassable offline CSP meta (M2)'
     expect(twice).toBe(normalized);
     expect(twice.match(/<meta\s+http-equiv="Content-Security-Policy"/gi)?.length).toBe(1);
   });
+
+  it('ignores decoy <head> and <html> tags inside <title>, <script>, and quoted attributes (M2 HTML-aware scan)', () => {
+    const trustedTag = `<meta http-equiv="Content-Security-Policy" content="${REPORT_CSP_META}" />`;
+
+    // Decoy <head> inside <title> before a real <head> (or no <head>)
+    const titleDecoy =
+      '<!doctype html><html data-note="<head>"><title><head></title><head><meta name="x" content=">" http-equiv="Content-Security-Policy" /></head><body><main><h1>OK</h1></main></body></html>';
+    const out1 = normalizeVisualReportHtml(titleDecoy, 'Title Decoy');
+    expect(out1).toContain(trustedTag);
+    expect(out1).not.toContain('content=">"');
+    // CSP tag must sit INSIDE the real <head>, NOT inside <title><head></title>
+    const afterTitleClose = out1.indexOf('</title>');
+    expect(out1.indexOf(trustedTag)).toBeGreaterThan(afterTitleClose);
+
+    // Fragment whose only <html>/<head> appears inside <title> must still be wrapped with a real <head> + CSP
+    const fragmentDecoy = '<title><html><head></title><main><h1>Fragment</h1></main>';
+    const out2 = normalizeVisualReportHtml(fragmentDecoy, 'Fragment Decoy');
+    expect(out2).toMatch(/^<!doctype html>\n<html lang="en">\n<head>\n<meta http-equiv="Content-Security-Policy"/);
+  });
 });

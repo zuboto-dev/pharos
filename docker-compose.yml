@@ -19,6 +19,11 @@ services:
       # "all" (default): guards /mcp (Bearer) + UI/API (Bearer or HTTP Basic).
       # "mcp": guards /mcp (Bearer) while an SSO reverse proxy guards UI/API.
       PHAROS_AUTH_SCOPE: '${PHAROS_AUTH_SCOPE:-all}'
+      # Set to "1" ONLY when running behind an isolated SSO reverse proxy with PHAROS_AUTH_SCOPE=mcp
+      # (or in a private airgapped lab) so the container permits 0.0.0.0 bind on Docker's internal bridge.
+      PHAROS_ALLOW_UNAUTHENTICATED_LAN: '${PHAROS_ALLOW_UNAUTHENTICATED_LAN:-}'
+      # Optional comma-separated hostnames allowed in Host header (e.g. pharos.example.com).
+      PHAROS_ALLOWED_HOSTS: '${PHAROS_ALLOWED_HOSTS:-}'
       # Optional environment tag surfaced on /api/health and browser tab title (e.g. STAGING).
       PHAROS_ENV_LABEL: '${PHAROS_ENV_LABEL:-}'
       # Optional extra http(s)://host[:port] origins allowed to frame /reports/:docId.

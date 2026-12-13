@@ -125,6 +125,7 @@ import {
   resolvePharosPaths,
   resolveSafeImportSourcePath,
   resolveSafeStoragePath,
+  sanitizeExplicitMimeType,
   sanitizeSegment,
   slugify,
   type PharosPaths,
@@ -220,12 +221,13 @@ function copyFileSafelyToStorage(
   const destAbs = ensureSafeStorageParentDir(filesDir, storageKey);
   const tmpPath = `${destAbs}.tmp-${randomBytes(8).toString('hex')}`;
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const nonBlock = fsConstants.O_NONBLOCK ?? 0;
 
   let srcFd: number | null = null;
   let dstFd: number | null = null;
   try {
     try {
-      srcFd = openSync(canonicalSourcePath, fsConstants.O_RDONLY | noFollow);
+      srcFd = openSync(canonicalSourcePath, fsConstants.O_RDONLY | noFollow | nonBlock);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
       if (code === 'ENOENT') {
@@ -1335,7 +1337,7 @@ export class PharosStore implements PharosStorePort {
         let storageKey: string | null = null;
         let sizeBytes: number | null = null;
         let sizeLabel = f.sizeLabel;
-        const mimeType = inferMimeType(f.name, f.mimeType);
+        const mimeType = sanitizeExplicitMimeType(f.mimeType) ?? inferMimeType(f.name);
         if (content !== undefined) {
           const buf = typeof content === 'string' ? Buffer.from(content, 'utf-8') : content;
           storageKey = join(
@@ -2938,7 +2940,9 @@ export class PharosStore implements PharosStorePort {
     const fileId = input.id ?? makeId('file');
     const safeName = sanitizeSegment(input.name, 'attachment');
     const fileType = inferFileType(input.name, input.fileType);
-    const mimeType = inferMimeType(input.name, input.mimeType);
+    // Preserve sanitized declared MIME in SQLite so delivery policy can still detect active
+    // types (e.g. text/html on an extensionless file) even while serving downgrades Content-Type.
+    const mimeType = sanitizeExplicitMimeType(input.mimeType) ?? inferMimeType(input.name);
     const now = nowIso();
 
     const willWriteBytes = Boolean(
@@ -4340,6 +4344,7 @@ export class PharosStore implements PharosStorePort {
     return {
       file: this.mapFile(row),
       mimeType: inferMimeType(row.name, row.mime_type ?? undefined),
+      ...(row.mime_type ? { rawMimeType: row.mime_type } : {}),
       sizeBytes: st.size,
       absPath,
     };
@@ -4347,11 +4352,47 @@ export class PharosStore implements PharosStorePort {
 
   getStoredFileContent(fileId: string): StoredFileContent {
     const desc = this.getStoredFileDescriptor(fileId);
-    return {
-      file: desc.file,
-      mimeType: desc.mimeType,
-      buffer: readFileSync(desc.absPath!),
-    };
+    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+    const nonBlock = fsConstants.O_NONBLOCK ?? 0;
+    let fd: number | null = null;
+    try {
+      try {
+        fd = openSync(desc.absPath!, fsConstants.O_RDONLY | noFollow | nonBlock);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'ENOENT') {
+          throw new PharosStoreError(`Stored file missing on disk for "${desc.file.name}"`, 404);
+        }
+        if (code === 'ELOOP') {
+          throw new PharosStoreError(
+            `Refusing to serve symlinked file for "${desc.file.name}"`,
+            403,
+          );
+        }
+        throw err;
+      }
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        throw new PharosStoreError(
+          `Refusing to serve non-regular file for "${desc.file.name}"`,
+          403,
+        );
+      }
+      return {
+        file: desc.file,
+        mimeType: desc.mimeType,
+        ...(desc.rawMimeType ? { rawMimeType: desc.rawMimeType } : {}),
+        buffer: readFileSync(fd),
+      };
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close error
+        }
+      }
+    }
   }
 
   async writeStoredFileContent(
@@ -4427,11 +4468,12 @@ export class PharosStore implements PharosStorePort {
       throw err;
     }
 
-    const rawMime = opts?.mimeType?.split(';')[0]?.trim();
-    const resolvedMime =
+    const rawMime = sanitizeExplicitMimeType(opts?.mimeType?.split(';')[0]);
+    const storedMime =
       rawMime && rawMime !== 'application/octet-stream'
-        ? inferMimeType(row.name, rawMime)
-        : inferMimeType(row.name, row.mime_type ?? undefined);
+        ? rawMime
+        : (row.mime_type ?? inferMimeType(row.name));
+    const resolvedMime = inferMimeType(row.name, storedMime);
     let nextFileType = row.file_type as FileType;
     if (nextFileType === 'document') {
       if (resolvedMime.startsWith('video/')) nextFileType = 'video';
@@ -4447,7 +4489,7 @@ export class PharosStore implements PharosStorePort {
          SET storage_key = ?, size_bytes = ?, size_label = ?, mime_type = ?, file_type = ?, updated_at = ?
          WHERE id = ?`,
       )
-      .run(storageKey, bytesWritten, formatBytes(bytesWritten), resolvedMime, nextFileType, now, fileId);
+      .run(storageKey, bytesWritten, formatBytes(bytesWritten), storedMime, nextFileType, now, fileId);
 
     const updated = this.db.prepare('SELECT * FROM files WHERE id = ?').get(fileId) as unknown as RawFileRow;
     return { file: this.mapFile(updated), projectId: row.project_id };

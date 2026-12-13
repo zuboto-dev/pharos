@@ -72,6 +72,7 @@ export class PharosStoreError extends Error {
 export interface StoredFileContent {
   file: AttachedFile;
   mimeType: string;
+  rawMimeType?: string;
   buffer: Buffer;
 }
 
@@ -82,6 +83,7 @@ export interface StoredFileContent {
 export interface StoredFileDescriptor {
   file: AttachedFile;
   mimeType: string;
+  rawMimeType?: string;
   sizeBytes: number;
   absPath?: string;
   buffer?: Buffer;

@@ -592,5 +592,18 @@ describe('runSetupCommand', () => {
         skillSourceDir: skillDir,
       }),
     ).toThrow(/symlink/i);
+
+    // Symlinked ancestor directory (~/.agents/skills -> decoyDir) must also be refused
+    const fakeHome2 = makeTempDir('pharos-setup-ancestor-symlink-');
+    mkdirSync(join(fakeHome2, '.agents'), { recursive: true });
+    symlinkSync(decoyDir, join(fakeHome2, '.agents', 'skills'));
+    expect(() =>
+      runSetupCommand({
+        userHome: fakeHome2,
+        agents: ['codex'],
+        url: 'http://127.0.0.1:4310/mcp',
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/symlink/i);
   });
 });

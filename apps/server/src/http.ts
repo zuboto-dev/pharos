@@ -1118,7 +1118,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
 
       if (resolvedDesc.absPath) {
         try {
-          const opened = openRegularFileReadOnlyNoFollow(resolvedDesc.absPath);
+          const opened = openRegularFileReadOnlyNoFollow(resolvedDesc.absPath, store.paths?.filesDir);
           openedFd = opened.fd;
           totalSize = opened.size;
         } catch (err) {
@@ -1129,7 +1129,11 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
               404,
             );
           }
-          if (code === 'ELOOP' || code === 'ENOTREG') {
+          if (
+            code === 'ELOOP' ||
+            code === 'ENOTREG' ||
+            (err instanceof Error && /Invalid storage path/i.test(err.message))
+          ) {
             throw new PharosStoreError(
               `Refusing to serve non-regular or symlinked file for "${resolvedDesc.file.name}"`,
               403,

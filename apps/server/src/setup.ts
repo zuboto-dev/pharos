@@ -365,6 +365,18 @@ function ensureDir(dir: string, dryRun: boolean, boundaryDir?: string): void {
   if (!dryRun) mkdirSync(dir, { recursive: true });
 }
 
+function enforceFileMode(filePath: string, mode: number): void {
+  if (process.platform === 'win32') return;
+  try {
+    chmodSync(filePath, mode);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    // Only ignore filesystems that do not implement POSIX chmod; fail closed on EPERM/EACCES.
+    if (code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'ENOSYS') return;
+    throw err;
+  }
+}
+
 function writeAtomicTextFile(
   path: string,
   content: string,
@@ -412,13 +424,7 @@ function writeAtomicTextFile(
     const existing = readFileSync(targetPath);
     try {
       writeFileSync(bakPath, existing, { flag: 'wx', mode: 0o600 });
-      if (process.platform !== 'win32') {
-        try {
-          chmodSync(bakPath, 0o600);
-        } catch {
-          /* ignore chmod errors on unsupported filesystems */
-        }
-      }
+      enforceFileMode(bakPath, 0o600);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
       if (code === 'EEXIST') {
@@ -428,13 +434,7 @@ function writeAtomicTextFile(
         if (!bakStat.isFile()) {
           throw new Error(`Refusing to use non-regular backup file: ${bakPath}`);
         }
-        if (process.platform !== 'win32') {
-          try {
-            chmodSync(bakPath, 0o600);
-          } catch {
-            /* ignore chmod errors on unsupported filesystems */
-          }
-        }
+        enforceFileMode(bakPath, 0o600);
       } else {
         throw err;
       }
@@ -449,12 +449,8 @@ function writeAtomicTextFile(
       flag: 'wx',
       ...(effectiveMode !== undefined ? { mode: effectiveMode } : {}),
     });
-    if (effectiveMode !== undefined && process.platform !== 'win32') {
-      try {
-        chmodSync(tmpPath, effectiveMode);
-      } catch {
-        /* ignore chmod errors on unsupported filesystems */
-      }
+    if (effectiveMode !== undefined) {
+      enforceFileMode(tmpPath, effectiveMode);
     }
     assertNotSymlink(targetPath, options?.boundaryDir);
     renameSync(tmpPath, targetPath);
@@ -468,10 +464,10 @@ function writeAtomicTextFile(
   }
 }
 
-function isPharosManagedDir(dir: string): boolean {
-  assertNotSymlink(dir);
+function isPharosManagedDir(dir: string, boundaryDir?: string): boolean {
+  assertNotSymlink(dir, boundaryDir);
   const marker = join(dir, MANAGED_SKILL_MARKER);
-  assertNotSymlink(marker);
+  assertNotSymlink(marker, boundaryDir);
   if (!pathExistsNoFollow(marker)) return false;
   return lstatSync(marker).isFile();
 }
@@ -482,10 +478,11 @@ function syncManagedSkillCopy(
   client: SupportedAgentClient,
   dryRun: boolean,
   actions: SetupActionRecord[],
+  boundaryDir?: string,
 ): void {
-  assertNotSymlink(targetDir);
+  assertNotSymlink(targetDir, boundaryDir);
   const existed = pathExistsNoFollow(targetDir);
-  if (existed && !isPharosManagedDir(targetDir)) {
+  if (existed && !isPharosManagedDir(targetDir, boundaryDir)) {
     actions.push({
       client,
       action: 'preserve',
@@ -497,8 +494,9 @@ function syncManagedSkillCopy(
   }
 
   if (!dryRun) {
+    assertNotSymlink(dirname(targetDir), boundaryDir);
     mkdirSync(dirname(targetDir), { recursive: true });
-    assertNotSymlink(targetDir);
+    assertNotSymlink(targetDir, boundaryDir);
     rmSync(targetDir, { recursive: true, force: true });
     cpSync(sourceDir, targetDir, { recursive: true, dereference: true });
     writeFileSync(
@@ -521,10 +519,11 @@ function removeManagedSkillDir(
   dryRun: boolean,
   actions: SetupActionRecord[],
   label: string,
+  boundaryDir?: string,
 ): void {
-  assertNotSymlink(targetDir);
+  assertNotSymlink(targetDir, boundaryDir);
   if (!pathExistsNoFollow(targetDir)) return;
-  if (!isPharosManagedDir(targetDir)) {
+  if (!isPharosManagedDir(targetDir, boundaryDir)) {
     actions.push({
       client,
       action: 'preserve',
@@ -534,7 +533,7 @@ function removeManagedSkillDir(
     return;
   }
   if (!dryRun) {
-    assertNotSymlink(targetDir);
+    assertNotSymlink(targetDir, boundaryDir);
     rmSync(targetDir, { recursive: true, force: true });
   }
   actions.push({
@@ -845,10 +844,15 @@ function prevalidateTargets(
   if (!options.uninstall) {
     for (const client of targetClients) {
       if (client === 'antigravity') {
+        assertNotSymlink(
+          join(userHome, '.gemini', 'config', 'plugins', 'pharos', 'skills', 'pharos-reporter'),
+          userHome,
+        );
         const mcpPath = join(userHome, '.gemini', 'config', 'mcp_config.json');
         const doc = safeParseJsonConfig(mcpPath, userHome);
         prevalidateJsonMcpCredTransport(doc, options);
       } else if (client === 'claude') {
+        assertNotSymlink(join(userHome, '.claude', 'skills', 'pharos-reporter'), userHome);
         const claudeJson = join(userHome, '.claude.json');
         const doc = safeParseJsonConfig(claudeJson, userHome);
         prevalidateJsonMcpCredTransport(doc, options);
@@ -864,6 +868,7 @@ function prevalidateTargets(
           );
         }
       } else if (client === 'codex') {
+        assertNotSymlink(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
         const agentsMd = join(userHome, '.codex', 'AGENTS.md');
         assertNotSymlink(agentsMd, userHome);
         if (pathExistsNoFollow(agentsMd)) {
@@ -902,6 +907,7 @@ function prevalidateTargets(
           }
         }
       } else if (client === 'cursor') {
+        assertNotSymlink(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
         const rulePath = join(userHome, '.cursor', 'rules', 'pharos.mdc');
         assertNotSymlink(rulePath, userHome);
         const mcpPath = join(userHome, '.cursor', 'mcp.json');
@@ -911,7 +917,10 @@ function prevalidateTargets(
     }
   } else {
     for (const client of targetClients) {
-      if (client === 'claude') {
+      if (client === 'antigravity') {
+        assertNotSymlink(join(userHome, '.gemini', 'config', 'plugins', 'pharos'), userHome);
+      } else if (client === 'claude') {
+        assertNotSymlink(join(userHome, '.claude', 'skills', 'pharos-reporter'), userHome);
         const claudeMd = join(userHome, '.claude', 'CLAUDE.md');
         assertNotSymlink(claudeMd, userHome);
         if (pathExistsNoFollow(claudeMd)) {
@@ -923,6 +932,7 @@ function prevalidateTargets(
           );
         }
       } else if (client === 'codex') {
+        assertNotSymlink(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
         const agentsMd = join(userHome, '.codex', 'AGENTS.md');
         assertNotSymlink(agentsMd, userHome);
         if (pathExistsNoFollow(agentsMd)) {
@@ -933,6 +943,9 @@ function prevalidateTargets(
             agentsMd,
           );
         }
+      } else if (client === 'cursor') {
+        assertNotSymlink(join(userHome, '.cursor', 'rules', 'pharos.mdc'), userHome);
+        assertNotSymlink(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
       }
     }
   }
@@ -1007,6 +1020,7 @@ function setupAntigravity(
     'antigravity',
     opts.dryRun,
     actions,
+    userHome,
   );
 
   const hooksJsonPath = join(pluginDir, 'hooks.json');
@@ -1075,8 +1089,9 @@ function setupAntigravity(
 function uninstallAntigravity(userHome: string, dryRun: boolean, actions: SetupActionRecord[]): void {
   const configDir = join(userHome, '.gemini', 'config');
   const pluginDir = join(configDir, 'plugins', 'pharos');
-  if (existsSync(pluginDir)) {
-    if (!isPharosManagedDir(pluginDir)) {
+  assertNotSymlink(pluginDir, userHome);
+  if (pathExistsNoFollow(pluginDir)) {
+    if (!isPharosManagedDir(pluginDir, userHome)) {
       actions.push({
         client: 'antigravity',
         action: 'preserve',
@@ -1123,6 +1138,7 @@ function setupClaude(
     'claude',
     opts.dryRun,
     actions,
+    userHome,
   );
 
   const claudeMdPath = join(userHome, '.claude', 'CLAUDE.md');
@@ -1169,6 +1185,7 @@ function uninstallClaude(userHome: string, dryRun: boolean, actions: SetupAction
     dryRun,
     actions,
     'Claude pharos-reporter skill',
+    userHome,
   );
   const claudeMdPath = join(userHome, '.claude', 'CLAUDE.md');
   assertNotSymlink(claudeMdPath, userHome);
@@ -1213,6 +1230,7 @@ function setupCodex(
       'codex',
       opts.dryRun,
       actions,
+      userHome,
     );
   }
 
@@ -1283,6 +1301,7 @@ function uninstallCodex(
       dryRun,
       actions,
       'shared pharos-reporter skill',
+      userHome,
     );
   } else {
     const sharedSkill = join(userHome, '.agents', 'skills', 'pharos-reporter');
@@ -1352,6 +1371,7 @@ function setupCursor(
       'cursor',
       opts.dryRun,
       actions,
+      userHome,
     );
   }
 
@@ -1374,7 +1394,8 @@ function uninstallCursor(
   actions: SetupActionRecord[],
 ): void {
   const rulePath = join(userHome, '.cursor', 'rules', 'pharos.mdc');
-  if (existsSync(rulePath)) {
+  assertNotSymlink(rulePath, userHome);
+  if (pathExistsNoFollow(rulePath)) {
     if (!dryRun) rmSync(rulePath, { force: true });
     actions.push({
       client: 'cursor',
@@ -1390,6 +1411,7 @@ function uninstallCursor(
       dryRun,
       actions,
       'shared pharos-reporter skill',
+      userHome,
     );
   } else {
     const sharedSkill = join(userHome, '.agents', 'skills', 'pharos-reporter');

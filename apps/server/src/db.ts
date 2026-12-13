@@ -121,6 +121,7 @@ import {
   formatBytes,
   inferFileType,
   inferMimeType,
+  openRegularFileReadOnlyNoFollow,
   parseImportRoots,
   resolvePharosPaths,
   resolveSafeImportSourcePath,
@@ -4352,31 +4353,22 @@ export class PharosStore implements PharosStorePort {
 
   getStoredFileContent(fileId: string): StoredFileContent {
     const desc = this.getStoredFileDescriptor(fileId);
-    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-    const nonBlock = fsConstants.O_NONBLOCK ?? 0;
     let fd: number | null = null;
     try {
       try {
-        fd = openSync(desc.absPath!, fsConstants.O_RDONLY | noFollow | nonBlock);
+        fd = openRegularFileReadOnlyNoFollow(desc.absPath!, this.paths.filesDir).fd;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | undefined)?.code;
         if (code === 'ENOENT') {
           throw new PharosStoreError(`Stored file missing on disk for "${desc.file.name}"`, 404);
         }
-        if (code === 'ELOOP') {
+        if (code === 'ELOOP' || code === 'ENOTREG') {
           throw new PharosStoreError(
-            `Refusing to serve symlinked file for "${desc.file.name}"`,
+            `Refusing to serve non-regular or symlinked file for "${desc.file.name}"`,
             403,
           );
         }
         throw err;
-      }
-      const st = fstatSync(fd);
-      if (!st.isFile()) {
-        throw new PharosStoreError(
-          `Refusing to serve non-regular file for "${desc.file.name}"`,
-          403,
-        );
       }
       return {
         file: desc.file,

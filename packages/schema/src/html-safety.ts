@@ -2954,11 +2954,28 @@ const HTML_RAW_TEXT_TAGS = new Set([
   'noscript',
 ]);
 
+const HTML_HEAD_CONTENT_TAGS = new Set([
+  'head',
+  'base',
+  'basefont',
+  'bgsound',
+  'link',
+  'meta',
+  'title',
+  'noscript',
+  'noframes',
+  'style',
+  'script',
+  'template',
+]);
+
 interface ScannedHtmlTag {
   name: string;
   isClosing: boolean;
   start: number;
   end: number;
+  /** For raw-text/RCDATA open tags, points past the matching closing tag (or doc.length if unclosed); otherwise equals `end`. */
+  bodyEnd: number;
   raw: string;
 }
 
@@ -2966,7 +2983,8 @@ interface ScannedHtmlTag {
  * Lightweight HTML5-aware scanner for document-structure tags (`<html>`, `<head>`, `<meta>`,
  * `<body>`). Skips comments, declarations, quoted attribute values, and raw-text/RCDATA
  * element bodies (`<title>`, `<script>`, `<style>`, `<textarea>`, etc.) so `<head>` or `<meta>`
- * inside titles, comments, scripts, or attribute values cannot fool CSP stripping or injection.
+ * inside titles, comments, scripts, or attribute values cannot fool CSP stripping, injection,
+ * or frame-style placement.
  */
 function scanHtmlTags(doc: string): ScannedHtmlTag[] {
   const tags: ScannedHtmlTag[] = [];
@@ -3032,7 +3050,7 @@ function scanHtmlTags(doc: string): ScannedHtmlTag[] {
 
     const end = pos + 1;
     const raw = doc.slice(lt, end);
-    tags.push({ name, isClosing, start: lt, end, raw });
+    let bodyEnd = end;
     i = end;
 
     // Skip entire body of raw-text / RCDATA elements until their matching closing tag
@@ -3041,15 +3059,119 @@ function scanHtmlTags(doc: string): ScannedHtmlTag[] {
       closeRe.lastIndex = end;
       const closeMatch = closeRe.exec(doc);
       if (!closeMatch) {
+        bodyEnd = len;
         i = len;
       } else {
         const closeGt = doc.indexOf('>', closeMatch.index + 2 + name.length);
-        i = closeGt === -1 ? len : closeGt + 1;
+        bodyEnd = closeGt === -1 ? len : closeGt + 1;
+        i = bodyEnd;
       }
     }
+
+    tags.push({ name, isClosing, start: lt, end, bodyEnd, raw });
   }
 
   return tags;
+}
+
+/** True when a slice between tags contains non-whitespace text outside HTML comments and declarations. */
+function hasNonWhitespaceInterTagText(slice: string): boolean {
+  let i = 0;
+  const len = slice.length;
+  while (i < len) {
+    const ch = slice[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
+      i += 1;
+      continue;
+    }
+    if (slice.startsWith('<!--', i)) {
+      const endComment = slice.indexOf('-->', i + 4);
+      if (endComment === -1) return false;
+      i = endComment + 3;
+      continue;
+    }
+    if (slice[i] === '<' && (slice[i + 1] === '!' || slice[i + 1] === '?')) {
+      if (slice.startsWith('<![CDATA[', i)) {
+        const endCdata = slice.indexOf(']]>', i + 9);
+        if (endCdata === -1) return false;
+        i = endCdata + 3;
+        continue;
+      }
+      const gt = slice.indexOf('>', i + 2);
+      if (gt === -1) return false;
+      i = gt + 1;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+interface HtmlDocumentStructure {
+  firstHtml: ScannedHtmlTag | undefined;
+  /** First effective `<head>` open tag that precedes any body-opening tag, stray `</head>`, or inter-tag text. */
+  headOpen: ScannedHtmlTag | undefined;
+  /** First `</head>` closing tag that closes `headOpen` (before any body-opening tag). */
+  headClose: ScannedHtmlTag | undefined;
+  /** Last real `</body>` closing tag. */
+  lastBodyClose: ScannedHtmlTag | undefined;
+  /** End offset of the last closed `<style>...</style>` element. */
+  lastStyleEnd: number;
+}
+
+function analyzeHtmlDocumentStructure(doc: string): HtmlDocumentStructure {
+  const tags = scanHtmlTags(doc);
+  let firstHtml: ScannedHtmlTag | undefined;
+  let headOpen: ScannedHtmlTag | undefined;
+  let headClose: ScannedHtmlTag | undefined;
+  let lastBodyClose: ScannedHtmlTag | undefined;
+  let lastStyleEnd = -1;
+
+  let headStillOpen = true;
+  let prevBodyEnd = 0;
+
+  for (const tag of tags) {
+    if (!firstHtml && !tag.isClosing && tag.name === 'html') {
+      firstHtml = tag;
+    }
+    if (tag.isClosing && tag.name === 'body') {
+      lastBodyClose = tag;
+    }
+    if (!tag.isClosing && tag.name === 'style' && tag.bodyEnd > tag.end) {
+      if (/<\/style[\s/>]*>$/i.test(doc.slice(tag.end, tag.bodyEnd))) {
+        lastStyleEnd = tag.bodyEnd;
+      }
+    }
+
+    if (headStillOpen) {
+      // Any non-whitespace text outside comments/declarations/raw-text before `</head>`
+      // causes HTML5 parsers to implicitly close `<head>` and open `<body>`.
+      if (hasNonWhitespaceInterTagText(doc.slice(prevBodyEnd, tag.start))) {
+        headStillOpen = false;
+      } else if (tag.isClosing) {
+        if (tag.name === 'head') {
+          if (headOpen) headClose = tag;
+          headStillOpen = false;
+        }
+      } else if (tag.name === 'html') {
+        // Root element stays before/around head
+      } else if (tag.name === 'head') {
+        if (!headOpen) headOpen = tag;
+      } else if (!headOpen) {
+        // Any element before an explicit `<head>` (including `<script>`, `<title>`, `<noscript>`,
+        // or `<p>`) means no leading `<head>` precedes it; force creating a leading `<head>` so
+        // CSP `<meta>` is always parsed first inside `<head>` before any script or body content.
+        headStillOpen = false;
+      } else if (!HTML_HEAD_CONTENT_TAGS.has(tag.name)) {
+        // Inside an explicit `<head>`, any body-opening element implicitly closes `<head>`.
+        headStillOpen = false;
+      }
+    }
+
+    prevBodyEnd = tag.bodyEnd;
+  }
+
+  return { firstHtml, headOpen, headClose, lastBodyClose, lastStyleEnd };
 }
 
 /**
@@ -3080,23 +3202,10 @@ function stripAuthorCspMetaTags(doc: string): string {
 }
 
 function injectCspMetaAtTopOfHead(doc: string, cspTag: string): string {
-  const tags = scanHtmlTags(doc);
-  let firstHead: ScannedHtmlTag | undefined;
-  let firstHtml: ScannedHtmlTag | undefined;
-  let firstBody: ScannedHtmlTag | undefined;
+  const { firstHtml, headOpen } = analyzeHtmlDocumentStructure(doc);
 
-  for (const tag of tags) {
-    if (tag.isClosing) continue;
-    if (!firstHtml && tag.name === 'html') firstHtml = tag;
-    if (!firstBody && tag.name === 'body') firstBody = tag;
-    if (!firstHead && tag.name === 'head' && !firstBody) {
-      firstHead = tag;
-      break;
-    }
-  }
-
-  if (firstHead) {
-    const insertAt = firstHead.end;
+  if (headOpen) {
+    const insertAt = headOpen.end;
     const nextChar = doc[insertAt];
     const trailing = nextChar === '\n' || nextChar === '\r' ? '' : '\n';
     return `${doc.slice(0, insertAt)}\n${cspTag}${trailing}${doc.slice(insertAt)}`;
@@ -3149,8 +3258,9 @@ ${doc}
       () => PHAROS_BRIDGE_SCRIPT,
     );
   } else if (!hasCustomBridge) {
-    if (/<\/body>/i.test(doc)) {
-      doc = doc.replace(/<\/body>/i, () => `${PHAROS_BRIDGE_SCRIPT}\n</body>`);
+    const { lastBodyClose } = analyzeHtmlDocumentStructure(doc);
+    if (lastBodyClose) {
+      doc = `${doc.slice(0, lastBodyClose.start)}${PHAROS_BRIDGE_SCRIPT}\n${doc.slice(lastBodyClose.start)}`;
     } else {
       doc = `${doc}\n${PHAROS_BRIDGE_SCRIPT}`;
     }
@@ -3357,9 +3467,21 @@ export function withPharosFrameStyle(html: string): string {
   let out = html;
 
   if (!out.includes(PHAROS_EDITORIAL_BASE_MARKER)) {
-    const headOpen = /<head\b[^>]*>/i.exec(out);
+    const { headOpen, firstHtml } = analyzeHtmlDocumentStructure(out);
     if (headOpen) {
-      const insertAt = headOpen.index + headOpen[0].length;
+      // Keep any leading Pharos CSP <meta> as the very first element inside <head>
+      const headTags = scanHtmlTags(out);
+      let insertAt = headOpen.end;
+      for (const tag of headTags) {
+        if (tag.start < headOpen.end) continue;
+        if (!tag.isClosing && tag.name === 'meta' && isCspMetaTag(tag.raw)) {
+          insertAt = tag.end;
+        }
+        break;
+      }
+      out = `${out.slice(0, insertAt)}\n${PHAROS_EDITORIAL_BASE}${out.slice(insertAt)}`;
+    } else if (firstHtml) {
+      const insertAt = firstHtml.end;
       out = `${out.slice(0, insertAt)}\n${PHAROS_EDITORIAL_BASE}${out.slice(insertAt)}`;
     } else {
       const doctypeMatch = /^\s*<!doctype\b[^>]*>/i.exec(out);
@@ -3377,17 +3499,13 @@ export function withPharosFrameStyle(html: string): string {
 
   if (!out.includes(PHAROS_FRAME_STYLE_MARKER)) {
     const style = darkAware ? PHAROS_FRAME_STYLE : PHAROS_FRAME_STYLE_LIGHT_ONLY;
-    const headClose = out.search(/<\/head>/i);
-    if (headClose !== -1) {
-      out = `${out.slice(0, headClose)}${style}\n${out.slice(headClose)}`;
+    const { headClose, lastStyleEnd } = analyzeHtmlDocumentStructure(out);
+    if (headClose) {
+      out = `${out.slice(0, headClose.start)}${style}\n${out.slice(headClose.start)}`;
+    } else if (lastStyleEnd !== -1) {
+      out = `${out.slice(0, lastStyleEnd)}\n${style}${out.slice(lastStyleEnd)}`;
     } else {
-      const lastStyleClose = out.toLowerCase().lastIndexOf('</style>');
-      if (lastStyleClose !== -1) {
-        const afterStyle = lastStyleClose + '</style>'.length;
-        out = `${out.slice(0, afterStyle)}\n${style}${out.slice(afterStyle)}`;
-      } else {
-        out = `${style}\n${out}`;
-      }
+      out = `${style}\n${out}`;
     }
   }
 

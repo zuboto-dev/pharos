@@ -94,22 +94,53 @@ describe('Report CSP sandbox header (H4) and unbypassable offline CSP meta (M2)'
     expect(twice.match(/<meta\s+http-equiv="Content-Security-Policy"/gi)?.length).toBe(1);
   });
 
-  it('ignores decoy <head> and <html> tags inside <title>, <script>, and quoted attributes (M2 HTML-aware scan)', () => {
+  it('ignores decoy <head> and <html> tags inside <title>, <script>, and quoted attributes across both normalization and withPharosFrameStyle (M2 HTML-aware scan)', () => {
     const trustedTag = `<meta http-equiv="Content-Security-Policy" content="${REPORT_CSP_META}" />`;
 
-    // Decoy <head> inside <title> before a real <head> (or no <head>)
+    // Decoy <head> inside quoted <html> attribute and inside <title> before a real <head>
     const titleDecoy =
       '<!doctype html><html data-note="<head>"><title><head></title><head><meta name="x" content=">" http-equiv="Content-Security-Policy" /></head><body><main><h1>OK</h1></main></body></html>';
     const out1 = normalizeVisualReportHtml(titleDecoy, 'Title Decoy');
     expect(out1).toContain(trustedTag);
     expect(out1).not.toContain('content=">"');
-    // CSP tag must sit INSIDE the real <head>, NOT inside <title><head></title>
-    const afterTitleClose = out1.indexOf('</title>');
-    expect(out1.indexOf(trustedTag)).toBeGreaterThan(afterTitleClose);
+    // Leading <head> with CSP is injected right after <html data-note="<head>">, BEFORE <title>
+    const htmlEnd = out1.indexOf('<html data-note="<head>">') + '<html data-note="<head>">'.length;
+    const titleStart = out1.indexOf('<title>');
+    expect(out1.indexOf(trustedTag)).toBeGreaterThan(htmlEnd);
+    expect(out1.indexOf(trustedTag)).toBeLessThan(titleStart);
+    // Strict idempotency on repeated normalization
+    expect(normalizeVisualReportHtml(out1, 'Title Decoy')).toBe(out1);
+
+    // Offline frame styling must NOT splice <style> into data-note="<head>" or push CSP into <body>
+    const styled1 = withPharosFrameStyle(out1);
+    expect(styled1).toContain('<html data-note="<head>">');
+    const firstHeadOpen = styled1.indexOf('<head>', htmlEnd);
+    const firstHeadClose = styled1.indexOf('</head>', firstHeadOpen);
+    const cspIdx = styled1.indexOf(trustedTag);
+    expect(firstHeadOpen).toBeGreaterThanOrEqual(htmlEnd);
+    expect(cspIdx).toBeGreaterThan(firstHeadOpen);
+    expect(cspIdx).toBeLessThan(firstHeadClose);
+    expect(styled1.indexOf('data-pharos-editorial="1"')).toBeGreaterThan(cspIdx);
+    expect(styled1.indexOf('data-pharos-editorial="1"')).toBeLessThan(firstHeadClose);
+    expect(styled1.indexOf('data-pharos-frame="1"')).toBeGreaterThan(cspIdx);
+    expect(styled1.indexOf('data-pharos-frame="1"')).toBeLessThan(firstHeadClose);
+
+    // Hostile doc with <script> or <p> before <head> must still get CSP first inside a leading <head>
+    const scriptBeforeHead =
+      '<!doctype html><html><script>console.log(1)</script><head></head><body><main><h1>Hi</h1></main></body></html>';
+    const styledScript = withPharosFrameStyle(normalizeVisualReportHtml(scriptBeforeHead, 'Script First'));
+    expect(styledScript.indexOf(trustedTag)).toBeLessThan(styledScript.indexOf('<script>console.log(1)</script>'));
+
+    const bodyBeforeHead =
+      '<!doctype html><html><p>early body</p><head><title>Late</title></head></html>';
+    const styledBody = withPharosFrameStyle(normalizeVisualReportHtml(bodyBeforeHead, 'Body First'));
+    expect(styledBody.indexOf(trustedTag)).toBeLessThan(styledBody.indexOf('<p>early body</p>'));
 
     // Fragment whose only <html>/<head> appears inside <title> must still be wrapped with a real <head> + CSP
     const fragmentDecoy = '<title><html><head></title><main><h1>Fragment</h1></main>';
     const out2 = normalizeVisualReportHtml(fragmentDecoy, 'Fragment Decoy');
     expect(out2).toMatch(/^<!doctype html>\n<html lang="en">\n<head>\n<meta http-equiv="Content-Security-Policy"/);
+    const styled2 = withPharosFrameStyle(out2);
+    expect(styled2.indexOf(trustedTag)).toBeLessThan(styled2.indexOf('</head>'));
   });
 });

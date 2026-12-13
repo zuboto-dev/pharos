@@ -409,10 +409,28 @@ export interface OpenedRegularFile {
 
 /**
  * Opens an existing file read-only without following symlinks (`O_NOFOLLOW`) and without
- * blocking on named pipes/FIFOs (`O_NONBLOCK`), then verifies `fstatSync(fd).isFile()` on the
- * same open file descriptor so callers read/stream from `fd` with zero TOCTOU reopen.
+ * blocking on named pipes/FIFOs (`O_NONBLOCK`), verifies `fstatSync(fd).isFile()` on the
+ * same open file descriptor, and (when `confinementDir` is supplied) re-verifies canonical
+ * ancestor containment + `(dev, ino)` identity after open to narrow ancestor-swap races
+ * within portable Node.js `node:fs` semantics.
  */
-export function openRegularFileReadOnlyNoFollow(absPath: string): OpenedRegularFile {
+export function openRegularFileReadOnlyNoFollow(
+  absPath: string,
+  confinementDir?: string,
+): OpenedRegularFile {
+  // Reject a symlinked confinementDir itself, then resolve OS-level parent aliases (e.g. /var -> /private/var on macOS)
+  let canonicalConfinement: string | null = null;
+  let storageKey: string | null = null;
+  if (confinementDir) {
+    const resolvedRoot = resolve(confinementDir);
+    const rootStat = lstatSync(resolvedRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error('Invalid storage path: Pharos files directory cannot be a symlink');
+    }
+    canonicalConfinement = realpathSync(resolvedRoot);
+    storageKey = relative(canonicalConfinement, resolve(absPath));
+    resolveSafeStoragePath(canonicalConfinement, storageKey);
+  }
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const nonBlock = fsConstants.O_NONBLOCK ?? 0;
   const fd = openSync(absPath, fsConstants.O_RDONLY | noFollow | nonBlock);
@@ -422,6 +440,17 @@ export function openRegularFileReadOnlyNoFollow(absPath: string): OpenedRegularF
       const err = new Error(`Refusing to open non-regular file: ${absPath}`) as NodeJS.ErrnoException;
       err.code = 'ENOTREG';
       throw err;
+    }
+    if (canonicalConfinement && storageKey !== null) {
+      const verifiedAbs = resolveSafeStoragePath(canonicalConfinement, storageKey);
+      const postStat = lstatSync(verifiedAbs);
+      if (postStat.isSymbolicLink() || !postStat.isFile() || postStat.dev !== st.dev || postStat.ino !== st.ino) {
+        const err = new Error(
+          `Refusing to open file after concurrent path or inode change: ${absPath}`,
+        ) as NodeJS.ErrnoException;
+        err.code = 'ELOOP';
+        throw err;
+      }
     }
     return { fd, size: st.size };
   } catch (err) {

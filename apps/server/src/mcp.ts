@@ -19,6 +19,16 @@ export type MutationNotifier = (
   meta?: { projectId?: string; entityId?: string },
 ) => void;
 
+export interface CreatePharosMcpServerOptions {
+  /**
+   * Whether `attach_file` may read server-local files via `sourcePath`.
+   * Defaults to `false` (disabled on network transports unless `importRoots` is configured).
+   */
+  allowSourcePath?: boolean;
+  /** Explicit allowlist of directories from which `sourcePath` imports are permitted. */
+  importRoots?: readonly string[];
+}
+
 /**
  * The owner's read state (when they last opened a project or report) stays with the owner:
  * no tool result carries it, whatever the tool returns.
@@ -62,7 +72,10 @@ export const PHAROS_MCP_INSTRUCTIONS =
 export function createPharosMcpServer(
   store: PharosStorePort,
   onMutation?: MutationNotifier,
+  options?: CreatePharosMcpServerOptions,
 ): McpServer {
+  const importRoots = options?.importRoots;
+  const allowSourcePath = options?.allowSourcePath ?? Boolean(importRoots && importRoots.length > 0);
   const server = new McpServer(
     {
       name: 'pharos-v2',
@@ -238,7 +251,16 @@ export function createPharosMcpServer(
     },
     async (args) => {
       try {
-        const file = await store.attachFile(args);
+        if (args.sourcePath && !allowSourcePath) {
+          throw new PharosStoreError(
+            'Server-local sourcePath imports are disabled over HTTP/MCP network transports by default. Upload bytes with contentText, contentBase64, or PUT /api/files/:id/content (or configure PHAROS_IMPORT_ROOTS on the server), or register a metadata-only pointer via location and locationType.',
+            400,
+          );
+        }
+        const file = await store.attachFile(args, {
+          allowSourcePath,
+          ...(importRoots !== undefined ? { importRoots } : {}),
+        });
         onMutation?.('mcp:attach_file', { projectId: file.projectId, entityId: file.id });
         return okJson({
           file,

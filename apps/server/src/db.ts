@@ -1,17 +1,26 @@
 import { randomBytes } from 'node:crypto';
 import {
+  closeSync,
+  constants as fsConstants,
   copyFileSync,
   createWriteStream,
   existsSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import {
@@ -108,10 +117,13 @@ import {
 } from '@pharos/schema';
 import {
   ensurePharosDirs,
+  ensureSafeStorageParentDir,
   formatBytes,
   inferFileType,
   inferMimeType,
+  parseImportRoots,
   resolvePharosPaths,
+  resolveSafeImportSourcePath,
   resolveSafeStoragePath,
   sanitizeSegment,
   slugify,
@@ -119,6 +131,7 @@ import {
 } from './paths.js';
 import {
   PharosStoreError,
+  type AttachFileOptions,
   type InboxNoteRow,
   type PharosStorePort,
   type ProjectSummaryRow,
@@ -142,6 +155,7 @@ import { LocalFrictionLedger } from './friction-ledger.js';
 
 export {
   PharosStoreError,
+  type AttachFileOptions,
   type BackupInfo,
   type DeleteDocumentResult,
   type DeleteItemResult,
@@ -178,6 +192,123 @@ export {
 
 const MAX_ATTACH_FILE_BYTES = 25 * 1024 * 1024; // 25 MB cap for in-memory base64/text MCP payloads
 const MAX_STREAM_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB cap for streamed binary uploads & local file copies
+
+function writeBufferAtomicallyToStorage(filesDir: string, storageKey: string, buf: Buffer): void {
+  const destAbs = ensureSafeStorageParentDir(filesDir, storageKey);
+  const tmpPath = `${destAbs}.tmp-${randomBytes(8).toString('hex')}`;
+  try {
+    writeFileSync(tmpPath, buf, { flag: 'wx', mode: 0o600 });
+    const verifiedDest = resolveSafeStoragePath(filesDir, storageKey);
+    renameSync(tmpPath, verifiedDest);
+  } catch (err) {
+    try {
+      if (existsSync(tmpPath)) rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore temp cleanup failure
+    }
+    throw err;
+  }
+}
+
+function copyFileSafelyToStorage(
+  filesDir: string,
+  storageKey: string,
+  canonicalSourcePath: string,
+  displaySourcePath: string,
+  maxBytes: number,
+): number {
+  const destAbs = ensureSafeStorageParentDir(filesDir, storageKey);
+  const tmpPath = `${destAbs}.tmp-${randomBytes(8).toString('hex')}`;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+
+  let srcFd: number | null = null;
+  let dstFd: number | null = null;
+  try {
+    try {
+      srcFd = openSync(canonicalSourcePath, fsConstants.O_RDONLY | noFollow);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        throw new PharosStoreError(
+          `Source file not found on the Pharos server host: ${displaySourcePath}. If Pharos is running on a remote host or container, pass contentBase64 or contentText to upload a stored copy instead of sourcePath, or register a Source Map pointer using location and locationType.`,
+          404,
+        );
+      }
+      if (code === 'ELOOP') {
+        throw new PharosStoreError(
+          `Refusing to follow symlink at source path: ${displaySourcePath}`,
+          403,
+        );
+      }
+      throw err;
+    }
+
+    const st = fstatSync(srcFd);
+    if (!st.isFile()) {
+      throw new PharosStoreError(`Source path is not a regular file: ${displaySourcePath}`, 400);
+    }
+    if (st.size > maxBytes) {
+      throw new PharosStoreError(
+        `File exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`,
+        413,
+      );
+    }
+
+    dstFd = openSync(
+      tmpPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+      0o600,
+    );
+
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let totalBytes = 0;
+    while (true) {
+      const bytesRead = readSync(srcFd, chunk, 0, chunk.byteLength, null);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) {
+        throw new PharosStoreError(
+          `File exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`,
+          413,
+        );
+      }
+      let written = 0;
+      while (written < bytesRead) {
+        written += writeSync(dstFd, chunk, written, bytesRead - written);
+      }
+    }
+
+    closeSync(dstFd);
+    dstFd = null;
+    closeSync(srcFd);
+    srcFd = null;
+
+    const verifiedDest = resolveSafeStoragePath(filesDir, storageKey);
+    renameSync(tmpPath, verifiedDest);
+    return totalBytes;
+  } catch (err) {
+    if (dstFd !== null) {
+      try {
+        closeSync(dstFd);
+      } catch {
+        // Ignore close error
+      }
+    }
+    if (srcFd !== null) {
+      try {
+        closeSync(srcFd);
+      } catch {
+        // Ignore close error
+      }
+    }
+    try {
+      if (existsSync(tmpPath)) rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore temp cleanup failure
+    }
+    throw err;
+  }
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -835,7 +966,9 @@ export class PharosStore implements PharosStorePort {
     let hasContent = false;
     if (row.storage_key) {
       try {
-        hasContent = existsSync(resolveSafeStoragePath(this.paths.filesDir, row.storage_key));
+        const abs = resolveSafeStoragePath(this.paths.filesDir, row.storage_key);
+        const st = lstatSync(abs);
+        hasContent = !st.isSymbolicLink() && st.isFile();
       } catch {
         hasContent = false;
       }
@@ -1209,9 +1342,7 @@ export class PharosStore implements PharosStorePort {
             sanitizeSegment(f.projectId, 'project'),
             `${sanitizeSegment(f.id, 'file')}-${sanitizeSegment(f.name, 'attachment')}`,
           );
-          const abs = resolveSafeStoragePath(this.paths.filesDir, storageKey);
-          mkdirSync(dirname(abs), { recursive: true, mode: 0o700 });
-          writeFileSync(abs, buf);
+          writeBufferAtomicallyToStorage(this.paths.filesDir, storageKey, buf);
           sizeBytes = buf.byteLength;
           sizeLabel = formatBytes(sizeBytes);
         }
@@ -2801,7 +2932,7 @@ export class PharosStore implements PharosStorePort {
     return published;
   }
 
-  attachFile(rawInput: AttachFileInput): AttachedFile {
+  attachFile(rawInput: AttachFileInput, opts?: AttachFileOptions): AttachedFile {
     const input = AttachFileInputSchema.parse(rawInput);
     const project = this.resolveProject(input.projectId);
     const fileId = input.id ?? makeId('file');
@@ -2813,6 +2944,13 @@ export class PharosStore implements PharosStorePort {
     const willWriteBytes = Boolean(
       input.sourcePath || input.contentBase64 !== undefined || input.contentText !== undefined,
     );
+
+    if (input.sourcePath && opts?.allowSourcePath === false) {
+      throw new PharosStoreError(
+        'Server-local sourcePath imports are disabled over HTTP/MCP network transports by default. Upload bytes with contentText, contentBase64, or PUT /api/files/:id/content (or configure PHAROS_IMPORT_ROOTS on the server), or register a metadata-only pointer via location and locationType.',
+        400,
+      );
+    }
 
     // Pre-validate location before writing any file bytes to disk so rejected calls never overwrite stored proof copies
     const preExisting = input.id
@@ -2849,29 +2987,41 @@ export class PharosStore implements PharosStorePort {
         sanitizeSegment(project.id, 'project'),
         `${sanitizeSegment(fileId)}-${safeName}`,
       );
-      const destAbs = resolveSafeStoragePath(this.paths.filesDir, storageKey);
-      mkdirSync(dirname(destAbs), { recursive: true, mode: 0o700 });
 
       if (input.sourcePath) {
-        if (!existsSync(input.sourcePath)) {
-          throw new PharosStoreError(
-            `Source file not found on the Pharos server host: ${input.sourcePath}. If Pharos is running on a remote host or container, pass contentBase64 or contentText to upload a stored copy instead of sourcePath, or register a Source Map pointer using location and locationType.`,
-            404,
-          );
+        const effectiveImportRoots =
+          opts?.importRoots !== undefined
+            ? opts.importRoots
+            : parseImportRoots(process.env['PHAROS_IMPORT_ROOTS']);
+
+        let canonicalSourcePath: string;
+        if (effectiveImportRoots.length > 0) {
+          const checked = resolveSafeImportSourcePath(input.sourcePath, effectiveImportRoots);
+          if (!checked.ok) {
+            throw new PharosStoreError(
+              checked.message,
+              checked.code === 'not_found' ? 404 : checked.code === 'outside_roots' ? 403 : 400,
+            );
+          }
+          canonicalSourcePath = checked.canonicalPath;
+        } else {
+          if (!existsSync(input.sourcePath)) {
+            throw new PharosStoreError(
+              `Source file not found on the Pharos server host: ${input.sourcePath}. If Pharos is running on a remote host or container, pass contentBase64 or contentText to upload a stored copy instead of sourcePath, or register a Source Map pointer using location and locationType.`,
+              404,
+            );
+          }
+          canonicalSourcePath = realpathSync(input.sourcePath);
         }
-        const st = statSync(input.sourcePath);
-        if (!st.isFile()) {
-          throw new PharosStoreError(`Source path is not a regular file: ${input.sourcePath}`, 400);
-        }
-        if (st.size > MAX_STREAM_UPLOAD_BYTES) {
-          throw new PharosStoreError(
-            `File exceeds ${Math.round(MAX_STREAM_UPLOAD_BYTES / (1024 * 1024))} MB limit`,
-            413,
-          );
-        }
-        copyFileSync(input.sourcePath, destAbs);
-        sizeBytes = st.size;
-        sizeLabel = formatBytes(st.size);
+
+        sizeBytes = copyFileSafelyToStorage(
+          this.paths.filesDir,
+          storageKey,
+          canonicalSourcePath,
+          input.sourcePath,
+          MAX_STREAM_UPLOAD_BYTES,
+        );
+        sizeLabel = formatBytes(sizeBytes);
       } else if (input.contentBase64 !== undefined) {
         const buf = Buffer.from(input.contentBase64, 'base64');
         if (buf.byteLength > MAX_ATTACH_FILE_BYTES) {
@@ -2880,7 +3030,7 @@ export class PharosStore implements PharosStorePort {
             413,
           );
         }
-        writeFileSync(destAbs, buf);
+        writeBufferAtomicallyToStorage(this.paths.filesDir, storageKey, buf);
         sizeBytes = buf.byteLength;
         sizeLabel = formatBytes(buf.byteLength);
       } else if (input.contentText !== undefined) {
@@ -2891,7 +3041,7 @@ export class PharosStore implements PharosStorePort {
             413,
           );
         }
-        writeFileSync(destAbs, buf);
+        writeBufferAtomicallyToStorage(this.paths.filesDir, storageKey, buf);
         sizeBytes = buf.byteLength;
         sizeLabel = formatBytes(buf.byteLength);
       }
@@ -3779,7 +3929,10 @@ export class PharosStore implements PharosStorePort {
     for (const key of result.unreferencedKeys) {
       try {
         const target = resolveSafeStoragePath(this.paths.filesDir, key);
-        if (existsSync(target)) rmSync(target, { force: true });
+        const st = lstatSync(target);
+        if (!st.isSymbolicLink() && st.isFile()) {
+          unlinkSync(target);
+        }
       } catch {
         // Ignore cleanup failure for missing or invalid paths
       }
@@ -4159,12 +4312,31 @@ export class PharosStore implements PharosStorePort {
       throw new PharosStoreError(`File "${row.name}" is metadata-only and has no local bytes`, 404);
     }
 
-    const absPath = resolveSafeStoragePath(this.paths.filesDir, row.storage_key);
-    if (!existsSync(absPath)) {
-      throw new PharosStoreError(`Stored file missing on disk for "${row.name}"`, 404);
+    let absPath: string;
+    try {
+      absPath = resolveSafeStoragePath(this.paths.filesDir, row.storage_key);
+    } catch (err) {
+      throw new PharosStoreError(
+        err instanceof Error ? err.message : 'Invalid stored file path',
+        403,
+      );
     }
-
-    const st = statSync(absPath);
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(absPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        throw new PharosStoreError(`Stored file missing on disk for "${row.name}"`, 404);
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new PharosStoreError(
+        `Refusing to serve non-regular or symlinked file for "${row.name}"`,
+        403,
+      );
+    }
     return {
       file: this.mapFile(row),
       mimeType: inferMimeType(row.name, row.mime_type ?? undefined),
@@ -4196,9 +4368,8 @@ export class PharosStore implements PharosStorePort {
     const storageKey =
       row.storage_key ??
       join(sanitizeSegment(row.project_id, 'project'), `${sanitizeSegment(fileId)}-${safeName}`);
-    const destAbs = resolveSafeStoragePath(this.paths.filesDir, storageKey);
-    mkdirSync(dirname(destAbs), { recursive: true, mode: 0o700 });
-    const tmpPath = `${destAbs}.tmp-${randomBytes(6).toString('hex')}`;
+    const destAbs = ensureSafeStorageParentDir(this.paths.filesDir, storageKey);
+    const tmpPath = `${destAbs}.tmp-${randomBytes(8).toString('hex')}`;
 
     const cleanupTmp = () => {
       try {
@@ -4211,7 +4382,7 @@ export class PharosStore implements PharosStorePort {
     let bytesWritten = 0;
     try {
       await new Promise<void>((resolveWrite, rejectWrite) => {
-        const ws = createWriteStream(tmpPath, { mode: 0o600 });
+        const ws = createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 });
         let settled = false;
         const fail = (err: unknown) => {
           if (settled) return;
@@ -4249,7 +4420,8 @@ export class PharosStore implements PharosStorePort {
         throw new PharosStoreError('Upload body is empty', 400);
       }
 
-      renameSync(tmpPath, destAbs);
+      const verifiedDest = resolveSafeStoragePath(this.paths.filesDir, storageKey);
+      renameSync(tmpPath, verifiedDest);
     } catch (err) {
       cleanupTmp();
       throw err;

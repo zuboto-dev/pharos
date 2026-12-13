@@ -13,15 +13,22 @@ export {
   type AgentConnection,
 } from './agent-connection.js';
 export {
+  assertSafeNetworkBindConfig,
   constantTimeTokenEquals,
   extractBasicPassword,
   extractBearerToken,
+  isAllowedHostHeader,
   isLoopbackHost,
+  normalizeAllowedOrigin,
   normalizeCommitSha,
   normalizeEnvLabel,
+  parseAllowedHosts,
+  parseAllowedOrigins,
   parseAuthScope,
+  parseHostHeader,
   parseReportFrameAncestors,
   verifyTokenAuth,
+  type ParsedHostHeader,
   type PharosAuthContext,
   type PharosAuthHook,
   type PharosAuthScope,
@@ -37,11 +44,18 @@ export {
   createPharosMcpServer,
   OWNER_READ_STATE_KEYS,
   PHAROS_MCP_INSTRUCTIONS,
+  type CreatePharosMcpServerOptions,
   type MutationNotifier,
 } from './mcp.js';
-export type { PharosPaths } from './paths.js';
+export {
+  classifyFileDeliveryPolicy,
+  parseImportRoots,
+  type FileDeliveryPolicy,
+  type PharosPaths,
+} from './paths.js';
 export {
   PharosStoreError,
+  type AttachFileOptions,
   type BackupInfo,
   type DeleteDocumentResult,
   type DeleteItemResult,

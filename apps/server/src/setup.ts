@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
   cpSync,
@@ -5,15 +6,15 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isLoopbackHost } from './auth.js';
 
 export type SupportedAgentClient = 'antigravity' | 'claude' | 'codex' | 'cursor';
 
@@ -247,6 +248,79 @@ function validateMcpUrl(rawUrl: string): string {
   return parsed.toString();
 }
 
+function extractUrlOrigin(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function assertSafeCredentialUrl(rawUrl: string): void {
+  const parsed = new URL(validateMcpUrl(rawUrl));
+  if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
+    throw new Error(
+      `Refusing to configure credentials for non-loopback http:// URL "${rawUrl}". Use https:// for remote Pharos endpoints.`,
+    );
+  }
+}
+
+function assertNotSymlink(filePath: string, boundaryDir?: string): void {
+  const absPath = resolve(filePath);
+  if (boundaryDir) {
+    const absBoundary = resolve(boundaryDir);
+    const rel = relative(absBoundary, absPath);
+    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+      let cur = absBoundary;
+      for (const part of rel.split(sep).filter(Boolean)) {
+        cur = join(cur, part);
+        try {
+          const st = lstatSync(cur);
+          if (st.isSymbolicLink()) {
+            throw new Error(`Refusing to read or write symlinked path: ${cur}`);
+          }
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if (code === 'ENOENT') break;
+          throw err;
+        }
+      }
+    }
+  }
+
+  try {
+    const st = lstatSync(absPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to read or write symlinked config file: ${absPath}`);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT') throw err;
+  }
+}
+
+function pathExistsNoFollow(filePath: string): boolean {
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+function readNonSymlinkTextFile(filePath: string, boundaryDir?: string): string {
+  assertNotSymlink(filePath, boundaryDir);
+  const st = lstatSync(filePath);
+  if (!st.isFile()) {
+    throw new Error(`Expected regular file at ${filePath}.`);
+  }
+  return readFileSync(filePath, 'utf8');
+}
+
 function resolveAuthToken(options: SetupCommandOptions): string | undefined {
   if (options.token && options.tokenEnv) {
     throw new Error('Specify either --token or --token-env, not both.');
@@ -263,9 +337,13 @@ function resolveAuthToken(options: SetupCommandOptions): string | undefined {
   return options.token;
 }
 
-function safeParseJsonConfig(configPath: string): Record<string, unknown> {
-  if (!existsSync(configPath)) return {};
-  const raw = readFileSync(configPath, 'utf8').trim();
+function safeParseJsonConfig(
+  configPath: string,
+  boundaryDir?: string,
+): Record<string, unknown> {
+  assertNotSymlink(configPath, boundaryDir);
+  if (!pathExistsNoFollow(configPath)) return {};
+  const raw = readNonSymlinkTextFile(configPath, boundaryDir).trim();
   if (!raw) return {};
   let parsed: unknown;
   try {
@@ -282,7 +360,8 @@ function safeParseJsonConfig(configPath: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
-function ensureDir(dir: string, dryRun: boolean): void {
+function ensureDir(dir: string, dryRun: boolean, boundaryDir?: string): void {
+  assertNotSymlink(dir, boundaryDir);
   if (!dryRun) mkdirSync(dir, { recursive: true });
 }
 
@@ -290,25 +369,27 @@ function writeAtomicTextFile(
   path: string,
   content: string,
   dryRun: boolean,
-  options?: { mode?: number; backupOnce?: boolean },
+  options?: { mode?: number; backupOnce?: boolean; boundaryDir?: string },
 ): void {
+  // Always reject symlinked destinations (and symlinked ancestor dirs within boundaryDir).
+  assertNotSymlink(path, options?.boundaryDir);
   if (dryRun) return;
-  // Follow symlinks (e.g. dotfile-managed ~/.claude/CLAUDE.md) so the symlink stays intact.
-  let targetPath = path;
-  if (existsSync(path)) {
-    try {
-      if (lstatSync(path).isSymbolicLink()) {
-        targetPath = realpathSync(path);
-      }
-    } catch {
-      targetPath = path;
+
+  const targetPath = resolve(path);
+  mkdirSync(dirname(targetPath), { recursive: true });
+  assertNotSymlink(targetPath, options?.boundaryDir);
+
+  const existed = pathExistsNoFollow(targetPath);
+  if (existed) {
+    const targetStat = lstatSync(targetPath);
+    if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+      throw new Error(`Refusing to overwrite non-regular or symlinked file: ${targetPath}`);
     }
   }
-  mkdirSync(dirname(targetPath), { recursive: true });
 
   // Preserve tighter permissions from existing files (e.g. 0600 files holding other servers' secrets).
   let existingMode: number | undefined;
-  if (existsSync(targetPath) && process.platform !== 'win32') {
+  if (existed && process.platform !== 'win32') {
     try {
       existingMode = statSync(targetPath).mode & 0o777;
     } catch {
@@ -325,11 +406,12 @@ function writeAtomicTextFile(
     }
   }
 
-  if (options?.backupOnce && existsSync(targetPath)) {
+  if (options?.backupOnce && existed) {
     const bakPath = `${targetPath}.pre-pharos.bak`;
-    if (!existsSync(bakPath)) {
-      const existing = readFileSync(targetPath);
-      writeFileSync(bakPath, existing, { mode: 0o600 });
+    assertNotSymlink(bakPath, options?.boundaryDir);
+    const existing = readFileSync(targetPath);
+    try {
+      writeFileSync(bakPath, existing, { flag: 'wx', mode: 0o600 });
       if (process.platform !== 'win32') {
         try {
           chmodSync(bakPath, 0o600);
@@ -337,23 +419,42 @@ function writeAtomicTextFile(
           /* ignore chmod errors on unsupported filesystems */
         }
       }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EEXIST') {
+        // Keep existing non-symlink backup intact; reject if someone planted a symlink there.
+        assertNotSymlink(bakPath, options?.boundaryDir);
+      } else {
+        throw err;
+      }
     }
   }
 
-  const tmpPath = `${targetPath}.pharos-tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
-  // Create temp file with restrictive mode from the start (no 0644 window before rename).
-  writeFileSync(tmpPath, content, {
-    encoding: 'utf8',
-    ...(effectiveMode !== undefined ? { mode: effectiveMode } : {}),
-  });
-  if (effectiveMode !== undefined && process.platform !== 'win32') {
-    try {
-      chmodSync(tmpPath, effectiveMode);
-    } catch {
-      /* ignore chmod errors on unsupported filesystems */
+  const tmpPath = `${targetPath}.pharos-tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
+  try {
+    // Create temp file exclusively with restrictive mode from the start (no symlink follow / 0644 window).
+    writeFileSync(tmpPath, content, {
+      encoding: 'utf8',
+      flag: 'wx',
+      ...(effectiveMode !== undefined ? { mode: effectiveMode } : {}),
+    });
+    if (effectiveMode !== undefined && process.platform !== 'win32') {
+      try {
+        chmodSync(tmpPath, effectiveMode);
+      } catch {
+        /* ignore chmod errors on unsupported filesystems */
+      }
     }
+    assertNotSymlink(targetPath, options?.boundaryDir);
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (pathExistsNoFollow(tmpPath)) rmSync(tmpPath, { force: true });
+    } catch {
+      /* ignore temp cleanup failure */
+    }
+    throw err;
   }
-  renameSync(tmpPath, targetPath);
 }
 
 function isPharosManagedDir(dir: string): boolean {
@@ -426,15 +527,17 @@ function removeManagedSkillDir(
 function upsertMcpJsonConfig(options: {
   client: SupportedAgentClient;
   configPath: string;
+  boundaryDir?: string;
   url?: string;
   token?: string;
   includeHttpType: boolean;
   dryRun: boolean;
   actions: SetupActionRecord[];
 }): void {
-  const { client, configPath, url, token, includeHttpType, dryRun, actions } = options;
-  const existed = existsSync(configPath);
-  const doc = safeParseJsonConfig(configPath);
+  const { client, configPath, boundaryDir, url, token, includeHttpType, dryRun, actions } = options;
+  assertNotSymlink(configPath, boundaryDir);
+  const existed = pathExistsNoFollow(configPath);
+  const doc = safeParseJsonConfig(configPath, boundaryDir);
 
   const servers =
     doc.mcpServers && typeof doc.mcpServers === 'object' && !Array.isArray(doc.mcpServers)
@@ -461,32 +564,65 @@ function upsertMcpJsonConfig(options: {
   const existingUrl = typeof existingEntry.url === 'string' ? existingEntry.url : DEFAULT_MCP_URL;
   const targetUrl = url ? validateMcpUrl(url) : existingUrl;
 
+  if (token) {
+    assertSafeCredentialUrl(targetUrl);
+  }
+
+  const existingOrigin =
+    hasExisting && typeof existingEntry.url === 'string'
+      ? extractUrlOrigin(existingEntry.url)
+      : null;
+  const targetOrigin = extractUrlOrigin(targetUrl);
+  const sameOrigin = Boolean(existingOrigin && targetOrigin && existingOrigin === targetOrigin);
+
   const nextEntry: Record<string, unknown> = includeHttpType
     ? { type: 'http', url: targetUrl }
     : { url: targetUrl };
 
   const existingHeaders =
-    typeof existingEntry.headers === 'object' && existingEntry.headers !== null
+    typeof existingEntry.headers === 'object' &&
+    existingEntry.headers !== null &&
+    !Array.isArray(existingEntry.headers)
       ? (existingEntry.headers as Record<string, unknown>)
+      : undefined;
+  const existingHttpHeaders =
+    typeof existingEntry.http_headers === 'object' &&
+    existingEntry.http_headers !== null &&
+    !Array.isArray(existingEntry.http_headers)
+      ? (existingEntry.http_headers as Record<string, unknown>)
+      : undefined;
+  const existingBearerTokenEnvVar =
+    typeof existingEntry.bearer_token_env_var === 'string' && existingEntry.bearer_token_env_var.trim()
+      ? existingEntry.bearer_token_env_var
       : undefined;
 
   if (token) {
-    nextEntry.headers = {
-      ...(existingHeaders ?? {}),
-      Authorization: `Bearer ${token}`,
-    };
-  } else if (existingHeaders) {
-    // Never silently drop an existing Authorization header when only --url changes.
-    nextEntry.headers = existingHeaders;
+    if (sameOrigin && existingHeaders) {
+      const preserved: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(existingHeaders)) {
+        if (k.toLowerCase() !== 'authorization') preserved[k] = v;
+      }
+      nextEntry.headers = { ...preserved, Authorization: `Bearer ${token}` };
+    } else {
+      nextEntry.headers = { Authorization: `Bearer ${token}` };
+    }
+  } else if (sameOrigin) {
+    // Preserve existing credentials only when the endpoint origin (protocol + host + port) is unchanged.
+    if (existingHeaders) nextEntry.headers = existingHeaders;
+    if (existingHttpHeaders) nextEntry.http_headers = existingHttpHeaders;
+    if (existingBearerTokenEnvVar) nextEntry.bearer_token_env_var = existingBearerTokenEnvVar;
   }
 
   servers.pharos = nextEntry;
   doc.mcpServers = servers;
 
-  const hasAuthHeader = Boolean(nextEntry.headers);
+  const hasAuthHeader = Boolean(
+    nextEntry.headers || nextEntry.http_headers || nextEntry.bearer_token_env_var,
+  );
   writeAtomicTextFile(configPath, `${JSON.stringify(doc, null, 2)}\n`, dryRun, {
-    ...(hasAuthHeader ? { mode: 0o600 } : {}),
+    mode: 0o600,
     backupOnce: existed,
+    ...(boundaryDir !== undefined ? { boundaryDir } : {}),
   });
   actions.push({
     client,
@@ -535,14 +671,16 @@ export function hasUnmanagedCodexPharosEntry(tomlText: string): boolean {
 
 function upsertCodexMcpToml(options: {
   configPath: string;
+  boundaryDir?: string;
   url?: string;
   token?: string;
   dryRun: boolean;
   actions: SetupActionRecord[];
 }): void {
-  const { configPath, url, token, dryRun, actions } = options;
-  const existed = existsSync(configPath);
-  const existing = existed ? readFileSync(configPath, 'utf8') : '';
+  const { configPath, boundaryDir, url, token, dryRun, actions } = options;
+  assertNotSymlink(configPath, boundaryDir);
+  const existed = pathExistsNoFollow(configPath);
+  const existing = existed ? readNonSymlinkTextFile(configPath, boundaryDir) : '';
   const hasManagedBlock = existing.includes(CODEX_MCP_BEGIN);
   const hasUnmanagedTable = !hasManagedBlock && hasUnmanagedCodexPharosEntry(existing);
   const explicitOverride = url !== undefined || token !== undefined;
@@ -567,9 +705,10 @@ function upsertCodexMcpToml(options: {
     return;
   }
 
-  // Extract existing url / Authorization inside our managed block if updating only one field
+  // Extract existing url / Authorization / bearer_token_env_var inside our managed block
   let existingUrl = DEFAULT_MCP_URL;
   let existingAuth: string | undefined;
+  let existingBearerTokenEnvVar: string | undefined;
   if (hasManagedBlock) {
     const start = existing.indexOf(CODEX_MCP_BEGIN);
     const end = existing.indexOf(CODEX_MCP_END);
@@ -579,13 +718,28 @@ function upsertCodexMcpToml(options: {
       if (urlMatch?.[1]) existingUrl = urlMatch[1];
       const authMatch = slice.match(/^\s*Authorization\s*=\s*"([^"]+)"/m);
       if (authMatch?.[1]) existingAuth = authMatch[1];
+      const bearerEnvMatch = slice.match(/^\s*bearer_token_env_var\s*=\s*"([^"]+)"/m);
+      if (bearerEnvMatch?.[1]) existingBearerTokenEnvVar = bearerEnvMatch[1];
     }
   }
 
   const targetUrl = url ? validateMcpUrl(url) : existingUrl;
-  const authValue = token ? `Bearer ${token}` : existingAuth;
+  if (token) {
+    assertSafeCredentialUrl(targetUrl);
+  }
+
+  const existingOrigin = hasManagedBlock ? extractUrlOrigin(existingUrl) : null;
+  const targetOrigin = extractUrlOrigin(targetUrl);
+  const sameOrigin = Boolean(existingOrigin && targetOrigin && existingOrigin === targetOrigin);
+
+  // Only carry over prior credentials when updating within the exact same origin.
+  const authValue = token ? `Bearer ${token}` : sameOrigin ? existingAuth : undefined;
+  const bearerTokenEnvVar = token ? undefined : sameOrigin ? existingBearerTokenEnvVar : undefined;
 
   const lines = ['[mcp_servers.pharos]', `url = "${escapeTomlString(targetUrl)}"`];
+  if (bearerTokenEnvVar) {
+    lines.push(`bearer_token_env_var = "${escapeTomlString(bearerTokenEnvVar)}"`);
+  }
   if (authValue) {
     lines.push('', '[mcp_servers.pharos.http_headers]', `Authorization = "${escapeTomlString(authValue)}"`);
   }
@@ -597,16 +751,18 @@ function upsertCodexMcpToml(options: {
     lines.join('\n'),
     configPath,
   );
+  const hasAuth = Boolean(authValue || bearerTokenEnvVar);
   if (merged.changed) {
     writeAtomicTextFile(configPath, merged.content, dryRun, {
-      ...(authValue ? { mode: 0o600 } : {}),
+      mode: 0o600,
       backupOnce: existed,
+      ...(boundaryDir !== undefined ? { boundaryDir } : {}),
     });
     actions.push({
       client: 'codex',
       action: existed ? 'update' : 'create',
       path: configPath,
-      detail: `[mcp_servers.pharos] -> ${targetUrl}${authValue ? ' (Bearer auth configured)' : ''}`,
+      detail: `[mcp_servers.pharos] -> ${targetUrl}${hasAuth ? ' (Bearer auth configured)' : ''}`,
     });
   } else {
     actions.push({
@@ -621,53 +777,119 @@ function upsertCodexMcpToml(options: {
 function prevalidateTargets(
   userHome: string,
   targetClients: readonly SupportedAgentClient[],
-  options: { projectId?: string; projectDir?: string; uninstall: boolean },
+  options: {
+    projectId?: string;
+    projectDir?: string;
+    url?: string;
+    token?: string;
+    uninstall: boolean;
+  },
 ): void {
-  // Validate JSON configs and managed-marker integrity up front so a broken file never leaves
-  // earlier clients partially mutated.
+  // Validate JSON configs, symlink safety, credential transport, and managed-marker integrity
+  // up front so a broken or unsafe target never leaves earlier clients partially mutated.
   if (!options.uninstall) {
     for (const client of targetClients) {
       if (client === 'antigravity') {
-        safeParseJsonConfig(join(userHome, '.gemini', 'config', 'mcp_config.json'));
+        const mcpPath = join(userHome, '.gemini', 'config', 'mcp_config.json');
+        const doc = safeParseJsonConfig(mcpPath, userHome);
+        if (options.token && !options.url) {
+          const servers = doc.mcpServers as Record<string, { url?: unknown }> | undefined;
+          const existingUrl =
+            typeof servers?.pharos?.url === 'string' ? servers.pharos.url : DEFAULT_MCP_URL;
+          assertSafeCredentialUrl(existingUrl);
+        }
       } else if (client === 'claude') {
-        safeParseJsonConfig(join(userHome, '.claude.json'));
+        const claudeJson = join(userHome, '.claude.json');
+        const doc = safeParseJsonConfig(claudeJson, userHome);
+        if (options.token && !options.url) {
+          const servers = doc.mcpServers as Record<string, { url?: unknown }> | undefined;
+          const existingUrl =
+            typeof servers?.pharos?.url === 'string' ? servers.pharos.url : DEFAULT_MCP_URL;
+          assertSafeCredentialUrl(existingUrl);
+        }
         const claudeMd = join(userHome, '.claude', 'CLAUDE.md');
-        if (existsSync(claudeMd)) {
-          upsertManagedBlock(readFileSync(claudeMd, 'utf8'), RULE_BEGIN, RULE_END, PHAROS_AGENT_RULES, claudeMd);
+        assertNotSymlink(claudeMd, userHome);
+        if (pathExistsNoFollow(claudeMd)) {
+          upsertManagedBlock(
+            readNonSymlinkTextFile(claudeMd, userHome),
+            RULE_BEGIN,
+            RULE_END,
+            PHAROS_AGENT_RULES,
+            claudeMd,
+          );
         }
       } else if (client === 'codex') {
         const agentsMd = join(userHome, '.codex', 'AGENTS.md');
-        if (existsSync(agentsMd)) {
-          upsertManagedBlock(readFileSync(agentsMd, 'utf8'), RULE_BEGIN, RULE_END, PHAROS_AGENT_RULES, agentsMd);
+        assertNotSymlink(agentsMd, userHome);
+        if (pathExistsNoFollow(agentsMd)) {
+          upsertManagedBlock(
+            readNonSymlinkTextFile(agentsMd, userHome),
+            RULE_BEGIN,
+            RULE_END,
+            PHAROS_AGENT_RULES,
+            agentsMd,
+          );
         }
         const tomlPath = join(userHome, '.codex', 'config.toml');
-        if (existsSync(tomlPath)) {
-          upsertManagedBlock(readFileSync(tomlPath, 'utf8'), CODEX_MCP_BEGIN, CODEX_MCP_END, '', tomlPath);
+        assertNotSymlink(tomlPath, userHome);
+        if (pathExistsNoFollow(tomlPath)) {
+          const rawToml = readNonSymlinkTextFile(tomlPath, userHome);
+          upsertManagedBlock(rawToml, CODEX_MCP_BEGIN, CODEX_MCP_END, '', tomlPath);
+          if (options.token && !options.url && rawToml.includes(CODEX_MCP_BEGIN)) {
+            const start = rawToml.indexOf(CODEX_MCP_BEGIN);
+            const end = rawToml.indexOf(CODEX_MCP_END);
+            const slice = end > start ? rawToml.slice(start, end) : '';
+            const urlMatch = slice.match(/^\s*url\s*=\s*"([^"]+)"/m);
+            assertSafeCredentialUrl(urlMatch?.[1] ?? DEFAULT_MCP_URL);
+          }
         }
       } else if (client === 'cursor') {
-        safeParseJsonConfig(join(userHome, '.cursor', 'mcp.json'));
+        const rulePath = join(userHome, '.cursor', 'rules', 'pharos.mdc');
+        assertNotSymlink(rulePath, userHome);
+        const mcpPath = join(userHome, '.cursor', 'mcp.json');
+        const doc = safeParseJsonConfig(mcpPath, userHome);
+        if (options.token && !options.url) {
+          const servers = doc.mcpServers as Record<string, { url?: unknown }> | undefined;
+          const existingUrl =
+            typeof servers?.pharos?.url === 'string' ? servers.pharos.url : DEFAULT_MCP_URL;
+          assertSafeCredentialUrl(existingUrl);
+        }
       }
     }
   } else {
     for (const client of targetClients) {
       if (client === 'claude') {
         const claudeMd = join(userHome, '.claude', 'CLAUDE.md');
-        if (existsSync(claudeMd)) {
-          removeManagedBlock(readFileSync(claudeMd, 'utf8'), RULE_BEGIN, RULE_END, claudeMd);
+        assertNotSymlink(claudeMd, userHome);
+        if (pathExistsNoFollow(claudeMd)) {
+          removeManagedBlock(
+            readNonSymlinkTextFile(claudeMd, userHome),
+            RULE_BEGIN,
+            RULE_END,
+            claudeMd,
+          );
         }
       } else if (client === 'codex') {
         const agentsMd = join(userHome, '.codex', 'AGENTS.md');
-        if (existsSync(agentsMd)) {
-          removeManagedBlock(readFileSync(agentsMd, 'utf8'), RULE_BEGIN, RULE_END, agentsMd);
+        assertNotSymlink(agentsMd, userHome);
+        if (pathExistsNoFollow(agentsMd)) {
+          removeManagedBlock(
+            readNonSymlinkTextFile(agentsMd, userHome),
+            RULE_BEGIN,
+            RULE_END,
+            agentsMd,
+          );
         }
       }
     }
   }
 
   if (options.projectId) {
-    const agentsPath = join(resolve(options.projectDir ?? process.cwd()), 'AGENTS.md');
-    if (existsSync(agentsPath)) {
-      const raw = readFileSync(agentsPath, 'utf8');
+    const projectDir = resolve(options.projectDir ?? process.cwd());
+    const agentsPath = join(projectDir, 'AGENTS.md');
+    assertNotSymlink(agentsPath, projectDir);
+    if (pathExistsNoFollow(agentsPath)) {
+      const raw = readNonSymlinkTextFile(agentsPath, projectDir);
       if (options.uninstall) {
         removeManagedBlock(raw, PROJECT_BEGIN, PROJECT_END, agentsPath);
       } else {
@@ -687,11 +909,12 @@ function setupAntigravity(
   const pluginDir = join(configDir, 'plugins', 'pharos');
   const pluginExisted = existsSync(pluginDir);
 
-  ensureDir(pluginDir, opts.dryRun);
+  ensureDir(pluginDir, opts.dryRun, userHome);
   writeAtomicTextFile(
     join(pluginDir, MANAGED_SKILL_MARKER),
     'Managed by `pharos setup`. Delete this file if you customize this plugin manually.\n',
     opts.dryRun,
+    { boundaryDir: userHome },
   );
   writeAtomicTextFile(
     join(pluginDir, 'plugin.json'),
@@ -706,6 +929,7 @@ function setupAntigravity(
       2,
     )}\n`,
     opts.dryRun,
+    { boundaryDir: userHome },
   );
   actions.push({
     client: 'antigravity',
@@ -714,7 +938,9 @@ function setupAntigravity(
     detail: 'Antigravity global Pharos plugin manifest',
   });
 
-  writeAtomicTextFile(join(pluginDir, 'rules', 'AGENTS.md'), `${PHAROS_AGENT_RULES}\n`, opts.dryRun);
+  writeAtomicTextFile(join(pluginDir, 'rules', 'AGENTS.md'), `${PHAROS_AGENT_RULES}\n`, opts.dryRun, {
+    boundaryDir: userHome,
+  });
   actions.push({
     client: 'antigravity',
     action: pluginExisted ? 'update' : 'create',
@@ -733,7 +959,10 @@ function setupAntigravity(
   const hooksJsonPath = join(pluginDir, 'hooks.json');
   const hookScriptPath = join(pluginDir, 'hooks', 'report-nudge.mjs');
   if (opts.includeHook) {
-    writeAtomicTextFile(hookScriptPath, ANTIGRAVITY_REPORT_NUDGE_HOOK, opts.dryRun, { mode: 0o755 });
+    writeAtomicTextFile(hookScriptPath, ANTIGRAVITY_REPORT_NUDGE_HOOK, opts.dryRun, {
+      mode: 0o755,
+      boundaryDir: userHome,
+    });
     writeAtomicTextFile(
       hooksJsonPath,
       `${JSON.stringify(
@@ -757,6 +986,7 @@ function setupAntigravity(
         2,
       )}\n`,
       opts.dryRun,
+      { boundaryDir: userHome },
     );
     actions.push({
       client: 'antigravity',
@@ -780,6 +1010,7 @@ function setupAntigravity(
   upsertMcpJsonConfig({
     client: 'antigravity',
     configPath: join(configDir, 'mcp_config.json'),
+    boundaryDir: userHome,
     ...(opts.url !== undefined ? { url: opts.url } : {}),
     ...(opts.token !== undefined ? { token: opts.token } : {}),
     includeHttpType: false,
@@ -842,11 +1073,15 @@ function setupClaude(
   );
 
   const claudeMdPath = join(userHome, '.claude', 'CLAUDE.md');
-  const existed = existsSync(claudeMdPath);
-  const existing = existed ? readFileSync(claudeMdPath, 'utf8') : '';
+  assertNotSymlink(claudeMdPath, userHome);
+  const existed = pathExistsNoFollow(claudeMdPath);
+  const existing = existed ? readNonSymlinkTextFile(claudeMdPath, userHome) : '';
   const merged = upsertManagedBlock(existing, RULE_BEGIN, RULE_END, PHAROS_AGENT_RULES, claudeMdPath);
   if (merged.changed) {
-    writeAtomicTextFile(claudeMdPath, merged.content, opts.dryRun, { backupOnce: existed });
+    writeAtomicTextFile(claudeMdPath, merged.content, opts.dryRun, {
+      backupOnce: existed,
+      boundaryDir: userHome,
+    });
     actions.push({
       client: 'claude',
       action: merged.created ? 'create' : 'update',
@@ -865,6 +1100,7 @@ function setupClaude(
   upsertMcpJsonConfig({
     client: 'claude',
     configPath: join(userHome, '.claude.json'),
+    boundaryDir: userHome,
     ...(opts.url !== undefined ? { url: opts.url } : {}),
     ...(opts.token !== undefined ? { token: opts.token } : {}),
     includeHttpType: true,
@@ -882,10 +1118,16 @@ function uninstallClaude(userHome: string, dryRun: boolean, actions: SetupAction
     'Claude pharos-reporter skill',
   );
   const claudeMdPath = join(userHome, '.claude', 'CLAUDE.md');
-  if (existsSync(claudeMdPath)) {
-    const res = removeManagedBlock(readFileSync(claudeMdPath, 'utf8'), RULE_BEGIN, RULE_END, claudeMdPath);
+  assertNotSymlink(claudeMdPath, userHome);
+  if (pathExistsNoFollow(claudeMdPath)) {
+    const res = removeManagedBlock(
+      readNonSymlinkTextFile(claudeMdPath, userHome),
+      RULE_BEGIN,
+      RULE_END,
+      claudeMdPath,
+    );
     if (res.removed) {
-      writeAtomicTextFile(claudeMdPath, res.content, dryRun);
+      writeAtomicTextFile(claudeMdPath, res.content, dryRun, { boundaryDir: userHome });
       actions.push({
         client: 'claude',
         action: 'remove',
@@ -922,11 +1164,15 @@ function setupCodex(
   }
 
   const agentsMdPath = join(userHome, '.codex', 'AGENTS.md');
-  const existed = existsSync(agentsMdPath);
-  const existing = existed ? readFileSync(agentsMdPath, 'utf8') : '';
+  assertNotSymlink(agentsMdPath, userHome);
+  const existed = pathExistsNoFollow(agentsMdPath);
+  const existing = existed ? readNonSymlinkTextFile(agentsMdPath, userHome) : '';
   const merged = upsertManagedBlock(existing, RULE_BEGIN, RULE_END, PHAROS_AGENT_RULES, agentsMdPath);
   if (merged.changed) {
-    writeAtomicTextFile(agentsMdPath, merged.content, opts.dryRun, { backupOnce: existed });
+    writeAtomicTextFile(agentsMdPath, merged.content, opts.dryRun, {
+      backupOnce: existed,
+      boundaryDir: userHome,
+    });
     actions.push({
       client: 'codex',
       action: merged.created ? 'create' : 'update',
@@ -944,6 +1190,7 @@ function setupCodex(
 
   upsertCodexMcpToml({
     configPath: join(userHome, '.codex', 'config.toml'),
+    boundaryDir: userHome,
     ...(opts.url !== undefined ? { url: opts.url } : {}),
     ...(opts.token !== undefined ? { token: opts.token } : {}),
     dryRun: opts.dryRun,
@@ -958,10 +1205,16 @@ function uninstallCodex(
   actions: SetupActionRecord[],
 ): void {
   const agentsMdPath = join(userHome, '.codex', 'AGENTS.md');
-  if (existsSync(agentsMdPath)) {
-    const res = removeManagedBlock(readFileSync(agentsMdPath, 'utf8'), RULE_BEGIN, RULE_END, agentsMdPath);
+  assertNotSymlink(agentsMdPath, userHome);
+  if (pathExistsNoFollow(agentsMdPath)) {
+    const res = removeManagedBlock(
+      readNonSymlinkTextFile(agentsMdPath, userHome),
+      RULE_BEGIN,
+      RULE_END,
+      agentsMdPath,
+    );
     if (res.removed) {
-      writeAtomicTextFile(agentsMdPath, res.content, dryRun);
+      writeAtomicTextFile(agentsMdPath, res.content, dryRun, { boundaryDir: userHome });
       actions.push({
         client: 'codex',
         action: 'remove',
@@ -1007,7 +1260,8 @@ function setupCursor(
   actions: SetupActionRecord[],
 ): void {
   const rulePath = join(userHome, '.cursor', 'rules', 'pharos.mdc');
-  const existed = existsSync(rulePath);
+  assertNotSymlink(rulePath, userHome);
+  const existed = pathExistsNoFollow(rulePath);
   const mdc = [
     '---',
     'description: Report deliverables, progress, visual briefs, and owner decisions to Pharos via MCP',
@@ -1017,9 +1271,12 @@ function setupCursor(
     PHAROS_AGENT_RULES,
     '',
   ].join('\n');
-  const existingRule = existed ? readFileSync(rulePath, 'utf8') : '';
+  const existingRule = existed ? readNonSymlinkTextFile(rulePath, userHome) : '';
   if (existingRule !== mdc) {
-    writeAtomicTextFile(rulePath, mdc, opts.dryRun, { backupOnce: existed });
+    writeAtomicTextFile(rulePath, mdc, opts.dryRun, {
+      backupOnce: existed,
+      boundaryDir: userHome,
+    });
     actions.push({
       client: 'cursor',
       action: existed ? 'update' : 'create',
@@ -1048,6 +1305,7 @@ function setupCursor(
   upsertMcpJsonConfig({
     client: 'cursor',
     configPath: join(userHome, '.cursor', 'mcp.json'),
+    boundaryDir: userHome,
     ...(opts.url !== undefined ? { url: opts.url } : {}),
     ...(opts.token !== undefined ? { token: opts.token } : {}),
     includeHttpType: false,
@@ -1108,14 +1366,18 @@ function configureWorkspaceProjectAnchor(
   opts: { dryRun: boolean; uninstall: boolean },
   actions: SetupActionRecord[],
 ): void {
-  const agentsPath = join(resolve(projectDir), 'AGENTS.md');
-  const existed = existsSync(agentsPath);
-  const existing = existed ? readFileSync(agentsPath, 'utf8') : '';
+  const resolvedProjectDir = resolve(projectDir);
+  const agentsPath = join(resolvedProjectDir, 'AGENTS.md');
+  assertNotSymlink(agentsPath, resolvedProjectDir);
+  const existed = pathExistsNoFollow(agentsPath);
+  const existing = existed ? readNonSymlinkTextFile(agentsPath, resolvedProjectDir) : '';
 
   if (opts.uninstall) {
     const res = removeManagedBlock(existing, PROJECT_BEGIN, PROJECT_END, agentsPath);
     if (res.removed) {
-      writeAtomicTextFile(agentsPath, res.content, opts.dryRun);
+      writeAtomicTextFile(agentsPath, res.content, opts.dryRun, {
+        boundaryDir: resolvedProjectDir,
+      });
       actions.push({
         client: 'workspace',
         action: 'remove',
@@ -1134,7 +1396,10 @@ function configureWorkspaceProjectAnchor(
 
   const merged = upsertManagedBlock(existing, PROJECT_BEGIN, PROJECT_END, blockBody, agentsPath);
   if (merged.changed) {
-    writeAtomicTextFile(agentsPath, merged.content, opts.dryRun, { backupOnce: existed });
+    writeAtomicTextFile(agentsPath, merged.content, opts.dryRun, {
+      backupOnce: existed,
+      boundaryDir: resolvedProjectDir,
+    });
     actions.push({
       client: 'workspace',
       action: merged.created ? 'create' : 'update',
@@ -1162,16 +1427,21 @@ export function runSetupCommand(options: SetupCommandOptions = {}): SetupResult 
     validateMcpUrl(options.url);
   }
   const resolvedToken = uninstall ? undefined : resolveAuthToken(options);
+  if (resolvedToken && options.url !== undefined) {
+    assertSafeCredentialUrl(options.url);
+  }
 
   const detectedClients = detectInstalledAgentClients(userHome);
   const targetClients: SupportedAgentClient[] = options.agents
     ? [...new Set(options.agents)]
     : detectedClients;
 
-  // Pre-validate all JSON configs & markers before mutating any file.
+  // Pre-validate all JSON configs, symlinks, credential transport & markers before mutating any file.
   prevalidateTargets(userHome, targetClients, {
     ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),
     ...(options.projectDir !== undefined ? { projectDir: options.projectDir } : {}),
+    ...(options.url !== undefined ? { url: options.url } : {}),
+    ...(resolvedToken !== undefined ? { token: resolvedToken } : {}),
     uninstall,
   });
 

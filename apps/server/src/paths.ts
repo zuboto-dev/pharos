@@ -1,6 +1,6 @@
-import { mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { extname, join, relative, resolve } from 'node:path';
+import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FileType } from '@pharos/schema';
 
@@ -66,18 +66,220 @@ export function slugify(input: string): string {
   );
 }
 
+function resolveCanonicalWithNonExistentTail(targetPath: string): string {
+  const abs = resolve(targetPath);
+  const missingParts: string[] = [];
+  let current = abs;
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) {
+      return abs;
+    }
+    missingParts.unshift(relative(parent, current));
+    current = parent;
+  }
+  const canonicalExisting = realpathSync(current);
+  return missingParts.length > 0 ? join(canonicalExisting, ...missingParts) : canonicalExisting;
+}
+
+function isStrictSubpath(parentCanonical: string, childCanonical: string): boolean {
+  const rel = relative(parentCanonical, childCanonical);
+  return Boolean(rel && !rel.startsWith('..') && !isAbsolute(rel) && childCanonical !== parentCanonical);
+}
+
 /**
- * Resolves a relative storage key strictly inside `filesDir`.
- * Throws if path traversal escapes `filesDir`.
+ * Parses a delimiter-separated list of server-local directories (e.g. `PHAROS_IMPORT_ROOTS`)
+ * from which `sourcePath` imports are explicitly permitted.
+ */
+export function parseImportRoots(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(delimiter)) {
+    const expanded = normalizeHomeInput(part);
+    if (!expanded) continue;
+    const resolved = resolve(expanded);
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      out.push(resolved);
+    }
+  }
+  return out;
+}
+
+export type SafeImportSourceResult =
+  | { ok: true; canonicalPath: string }
+  | { ok: false; code: 'invalid' | 'outside_roots' | 'not_found'; message: string };
+
+/**
+ * Resolves a `sourcePath` using `realpathSync` and enforces strict canonical containment
+ * inside one of the explicitly configured `importRoots` (rejecting symlink traversal).
+ */
+export function resolveSafeImportSourcePath(
+  sourcePath: string,
+  importRoots: readonly string[],
+): SafeImportSourceResult {
+  const trimmed = sourcePath.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    return { ok: false, code: 'invalid', message: 'Invalid sourcePath.' };
+  }
+
+  const absSource = resolve(trimmed);
+  const canonicalRoots: string[] = [];
+  for (const rawRoot of importRoots) {
+    const expanded = normalizeHomeInput(rawRoot);
+    if (!expanded) continue;
+    try {
+      const canonical = realpathSync(resolve(expanded));
+      if (lstatSync(canonical).isDirectory()) {
+        canonicalRoots.push(canonical);
+      }
+    } catch {
+      // Ignore non-existent configured import roots
+    }
+  }
+
+  if (canonicalRoots.length === 0) {
+    return {
+      ok: false,
+      code: 'outside_roots',
+      message: 'No existing directories are configured in PHAROS_IMPORT_ROOTS.',
+    };
+  }
+
+  let targetExists = false;
+  let canonicalCandidate: string;
+  try {
+    canonicalCandidate = realpathSync(absSource);
+    targetExists = true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      canonicalCandidate = resolveCanonicalWithNonExistentTail(absSource);
+      targetExists = false;
+    } else {
+      return {
+        ok: false,
+        code: 'outside_roots',
+        message: 'Source path cannot be resolved within configured PHAROS_IMPORT_ROOTS.',
+      };
+    }
+  }
+
+  const allowed = canonicalRoots.some((root) => isStrictSubpath(root, canonicalCandidate));
+  if (!allowed) {
+    return {
+      ok: false,
+      code: 'outside_roots',
+      message:
+        'Source path resolves outside configured PHAROS_IMPORT_ROOTS. Upload bytes with contentText, contentBase64, or PUT /api/files/:id/content instead.',
+    };
+  }
+
+  if (!targetExists) {
+    return {
+      ok: false,
+      code: 'not_found',
+      message: `Source file not found on the Pharos server host: ${sourcePath}. If Pharos is running on a remote host or container, pass contentBase64 or contentText to upload a stored copy instead of sourcePath, or register a Source Map pointer using location and locationType.`,
+    };
+  }
+
+  return { ok: true, canonicalPath: canonicalCandidate };
+}
+
+/**
+ * Resolves a relative storage key strictly inside `filesDir`, enforcing canonical parent
+ * containment via `realpathSync` and rejecting symlinked directories or files.
+ * Throws if path traversal or symlink redirection escapes `filesDir`.
  */
 export function resolveSafeStoragePath(filesDir: string, storageKey: string): string {
+  if (!storageKey || storageKey.includes('\0') || isAbsolute(storageKey)) {
+    throw new Error('Invalid storage path: escapes Pharos files directory');
+  }
   const root = resolve(filesDir);
   const target = resolve(root, storageKey);
   const rel = relative(root, target);
-  if (!rel || rel.startsWith('..') || rel.includes('\0') || target === root) {
+  if (!rel || rel.startsWith('..') || isAbsolute(rel) || rel.includes('\0') || target === root) {
     throw new Error('Invalid storage path: escapes Pharos files directory');
   }
-  return target;
+
+  // Reject a symlinked filesDir root itself
+  try {
+    const rootStat = lstatSync(root);
+    if (rootStat.isSymbolicLink()) {
+      throw new Error(
+        'Invalid storage path: escapes Pharos files directory (files directory cannot be a symlink)',
+      );
+    }
+    if (!rootStat.isDirectory()) {
+      throw new Error('Invalid storage path: Pharos files root is not a directory');
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT') throw err;
+  }
+
+  const canonicalRoot = resolveCanonicalWithNonExistentTail(root);
+
+  // Walk every segment inside filesDir and reject any symlinked parent dir or target file
+  const segments = rel.split(sep).filter(Boolean);
+  let cur = root;
+  let deepestExisting = existsSync(root) ? root : null;
+  let deepestIndex = -1;
+
+  for (let i = 0; i < segments.length; i++) {
+    cur = join(cur, segments[i]!);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(
+          'Invalid storage path: symlinks are not permitted inside Pharos files directory',
+        );
+      }
+      if (i < segments.length - 1 && !st.isDirectory()) {
+        throw new Error('Invalid storage path: parent path inside Pharos files directory is not a directory');
+      }
+      deepestExisting = cur;
+      deepestIndex = i;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        break;
+      }
+      throw err;
+    }
+  }
+
+  let canonicalTarget: string;
+  if (deepestExisting) {
+    const canonicalExisting = realpathSync(deepestExisting);
+    if (
+      canonicalExisting !== canonicalRoot &&
+      !isStrictSubpath(canonicalRoot, canonicalExisting)
+    ) {
+      throw new Error('Invalid storage path: escapes Pharos files directory');
+    }
+    const remaining = segments.slice(deepestIndex + 1);
+    canonicalTarget =
+      remaining.length > 0 ? join(canonicalExisting, ...remaining) : canonicalExisting;
+  } else {
+    canonicalTarget = join(canonicalRoot, ...segments);
+  }
+
+  if (!isStrictSubpath(canonicalRoot, canonicalTarget)) {
+    throw new Error('Invalid storage path: escapes Pharos files directory');
+  }
+  return canonicalTarget;
+}
+
+/**
+ * Creates the parent directory for a storage key inside `filesDir` and validates canonical
+ * non-symlink confinement both before and after directory creation.
+ */
+export function ensureSafeStorageParentDir(filesDir: string, storageKey: string): string {
+  const initialTarget = resolveSafeStoragePath(filesDir, storageKey);
+  mkdirSync(dirname(initialTarget), { recursive: true, mode: 0o700 });
+  return resolveSafeStoragePath(filesDir, storageKey);
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -108,19 +310,123 @@ const MIME_BY_EXT: Record<string, string> = {
   '.txt': 'text/plain; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
-  '.html': 'text/plain; charset=utf-8', // Serve attached .html files as plain text on /api/files for safety
+  '.html': 'text/plain; charset=utf-8', // Serve attached HTML files as plain text on /api/files for safety
+  '.htm': 'text/plain; charset=utf-8',
+  '.xhtml': 'text/plain; charset=utf-8',
 };
 
 export function inferMimeType(filename: string, explicit?: string): string {
   if (explicit && explicit.trim()) {
+    const cleaned = explicit.replace(/[\r\n\0]+/g, '').trim();
+    if (!cleaned) {
+      const ext = extname(filename).toLowerCase();
+      return MIME_BY_EXT[ext] ?? 'application/octet-stream';
+    }
     // Prevent active HTML/JS execution through raw file downloads
-    if (/text\/html|application\/xhtml|javascript/i.test(explicit)) {
+    if (/text\/html|application\/xhtml|javascript|ecmascript/i.test(cleaned)) {
       return 'text/plain; charset=utf-8';
     }
-    return explicit.trim();
+    return cleaned;
   }
   const ext = extname(filename).toLowerCase();
   return MIME_BY_EXT[ext] ?? 'application/octet-stream';
+}
+
+const ACTIVE_MEDIA_TYPES = new Set([
+  'image/svg+xml',
+  'image/svg',
+  'text/html',
+  'application/xhtml+xml',
+  'application/xml',
+  'text/xml',
+  'text/javascript',
+  'application/javascript',
+  'application/x-javascript',
+  'text/ecmascript',
+  'application/ecmascript',
+  'application/x-shockwave-flash',
+]);
+
+const ACTIVE_EXTENSIONS = new Set([
+  '.svg',
+  '.svgz',
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.xml',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.swf',
+]);
+
+const SAFE_INLINE_IMAGE_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'image/bmp',
+  'image/x-icon',
+]);
+
+const SAFE_INLINE_TEXT_TYPES = new Set([
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'text/tab-separated-values',
+  'application/json',
+]);
+
+export interface FileDeliveryPolicy {
+  disposition: 'inline' | 'attachment';
+  csp: string;
+}
+
+/**
+ * Classifies how `GET /api/files/:id/content` should deliver a stored file:
+ * - Active/executable formats (SVG, HTML, XHTML, XML, JS) ALWAYS force `attachment`
+ *   plus `Content-Security-Policy: default-src 'none'; sandbox` so direct navigation
+ *   can never execute script under the Pharos app origin.
+ * - Safe inline preview formats (raster images, video, audio, PDF, plain text/data)
+ *   retain inline viewing with strict Content-Security-Policy headers.
+ */
+export function classifyFileDeliveryPolicy(filename: string, mimeType: string): FileDeliveryPolicy {
+  const mediaType = (mimeType.split(';')[0] ?? '').trim().toLowerCase();
+  const ext = extname(filename).toLowerCase();
+
+  if (ACTIVE_MEDIA_TYPES.has(mediaType) || ACTIVE_EXTENSIONS.has(ext) || mediaType.includes('svg')) {
+    return {
+      disposition: 'attachment',
+      csp: "default-src 'none'; sandbox",
+    };
+  }
+
+  if (mediaType === 'application/pdf') {
+    return {
+      disposition: 'inline',
+      csp: "default-src 'none'; object-src 'self'; frame-ancestors 'self'",
+    };
+  }
+
+  if (mediaType.startsWith('video/') || mediaType.startsWith('audio/')) {
+    return {
+      disposition: 'inline',
+      csp: "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; object-src 'none'; frame-ancestors 'self'",
+    };
+  }
+
+  if (SAFE_INLINE_IMAGE_TYPES.has(mediaType) || SAFE_INLINE_TEXT_TYPES.has(mediaType)) {
+    return {
+      disposition: 'inline',
+      csp: "default-src 'none'; sandbox",
+    };
+  }
+
+  return {
+    disposition: 'attachment',
+    csp: "default-src 'none'; sandbox",
+  };
 }
 
 export function inferFileType(filename: string, explicit?: FileType): FileType {

@@ -640,9 +640,26 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
       });
       expect(upsertRes.isError).toBeFalsy();
 
-      // Tool 6: attach_file (from a real local file path!)
+      // Tool 6: attach_file blocks server-local sourcePath over network HTTP MCP by default (H1),
+      // while contentText uploads cleanly
       const localNotePath = join(home, 'temp-source.txt');
       writeFileSync(localNotePath, 'Escrow deposit confirmation reference #88421', 'utf-8');
+      const blockedSourcePathRes = await client.callTool({
+        name: 'attach_file',
+        arguments: {
+          projectId: 'prj_permit',
+          name: 'Escrow-Ref-88421.txt',
+          folder: 'Financials',
+          certainty: 'confirmed',
+          summary: 'Should be blocked over network MCP without PHAROS_IMPORT_ROOTS.',
+          sourcePath: localNotePath,
+        },
+      });
+      expect(blockedSourcePathRes.isError).toBe(true);
+      expect((blockedSourcePathRes.content as Array<{ text: string }>)[0]!.text).toContain(
+        'PHAROS_IMPORT_ROOTS',
+      );
+
       const attachRes = await client.callTool({
         name: 'attach_file',
         arguments: {
@@ -650,8 +667,8 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
           name: 'Escrow-Ref-88421.txt',
           folder: 'Financials',
           certainty: 'confirmed',
-          summary: 'Escrow reference note copied into Pharos local store.',
-          sourcePath: localNotePath,
+          summary: 'Escrow reference note uploaded into Pharos local store.',
+          contentText: 'Escrow deposit confirmation reference #88421',
           linkItemId: 'itm_prm_escrow_audit',
         },
       });

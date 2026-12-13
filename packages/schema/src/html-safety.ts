@@ -11,17 +11,20 @@ import {
 
 export const MAX_REPORT_HTML_BYTES = 1_500_000;
 
-export const REPORT_CSP_META =
+const REPORT_CSP_BASE =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src data:;";
 
-export const REPORT_CSP_HEADER = `${REPORT_CSP_META} frame-ancestors 'self' http://localhost:* http://127.0.0.1:*;`;
+export const REPORT_CSP_META = `${REPORT_CSP_BASE} form-action 'none';`;
+
+export const REPORT_CSP_HEADER = `${REPORT_CSP_BASE} sandbox allow-scripts; form-action 'none'; frame-ancestors 'self' http://localhost:* http://127.0.0.1:*;`;
 
 const SAFE_FRAME_ORIGIN_RE = /^https?:\/\/(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?$/;
 
 /**
  * Builds the strict sandbox Content-Security-Policy header for `/reports/:docId`,
- * optionally allowing additional explicit `http(s)://host[:port]` embedding origins
- * (for split-origin self-hosting or dedicated report sandbox deployments).
+ * isolating even direct top-level report navigations onto an opaque sandboxed origin
+ * (`sandbox allow-scripts; form-action 'none';`) and optionally allowing additional
+ * explicit `http(s)://host[:port]` embedding origins.
  */
 export function buildReportCspHeader(extraFrameAncestors?: readonly string[]): string {
   if (!extraFrameAncestors || extraFrameAncestors.length === 0) {
@@ -50,7 +53,7 @@ export function buildReportCspHeader(extraFrameAncestors?: readonly string[]): s
     }
   }
   if (validated.length === 0) return REPORT_CSP_HEADER;
-  return `${REPORT_CSP_META} frame-ancestors 'self' http://localhost:* http://127.0.0.1:* ${validated.join(' ')};`;
+  return `${REPORT_CSP_BASE} sandbox allow-scripts; form-action 'none'; frame-ancestors 'self' http://localhost:* http://127.0.0.1:* ${validated.join(' ')};`;
 }
 
 export type HtmlValidationResult = { ok: true } | { ok: false; errors: string[] };
@@ -2910,17 +2913,81 @@ function scriptBodies(doc: string): string {
   return parts.join('\n');
 }
 
+function decodeHtmlAttrValue(raw: string): string {
+  return raw
+    .replace(/&#x([0-9a-f]+);?/gi, (_m, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : '';
+    })
+    .replace(/&#(\d+);?/g, (_m, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : '';
+    });
+}
+
+function isCspMetaTag(metaTag: string): boolean {
+  const attrRe = /\bhttp-equiv\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`/]+))/gi;
+  let match: RegExpExecArray | null;
+  while ((match = attrRe.exec(metaTag)) !== null) {
+    const rawVal = match[1] ?? match[2] ?? match[3] ?? '';
+    const decoded = decodeHtmlAttrValue(rawVal).trim().toLowerCase();
+    if (decoded === 'content-security-policy' || decoded === 'content-security-policy-report-only') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strips any author-supplied `<meta http-equiv="Content-Security-Policy" ...>` tags
+ * so an untrusted report can never suppress or weaken Pharos's own trusted CSP meta tag.
+ */
+function stripAuthorCspMetaTags(doc: string): string {
+  return doc.replace(
+    /<meta\b(?:[^>"']|"[^"]*"|'[^']*')*>[ \t]*\r?\n?/gi,
+    (tag) => (isCspMetaTag(tag) ? '' : tag),
+  );
+}
+
+function injectCspMetaAtTopOfHead(doc: string, cspTag: string): string {
+  const headScanner = /<!--[\s\S]*?-->|<head\b[^>]*>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = headScanner.exec(doc)) !== null) {
+    if (match[0].startsWith('<!--')) continue;
+    const insertAt = match.index + match[0].length;
+    const nextChar = doc[insertAt];
+    const trailing = nextChar === '\n' || nextChar === '\r' ? '' : '\n';
+    return `${doc.slice(0, insertAt)}\n${cspTag}${trailing}${doc.slice(insertAt)}`;
+  }
+
+  const htmlScanner = /<!--[\s\S]*?-->|<html\b[^>]*>/gi;
+  while ((match = htmlScanner.exec(doc)) !== null) {
+    if (match[0].startsWith('<!--')) continue;
+    const insertAt = match.index + match[0].length;
+    const nextChar = doc[insertAt];
+    const trailing = nextChar === '\n' || nextChar === '\r' ? '' : '\n';
+    return `${doc.slice(0, insertAt)}\n<head>\n${cspTag}\n</head>${trailing}${doc.slice(insertAt)}`;
+  }
+
+  return `${cspTag}\n${doc}`;
+}
+
 export function normalizeVisualReportHtml(html: string, title: string): string {
-  let doc = html.trim();
+  let doc = stripAuthorCspMetaTags(html.trim());
   const hasHtmlRoot = /<html\b/i.test(doc);
+  const cspTag = `<meta http-equiv="Content-Security-Policy" content="${REPORT_CSP_META}" />`;
 
   if (!hasHtmlRoot) {
     doc = `<!doctype html>
 <html lang="en">
 <head>
+${cspTag}
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<meta http-equiv="Content-Security-Policy" content="${REPORT_CSP_META}" />
 <title>${escapeHtmlAttr(title)}</title>
 </head>
 <body>
@@ -2928,14 +2995,7 @@ ${doc}
 </body>
 </html>`;
   } else {
-    if (!/http-equiv\s*=\s*["']?Content-Security-Policy/i.test(doc)) {
-      const cspTag = `<meta http-equiv="Content-Security-Policy" content="${REPORT_CSP_META}" />`;
-      if (/<head\b[^>]*>/i.test(doc)) {
-        doc = doc.replace(/<head\b[^>]*>/i, (m) => `${m}\n${cspTag}`);
-      } else {
-        doc = doc.replace(/<html\b[^>]*>/i, (m) => `${m}\n<head>\n${cspTag}\n</head>`);
-      }
-    }
+    doc = injectCspMetaAtTopOfHead(doc, cspTag);
   }
 
   // Only a real <script data-pharos-bridge="1"> tag counts: a report's own script may name the

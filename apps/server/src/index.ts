@@ -2,16 +2,19 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  assertSafeNetworkBindConfig,
   isLoopbackHost,
   normalizeCommitSha,
   normalizeEnvLabel,
+  parseAllowedHosts,
+  parseAllowedOrigins,
   parseAuthScope,
   parseReportFrameAncestors,
   type PharosAuthScope,
 } from './auth.js';
 import { PharosStore } from './db.js';
 import { createPharosHttpServer, type PharosHttpServerHandle } from './http.js';
-import { isDirectExecution } from './paths.js';
+import { isDirectExecution, parseImportRoots } from './paths.js';
 import { createDemoSeed } from './seed.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -28,6 +31,10 @@ export interface StartPharosServerOptions {
   envLabel?: string;
   commitSha?: string;
   reportFrameAncestors?: readonly string[];
+  allowedHosts?: readonly string[];
+  allowedOrigins?: readonly string[];
+  importRoots?: readonly string[];
+  allowUnauthenticatedLan?: boolean;
   registerSignalHandlers?: boolean;
   logger?: Pick<Console, 'log' | 'warn'>;
 }
@@ -58,6 +65,21 @@ export async function startPharosServer(
   const reportFrameAncestors =
     options.reportFrameAncestors ??
     parseReportFrameAncestors(process.env['PHAROS_REPORT_FRAME_ANCESTORS']);
+  const allowedHosts =
+    options.allowedHosts ?? parseAllowedHosts(process.env['PHAROS_ALLOWED_HOSTS']);
+  const allowedOrigins =
+    options.allowedOrigins ?? parseAllowedOrigins(process.env['PHAROS_ALLOWED_ORIGINS']);
+  const importRoots = options.importRoots ?? parseImportRoots(process.env['PHAROS_IMPORT_ROOTS']);
+  const allowUnauthenticatedLan =
+    options.allowUnauthenticatedLan ?? process.env['PHAROS_ALLOW_UNAUTHENTICATED_LAN'] === '1';
+
+  // Fail closed before opening storage or binding a non-loopback listener without safe auth.
+  assertSafeNetworkBindConfig({
+    host,
+    authEnabled: Boolean(authToken),
+    authScope,
+    allowUnauthenticatedLan,
+  });
 
   const store = new PharosStore(options.homeDir);
   if (shouldSeed) {
@@ -79,6 +101,10 @@ export async function startPharosServer(
     ...(envLabel ? { envLabel } : {}),
     ...(commitSha ? { commitSha } : {}),
     ...(reportFrameAncestors.length > 0 ? { reportFrameAncestors } : {}),
+    ...(allowedHosts.length > 0 ? { allowedHosts } : {}),
+    ...(allowedOrigins.length > 0 ? { allowedOrigins } : {}),
+    ...(importRoots.length > 0 ? { importRoots } : {}),
+    allowUnauthenticatedLan,
   });
 
   let info: { port: number; host: string; url: string };
@@ -98,6 +124,11 @@ export async function startPharosServer(
   }
   if (authToken) {
     logger.log(`[pharos] auth: enabled (scope=${authScope})`);
+    if (!isLoopbackHost(host) && authScope === 'mcp') {
+      logger.warn(
+        `[pharos] warning: PHAROS_ALLOW_UNAUTHENTICATED_LAN=1 enabled with PHAROS_AUTH_SCOPE="mcp" on "${host}"; ensure an isolated reverse proxy enforces UI/API authentication.`,
+      );
+    }
   } else {
     if (rawAuthScope) {
       logger.warn(
@@ -106,7 +137,7 @@ export async function startPharosServer(
     }
     if (!isLoopbackHost(host)) {
       logger.warn(
-        `[pharos] warning: listening on non-loopback host "${host}" without PHAROS_AUTH_TOKEN; set PHAROS_AUTH_TOKEN when exposing Pharos on a network.`,
+        `[pharos] warning: PHAROS_ALLOW_UNAUTHENTICATED_LAN=1 enabled on non-loopback host "${host}" without PHAROS_AUTH_TOKEN; set PHAROS_AUTH_TOKEN when exposing Pharos on a network.`,
       );
     }
   }

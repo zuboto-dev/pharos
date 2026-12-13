@@ -211,6 +211,16 @@ export interface GuardableWebContents {
           ) => void)
         | null,
     ): void;
+    setPermissionCheckHandler(
+      handler:
+        | ((
+            webContents: unknown,
+            permission: string,
+            requestingOrigin: string,
+            details?: { requestingUrl?: string; securityOrigin?: string },
+          ) => boolean)
+        | null,
+    ): void;
   };
   setWindowOpenHandler(handler: (details: { url: string }) => { action: 'deny' }): void;
   on(
@@ -424,6 +434,11 @@ export function wireWebContentsSecurityGuards(
       ? isAllowedPermissionRequest(permission, details.requestingUrl, origin)
       : false;
     callback(allowed);
+  });
+
+  contents.session.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
+    const origin = deps.getAppOrigin();
+    return origin ? isAllowedPermissionRequest(permission, requestingOrigin, origin) : false;
   });
 }
 

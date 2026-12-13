@@ -13,8 +13,15 @@ import {
 } from '@pharos/schema';
 import { ZodError } from 'zod';
 import {
+  assertSafeNetworkBindConfig,
+  isAllowedHostHeader,
+  isLoopbackHost,
+  normalizeAllowedOrigin,
   normalizeCommitSha,
   normalizeEnvLabel,
+  parseAllowedHosts,
+  parseAllowedOrigins,
+  parseHostHeader,
   verifyTokenAuth,
   type PharosAuthContext,
   type PharosAuthHook,
@@ -33,6 +40,7 @@ import {
   type AgentConnection,
 } from './agent-connection.js';
 import { createPharosMcpServer } from './mcp.js';
+import { classifyFileDeliveryPolicy, parseImportRoots } from './paths.js';
 import { parseSearchQueryParams } from './search.js';
 
 const MAX_JSON_BODY_BYTES = 35 * 1024 * 1024; // Supports 25 MB base64 file uploads
@@ -112,6 +120,14 @@ export interface PharosServerOptions {
   commitSha?: string;
   /** Optional extra http(s)://host[:port] origins allowed in `/reports/:docId` CSP frame-ancestors. */
   reportFrameAncestors?: readonly string[];
+  /** Optional explicit allowlist of HTTP Host values (hostname[:port]) beyond loopback. */
+  allowedHosts?: readonly string[];
+  /** Optional explicit allowlist of cross-origin http(s)://host[:port] Origins allowed for mutations. */
+  allowedOrigins?: readonly string[];
+  /** Optional allowlist of server-local directories from which network `sourcePath` imports are allowed. */
+  importRoots?: readonly string[];
+  /** Explicit opt-in allowing non-loopback binds without full built-in auth (`PHAROS_ALLOW_UNAUTHENTICATED_LAN=1`). */
+  allowUnauthenticatedLan?: boolean;
 }
 
 export interface PharosHttpServerHandle {
@@ -159,7 +175,89 @@ function sendError(res: ServerResponse, err: unknown): void {
   sendJson(res, 500, { error: msg });
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+function isJsonMediaType(header: string | string[] | undefined): boolean {
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (!raw) return false;
+  const mediaType = (raw.split(';')[0] ?? '').trim().toLowerCase();
+  return mediaType === 'application/json';
+}
+
+function assertJsonContentType(req: IncomingMessage): void {
+  if (!isJsonMediaType(req.headers['content-type'])) {
+    throw new PharosStoreError(
+      'Unsupported Media Type: expected Content-Type: application/json',
+      415,
+    );
+  }
+}
+
+function assertEmptyOrJsonContentType(req: IncomingMessage): void {
+  if (req.headers['content-type'] !== undefined) {
+    assertJsonContentType(req);
+    return;
+  }
+  const transferEncoding = req.headers['transfer-encoding'];
+  const contentLength = Array.isArray(req.headers['content-length'])
+    ? req.headers['content-length'][0]
+    : req.headers['content-length'];
+  if (transferEncoding !== undefined || (contentLength !== undefined && contentLength.trim() !== '0')) {
+    throw new PharosStoreError(
+      'Unsupported Media Type: expected Content-Type: application/json',
+      415,
+    );
+  }
+}
+
+function isStateChangingMethod(method: string): boolean {
+  return method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
+}
+
+function parseStrictOrigin(rawOrigin: string): string | null {
+  const trimmed = rawOrigin.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username !== '' || parsed.password !== '') return null;
+    if (parsed.origin !== trimmed) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function isOriginMatchingRequestHost(req: IncomingMessage, origin: string): boolean {
+  const rawHost = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+  const parsedHost = parseHostHeader(rawHost);
+  if (!parsedHost) return false;
+  const hostAuthority = parsedHost.port
+    ? `${parsedHost.hostname}:${parsedHost.port}`
+    : parsedHost.hostname;
+
+  try {
+    if (new URL(`http://${hostAuthority}`).origin === origin) {
+      return true;
+    }
+    const rawProto = Array.isArray(req.headers['x-forwarded-proto'])
+      ? req.headers['x-forwarded-proto'][0]
+      : req.headers['x-forwarded-proto'];
+    const forwardedProto = rawProto?.split(',')[0]?.trim().toLowerCase();
+    if (forwardedProto === 'https' && new URL(`https://${hostAuthority}`).origin === origin) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+async function readJsonBody(
+  req: IncomingMessage,
+  opts?: { requireJsonContentType?: boolean },
+): Promise<unknown> {
+  if (opts?.requireJsonContentType !== false) {
+    assertJsonContentType(req);
+  }
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -185,7 +283,7 @@ export function backupFileName(at: Date): string {
   return `pharos-backup-${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}-${two(at.getHours())}${two(at.getMinutes())}.db`;
 }
 
-function formatInlineContentDisposition(name: string): string {
+function formatContentDisposition(name: string, disposition: 'inline' | 'attachment'): string {
   const asciiFallback =
     name
       .replace(/["\\\r\n]/g, '_')
@@ -193,13 +291,13 @@ function formatInlineContentDisposition(name: string): string {
       .replace(/_+/g, '_')
       .trim() || 'file';
   if (asciiFallback === name) {
-    return `inline; filename="${asciiFallback}"`;
+    return `${disposition}; filename="${asciiFallback}"`;
   }
   const utf8Encoded = encodeURIComponent(name).replace(
     /['()*]/g,
     (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
   );
-  return `inline; filename="${asciiFallback}"; filename*=UTF-8''${utf8Encoded}`;
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${utf8Encoded}`;
 }
 
 function escapeHtmlText(text: string): string {
@@ -296,6 +394,28 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
   const commitSha = normalizeCommitSha(options.commitSha);
   const version = options.version?.trim() || readServerPackageVersion();
   const reportCspHeader = buildReportCspHeader(options.reportFrameAncestors);
+  const allowedHosts =
+    options.allowedHosts !== undefined
+      ? parseAllowedHosts(options.allowedHosts.join(','))
+      : parseAllowedHosts(process.env['PHAROS_ALLOWED_HOSTS']);
+  const explicitAllowedOrigins = new Set(
+    options.allowedOrigins !== undefined
+      ? options.allowedOrigins.map((entry) => normalizeAllowedOrigin(entry))
+      : parseAllowedOrigins(process.env['PHAROS_ALLOWED_ORIGINS']),
+  );
+  const allAllowedOrigins = new Set<string>(explicitAllowedOrigins);
+  for (const ancestor of options.reportFrameAncestors ?? []) {
+    const trimmed = ancestor.trim();
+    if (trimmed) allAllowedOrigins.add(normalizeAllowedOrigin(trimmed));
+  }
+  const importRoots =
+    options.importRoots !== undefined
+      ? [...options.importRoots]
+      : parseImportRoots(process.env['PHAROS_IMPORT_ROOTS']);
+  const allowNetworkSourcePath = importRoots.length > 0;
+  const allowUnauthenticatedLan =
+    options.allowUnauthenticatedLan ?? process.env['PHAROS_ALLOW_UNAUTHENTICATED_LAN'] === '1';
+  let boundHost = '127.0.0.1';
   const sseHub = new SseHub(store);
   const hasCustomAgentConnection = Boolean(
     store.readAgentConnection && store.recordAgentConnection,
@@ -354,6 +474,25 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     res.end('Unauthorized');
   }
 
+  function sendForbidden(res: ServerResponse, isMcp: boolean, message: string): void {
+    if (isMcp) {
+      res.writeHead(403, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+      });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          error: { code: -32003, message },
+          id: null,
+        }),
+      );
+      return;
+    }
+    sendJson(res, 403, { error: message });
+  }
+
   const server = createServer((req, res) => {
     void handleRequest(req, res).catch((err) => {
       if (!res.headersSent) {
@@ -371,6 +510,50 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     const isMcp = pathname === '/mcp';
     const isHealth = pathname === '/api/health' && method === 'GET';
     const authCtx: PharosAuthContext = { pathname, method, isMcp, isHealth };
+
+    // ── H2: DNS Rebinding Guard (Host header validation) ────────────────────
+    const enforceHostCheck = allowedHosts.length > 0 || (!authEnabled && isLoopbackHost(boundHost));
+    if (enforceHostCheck) {
+      const rawHost = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+      if (!isAllowedHostHeader(rawHost, allowedHosts)) {
+        sendForbidden(
+          res,
+          isMcp,
+          'Forbidden: untrusted Host header rejected (configure PHAROS_ALLOWED_HOSTS if accessing via a custom hostname).',
+        );
+        return;
+      }
+    }
+
+    // ── H2: CSRF Guard (Origin & Sec-Fetch-Site on state-changing routes) ───
+    if (isStateChangingMethod(method) && (isMcp || pathname.startsWith('/api/'))) {
+      const rawOrigin = Array.isArray(req.headers.origin)
+        ? req.headers.origin[0]
+        : req.headers.origin;
+      const parsedOrigin = rawOrigin !== undefined ? parseStrictOrigin(rawOrigin) : null;
+
+      const rawSecFetchSite = Array.isArray(req.headers['sec-fetch-site'])
+        ? req.headers['sec-fetch-site'][0]
+        : req.headers['sec-fetch-site'];
+      const secFetchSite = rawSecFetchSite?.trim().toLowerCase();
+      if (
+        secFetchSite === 'cross-site' &&
+        !(parsedOrigin && explicitAllowedOrigins.has(parsedOrigin))
+      ) {
+        sendForbidden(res, isMcp, 'Forbidden: cross-site state-changing request rejected.');
+        return;
+      }
+
+      if (rawOrigin !== undefined) {
+        if (
+          !parsedOrigin ||
+          (!allAllowedOrigins.has(parsedOrigin) && !isOriginMatchingRequestHost(req, parsedOrigin))
+        ) {
+          sendForbidden(res, isMcp, 'Forbidden: cross-origin state-changing request rejected.');
+          return;
+        }
+      }
+    }
 
     if (!isHealth) {
       const authorized = await isRequestAuthorized(req, authCtx);
@@ -394,7 +577,20 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         return;
       }
 
-      const body = await readJsonBody(req);
+      if (req.headers['content-type'] !== undefined && !isJsonMediaType(req.headers['content-type'])) {
+        sendJson(res, 415, {
+          jsonrpc: '2.0',
+          error: {
+            code: -32000,
+            message: 'Unsupported Media Type: expected Content-Type: application/json',
+          },
+          id: null,
+        });
+        return;
+      }
+
+      const body = await readJsonBody(req, { requireJsonContentType: false });
+      assertJsonContentType(req);
       const connectingClient = initializeClientName(body);
       if (connectingClient !== undefined) {
         if (hasCustomAgentConnection && store.recordAgentConnection) {
@@ -413,9 +609,16 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         }
         sseHub.broadcast('agent_connected');
       }
-      const mcpServer = createPharosMcpServer(store, (reason, meta) => {
-        sseHub.broadcast(reason, meta);
-      });
+      const mcpServer = createPharosMcpServer(
+        store,
+        (reason, meta) => {
+          sseHub.broadcast(reason, meta);
+        },
+        {
+          allowSourcePath: allowNetworkSourcePath,
+          importRoots,
+        },
+      );
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
       });
@@ -756,6 +959,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     // ── Seen / Last-Viewed Tracking (gap_07) ────────────────────────────────
     const projectSeenMatch = pathname.match(/^\/api\/projects\/([^/]+)\/seen$/);
     if (projectSeenMatch && method === 'POST') {
+      assertEmptyOrJsonContentType(req);
       const projectId = decodeURIComponent(projectSeenMatch[1]!);
       sendJson(res, 200, await store.markProjectViewed(projectId));
       return;
@@ -763,6 +967,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
 
     const docSeenMatch = pathname.match(/^\/api\/documents\/([^/]+)\/seen$/);
     if (docSeenMatch && method === 'POST') {
+      assertEmptyOrJsonContentType(req);
       const docId = decodeURIComponent(docSeenMatch[1]!);
       sendJson(res, 200, await store.markDocumentViewed(docId));
       return;
@@ -789,6 +994,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     // ── Documents Pin Toggle ────────────────────────────────────────────────
     const pinMatch = pathname.match(/^\/api\/documents\/([^/]+)\/pin$/);
     if (pinMatch && method === 'POST') {
+      assertEmptyOrJsonContentType(req);
       const docId = decodeURIComponent(pinMatch[1]!);
       const updated = await store.togglePinDocument(docId);
       sseHub.broadcast('document_pin_toggled', {
@@ -803,7 +1009,22 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     // ── Local File Attachments & Source Map ─────────────────────────────────
     if (pathname === '/api/files' && method === 'POST') {
       const body = await readJsonBody(req);
-      const file = await store.attachFile(body as never);
+      if (
+        body &&
+        typeof body === 'object' &&
+        typeof (body as { sourcePath?: unknown }).sourcePath === 'string' &&
+        (body as { sourcePath: string }).sourcePath.trim().length > 0 &&
+        !allowNetworkSourcePath
+      ) {
+        throw new PharosStoreError(
+          'Server-local sourcePath imports are disabled over HTTP/MCP network transports by default. Upload bytes with contentText, contentBase64, or PUT /api/files/:id/content (or configure PHAROS_IMPORT_ROOTS on the server), or register a metadata-only pointer via location and locationType.',
+          400,
+        );
+      }
+      const file = await store.attachFile(body as never, {
+        allowSourcePath: allowNetworkSourcePath,
+        importRoots,
+      });
       sseHub.broadcast('file_attached', { projectId: file.projectId, entityId: file.id });
       sendJson(res, 201, {
         file,
@@ -880,10 +1101,18 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         return;
       }
 
+      const deliveryPolicy = classifyFileDeliveryPolicy(
+        resolvedDesc.file.name,
+        resolvedDesc.mimeType,
+      );
       const baseHeaders: Record<string, string> = {
         'Content-Type': resolvedDesc.mimeType,
         'Accept-Ranges': 'bytes',
-        'Content-Disposition': formatInlineContentDisposition(resolvedDesc.file.name),
+        'Content-Disposition': formatContentDisposition(
+          resolvedDesc.file.name,
+          deliveryPolicy.disposition,
+        ),
+        'Content-Security-Policy': deliveryPolicy.csp,
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
         'Cache-Control': 'private, no-cache',
@@ -1086,6 +1315,18 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     server,
     sseHub,
     listen(port = 4310, host = '127.0.0.1') {
+      try {
+        assertSafeNetworkBindConfig({
+          host,
+          authEnabled,
+          authScope,
+          hasCustomAuth: Boolean(customAuth),
+          allowUnauthenticatedLan,
+        });
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      boundHost = host;
       return new Promise((resolveListen, rejectListen) => {
         server.once('error', rejectListen);
         server.listen(port, host, () => {

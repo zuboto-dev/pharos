@@ -76,6 +76,7 @@ function requiredArtifactPaths(rootDir = REPO_ROOT) {
     join(schemaDir, 'dist', 'index.js'),
     join(serverDir, 'package.json'),
     join(webDir, 'dist', 'index.html'),
+    join(webDir, 'dist', 'THIRD-PARTY-LICENSES.txt'),
     ...REQUIRED_DESKTOP_DIST_FILES.map((file) => join(desktopDir, 'dist', file)),
     ...REQUIRED_SERVER_DIST_FILES.map((file) => join(serverDir, 'dist', file)),
   ];
@@ -559,7 +560,7 @@ if (isDirectExecution()) {
         `[desktop] staged Electron app bundle: ${result.stageDir} (${result.stagedFileCount} files, ${depCount} runtime packages, 0 symlinks)`,
       );
       console.log(
-        '[desktop] package with: npx --yes electron-builder@26 --projectDir apps/desktop --config electron-builder.yml',
+        '[desktop] package with: npx --yes electron-builder@26.0.12 --projectDir apps/desktop --config electron-builder.yml',
       );
     }
   } catch (err) {

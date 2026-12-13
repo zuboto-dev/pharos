@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -116,18 +115,29 @@ describe('runSetupCommand', () => {
     expect(out.join('\n')).toContain('pnpm pharos');
     expect(out.join('\n')).not.toContain('npx pharos');
 
-    // Updating --url alone preserves existing Authorization header
+    // Updating --url within the SAME origin preserves existing Authorization header
+    runSetupCommand({
+      userHome: fakeHome,
+      skillSourceDir: skillDir,
+      url: 'https://pharos.example.internal/v2/mcp',
+    });
+    const sameOriginMcp = JSON.parse(readFileSync(mcpPath, 'utf8'));
+    expect(sameOriginMcp.mcpServers.pharos).toEqual({
+      url: 'https://pharos.example.internal/v2/mcp',
+      headers: { Authorization: 'Bearer existing-secret-token' },
+    });
+    expect(existsSync(`${mcpPath}.pre-pharos.bak`)).toBe(true);
+
+    // Updating --url to a DIFFERENT origin clears old credentials instead of carrying them to the new host (H6)
     runSetupCommand({
       userHome: fakeHome,
       skillSourceDir: skillDir,
       url: 'https://pharos-v2.example.internal/mcp',
     });
-    const updatedMcp = JSON.parse(readFileSync(mcpPath, 'utf8'));
-    expect(updatedMcp.mcpServers.pharos).toEqual({
+    const crossOriginMcp = JSON.parse(readFileSync(mcpPath, 'utf8'));
+    expect(crossOriginMcp.mcpServers.pharos).toEqual({
       url: 'https://pharos-v2.example.internal/mcp',
-      headers: { Authorization: 'Bearer existing-secret-token' },
     });
-    expect(existsSync(`${mcpPath}.pre-pharos.bak`)).toBe(true);
 
     // Execute hook against report-like file, ignored files, and malformed stdin
     const hookScript = join(pluginDir, 'hooks', 'report-nudge.mjs');
@@ -335,7 +345,7 @@ describe('runSetupCommand', () => {
     ).toThrow(/Unbalanced Pharos managed markers/);
   });
 
-  it('preserves stricter 0600 permissions, preserves symlinked configs, and detects all valid Codex TOML pharos declarations', () => {
+  it('enforces 0600 permissions on MCP configs, rejects symlinked configs/backups (M6), enforces origin-bound & HTTPS credentials (H6), and detects all Codex TOML pharos declarations', () => {
     const fakeHome = makeTempDir();
     const dotfilesDir = makeTempDir('pharos-dotfiles-');
     mkdirSync(join(fakeHome, '.cursor'), { recursive: true });
@@ -351,12 +361,40 @@ describe('runSetupCommand', () => {
     );
     if (process.platform !== 'win32') chmodSync(cursorMcp, 0o600);
 
-    // 2. Symlinked ~/.claude/CLAUDE.md pointing to dotfiles repo must stay a symlink and update target
+    // 2. Symlinked ~/.claude/CLAUDE.md MUST be rejected and its target left untouched (M6)
     const realClaudeMd = join(dotfilesDir, 'CLAUDE.md');
     writeFileSync(realClaudeMd, '# Dotfiles Claude rules\n');
     const symlinkClaudeMd = join(fakeHome, '.claude', 'CLAUDE.md');
     symlinkSync(realClaudeMd, symlinkClaudeMd);
 
+    expect(() =>
+      runSetupCommand({
+        userHome: fakeHome,
+        agents: ['claude'],
+        url: 'http://127.0.0.1:4310/mcp',
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/symlink/i);
+    expect(readFileSync(realClaudeMd, 'utf8')).toBe('# Dotfiles Claude rules\n');
+    rmSync(symlinkClaudeMd, { force: true });
+
+    // Pre-planted symlink at .pre-pharos.bak MUST also be rejected (M6)
+    const decoyTarget = join(dotfilesDir, 'decoy.txt');
+    writeFileSync(decoyTarget, 'untouched\n');
+    const bakSymlink = `${cursorMcp}.pre-pharos.bak`;
+    symlinkSync(decoyTarget, bakSymlink);
+    expect(() =>
+      runSetupCommand({
+        userHome: fakeHome,
+        agents: ['cursor'],
+        url: 'http://127.0.0.1:4310/mcp',
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/symlink/i);
+    expect(readFileSync(decoyTarget, 'utf8')).toBe('untouched\n');
+    rmSync(bakSymlink, { force: true });
+
+    // Normal Cursor + Claude setup succeeds with 0600 permissions on MCP configs and backups
     runSetupCommand({
       userHome: fakeHome,
       agents: ['cursor', 'claude'],
@@ -366,12 +404,95 @@ describe('runSetupCommand', () => {
 
     if (process.platform !== 'win32') {
       expect(statSync(cursorMcp).mode & 0o777).toBe(0o600);
+      expect(statSync(bakSymlink).mode & 0o777).toBe(0o600);
+      expect(statSync(join(fakeHome, '.claude.json')).mode & 0o777).toBe(0o600);
     }
-    expect(lstatSync(symlinkClaudeMd).isSymbolicLink()).toBe(true);
-    expect(readFileSync(realClaudeMd, 'utf8')).toContain('<!-- pharos:begin -->');
-    expect(readFileSync(realClaudeMd, 'utf8')).toContain('# Dotfiles Claude rules');
 
-    // 3. All 3 alternative valid Codex TOML pharos declarations must be detected & preserved without duplicate headers
+    // 3. Reject --token / --token-env with non-loopback http:// URL (H6), while allowing loopback http:// and remote https://
+    expect(() =>
+      runSetupCommand({
+        userHome: fakeHome,
+        agents: ['claude'],
+        url: 'http://pharos.example.com/mcp',
+        token: 'secret-remote-tok',
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/https:\/\//i);
+    expect(() =>
+      runSetupCommand({
+        userHome: fakeHome,
+        agents: ['claude'],
+        url: 'http://192.168.1.50:4310/mcp',
+        tokenEnv: 'MY_TOK',
+        env: { MY_TOK: 'secret-lan-tok' },
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/https:\/\//i);
+    expect(() =>
+      runSetupCommand({
+        userHome: fakeHome,
+        agents: ['claude'],
+        url: 'http://127.0.0.1:4310/mcp',
+        token: 'local-loopback-tok',
+        skillSourceDir: skillDir,
+      }),
+    ).not.toThrow();
+
+    // 4. Codex TOML cross-origin change clears Authorization and bearer_token_env_var (H6)
+    const codexTomlPath = join(fakeHome, '.codex', 'config.toml');
+    writeFileSync(
+      codexTomlPath,
+      [
+        '# pharos:mcp:begin',
+        '[mcp_servers.pharos]',
+        'url = "https://alpha.example.com/mcp"',
+        'bearer_token_env_var = "OLD_PHAROS_TOKEN"',
+        '',
+        '[mcp_servers.pharos.http_headers]',
+        'Authorization = "Bearer alpha-secret"',
+        '# pharos:mcp:end',
+        '',
+      ].join('\n'),
+    );
+    // Same-origin path update keeps credentials
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['codex'],
+      url: 'https://alpha.example.com/v2/mcp',
+      skillSourceDir: skillDir,
+    });
+    const codexSameOrigin = readFileSync(codexTomlPath, 'utf8');
+    expect(codexSameOrigin).toContain('url = "https://alpha.example.com/v2/mcp"');
+    expect(codexSameOrigin).toContain('Authorization = "Bearer alpha-secret"');
+    expect(codexSameOrigin).toContain('bearer_token_env_var = "OLD_PHAROS_TOKEN"');
+
+    // Different origin clears credentials cleanly
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['codex'],
+      url: 'https://beta.example.com/mcp',
+      skillSourceDir: skillDir,
+    });
+    const codexCrossOrigin = readFileSync(codexTomlPath, 'utf8');
+    expect(codexCrossOrigin).toContain('url = "https://beta.example.com/mcp"');
+    expect(codexCrossOrigin).not.toContain('alpha-secret');
+    expect(codexCrossOrigin).not.toContain('OLD_PHAROS_TOKEN');
+    expect(codexCrossOrigin).not.toContain('http_headers');
+
+    // Explicit --token on cross-origin change configures ONLY the new token
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['codex'],
+      url: 'https://gamma.example.com/mcp',
+      token: 'gamma-secret',
+      skillSourceDir: skillDir,
+    });
+    const codexNewToken = readFileSync(codexTomlPath, 'utf8');
+    expect(codexNewToken).toContain('url = "https://gamma.example.com/mcp"');
+    expect(codexNewToken).toContain('Authorization = "Bearer gamma-secret"');
+    expect(codexNewToken).not.toContain('alpha-secret');
+
+    // 5. All 3 alternative valid Codex TOML pharos declarations must be detected & preserved without duplicate headers
     const altTomls = [
       '[mcp_servers."pharos"]\nurl = "https://existing.example.com/mcp"\n',
       '[mcp_servers]\npharos = { url = "https://existing.example.com/mcp" }\n',
@@ -379,16 +500,15 @@ describe('runSetupCommand', () => {
     ];
     for (const content of altTomls) {
       expect(hasUnmanagedCodexPharosEntry(content)).toBe(true);
-      const tomlPath = join(fakeHome, '.codex', 'config.toml');
-      writeFileSync(tomlPath, content);
+      writeFileSync(codexTomlPath, content);
       const res = runSetupCommand({
         userHome: fakeHome,
         agents: ['codex'],
         url: 'http://127.0.0.1:4310/mcp',
         skillSourceDir: skillDir,
       });
-      expect(res.actions.find((a) => a.path === tomlPath)?.action).toBe('preserve');
-      expect(readFileSync(tomlPath, 'utf8')).toBe(content);
+      expect(res.actions.find((a) => a.path === codexTomlPath)?.action).toBe('preserve');
+      expect(readFileSync(codexTomlPath, 'utf8')).toBe(content);
     }
   });
 

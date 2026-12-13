@@ -5,7 +5,7 @@
 #   2. pnpm desktop:stage   (stages apps/desktop/dist, apps/web/dist,
 #                            apps/server/dist, packages/schema/dist, and
 #                            dereferenced production node_modules into apps/desktop/dist/stage)
-#   3. npx --yes electron-builder@26 --projectDir apps/desktop --config electron-builder.yml
+#   3. npx --yes electron-builder@26.0.12 --projectDir apps/desktop --config electron-builder.yml
 #
 # Runtime support: Pharos requires Electron 35+ (Node 22.14+ built-in node:sqlite)
 # as a minimum floor and pins actively supported Electron 45.7.0 (Node 24.x,

@@ -276,9 +276,13 @@ describe('URL, navigation, permission, webContents wiring, and BrowserWindow sec
             details: { requestingUrl?: string },
           ) => void)
         | null;
+      permissionCheckHandler:
+        | ((wc: unknown, permission: string, requestingOrigin: string) => boolean)
+        | null;
     } = {
       windowOpenHandler: null,
       permissionHandler: null,
+      permissionCheckHandler: null,
     };
     const openedExternal: string[] = [];
 
@@ -286,6 +290,9 @@ describe('URL, navigation, permission, webContents wiring, and BrowserWindow sec
       session: {
         setPermissionRequestHandler(handler) {
           captured.permissionHandler = handler;
+        },
+        setPermissionCheckHandler(handler) {
+          captured.permissionCheckHandler = handler;
         },
       },
       setWindowOpenHandler(handler) {
@@ -347,7 +354,7 @@ describe('URL, navigation, permission, webContents wiring, and BrowserWindow sec
     expect(redirectPrevented).toBe(true);
     expect(openedExternal).toHaveLength(2);
 
-    // 5. Permission handler grants only clipboard-sanitized-write from appOrigin
+    // 5. Permission request & check handlers grant ONLY clipboard-sanitized-write from exact appOrigin
     const grantedResults: boolean[] = [];
     captured.permissionHandler?.({}, 'clipboard-sanitized-write', (g) => grantedResults.push(g), {
       requestingUrl: 'http://127.0.0.1:4310/',
@@ -356,6 +363,26 @@ describe('URL, navigation, permission, webContents wiring, and BrowserWindow sec
       requestingUrl: 'http://127.0.0.1:4310/',
     });
     expect(grantedResults).toEqual([true, false]);
+
+    expect(captured.permissionCheckHandler).toBeTypeOf('function');
+    expect(
+      captured.permissionCheckHandler?.({}, 'clipboard-sanitized-write', 'http://127.0.0.1:4310'),
+    ).toBe(true);
+    expect(
+      captured.permissionCheckHandler?.({}, 'clipboard-sanitized-write', 'http://localhost:4310'),
+    ).toBe(false);
+    expect(
+      captured.permissionCheckHandler?.({}, 'clipboard-sanitized-write', 'https://evil.example'),
+    ).toBe(false);
+    expect(captured.permissionCheckHandler?.({}, 'clipboard-sanitized-write', 'null')).toBe(false);
+    expect(captured.permissionCheckHandler?.({}, 'clipboard-sanitized-write', '')).toBe(false);
+    expect(captured.permissionCheckHandler?.({}, 'media', 'http://127.0.0.1:4310')).toBe(false);
+    expect(captured.permissionCheckHandler?.({}, 'geolocation', 'http://127.0.0.1:4310')).toBe(
+      false,
+    );
+    expect(captured.permissionCheckHandler?.({}, 'notifications', 'http://127.0.0.1:4310')).toBe(
+      false,
+    );
   });
 
   it('enforces loopback-only host binding and hardened BrowserWindow webPreferences', () => {
@@ -954,6 +981,10 @@ describe('packaging config, privacy invariants, and staging verification', () =>
       expect(existsSync(join(stageDir, 'dist', 'runtime.js'))).toBe(true);
       expect(existsSync(join(stageDir, 'dist', 'preload.cjs'))).toBe(true);
       expect(existsSync(join(stageDir, 'web', 'index.html'))).toBe(true);
+      expect(existsSync(join(stageDir, 'web', 'THIRD-PARTY-LICENSES.txt'))).toBe(true);
+      expect(readFileSync(join(stageDir, 'web', 'THIRD-PARTY-LICENSES.txt'), 'utf8')).toContain(
+        'react@',
+      );
       expect(
         existsSync(join(stageDir, 'node_modules', '@pharos', 'server', 'dist', 'index.js')),
       ).toBe(true);

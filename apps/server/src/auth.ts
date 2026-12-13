@@ -57,6 +57,153 @@ export function isLoopbackHost(host: string): boolean {
   );
 }
 
+export interface ParsedHostHeader {
+  hostname: string;
+  port: string | null;
+}
+
+const IPV6_HOST_RE = /^\[([0-9a-fA-F:]+)\](?::(\d{1,5}))?$/;
+const NAME_OR_IPV4_HOST_RE = /^([a-zA-Z0-9.-]+)(?::(\d{1,5}))?$/;
+
+/**
+ * Strictly parses an HTTP `Host` header (or configured host entry) into `{ hostname, port }`.
+ * Rejects control characters, whitespace, credentials, slashes, paths, and out-of-range ports.
+ */
+export function parseHostHeader(raw: string | undefined): ParsedHostHeader | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s/\\@?#\x00-\x1f\x7f]/.test(trimmed)) return null;
+
+  const ipv6 = IPV6_HOST_RE.exec(trimmed);
+  if (ipv6) {
+    const port = ipv6[2] ?? null;
+    if (port !== null) {
+      const n = Number(port);
+      if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
+    }
+    return { hostname: `[${ipv6[1]!.toLowerCase()}]`, port };
+  }
+
+  const m = NAME_OR_IPV4_HOST_RE.exec(trimmed);
+  if (!m) return null;
+  const rawName = m[1]!.toLowerCase().replace(/\.$/, '');
+  if (!rawName || rawName.includes('..') || rawName.startsWith('.')) return null;
+  const port = m[2] ?? null;
+  if (port !== null) {
+    const n = Number(port);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
+  }
+  return { hostname: rawName, port };
+}
+
+export function parseAllowedHosts(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(/[\s,]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const parsed = parseHostHeader(trimmed);
+    if (!parsed) {
+      throw new Error(
+        `Invalid PHAROS_ALLOWED_HOSTS entry "${trimmed}": expected hostname[:port] without scheme or path.`,
+      );
+    }
+    const normalized = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+/**
+ * Returns true when an HTTP `Host` header matches loopback (`127.0.0.1`, `localhost`, `[::1]`)
+ * or one of the explicitly allowlisted hosts (matching port if specified on the allowlist entry).
+ */
+export function isAllowedHostHeader(
+  rawHost: string | undefined,
+  allowedHosts: readonly string[],
+): boolean {
+  const parsed = parseHostHeader(rawHost);
+  if (!parsed) return false;
+  if (isLoopbackHost(parsed.hostname)) return true;
+
+  for (const entry of allowedHosts) {
+    const allowed = parseHostHeader(entry);
+    if (!allowed) continue;
+    if (parsed.hostname !== allowed.hostname) continue;
+    if (allowed.port !== null && parsed.port !== allowed.port) continue;
+    return true;
+  }
+  return false;
+}
+
+const STRICT_ORIGIN_RE = /^https?:\/\/(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?$/;
+
+export function normalizeAllowedOrigin(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  const match = STRICT_ORIGIN_RE.exec(trimmed);
+  if (!match) {
+    throw new Error(
+      `Invalid allowed origin "${raw}": expected explicit http(s)://host[:port] origin without wildcards or paths.`,
+    );
+  }
+  if (match[1]) {
+    const port = Number(match[1]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`Invalid port in allowed origin "${raw}".`);
+    }
+  }
+  return new URL(trimmed).origin;
+}
+
+export function parseAllowedOrigins(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(/[\s,]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const origin = normalizeAllowedOrigin(trimmed);
+    if (!seen.has(origin)) {
+      seen.add(origin);
+      out.push(origin);
+    }
+  }
+  return out;
+}
+
+/**
+ * Enforces fail-closed startup/bind rules for non-loopback network listeners:
+ * - Refuses non-loopback bind without authentication unless `allowUnauthenticatedLan` is set.
+ * - Refuses `authScope="mcp"` on non-loopback bind unless `allowUnauthenticatedLan` is set,
+ *   because UI, REST API (`/api/workspace`, `/api/events`, `/api/backup`), and reports would be
+ *   directly reachable without built-in authentication.
+ */
+export function assertSafeNetworkBindConfig(opts: {
+  host: string;
+  authEnabled: boolean;
+  authScope: PharosAuthScope;
+  hasCustomAuth?: boolean;
+  allowUnauthenticatedLan?: boolean;
+}): void {
+  if (isLoopbackHost(opts.host) || opts.allowUnauthenticatedLan) {
+    return;
+  }
+  if (!opts.authEnabled) {
+    throw new Error(
+      `Refusing to bind non-loopback host "${opts.host}" without PHAROS_AUTH_TOKEN. Set PHAROS_AUTH_TOKEN, bind to a loopback address (127.0.0.1), or explicitly set PHAROS_ALLOW_UNAUTHENTICATED_LAN=1 if an isolated upstream proxy enforces authentication.`,
+    );
+  }
+  if (!opts.hasCustomAuth && opts.authScope === 'mcp') {
+    throw new Error(
+      `Refusing to bind non-loopback host "${opts.host}" with PHAROS_AUTH_SCOPE="mcp" because UI, REST API (/api/workspace, /api/events, /api/backup), and reports would be exposed without built-in authentication. Bind to 127.0.0.1 behind an SSO reverse proxy, use PHAROS_AUTH_SCOPE="all", or explicitly set PHAROS_ALLOW_UNAUTHENTICATED_LAN=1 on an isolated private network.`,
+    );
+  }
+}
+
 /**
  * Constant-time token comparison via SHA-256 digests so mismatched token lengths
  * never leak timing information or throw RangeError.

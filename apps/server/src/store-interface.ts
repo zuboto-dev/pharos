@@ -87,6 +87,20 @@ export interface StoredFileDescriptor {
   buffer?: Buffer;
 }
 
+export interface AttachFileOptions {
+  /**
+   * Whether server-local `sourcePath` disk reads are permitted for this request.
+   * Network transports (`POST /api/files`, Streamable HTTP `/mcp`) disable `sourcePath`
+   * by default unless `importRoots` (`PHAROS_IMPORT_ROOTS`) is explicitly configured.
+   */
+  allowSourcePath?: boolean;
+  /**
+   * Explicit allowlist of canonical root directories from which `sourcePath` reads
+   * are allowed. When non-empty, `sourcePath` must resolve inside one of these roots.
+   */
+  importRoots?: readonly string[];
+}
+
 export interface ProjectSummaryRow {
   id: string;
   name: string;
@@ -375,7 +389,7 @@ export interface PharosStorePort {
 
   upsertProgress(rawInput: UpsertProgressInput): MaybePromise<UpsertProgressResult>;
   publishDocument(rawInput: PublishDocumentInput): MaybePromise<PublishDocumentResult>;
-  attachFile(rawInput: AttachFileInput): MaybePromise<AttachedFile>;
+  attachFile(rawInput: AttachFileInput, opts?: AttachFileOptions): MaybePromise<AttachedFile>;
   askDecision(rawInput: AskDecisionInput): MaybePromise<Decision>;
 
   // ── Viewer Interactive Mutations ──────────────────────────────────────────

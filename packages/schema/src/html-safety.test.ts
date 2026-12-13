@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   PHAROS_FRAME_STYLE,
   PHAROS_FRAME_STYLE_LIGHT_ONLY,
+  REPORT_CSP_HEADER,
+  REPORT_CSP_META,
+  buildReportCspHeader,
   normalizeVisualReportHtml,
   withPharosFrameStyle,
 } from './html-safety.js';
@@ -40,5 +43,54 @@ describe('Report abbreviation and explained-term underline rules', () => {
     expect(normalized).toContain(
       ':where([data-tip],[data-explain]):not(button):not(a):not(label):not(input):not(select):not(textarea):not(summary):not(del):not(s):not(ins):not(u){text-decoration:none}',
     );
+  });
+});
+
+describe('Report CSP sandbox header (H4) and unbypassable offline CSP meta (M2)', () => {
+  it('emits sandbox allow-scripts and form-action none in REPORT_CSP_HEADER and buildReportCspHeader', () => {
+    expect(REPORT_CSP_HEADER).toContain("sandbox allow-scripts; form-action 'none';");
+    expect(buildReportCspHeader(['https://pharos.example.com'])).toContain(
+      "sandbox allow-scripts; form-action 'none';",
+    );
+  });
+
+  it('strips author-supplied CSP meta tags and always injects Pharos CSP at the top of <head>', () => {
+    const hostileFullDoc = `<!doctype html>
+<html>
+<!-- <head> http-equiv="Content-Security-Policy" -->
+<head>
+  <meta http-equiv="Content-Security-Policy" content="default-src * 'unsafe-eval'" />
+  <meta content="default-src *" http-equiv='content-security-policy-report-only'>
+  <meta http-equiv="&#x43;ontent-Security-Policy" content="script-src *">
+  <title>Hostile</title>
+</head>
+<body><main><h1>Test</h1></main></body>
+</html>`;
+
+    const normalized = normalizeVisualReportHtml(hostileFullDoc, 'Hostile');
+    const trustedTag = `<meta http-equiv="Content-Security-Policy" content="${REPORT_CSP_META}" />`;
+    expect(normalized).toContain(trustedTag);
+    expect(normalized).not.toContain('unsafe-eval');
+    expect(normalized).not.toContain('content-security-policy-report-only');
+    expect(normalized).not.toContain('&#x43;ontent-Security-Policy');
+    // Must appear right at the top of the real <head> (skipping commented <!-- <head> -->), before <title>
+    const commentEnd = normalized.indexOf('-->');
+    const headIdx = normalized.indexOf('<head>', commentEnd);
+    const cspIdx = normalized.indexOf(trustedTag);
+    const titleIdx = normalized.indexOf('<title>');
+    expect(headIdx).toBeGreaterThan(commentEnd);
+    expect(cspIdx).toBeGreaterThan(headIdx);
+    expect(cspIdx).toBeLessThan(titleIdx);
+
+    // Comment-only decoy without any meta tag must NOT suppress injection
+    const commentBypass =
+      '<!doctype html><html><head><!-- http-equiv="Content-Security-Policy" --><title>Decoy</title></head><body><main><h1>Decoy</h1></main></body></html>';
+    const normalizedDecoy = normalizeVisualReportHtml(commentBypass, 'Decoy');
+    expect(normalizedDecoy).toContain(trustedTag);
+
+    // Strictly idempotent on repeated normalization
+    const twice = normalizeVisualReportHtml(normalized, 'Hostile');
+    expect(twice).toBe(normalized);
+    expect(twice.match(/<meta\s+http-equiv="Content-Security-Policy"/gi)?.length).toBe(1);
   });
 });

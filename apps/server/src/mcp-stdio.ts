@@ -4,7 +4,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { recordAgentConnection } from './agent-connection.js';
 import { PharosStore } from './db.js';
 import { createPharosMcpServer } from './mcp.js';
-import { isDirectExecution } from './paths.js';
+import { isDirectExecution, parseImportRoots } from './paths.js';
 
 export interface StartPharosMcpStdioOptions {
   homeDir?: string;
@@ -22,7 +22,11 @@ export async function startPharosMcpStdio(
   options: StartPharosMcpStdioOptions = {},
 ): Promise<StartedPharosMcpStdio> {
   const store = new PharosStore(options.homeDir);
-  const server = createPharosMcpServer(store);
+  const importRoots = parseImportRoots(process.env['PHAROS_IMPORT_ROOTS']);
+  const server = createPharosMcpServer(store, undefined, {
+    allowSourcePath: true,
+    importRoots,
+  });
   // Lets the first screen see that an agent connected, also over stdio
   server.server.oninitialized = () => {
     recordAgentConnection(store.paths.homeDir, server.server.getClientVersion()?.name ?? null);

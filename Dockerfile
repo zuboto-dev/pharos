@@ -5,7 +5,7 @@ WORKDIR /app
 
 RUN npm install -g pnpm@12.9.1
 
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json LICENSE ./
 COPY packages/schema/package.json ./packages/schema/
 COPY apps/server/package.json ./apps/server/
 COPY apps/web/package.json ./apps/web/
@@ -33,7 +33,7 @@ ENV NODE_ENV=production \
 
 RUN mkdir -p /data && chown node:node /data
 
-COPY --from=builder --chown=node:node /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=builder --chown=node:node /app/package.json /app/pnpm-workspace.yaml /app/LICENSE ./
 COPY --from=builder --chown=node:node /app/node_modules ./node_modules
 COPY --from=builder --chown=node:node /app/packages/schema/package.json ./packages/schema/
 COPY --from=builder --chown=node:node /app/packages/schema/dist ./packages/schema/dist

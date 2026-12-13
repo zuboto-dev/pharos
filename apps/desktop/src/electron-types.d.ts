@@ -60,6 +60,12 @@ declare module 'electron' {
     isMainFrame?: boolean;
   }
 
+  export interface PermissionCheckDetails {
+    requestingUrl?: string;
+    isMainFrame?: boolean;
+    securityOrigin?: string;
+  }
+
   export interface Session {
     setPermissionRequestHandler(
       handler:
@@ -69,6 +75,16 @@ declare module 'electron' {
             callback: (permissionGranted: boolean) => void,
             details: PermissionRequestDetails,
           ) => void)
+        | null,
+    ): void;
+    setPermissionCheckHandler(
+      handler:
+        | ((
+            webContents: WebContents | null,
+            permission: string,
+            requestingOrigin: string,
+            details?: PermissionCheckDetails,
+          ) => boolean)
         | null,
     ): void;
   }

@@ -1485,15 +1485,17 @@ describe('@pharos/schema', () => {
   it('builds strict report CSP headers and rejects malformed or injected origins', () => {
     expect(buildReportCspHeader()).toBe(REPORT_CSP_HEADER);
     expect(buildReportCspHeader([])).toBe(REPORT_CSP_HEADER);
-    expect(
-      buildReportCspHeader([
-        'https://app.example.com/',
-        'http://192.168.10.20:8080',
-        'https://[::1]:8443',
-        'https://app.example.com',
-      ]),
-    ).toBe(
-      `${REPORT_CSP_META} frame-ancestors 'self' http://localhost:* http://127.0.0.1:* https://app.example.com http://192.168.10.20:8080 https://[::1]:8443;`,
+    expect(REPORT_CSP_HEADER).toContain("sandbox allow-scripts; form-action 'none';");
+    expect(REPORT_CSP_META).toContain("form-action 'none';");
+    const withAncestors = buildReportCspHeader([
+      'https://app.example.com/',
+      'http://192.168.10.20:8080',
+      'https://[::1]:8443',
+      'https://app.example.com',
+    ]);
+    expect(withAncestors).toContain("sandbox allow-scripts; form-action 'none';");
+    expect(withAncestors).toContain(
+      "frame-ancestors 'self' http://localhost:* http://127.0.0.1:* https://app.example.com http://192.168.10.20:8080 https://[::1]:8443;",
     );
 
     expect(() => buildReportCspHeader(['https://*.example.com'])).toThrow(/Invalid report/);

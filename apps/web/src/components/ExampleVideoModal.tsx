@@ -14,9 +14,13 @@ export const WALKTHROUGH_CHAPTERS: ReadonlyArray<VideoChapter> = [
   { id: 'decide', label: '3. Decide & cite', time: 14, timeLabel: '0:14' },
 ];
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), video[controls], [tabindex]:not([tabindex="-1"])';
+
 /**
  * Clean centered modal player for the 21-second Pharos example usage walkthrough.
- * Supports chapter jumping, Escape dismissal, and seamless handoff to the live interactive tour.
+ * Moves focus into the dialog, traps Tab navigation while open, restores focus on close,
+ * supports chapter jumping, Escape dismissal, and seamless handoff to the live interactive tour.
  */
 export function ExampleVideoModal({
   open,
@@ -28,19 +32,47 @@ export function ExampleVideoModal({
   onStartTour?: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const [activeChapter, setActiveChapter] = useState(0);
 
   useEffect(() => {
     if (!open) return;
     setActiveChapter(0);
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtnRef.current?.focus();
+
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
+        return;
+      }
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusables = [...dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)];
+        if (focusables.length === 0) return;
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        if (e.shiftKey) {
+          if (document.activeElement === first || !dialogRef.current.contains(document.activeElement)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (
+          document.activeElement === last ||
+          !dialogRef.current.contains(document.activeElement)
+        ) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      previousFocus?.focus?.();
+    };
   }, [open, onClose]);
 
   if (!open) return null;
@@ -72,6 +104,7 @@ export function ExampleVideoModal({
       onClick={onClose}
     >
       <div
+        ref={dialogRef}
         className="ph-modal-in ph-pop w-full max-w-4xl rounded-box border p-5"
         style={{ borderColor: 'var(--ink)', background: 'var(--card)', color: 'var(--ink)' }}
         onClick={(e) => e.stopPropagation()}
@@ -86,6 +119,7 @@ export function ExampleVideoModal({
             </p>
           </div>
           <button
+            ref={closeBtnRef}
             type="button"
             onClick={onClose}
             aria-label="Close walkthrough video"

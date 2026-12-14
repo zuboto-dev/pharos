@@ -107,8 +107,9 @@ function subscribeSections(fn: () => void) {
  * that can be taken back report an UndoStep through `onUndoable`.
  */
 export function useSidebarActions(onUndoable: (step: UndoStep) => void) {
-  const { data, connectionMode, editWorkspace, refreshWorkspace, pushToast } = useWorkspace();
-  const server = connectionMode === 'server';
+  const { data, connectionMode, demoSandbox, editWorkspace, refreshWorkspace, pushToast } =
+    useWorkspace();
+  const server = connectionMode === 'server' && !demoSandbox;
   const storedSections = useSyncExternalStore(subscribeSections, readSections, readSections);
   const usedSections = useMemo(
     () => new Set(data.projects.filter((p) => !p.archivedAt).map(sectionOf)),

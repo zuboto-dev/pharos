@@ -218,6 +218,7 @@ async function sendBodyMaybeGzip(
   headers: Record<string, string>,
   payload: string | Buffer,
 ): Promise<void> {
+  const isHead = req?.method === 'HEAD';
   const rawBuf = typeof payload === 'string' ? Buffer.from(payload, 'utf-8') : payload;
   if (rawBuf.byteLength >= MIN_GZIP_BYTES) {
     const nextHeaders: Record<string, string> = { ...headers, Vary: 'Accept-Encoding' };
@@ -227,16 +228,16 @@ async function sendBodyMaybeGzip(
       nextHeaders['Content-Encoding'] = 'gzip';
       nextHeaders['Content-Length'] = String(gz.byteLength);
       res.writeHead(status, nextHeaders);
-      res.end(gz);
+      res.end(isHead ? undefined : gz);
       return;
     }
     nextHeaders['Content-Length'] = String(rawBuf.byteLength);
     res.writeHead(status, nextHeaders);
-    res.end(rawBuf);
+    res.end(isHead ? undefined : rawBuf);
     return;
   }
   res.writeHead(status, { ...headers, 'Content-Length': String(rawBuf.byteLength) });
-  res.end(rawBuf);
+  res.end(isHead ? undefined : rawBuf);
 }
 
 function slimWorkspaceFallback(ws: WorkspaceData): WorkspaceData {
@@ -488,17 +489,18 @@ async function tryServeStatic(
     }
     const content = readFileSync(candidate);
     if (COMPRESSIBLE_STATIC_EXTS.has(ext)) {
-      if (req.method === 'HEAD') {
-        headers['Content-Length'] = String(content.byteLength);
-        res.writeHead(200, headers);
-        res.end();
-      } else {
-        await sendBodyMaybeGzip(req, res, 200, headers, content);
-      }
+      await sendBodyMaybeGzip(req, res, 200, headers, content);
     } else {
+      const isHead = req.method === 'HEAD';
       const total = content.byteLength;
       headers['Accept-Ranges'] = 'bytes';
-      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+      // RFC 9110 §14.2 & §13.1.5: HEAD must ignore Range, and without validators an If-Range
+      // cannot match so we fall back to sending the full 200 representation.
+      const hasIfRange = req.headers['if-range'] !== undefined;
+      const rangeHeader =
+        !isHead && !hasIfRange && typeof req.headers.range === 'string'
+          ? req.headers.range.trim()
+          : '';
       const rangeMatch = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
       if (rangeMatch && total > 0 && (rangeMatch[1] !== '' || rangeMatch[2] !== '')) {
         let start: number;
@@ -512,7 +514,11 @@ async function tryServeStatic(
           end = rangeMatch[2] === '' ? total - 1 : Math.min(total - 1, Number(rangeMatch[2]));
         }
         if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
-          res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+          res.writeHead(416, {
+            'Content-Range': `bytes */${total}`,
+            'Accept-Ranges': 'bytes',
+            'X-Content-Type-Options': 'nosniff',
+          });
           res.end();
           return true;
         }
@@ -520,11 +526,11 @@ async function tryServeStatic(
         headers['Content-Range'] = `bytes ${start}-${end}/${total}`;
         headers['Content-Length'] = String(slice.byteLength);
         res.writeHead(206, headers);
-        res.end(req.method === 'HEAD' ? undefined : slice);
+        res.end(slice);
       } else {
         headers['Content-Length'] = String(total);
         res.writeHead(200, headers);
-        res.end(req.method === 'HEAD' ? undefined : content);
+        res.end(isHead ? undefined : content);
       }
     }
     return true;
@@ -572,6 +578,8 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
 
   function isLoopbackLocalSetupAllowed(req: IncomingMessage): boolean {
     if (!isLoopbackHost(boundHost)) return false;
+    // Never write unauthenticated localhost configs when auth or custom allowedHosts are active
+    if (authEnabled || allowedHosts.length > 0) return false;
     if (process.env['PHAROS_DISABLE_LOCAL_SETUP'] === '1') return false;
     if (req.headers['x-forwarded-for'] || req.headers['x-forwarded-host'] || req.headers['forwarded']) {
       return false;
@@ -930,11 +938,16 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         });
         return;
       }
+      assertEmptyOrJsonContentType(req);
       const rawBody = (await readJsonBody(req)) as { agents?: unknown };
       let requestedAgents: SupportedAgentClient[] | undefined;
       if (rawBody?.agents !== undefined) {
         if (!Array.isArray(rawBody.agents)) {
           sendJson(res, 400, { error: 'agents must be an array of supported client names.' });
+          return;
+        }
+        if (rawBody.agents.length === 0) {
+          sendJson(res, 400, { error: 'agents cannot be empty.' });
           return;
         }
         const allowed = new Set<string>(SUPPORTED_AGENT_CLIENTS);
@@ -943,12 +956,27 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           sendJson(res, 400, { error: `Unsupported agent client(s): ${invalid.join(', ')}` });
           return;
         }
-        requestedAgents = rawBody.agents as SupportedAgentClient[];
+        requestedAgents = [...new Set(rawBody.agents as SupportedAgentClient[])];
+      }
+      const before = inspectLocalAgentSetup();
+      const configuredSet = new Set(before.configured);
+      // Only wire unconfigured clients so existing remote/custom MCP URLs are never clobbered
+      const targetClients = (requestedAgents ?? before.detected).filter(
+        (c) => !configuredSet.has(c),
+      );
+      if (targetClients.length === 0) {
+        sendJson(res, 200, {
+          ok: true,
+          available: true,
+          connected: [],
+          ...before,
+        });
+        return;
       }
       const hostForUrl = boundHost.includes(':') ? `[${boundHost}]` : boundHost;
       const localMcpUrl = `http://${hostForUrl}:${boundPort}/mcp`;
       const result = runSetupCommand({
-        ...(requestedAgents && requestedAgents.length > 0 ? { agents: requestedAgents } : {}),
+        agents: targetClients,
         url: localMcpUrl,
         writeOut: () => undefined,
       });

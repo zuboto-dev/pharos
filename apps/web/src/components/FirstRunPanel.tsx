@@ -315,7 +315,12 @@ function Step({
           {side}
         </div>
         {children && (
-          <div className="ph-collapse" data-open={isOpen ? 'true' : 'false'} aria-hidden={!isOpen}>
+          <div
+            className="ph-collapse"
+            data-open={isOpen ? 'true' : 'false'}
+            aria-hidden={!isOpen}
+            inert={!isOpen || undefined}
+          >
             <div>
               <div className="space-y-3 pt-3">{children}</div>
             </div>
@@ -402,6 +407,7 @@ function formatAgentName(id: string): string {
 export function FirstRunPanel({ revisit = false }: { revisit?: boolean }) {
   const {
     ownProjectCount,
+    demoSandbox,
     agentConnectedAt,
     agentClient,
     localAgents,
@@ -415,27 +421,29 @@ export function FirstRunPanel({ revisit = false }: { revisit?: boolean }) {
   const address = useMcpAddress();
   const navigate = useNavigate();
   const connected = Boolean(agentConnectedAt);
+  const configuredSet = new Set(localAgents.configured);
+  const unconfiguredLocal = localAgents.detected.filter((c) => !configuredSet.has(c));
   const hasConfiguredLocal = !connected && localAgents.configured.length > 0;
   const hasDetectedLocal =
-    !connected && !hasConfiguredLocal && localAgents.available && localAgents.detected.length > 0;
+    !connected && !hasConfiguredLocal && localAgents.available && unconfiguredLocal.length > 0;
 
   const [reopenConnect, setReopenConnect] = useState(false);
   const [connectingLocal, setConnectingLocal] = useState(false);
   const [videoOpen, setVideoOpen] = useState(false);
 
   useEffect(() => {
-    if (!revisit && readFlag() !== 'done') writeFlag('shown');
-  }, [revisit]);
+    if (!revisit && !demoSandbox && readFlag() !== 'done') writeFlag('shown');
+  }, [demoSandbox, revisit]);
 
   useEffect(() => {
     refreshLocalAgents();
   }, [refreshLocalAgents]);
 
   const handleConnectLocal = async () => {
-    if (connectingLocal) return;
+    if (connectingLocal || unconfiguredLocal.length === 0) return;
     setConnectingLocal(true);
     try {
-      await connectLocalAgents(localAgents.detected);
+      await connectLocalAgents(unconfiguredLocal);
     } finally {
       setConnectingLocal(false);
     }
@@ -494,7 +502,7 @@ export function FirstRunPanel({ revisit = false }: { revisit?: boolean }) {
         <li
           data-step="1"
           data-step-state={connected ? 'done' : 'current'}
-          aria-current={connected ? undefined : 'step'}
+          aria-current={!connected && !hasConfiguredLocal ? 'step' : undefined}
           data-local-autoconnect={hasDetectedLocal ? '' : undefined}
           className={`ph-panel ph-step-card ph-onboard-enter ph-onboard-delay-1 flex gap-3.5 px-5 ${
             connected || hasConfiguredLocal ? 'py-3' : 'py-4'
@@ -598,6 +606,10 @@ export function FirstRunPanel({ revisit = false }: { revisit?: boolean }) {
               }
               aria-hidden={
                 !((!connected && !hasConfiguredLocal && !hasDetectedLocal) || reopenConnect)
+              }
+              inert={
+                !((!connected && !hasConfiguredLocal && !hasDetectedLocal) || reopenConnect) ||
+                undefined
               }
             >
               <div>
@@ -790,8 +802,12 @@ export function FirstRunDone() {
   const [videoOpen, setVideoOpen] = useState(false);
 
   useEffect(() => {
+    if (demoSandbox) {
+      setShow(true);
+      return;
+    }
     const flag = readFlag();
-    if (flag === 'shown' || (flag === null && (connectionMode === 'server' || demoSandbox))) {
+    if (flag === 'shown' || (flag === null && connectionMode === 'server')) {
       setShow(true);
       writeFlag('done');
     }

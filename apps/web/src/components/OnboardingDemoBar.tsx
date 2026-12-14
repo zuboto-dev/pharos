@@ -3,7 +3,6 @@ import { CheckCircle2, Compass, Play, Plug, Sparkles, X } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { INITIAL_WORKSPACE } from '../data/fixtures';
 import { buildDemoWorkspaceWithProject, DEMO_PROJECT_ID } from '../lib/onboardingDemo';
-import { FIRST_SCREEN_KEY } from './FirstRunPanel';
 import { onboardingTour } from '../state/onboardingTour';
 import { useWorkspace } from '../state/workspace';
 
@@ -43,11 +42,6 @@ export function OnboardingDemoBar({ sidebarPinned = false }: { sidebarPinned?: b
 
   const seedSampleOnlyWorkspace = useCallback(() => {
     setDemoSandbox(true);
-    try {
-      window.localStorage.setItem(FIRST_SCREEN_KEY, 'shown');
-    } catch {
-      // Ignore storage errors
-    }
     setSamplesHidden(true);
     editWorkspace(() => {
       const sampleIds = new Set(
@@ -123,12 +117,6 @@ export function OnboardingDemoBar({ sidebarPinned = false }: { sidebarPinned?: b
       detected: ['antigravity', 'claude', 'codex'],
       configured: ['antigravity', 'claude', 'codex'],
     });
-    try {
-      // Simulate opening Pharos for the very first time when the agent already set up the project!
-      window.localStorage.removeItem(FIRST_SCREEN_KEY);
-    } catch {
-      // Ignore
-    }
     editWorkspace((prev) => buildDemoWorkspaceWithProject(prev));
     setStage('arrived');
     void navigate('/');
@@ -153,9 +141,8 @@ export function OnboardingDemoBar({ sidebarPinned = false }: { sidebarPinned?: b
       // Ignore
     }
     initializedRef.current = false;
+    // Restores the exact pre-demo workspace, samplesChoice, and agent state atomically
     setDemoSandbox(false);
-    setSimulatedAgentConnection(null, null);
-    setSimulatedLocalAgents({ available: false, detected: [], configured: [] });
     setEnabled(false);
     if (connectionMode === 'server') {
       void refreshWorkspace();

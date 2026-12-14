@@ -107,8 +107,9 @@ export function withoutFile(data: WorkspaceData, fileId: string): WorkspaceData 
  * the same Undo sign the sidebar uses; a delete is asked first by the caller and has no Undo.
  */
 export function useOwnerActions() {
-  const { data, connectionMode, editWorkspace, refreshWorkspace, pushToast } = useWorkspace();
-  const server = connectionMode === 'server';
+  const { data, connectionMode, demoSandbox, editWorkspace, refreshWorkspace, pushToast } =
+    useWorkspace();
+  const server = connectionMode === 'server' && !demoSandbox;
 
   const run = useCallback(
     async (local: (d: WorkspaceData) => WorkspaceData, save: () => Promise<void>) => {

@@ -278,9 +278,36 @@ export function WorkspaceProvider({
   const [data, setData] = useState<WorkspaceData>(() => initialData ?? loadInitialData());
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
   const [samplesChoice, setSamplesChoice] = useState<'1' | '0' | null>(loadSamplesChoice);
+  const [agentConnectedAt, setAgentConnectedAt] = useState<string | null>(null);
+  const [agentClient, setAgentClient] = useState<string | null>(null);
+  const [localAgents, setLocalAgents] = useState<LocalAgentSetupInfo>(EMPTY_LOCAL_AGENTS);
+  const [demoSandbox, setDemoSandboxState] = useState(false);
+  const demoSandboxRef = useRef(demoSandbox);
+  demoSandboxRef.current = demoSandbox;
+
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const samplesChoiceRef = useRef(samplesChoice);
+  samplesChoiceRef.current = samplesChoice;
+  const agentConnectedAtRef = useRef(agentConnectedAt);
+  agentConnectedAtRef.current = agentConnectedAt;
+  const agentClientRef = useRef(agentClient);
+  agentClientRef.current = agentClient;
+  const localAgentsRef = useRef(localAgents);
+  localAgentsRef.current = localAgents;
+
+  const preDemoSnapshotRef = useRef<{
+    data: WorkspaceData;
+    samplesChoice: '1' | '0' | null;
+    agentConnectedAt: string | null;
+    agentClient: string | null;
+    localAgents: LocalAgentSetupInfo;
+  } | null>(null);
+
   const setSamplesHidden = useCallback((hidden: boolean) => {
     const v = hidden ? '1' : '0';
     setSamplesChoice(v);
+    if (demoSandboxRef.current) return;
     try {
       window.localStorage.setItem(HIDE_SAMPLES_KEY, v);
     } catch {
@@ -293,15 +320,33 @@ export function WorkspaceProvider({
   );
   // With no project of their own, samples stay out of the way unless asked for.
   const samplesHidden = samplesChoice === '1' || (samplesChoice === null && ownProjectCount === 0);
-  const [agentConnectedAt, setAgentConnectedAt] = useState<string | null>(null);
-  const [agentClient, setAgentClient] = useState<string | null>(null);
-  const [localAgents, setLocalAgents] = useState<LocalAgentSetupInfo>(EMPTY_LOCAL_AGENTS);
-  const [demoSandbox, setDemoSandboxState] = useState(false);
-  const demoSandboxRef = useRef(demoSandbox);
-  demoSandboxRef.current = demoSandbox;
+
   const setDemoSandbox = useCallback((active: boolean) => {
-    demoSandboxRef.current = active;
-    setDemoSandboxState(active);
+    if (active) {
+      if (!demoSandboxRef.current) {
+        preDemoSnapshotRef.current = {
+          data: dataRef.current,
+          samplesChoice: samplesChoiceRef.current,
+          agentConnectedAt: agentConnectedAtRef.current,
+          agentClient: agentClientRef.current,
+          localAgents: localAgentsRef.current,
+        };
+      }
+      demoSandboxRef.current = true;
+      setDemoSandboxState(true);
+      return;
+    }
+    const snap = preDemoSnapshotRef.current;
+    preDemoSnapshotRef.current = null;
+    if (snap) {
+      setData(snap.data);
+      setSamplesChoice(snap.samplesChoice);
+      setAgentConnectedAt(snap.agentConnectedAt);
+      setAgentClient(snap.agentClient);
+      setLocalAgents(snap.localAgents);
+    }
+    demoSandboxRef.current = false;
+    setDemoSandboxState(false);
   }, []);
   const setSimulatedAgentConnection = useCallback((at: string | null, client: string | null) => {
     setAgentConnectedAt(at);
@@ -610,7 +655,8 @@ export function WorkspaceProvider({
     let closeStream: () => void = () => undefined;
     let active = true;
 
-    const loadAgentConnection = fetch('/api/agent-connection', {
+    // Fire optional agent discovery in parallel without ever blocking workspace render or SSE
+    void fetch('/api/agent-connection', {
       cache: 'no-store',
       signal: controller.signal,
     })
@@ -628,7 +674,7 @@ export function WorkspaceProvider({
       })
       .catch(() => undefined);
 
-    const loadLocalAgents = fetch('/api/local-agents', {
+    void fetch('/api/local-agents', {
       cache: 'no-store',
       signal: controller.signal,
     })
@@ -640,31 +686,29 @@ export function WorkspaceProvider({
       })
       .catch(() => undefined);
 
-    void Promise.all([refreshFromServer(controller.signal), loadAgentConnection, loadLocalAgents]).then(
-      ([connected]) => {
-        if (!active) return;
-        setHydrating(false);
-        if (!connected || typeof EventSource === 'undefined') return;
-        let dropped = false;
-        closeStream = openLiveStream({
-          onConnected: () => {
-            if (!active) return;
-            setSseConnected(true);
-            // Changes made while the stream was down sent no event: read them now.
-            if (dropped) void refreshFromServer();
-            dropped = false;
-          },
-          onUpdate: () => {
-            if (active) void refreshFromServer();
-          },
-          onDrop: () => {
-            if (!active) return;
-            dropped = true;
-            setSseConnected(false);
-          },
-        });
-      },
-    );
+    void refreshFromServer(controller.signal).then((connected) => {
+      if (!active) return;
+      setHydrating(false);
+      if (!connected || typeof EventSource === 'undefined') return;
+      let dropped = false;
+      closeStream = openLiveStream({
+        onConnected: () => {
+          if (!active) return;
+          setSseConnected(true);
+          // Changes made while the stream was down sent no event: read them now.
+          if (dropped) void refreshFromServer();
+          dropped = false;
+        },
+        onUpdate: () => {
+          if (active) void refreshFromServer();
+        },
+        onDrop: () => {
+          if (!active) return;
+          dropped = true;
+          setSseConnected(false);
+        },
+      });
+    });
 
     return () => {
       active = false;

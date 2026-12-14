@@ -45,11 +45,15 @@ export function SettingsPage() {
     refreshLocalAgents();
   }, [refreshLocalAgents]);
 
+  const unconfiguredLocal = localAgents.detected.filter(
+    (c) => !localAgents.configured.includes(c),
+  );
+
   const handleConnectLocal = async () => {
-    if (connectingLocal) return;
+    if (connectingLocal || unconfiguredLocal.length === 0) return;
     setConnectingLocal(true);
     try {
-      await connectLocalAgents(localAgents.detected);
+      await connectLocalAgents(unconfiguredLocal);
     } finally {
       setConnectingLocal(false);
     }
@@ -260,23 +264,28 @@ export function SettingsPage() {
                   1-click local setup
                 </div>
                 <div className="text-small" style={{ color: 'var(--mute)' }}>
-                  Detected on this machine: {localAgents.detected.join(', ')}
-                  {localAgents.configured.length > 0
-                    ? ` · configured: ${localAgents.configured.join(', ')}`
-                    : ''}
+                  {unconfiguredLocal.length > 0
+                    ? `Ready to connect: ${unconfiguredLocal.join(', ')}${
+                        localAgents.configured.length > 0
+                          ? ` · already configured: ${localAgents.configured.join(', ')}`
+                          : ''
+                      }`
+                    : `All detected local agents are already configured (${localAgents.configured.join(', ')}).`}
                 </div>
               </div>
-              <button
-                type="button"
-                data-connect-local-btn=""
-                disabled={connectingLocal}
-                onClick={() => void handleConnectLocal()}
-                className="ph-press inline-flex h-ctl shrink-0 cursor-pointer items-center gap-1.5 rounded-ctl px-3 text-body font-semibold hover:opacity-90 disabled:opacity-60"
-                style={{ background: 'var(--ink)', color: 'var(--bg)' }}
-              >
-                <Plug className="h-3.5 w-3.5" aria-hidden="true" />
-                {connectingLocal ? 'Connecting…' : 'Connect detected agents'}
-              </button>
+              {unconfiguredLocal.length > 0 && (
+                <button
+                  type="button"
+                  data-connect-local-btn=""
+                  disabled={connectingLocal}
+                  onClick={() => void handleConnectLocal()}
+                  className="ph-press inline-flex h-ctl shrink-0 cursor-pointer items-center gap-1.5 rounded-ctl px-3 text-body font-semibold hover:opacity-90 disabled:opacity-60"
+                  style={{ background: 'var(--ink)', color: 'var(--bg)' }}
+                >
+                  <Plug className="h-3.5 w-3.5" aria-hidden="true" />
+                  {connectingLocal ? 'Connecting…' : 'Connect detected agents'}
+                </button>
+              )}
             </div>
           )}
           <ConnectAgent address={address} />

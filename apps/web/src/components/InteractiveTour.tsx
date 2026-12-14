@@ -117,6 +117,8 @@ export function InteractiveTour({ onOpenFinder }: { onOpenFinder?: () => void })
   const location = useLocation();
   const [spotlight, setSpotlight] = useState<HighlightBox | null>(null);
   const prevStepRef = useRef(tour.stepIndex);
+  const locationPathRef = useRef(location.pathname);
+  locationPathRef.current = location.pathname;
   const direction: 'fwd' | 'back' = tour.stepIndex < prevStepRef.current ? 'back' : 'fwd';
   useEffect(() => {
     prevStepRef.current = tour.stepIndex;
@@ -142,14 +144,15 @@ export function InteractiveTour({ onOpenFinder }: { onOpenFinder?: () => void })
     }
   }, [data.projects, exampleProjectId, samplesHidden, setSamplesHidden, tour.active]);
 
-  // Navigate to the current tour step's real route
+  // Navigate to the current tour step's real route ONLY when the tour activates or step changes
+  // (never hijack manual user navigation if they click a project or report while exploring).
   useEffect(() => {
     if (!tour.active) return;
     const targetRoute = step.route(tourProjectId);
-    if (location.pathname !== targetRoute) {
+    if (locationPathRef.current !== targetRoute) {
       void navigate(targetRoute);
     }
-  }, [location.pathname, navigate, step, tour.active, tourProjectId]);
+  }, [navigate, step, tour.active, tour.stepIndex, tourProjectId]);
 
   // Measure and follow the highlighted DOM element smoothly
   useEffect(() => {

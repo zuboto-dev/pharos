@@ -195,11 +195,15 @@ export function HtmlReportFrame({
   docIdRef.current = documentId;
 
   // Answers not saved yet are kept in this browser per report until the server has them
-  const keepPending = useCallback((docId: string) => {
-    const pending = unsavedFieldsRef.current;
-    if (Object.keys(pending).length > 0) savePendingFields(docId, pending);
-    else clearPendingFields(docId);
-  }, []);
+  const keepPending = useCallback(
+    (docId: string) => {
+      if (demoSandbox) return;
+      const pending = unsavedFieldsRef.current;
+      if (Object.keys(pending).length > 0) savePendingFields(docId, pending);
+      else clearPendingFields(docId);
+    },
+    [demoSandbox],
+  );
 
   // Send every unsaved answer; on success drop the keys whose value did not change meanwhile
   const sendPending = useCallback(
@@ -233,13 +237,13 @@ export function HtmlReportFrame({
 
   // Switching reports: start from the answers this browser still holds for the new one
   useEffect(() => {
-    unsavedFieldsRef.current = documentId ? loadPendingFields(documentId) : {};
+    unsavedFieldsRef.current = documentId && !demoSandbox ? loadPendingFields(documentId) : {};
     saveSeqRef.current += 1;
-  }, [documentId]);
+  }, [demoSandbox, documentId]);
 
   // Retry unsaved answers every 10 s and when the connection comes back
   useEffect(() => {
-    if (!documentId || connectionMode !== 'server') return;
+    if (!documentId || connectionMode !== 'server' || demoSandbox) return;
     const retry = () => {
       if (Object.keys(unsavedFieldsRef.current).length > 0) sendPending(documentId, false);
     };
@@ -361,7 +365,7 @@ export function HtmlReportFrame({
           onSectionsChangeRef.current?.(parsed);
           const totals = parseReportFieldTotals(msg.fields);
           onFieldTotalsChangeRef.current?.(totals);
-          if (documentId) saveCountedFields(documentId, htmlKey, totals?.keys ?? []);
+          if (documentId && !demoSandbox) saveCountedFields(documentId, htmlKey, totals?.keys ?? []);
         }
       } else if (msg.type === 'pharos:fields-request') {
         postSavedFields();

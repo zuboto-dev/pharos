@@ -810,5 +810,91 @@ describe('Slim workspace hydration, FindBox /api/search integration & file delet
     expect(probe.getAttribute('data-rev-updated')).toBe('2026-12-14T10:05:00.000Z');
     expect(probe.getAttribute('data-rev-has-board')).toBe('false');
     expect(probe.getAttribute('data-rev-board-json')).toBe('');
+
+    // Also verify all 4 optional metadata fields (htmlHash, sectionTitles, hasBoard, boardJson)
+    // clear cleanly when omitted on a newer hydration + subsequent stale workspace snapshot.
+    const base2 = makeSlimWorkspace();
+    const doc2 = base2.documents[0]!;
+    doc2.html = '';
+    doc2.htmlOmitted = true;
+    doc2.htmlHash = v1Hash;
+    doc2.sectionTitles = ['Stale Section'];
+    doc2.hasBoard = true;
+    doc2.boardJson = JSON.stringify({ title: 'Stale Board', nodes: [], edges: [] });
+    doc2.updatedAt = '2026-12-14T10:00:00.000Z';
+
+    let resolveStale2!: (res: Response) => void;
+    const stale2Promise = new Promise<Response>((resolve) => {
+      resolveStale2 = resolve;
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/workspace') return stale2Promise;
+        if (url === `/api/documents/${encodeURIComponent(doc2.id)}`) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                document: {
+                  ...doc2,
+                  html: v2Html,
+                  htmlOmitted: undefined,
+                  htmlHash: undefined,
+                  sectionTitles: undefined,
+                  hasBoard: undefined,
+                  boardJson: undefined,
+                  updatedAt: '2026-12-14T10:06:00.000Z',
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 200 }));
+      }),
+    );
+
+    cleanup();
+    let api2!: ReturnType<typeof useWorkspace>;
+    function ProbeAllOmitted() {
+      api2 = useWorkspace();
+      const cur = api2.getDocument(doc2.id);
+      return (
+        <span
+          data-omit-hash={cur?.htmlHash === undefined ? 'UNDEF' : cur.htmlHash}
+          data-omit-sections={cur?.sectionTitles === undefined ? 'UNDEF' : JSON.stringify(cur.sectionTitles)}
+          data-omit-has-board={cur?.hasBoard === undefined ? 'UNDEF' : String(cur.hasBoard)}
+          data-omit-board-json={cur?.boardJson === undefined ? 'UNDEF' : cur.boardJson}
+        />
+      );
+    }
+
+    render(
+      <MemoryRouter>
+        <WorkspaceProvider initialData={base2} initialConnectionMode="server">
+          <ProbeAllOmitted />
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      const refreshP = api2.refreshWorkspace();
+      await api2.loadDocumentHtml(doc2.id);
+      resolveStale2(
+        new Response(JSON.stringify(base2), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await refreshP;
+    });
+
+    const omitProbe = document.querySelector('[data-omit-hash]')!;
+    expect(omitProbe.getAttribute('data-omit-hash')).toBe('UNDEF');
+    expect(omitProbe.getAttribute('data-omit-sections')).toBe('UNDEF');
+    expect(omitProbe.getAttribute('data-omit-has-board')).toBe('UNDEF');
+    expect(omitProbe.getAttribute('data-omit-board-json')).toBe('UNDEF');
   });
 });

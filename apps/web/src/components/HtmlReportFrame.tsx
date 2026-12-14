@@ -230,7 +230,7 @@ export function HtmlReportFrame({
   const useServerRoute = connectionMode === 'server' && !demoSandbox && Boolean(documentId);
   // Offline (no server) the report is shown from memory: it gets the same bridge the server adds,
   // so it still reports its height and follows light and dark mode.
-  const srcDocHtml = useMemo(
+  const desiredSrcDocHtml = useMemo(
     () => (useServerRoute ? '' : withPharosFrameStyle(normalizeVisualReportHtml(html, title))),
     [html, title, useServerRoute],
   );
@@ -241,11 +241,16 @@ export function HtmlReportFrame({
         ? `/reports/${encodeURIComponent(documentId!)}?rev=${liveRevisionNumber}&h=${encodeURIComponent(htmlKey)}`
         : `/reports/${encodeURIComponent(documentId!)}?h=${encodeURIComponent(htmlKey)}`
     : undefined;
+  const desiredMountKey =
+    desiredServerSrc ??
+    `srcdoc:${documentId ?? ''}:${liveRevisionNumber ?? 1}:${htmlKey}`;
 
   // Keep the outgoing editable live iframe mounted briefly while draining debounced `pharos:fields`
-  // edits before swapping `key`/`src` on ANY replacement (live revision updates, history view, or doc change).
+  // edits before swapping `key`/`src`/`srcDoc` on ANY replacement (live updates, history view, or doc change).
   type FrameTarget = {
     src: string | undefined;
+    srcDocHtml: string;
+    mountKey: string;
     documentId: string | undefined;
     readOnly: boolean;
     liveRevisionNumber: number | undefined;
@@ -253,6 +258,8 @@ export function HtmlReportFrame({
   };
   const desiredTarget: FrameTarget = {
     src: desiredServerSrc,
+    srcDocHtml: desiredSrcDocHtml,
+    mountKey: desiredMountKey,
     documentId,
     readOnly: desiredReadOnly,
     liveRevisionNumber,
@@ -267,10 +274,9 @@ export function HtmlReportFrame({
   const isReadOnly = activeTarget.readOnly;
   const activeDocumentId = activeTarget.documentId;
   const reportSrc = activeTarget.src;
+  const srcDocHtml = activeTarget.srcDocHtml;
   const activeHtmlKey = activeTarget.htmlKey;
-  const iframeMountKey = useServerRoute
-    ? reportSrc
-    : `srcdoc:${activeDocumentId ?? ''}:${activeTarget.liveRevisionNumber ?? 1}:${activeHtmlKey}`;
+  const iframeMountKey = activeTarget.mountKey;
   const activeAckKey = `${iframeMountKey}|${activeTarget.liveRevisionNumber ?? 1}`;
   const activeAckKeyRef = useRef(activeAckKey);
   activeAckKeyRef.current = activeAckKey;
@@ -295,16 +301,19 @@ export function HtmlReportFrame({
 
   useEffect(() => {
     const cur = activeTargetRef.current;
-    const srcChanged = cur.src !== desiredServerSrc;
+    const mountChanged = cur.mountKey !== desiredMountKey || cur.srcDocHtml !== desiredSrcDocHtml;
     const metaChanged =
+      cur.src !== desiredServerSrc ||
       cur.documentId !== documentId ||
       cur.readOnly !== desiredReadOnly ||
       cur.liveRevisionNumber !== liveRevisionNumber ||
       cur.htmlKey !== htmlKey;
-    if (!srcChanged && !metaChanged) return;
+    if (!mountChanged && !metaChanged) return;
 
     const nextTarget: FrameTarget = {
       src: desiredServerSrc,
+      srcDocHtml: desiredSrcDocHtml,
+      mountKey: desiredMountKey,
       documentId,
       readOnly: desiredReadOnly,
       liveRevisionNumber,
@@ -316,7 +325,7 @@ export function HtmlReportFrame({
       iframeRef.current && loadedFrameRef.current?.frame === iframeRef.current,
     );
     const mustFlushOutgoing = Boolean(
-      srcChanged && !cur.readOnly && currentFrameLoaded && win && bridgeDirtyRef.current,
+      mountChanged && !cur.readOnly && currentFrameLoaded && win && bridgeDirtyRef.current,
     );
     if (!mustFlushOutgoing) {
       setActiveTarget(nextTarget);
@@ -349,7 +358,7 @@ export function HtmlReportFrame({
       window.clearTimeout(timer);
       flushWaitersRef.current.delete(seq);
     };
-  }, [desiredReadOnly, desiredServerSrc, documentId, htmlKey, liveRevisionNumber]);
+  }, [desiredMountKey, desiredReadOnly, desiredServerSrc, desiredSrcDocHtml, documentId, htmlKey, liveRevisionNumber]);
 
   // A different report starts at the base height before its frame is drawn. Set later, the frame
   // would shrink with its transition while the new report measures itself, and keep that height.
@@ -720,7 +729,7 @@ export function HtmlReportFrame({
         ref={setFrameRef}
         title={title}
         src={reportSrc}
-        srcDoc={useServerRoute ? undefined : srcDocHtml}
+        srcDoc={reportSrc ? undefined : srcDocHtml}
         sandbox="allow-scripts"
         onLoad={(e) => {
           const el = e.currentTarget;

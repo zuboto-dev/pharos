@@ -162,7 +162,9 @@ function sectionsEqual(a: readonly ReportSection[], b: readonly ReportSection[])
   for (let i = 0; i < a.length; i += 1) {
     const x = a[i]!;
     const y = b[i]!;
-    if (x.title !== y.title || Math.abs(x.top - y.top) > 1) return false;
+    if (x.title !== y.title || x.titleKey !== y.titleKey || Math.abs(x.top - y.top) > 1) {
+      return false;
+    }
     if (
       x.fields?.total !== y.fields?.total ||
       x.fields?.answered !== y.fields?.answered ||
@@ -247,6 +249,7 @@ export function ReportReaderPage() {
   const [activeJumpIndex, setActiveJumpIndex] = useState(-1);
   const [jumpAnnouncement, setJumpAnnouncement] = useState('');
   const [diffRetryNonce, setDiffRetryNonce] = useState(0);
+  const [revisionsRefreshNonce, setRevisionsRefreshNonce] = useState(0);
   const pendingPulseKeyRef = useRef<string | null>(null);
   const displayedLiveRevisionRef = useRef<number | null>(null);
   const hasExplicitRevisionRef = useRef<boolean>(doc?.revisionNumber !== undefined);
@@ -330,7 +333,7 @@ export function ReportReaderPage() {
       })
       .catch(() => {});
     return () => ctrl.abort();
-  }, [activeDocId, canFetchRevisions, currentRevision]);
+  }, [activeDocId, canFetchRevisions, currentRevision, doc?.lastViewedRevision, revisionsRefreshNonce]);
 
   // Fetch structural diff whenever the "What changed" bar is open on the latest revision
   useEffect(() => {
@@ -360,7 +363,13 @@ export function ReportReaderPage() {
       signal: ctrl.signal,
     })
       .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          // If an explicit baseline was pruned by another tab, refresh the revisions list immediately
+          if (res.status === 404 && compareFromRevision !== null) {
+            setRevisionsRefreshNonce((n) => n + 1);
+          }
+          throw new Error(`HTTP ${res.status}`);
+        }
         return res.json() as Promise<DocumentDiffResponse>;
       })
       .then((json) => {
@@ -413,7 +422,7 @@ export function ReportReaderPage() {
     }
     const seen = new Map<string, number>();
     sections.forEach((section, idx) => {
-      const key = buildTocSectionKey(section.title, seen);
+      const key = section.titleKey || buildTocSectionKey(section.title, seen);
       const hit = byTitleKey.get(key) ?? byRawIndex.get(idx);
       if (hit) map.set(idx, hit);
     });
@@ -426,7 +435,8 @@ export function ReportReaderPage() {
     const seen = new Map<string, number>();
     const tocByTitleKey = new Map<string, { idx: number; section: ReportSection }>();
     sections.forEach((section, idx) => {
-      tocByTitleKey.set(buildTocSectionKey(section.title, seen), { idx, section });
+      const key = section.titleKey || buildTocSectionKey(section.title, seen);
+      tocByTitleKey.set(key, { idx, section });
     });
     const fallback: ReportChangeTarget[] = [];
     for (const secDiff of activeDiff.sections) {

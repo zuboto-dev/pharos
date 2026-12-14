@@ -4650,6 +4650,9 @@ export class PharosStore implements PharosStorePort {
           nextLastViewedAt = ackRevRow?.created_at ?? now;
         }
       }
+      if (previousLastViewedAt && nextLastViewedAt < previousLastViewedAt) {
+        nextLastViewedAt = previousLastViewedAt;
+      }
       this.db
         .prepare(
           'UPDATE documents SET last_viewed_at = ?, last_viewed_revision = ? WHERE id = ?',

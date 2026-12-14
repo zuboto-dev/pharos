@@ -1087,9 +1087,11 @@ export function WorkspaceProvider({
           revisionNumber !== undefined ? Math.min(currentRev, revisionNumber) : currentRev;
         const nextViewedRev = Math.max(d.lastViewedRevision ?? 0, target);
         // Only advance lastViewedAt to `now` when the owner has caught up to the latest revision;
-        // if an unseen newer revision exists, keep existing lastViewedAt unchanged (never regressing).
-        const nextViewedAt =
+        // always keep lastViewedAt strictly monotonic even under client/server clock skew.
+        const candidateViewedAt =
           nextViewedRev < currentRev ? (d.lastViewedAt ?? d.lastContentUpdatedAt ?? now) : now;
+        const nextViewedAt =
+          d.lastViewedAt && candidateViewedAt < d.lastViewedAt ? d.lastViewedAt : candidateViewedAt;
         return {
           ...d,
           lastViewedAt: nextViewedAt,

@@ -199,10 +199,19 @@ export function HtmlReportFrame({
   const unsavedFieldsRef = useRef<DocumentFieldValuesInput>({});
   const saveSeqRef = useRef(0);
   const bridgeDirtyRef = useRef(false);
+  const bridgeReadyRef = useRef(false);
   const liveAckSrcRef = useRef<string | null>(null);
   const flushRequestedAtRef = useRef(-Infinity);
   const flushWaitersRef = useRef<Map<number, () => void>>(new Map());
   const flushSeqRef = useRef(0);
+
+  const maybeAckLiveDisplayed = useCallback(() => {
+    if (activeTargetRef.current.readOnly || !loadedRef.current || !bridgeReadyRef.current) return;
+    const ackKey = `${activeTargetRef.current.src ?? 'srcdoc'}|${activeTargetRef.current.liveRevisionNumber ?? 1}`;
+    if (liveAckSrcRef.current === ackKey) return;
+    liveAckSrcRef.current = ackKey;
+    onLiveLoadedRef.current?.(activeTargetRef.current.liveRevisionNumber ?? 1);
+  }, []);
 
   const [height, setHeight] = useState(560);
   // Growth guard: a report whose content is sized to the frame (e.g. 100vh) would grow forever.
@@ -451,7 +460,9 @@ export function HtmlReportFrame({
   // hydration of `doc.html` never resets `loaded` while the server iframe URL stays unchanged.
   useEffect(() => {
     setLoaded(false);
+    loadedRef.current = false;
     bridgeDirtyRef.current = false;
+    bridgeReadyRef.current = false;
     liveAckSrcRef.current = null;
     lastFrameFocusAtRef.current = -Infinity;
     // Each report measures itself from the start: a growth stop left by the previous report
@@ -512,6 +523,7 @@ export function HtmlReportFrame({
         itemId?: unknown;
         term?: string;
         sections?: unknown;
+        sectionKeys?: unknown;
         fields?: unknown;
         targets?: unknown;
         values?: unknown;
@@ -523,19 +535,16 @@ export function HtmlReportFrame({
         images?: unknown;
       } | null;
       if (!msg || typeof msg !== 'object') return;
-      // Acknowledge a live revision ONLY once the report's own Pharos bridge signals readiness
-      // (HTTP 404/500 error pages fire iframe `load` without ever running the bridge).
+      // Acknowledge a live revision ONLY once BOTH the iframe load completed (visible) AND
+      // the report's own Pharos bridge has signaled readiness (HTTP 404/500 pages never run the bridge).
       if (
         !activeTargetRef.current.readOnly &&
         (msg.type === 'pharos:height' ||
           msg.type === 'pharos:sections' ||
           msg.type === 'pharos:fields-request')
       ) {
-        const ackKey = `${activeTargetRef.current.src ?? 'srcdoc'}|${activeTargetRef.current.liveRevisionNumber ?? 1}`;
-        if (liveAckSrcRef.current !== ackKey) {
-          liveAckSrcRef.current = ackKey;
-          onLiveLoadedRef.current?.(activeTargetRef.current.liveRevisionNumber ?? 1);
-        }
+        bridgeReadyRef.current = true;
+        maybeAckLiveDisplayed();
       }
       if (msg.type === 'pharos:wheel') {
         // The report could not scroll this wheel itself: the page scrolls instead
@@ -575,7 +584,7 @@ export function HtmlReportFrame({
         heightRef.current = next;
         setHeight(next);
       } else if (msg.type === 'pharos:sections') {
-        const parsed = parseReportSections(msg.sections);
+        const parsed = parseReportSections(msg.sections, msg.sectionKeys);
         if (parsed) {
           onSectionsChangeRef.current?.(parsed);
           const totals = isReadOnly ? null : parseReportFieldTotals(msg.fields);
@@ -607,6 +616,7 @@ export function HtmlReportFrame({
         const ownerInFrame =
           document.activeElement === iframeRef.current ||
           (lastFrameLeftAtRef.current > 0 && now - lastFrameLeftAtRef.current < 2000) ||
+          flushWaitersRef.current.size > 0 ||
           now - flushRequestedAtRef.current < 500;
         if (!ownerInFrame) return;
         const parsed = parseReportFieldsPayload(msg.values);
@@ -654,6 +664,7 @@ export function HtmlReportFrame({
     demoSandbox,
     getDocument,
     isReadOnly,
+    maybeAckLiveDisplayed,
     navigate,
     openFilePreview,
     postSavedFields,
@@ -673,8 +684,10 @@ export function HtmlReportFrame({
         sandbox="allow-scripts"
         onLoad={() => {
           setLoaded(true);
+          loadedRef.current = true;
           postTheme();
           postChangeHighlights();
+          maybeAckLiveDisplayed();
         }}
         style={{ height: `${height}px`, opacity: loaded ? 1 : 0 }}
         className="block w-full border-0 bg-transparent transition-[height,opacity] duration-150"

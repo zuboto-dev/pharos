@@ -11,6 +11,8 @@ export interface SectionFieldCount {
 export interface ReportSection {
   title: string;
   top: number;
+  /** Optional static-order normalized key propagated from the bridge so CSS-hidden duplicate titles never shift TOC markers. */
+  titleKey?: string;
   fields?: SectionFieldCount;
 }
 
@@ -75,10 +77,12 @@ export const FIELD_SCROLL_OFFSET_PX = 140;
  * Validates and normalizes the `sections` array from a `pharos:sections` postMessage.
  * Returns `null` if the payload shape is invalid or contains non-finite coordinates.
  */
-export function parseReportSections(raw: unknown): ReportSection[] | null {
+export function parseReportSections(raw: unknown, sectionKeys?: unknown): ReportSection[] | null {
   if (!Array.isArray(raw)) return null;
+  const keyList = Array.isArray(sectionKeys) ? sectionKeys : null;
   const out: ReportSection[] = [];
-  for (const entry of raw) {
+  for (let i = 0; i < raw.length; i += 1) {
+    const entry = raw[i];
     if (!entry || typeof entry !== 'object') return null;
     const title = (entry as { title?: unknown }).title;
     const top = (entry as { top?: unknown }).top;
@@ -88,7 +92,13 @@ export function parseReportSections(raw: unknown): ReportSection[] | null {
     const cleanTitle = title.replace(/\s+/g, ' ').trim().slice(0, MAX_SECTION_TITLE_CHARS);
     if (!cleanTitle) continue;
     const fields = parseSectionFieldCount((entry as { fields?: unknown }).fields);
-    out.push(fields ? { title: cleanTitle, top, fields } : { title: cleanTitle, top });
+    const rawKey = keyList && typeof keyList[i] === 'string' && keyList[i] ? (keyList[i] as string) : undefined;
+    out.push({
+      title: cleanTitle,
+      top,
+      ...(rawKey ? { titleKey: rawKey } : {}),
+      ...(fields ? { fields } : {}),
+    });
     if (out.length >= MAX_REPORT_SECTIONS) break;
   }
   return out;

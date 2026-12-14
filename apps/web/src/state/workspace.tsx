@@ -284,20 +284,25 @@ export function WorkspaceProvider({
 
   const modeRef = useRef<ConnectionMode>(connectionMode);
   modeRef.current = connectionMode;
+  const dataRef = useRef(data);
+  dataRef.current = data;
 
   const MAX_CLIENT_DOC_HTML_CACHE = 24;
   const docHtmlCacheRef = useRef(new Map<string, { version: string; html: string }>());
   const inFlightDocHtmlRef = useRef(new Map<string, Promise<string | null>>());
 
-  const setCachedDocHtml = useCallback((docId: string, version: string, html: string) => {
+  const setCachedDocHtml = useCallback((docId: string, version: string, html: string): string[] => {
     const cache = docHtmlCacheRef.current;
     cache.delete(docId);
     cache.set(docId, { version, html });
+    const evicted: string[] = [];
     while (cache.size > MAX_CLIENT_DOC_HTML_CACHE) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
       cache.delete(oldest);
+      evicted.push(oldest);
     }
+    return evicted;
   }, []);
 
   const pushToast = useCallback((text: string, tone: 'ok' | 'info' = 'ok') => {
@@ -350,45 +355,57 @@ export function WorkspaceProvider({
     }
   }, [setCachedDocHtml]);
 
-  const loadDocumentHtml = useCallback(async (docId: string): Promise<string | null> => {
-    if (modeRef.current !== 'server') return null;
-    const existingInFlight = inFlightDocHtmlRef.current.get(docId);
-    if (existingInFlight) return existingInFlight;
+  const loadDocumentHtml = useCallback(
+    async (docId: string, retryOnStale = true): Promise<string | null> => {
+      if (modeRef.current !== 'server') return null;
+      const existingInFlight = inFlightDocHtmlRef.current.get(docId);
+      if (existingInFlight) return existingInFlight;
 
-    const task = (async (): Promise<string | null> => {
-      try {
-        const res = await fetch(`/api/documents/${encodeURIComponent(docId)}`, {
-          headers: { Accept: 'application/json' },
-          cache: 'no-store',
-        });
-        if (!res.ok) return null;
-        const body = (await res.json()) as { document?: unknown };
-        const parsed = DocumentSchema.safeParse(body?.document);
-        if (!parsed.success || !parsed.data.html) return null;
-        const hydrated = parsed.data;
-        const fetchedVersion = hydrated.htmlHash ?? hydrated.updatedAt;
-        let accepted = false;
-        setData((prev) => {
-          const current = prev.documents.find((d) => d.id === hydrated.id);
-          if (!current) return prev;
-          // Reject stale responses if a newer SSE update landed while this fetch was in flight
-          if (hydrated.updatedAt < current.updatedAt) {
-            return prev;
+      const isStaleAgainst = (
+        current: PharosDocument,
+        hydrated: PharosDocument,
+      ): boolean =>
+        hydrated.updatedAt < current.updatedAt ||
+        (hydrated.updatedAt === current.updatedAt &&
+          Boolean(current.htmlHash) &&
+          Boolean(hydrated.htmlHash) &&
+          current.htmlHash !== hydrated.htmlHash);
+
+      let shouldRetryStale = false;
+      const task = (async (): Promise<string | null> => {
+        try {
+          const res = await fetch(`/api/documents/${encodeURIComponent(docId)}`, {
+            headers: { Accept: 'application/json' },
+            cache: 'no-store',
+          });
+          if (!res.ok) return null;
+          const body = (await res.json()) as { document?: unknown };
+          const parsed = DocumentSchema.safeParse(body?.document);
+          if (!parsed.success || !parsed.data.html) return null;
+          const hydrated = parsed.data;
+          const fetchedVersion = hydrated.htmlHash ?? hydrated.updatedAt;
+
+          // Check synchronously against latest workspace ref (React 19 batches setData updaters asynchronously)
+          const latestCurrent = dataRef.current.documents.find((d) => d.id === hydrated.id);
+          if (!latestCurrent) return null;
+          if (isStaleAgainst(latestCurrent, hydrated)) {
+            shouldRetryStale = retryOnStale;
+            return null;
           }
-          if (
-            hydrated.updatedAt === current.updatedAt &&
-            current.htmlHash &&
-            hydrated.htmlHash &&
-            current.htmlHash !== hydrated.htmlHash
-          ) {
-            return prev;
-          }
-          accepted = true;
-          return {
-            ...prev,
-            documents: prev.documents.map((d) =>
-              d.id === hydrated.id
-                ? {
+
+          const evictedIds = setCachedDocHtml(hydrated.id, fetchedVersion, hydrated.html);
+          const evictedSet = evictedIds.length > 0 ? new Set(evictedIds) : null;
+
+          setData((prev) => {
+            const current = prev.documents.find((d) => d.id === hydrated.id);
+            if (!current || isStaleAgainst(current, hydrated)) {
+              return prev;
+            }
+            return {
+              ...prev,
+              documents: prev.documents.map((d) => {
+                if (d.id === hydrated.id) {
+                  return {
                     ...d,
                     html: hydrated.html,
                     htmlOmitted: undefined,
@@ -397,26 +414,32 @@ export function WorkspaceProvider({
                     ...(hydrated.sectionTitles ? { sectionTitles: hydrated.sectionTitles } : {}),
                     ...(hydrated.hasBoard ? { hasBoard: true } : {}),
                     ...(hydrated.boardJson !== undefined ? { boardJson: hydrated.boardJson } : {}),
-                  }
-                : d,
-            ),
-          };
-        });
-        if (accepted) {
-          setCachedDocHtml(hydrated.id, fetchedVersion, hydrated.html);
+                  };
+                }
+                if (evictedSet?.has(d.id) && d.html) {
+                  return { ...d, html: '', htmlOmitted: true };
+                }
+                return d;
+              }),
+            };
+          });
           return hydrated.html;
+        } catch {
+          return null;
+        } finally {
+          inFlightDocHtmlRef.current.delete(docId);
         }
-        return null;
-      } catch {
-        return null;
-      } finally {
-        inFlightDocHtmlRef.current.delete(docId);
-      }
-    })();
+      })();
 
-    inFlightDocHtmlRef.current.set(docId, task);
-    return task;
-  }, [setCachedDocHtml]);
+      inFlightDocHtmlRef.current.set(docId, task);
+      const result = await task;
+      if (result === null && shouldRetryStale) {
+        return loadDocumentHtml(docId, false);
+      }
+      return result;
+    },
+    [setCachedDocHtml],
+  );
 
   // Connect to live local M2 server & SSE stream when available (skipped in unit test mode)
   useEffect(() => {

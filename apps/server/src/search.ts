@@ -17,6 +17,7 @@ export interface SearchableProject {
   sectionName?: string;
   summary: string;
   goal: string;
+  status?: string;
   archivedAt?: string;
   updatedAt: string;
 }
@@ -43,6 +44,7 @@ export interface SearchableItem {
   id: string;
   projectId: string;
   title: string;
+  status?: string;
   summary: string;
   doneWhen?: string;
   outcomes: readonly string[];
@@ -57,6 +59,7 @@ export interface SearchableDecision {
   id: string;
   projectId: string;
   title: string;
+  status?: string;
   context: string;
   ownerNote?: string;
   options: readonly { label: string; summary: string; tradeoff?: string }[];
@@ -535,12 +538,35 @@ export function parseSearchQueryParams(searchParams: URLSearchParams): ParsedSea
     limit = Math.min(MAX_SEARCH_LIMIT, parsedLimit);
   }
 
+  let state: 'open' | 'done' | undefined;
+  const rawState = searchParams.get('state');
+  if (rawState !== null && rawState.trim() !== '') {
+    const norm = rawState.trim().toLowerCase();
+    if (norm === 'open' || norm === 'done') {
+      state = norm;
+    } else {
+      return { ok: false, error: 'Invalid state parameter; expected open or done' };
+    }
+  }
+
+  let updatedAfter: string | undefined;
+  const rawUpdatedAfter = searchParams.get('updatedAfter');
+  if (rawUpdatedAfter !== null && rawUpdatedAfter.trim() !== '') {
+    const trimmedAfter = rawUpdatedAfter.trim();
+    if (!Number.isFinite(Date.parse(trimmedAfter))) {
+      return { ok: false, error: 'Invalid updatedAfter parameter; expected an ISO date string' };
+    }
+    updatedAfter = trimmedAfter;
+  }
+
   return {
     ok: true,
     value: {
       q,
       ...(projectId ? { projectId } : {}),
       ...(kinds ? { kinds } : {}),
+      ...(state ? { state } : {}),
+      ...(updatedAfter ? { updatedAfter } : {}),
       includeArchived,
       limit,
     },
@@ -858,6 +884,14 @@ export function searchWorkspaceCorpus(
   const limit = Math.min(MAX_SEARCH_LIMIT, Math.max(1, input.limit ?? DEFAULT_SEARCH_LIMIT));
   const includeArchived = Boolean(input.includeArchived);
   const kindSet = new Set<SearchResultKind>(input.kinds ?? SEARCH_RESULT_KINDS);
+  const stateFilter = input.state;
+  const updatedAfterMs = input.updatedAfter ? Date.parse(input.updatedAfter) : Number.NaN;
+  const hasUpdatedAfter = Number.isFinite(updatedAfterMs);
+  const passesDate = (iso: string): boolean => {
+    if (!hasUpdatedAfter) return true;
+    const t = Date.parse(iso);
+    return Number.isFinite(t) && t >= updatedAfterMs;
+  };
   const { phraseLower, terms } = tokenizeQuery(query);
 
   if (terms.length === 0) {
@@ -886,6 +920,11 @@ export function searchWorkspaceCorpus(
     for (const project of corpus.projects) {
       const archived = Boolean(project.archivedAt);
       if (archived && !includeArchived) continue;
+      if (!passesDate(project.updatedAt)) continue;
+      if (stateFilter) {
+        const projState = archived || project.status === 'completed' ? 'done' : 'open';
+        if (projState !== stateFilter) continue;
+      }
       evaluate({
         kind: 'project',
         id: project.id,
@@ -908,12 +947,13 @@ export function searchWorkspaceCorpus(
     }
   }
 
-  if (kindSet.has('document')) {
+  if (kindSet.has('document') && !stateFilter) {
     for (const doc of corpus.documents) {
       const projMeta = corpus.projectMetaById.get(doc.projectId);
       if (!projMeta) continue;
       const archived = Boolean(doc.archivedAt || projMeta.archived);
       if (archived && !includeArchived) continue;
+      if (!passesDate(doc.updatedAt)) continue;
       const visibleText =
         doc.visibleText !== undefined
           ? doc.visibleText
@@ -953,6 +993,11 @@ export function searchWorkspaceCorpus(
       if (!projMeta) continue;
       const archived = Boolean(item.archivedAt || projMeta.archived);
       if (archived && !includeArchived) continue;
+      if (!passesDate(item.updatedAt)) continue;
+      if (stateFilter) {
+        const itemState = item.status === 'done' ? 'done' : 'open';
+        if (itemState !== stateFilter) continue;
+      }
       evaluate({
         kind: 'item',
         id: item.id,
@@ -975,6 +1020,11 @@ export function searchWorkspaceCorpus(
       if (!projMeta) continue;
       const archived = projMeta.archived;
       if (archived && !includeArchived) continue;
+      if (!passesDate(dec.updatedAt)) continue;
+      if (stateFilter) {
+        const decState = dec.status === 'open' ? 'open' : 'done';
+        if (decState !== stateFilter) continue;
+      }
       const optionTexts = dec.options.map((opt) =>
         [opt.label, opt.summary, opt.tradeoff].filter(Boolean).join(' — '),
       );
@@ -994,12 +1044,13 @@ export function searchWorkspaceCorpus(
     }
   }
 
-  if (kindSet.has('file')) {
+  if (kindSet.has('file') && !stateFilter) {
     for (const file of corpus.files) {
       const projMeta = corpus.projectMetaById.get(file.projectId);
       if (!projMeta) continue;
       const archived = projMeta.archived;
       if (archived && !includeArchived) continue;
+      if (!passesDate(file.updatedAt)) continue;
       evaluate({
         kind: 'file',
         id: file.id,

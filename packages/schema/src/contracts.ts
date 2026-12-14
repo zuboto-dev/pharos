@@ -211,6 +211,8 @@ export const SearchWorkspaceInputSchema = z.object({
   q: z.string().trim().min(1).max(MAX_SEARCH_QUERY_CHARS),
   projectId: z.string().trim().min(1).optional(),
   kinds: z.array(SearchResultKindSchema).min(1).optional(),
+  state: z.enum(['open', 'done']).optional(),
+  updatedAfter: z.string().trim().min(1).optional(),
   includeArchived: z.boolean().optional(),
   limit: z.number().int().min(1).max(MAX_SEARCH_LIMIT).optional(),
 });

@@ -1857,12 +1857,12 @@ export class PharosStore implements PharosStorePort {
       filterProjectId
         ? this.db
             .prepare(
-              'SELECT id, name, slug, category, section_name, summary, goal, archived_at, updated_at FROM projects WHERE id = ?',
+              'SELECT id, name, slug, category, section_name, summary, goal, status, archived_at, updated_at FROM projects WHERE id = ?',
             )
             .all(filterProjectId)
         : this.db
             .prepare(
-              'SELECT id, name, slug, category, section_name, summary, goal, archived_at, updated_at FROM projects',
+              'SELECT id, name, slug, category, section_name, summary, goal, status, archived_at, updated_at FROM projects',
             )
             .all()
     ) as Array<{
@@ -1873,6 +1873,7 @@ export class PharosStore implements PharosStorePort {
       section_name: string | null;
       summary: string;
       goal: string;
+      status: string;
       archived_at: string | null;
       updated_at: string;
     }>;
@@ -1891,6 +1892,7 @@ export class PharosStore implements PharosStorePort {
           ...(row.section_name ? { sectionName: row.section_name } : {}),
           summary: row.summary,
           goal: row.goal,
+          status: row.status,
           ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
           updatedAt: row.updated_at,
         });
@@ -2006,7 +2008,7 @@ export class PharosStore implements PharosStorePort {
 
       const itemRows = this.db
         .prepare(
-          `SELECT i.id, i.project_id, i.title, i.summary, i.done_when, i.outcomes_json, i.assignee, i.reviewer, i.reviewers_json, i.archived_at, i.updated_at
+          `SELECT i.id, i.project_id, i.title, i.status, i.summary, i.done_when, i.outcomes_json, i.assignee, i.reviewer, i.reviewers_json, i.archived_at, i.updated_at
            FROM items i
            INNER JOIN projects p ON p.id = i.project_id${where}`,
         )
@@ -2014,6 +2016,7 @@ export class PharosStore implements PharosStorePort {
         id: string;
         project_id: string;
         title: string;
+        status: string;
         summary: string;
         done_when: string | null;
         outcomes_json: string;
@@ -2047,6 +2050,7 @@ export class PharosStore implements PharosStorePort {
           id: row.id,
           projectId: row.project_id,
           title: row.title,
+          status: row.status,
           summary: row.summary,
           ...(row.done_when ? { doneWhen: row.done_when } : {}),
           outcomes: row.outcomes_json === '[]' ? [] : safeJsonParse<string[]>(row.outcomes_json, []),
@@ -2076,7 +2080,7 @@ export class PharosStore implements PharosStorePort {
       const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
       const decRows = this.db
         .prepare(
-          `SELECT d.id, d.project_id, d.title, d.context, d.options_json, d.owner_note, d.comments_json, d.updated_at
+          `SELECT d.id, d.project_id, d.title, d.status, d.context, d.options_json, d.owner_note, d.comments_json, d.updated_at
            FROM decisions d
            INNER JOIN projects p ON p.id = d.project_id${where}`,
         )
@@ -2084,6 +2088,7 @@ export class PharosStore implements PharosStorePort {
         id: string;
         project_id: string;
         title: string;
+        status: string;
         context: string;
         options_json: string;
         owner_note: string | null;
@@ -2103,6 +2108,7 @@ export class PharosStore implements PharosStorePort {
           id: row.id,
           projectId: row.project_id,
           title: row.title,
+          status: row.status,
           context: row.context,
           ...(row.owner_note ? { ownerNote: row.owner_note } : {}),
           options,

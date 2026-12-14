@@ -453,12 +453,11 @@ export function FindBox({
     words.length > 0 &&
     trimmedQuery.length > 0 &&
     filters.kind !== 'section';
-  const searchLimit = filters.state || filters.thisWeek ? '100' : '50';
   const serverSearchKey = shouldSearchServer
-    ? `${trimmedQuery}\0${filters.projectId ?? ''}\0${serverKind ?? ''}\0${searchLimit}\0${revision}`
+    ? `${trimmedQuery}\0${filters.projectId ?? ''}\0${serverKind ?? ''}\0${filters.state ?? ''}\0${filters.thisWeek ? '1' : '0'}\0${revision}`
     : '';
 
-  // Query server full-text `/api/search` (report HTML prose & comments) alongside instant local results
+  // Query server full-text `/api/search` (report HTML prose & comments) with exact filters applied server-side
   useEffect(() => {
     if (!shouldSearchServer) {
       setServerHits({ key: '', results: [] });
@@ -469,10 +468,14 @@ export function FindBox({
       const params = new URLSearchParams({
         q: trimmedQuery,
         includeArchived: '1',
-        limit: searchLimit,
+        limit: '50',
       });
       if (filters.projectId) params.set('projectId', filters.projectId);
       if (serverKind) params.set('kinds', serverKind);
+      if (filters.state) params.set('state', filters.state);
+      if (filters.thisWeek) {
+        params.set('updatedAfter', new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString());
+      }
 
       fetch(`/api/search?${params.toString()}`, {
         headers: { Accept: 'application/json' },
@@ -495,7 +498,15 @@ export function FindBox({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [shouldSearchServer, trimmedQuery, filters.projectId, serverKind, searchLimit, serverSearchKey]);
+  }, [
+    shouldSearchServer,
+    trimmedQuery,
+    filters.projectId,
+    filters.state,
+    filters.thisWeek,
+    serverKind,
+    serverSearchKey,
+  ]);
 
   const rows: Row[] = useMemo(() => {
     if (words.length === 0) {

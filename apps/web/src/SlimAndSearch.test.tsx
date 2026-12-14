@@ -307,10 +307,27 @@ describe('Slim workspace hydration, FindBox /api/search integration & file delet
       resolveStaleDoc = resolve;
     });
 
+    let docFetchCount = 0;
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
       if (url === `/api/documents/${encodeURIComponent(doc.id)}`) {
-        return staleDocPromise;
+        docFetchCount += 1;
+        if (docFetchCount === 1) return staleDocPromise;
+        // Second fetch (automatic stale retry) returns the fresh v2 HTML
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              document: {
+                ...doc,
+                html: newHtml,
+                htmlOmitted: undefined,
+                htmlHash: newHash,
+                updatedAt: '2026-12-14T10:05:00.000Z',
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
       }
       if (url === '/api/workspace') {
         const newer = structuredClone(data);
@@ -372,7 +389,77 @@ describe('Slim workspace hydration, FindBox /api/search integration & file delet
 
     const probe = document.querySelector('[data-probe-hash]')!;
     expect(probe.getAttribute('data-probe-hash')).toBe(newHash);
-    expect(probe.getAttribute('data-probe-html')).toBe('');
+    // Automatic retry hydrated v2 HTML instead of overwriting with stale v1 or leaving preview blank
+    expect(probe.getAttribute('data-probe-html')).toBe(newHtml);
+    expect(docFetchCount).toBe(2);
+  });
+
+  it('bounds hydrated document HTML in both cache and React state at <= 24 entries even across concurrent loads', async () => {
+    const base = structuredClone(INITIAL_WORKSPACE);
+    const template = base.documents[0]!;
+    base.documents = Array.from({ length: 30 }, (_, idx) => {
+      const html = `<main><h1>Doc ${idx}</h1></main>`;
+      return {
+        ...template,
+        id: `doc_cap_${idx}`,
+        title: `Doc ${idx}`,
+        html: '',
+        htmlOmitted: true,
+        htmlHash: hashReportHtml(html),
+        updatedAt: '2026-12-14T10:00:00.000Z',
+      };
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const m = /^\/api\/documents\/(doc_cap_\d+)$/.exec(url);
+      if (m) {
+        const id = m[1]!;
+        const idx = id.replace('doc_cap_', '');
+        const html = `<main><h1>Doc ${idx}</h1></main>`;
+        return new Response(
+          JSON.stringify({
+            document: {
+              ...base.documents.find((d) => d.id === id)!,
+              html,
+              htmlOmitted: undefined,
+              htmlHash: hashReportHtml(html),
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let api!: ReturnType<typeof useWorkspace>;
+    function Probe() {
+      api = useWorkspace();
+      const loadedCount = api.data.documents.filter((d) => !d.htmlOmitted && d.html.length > 0).length;
+      return <span data-loaded-count={String(loadedCount)} />;
+    }
+
+    render(
+      <MemoryRouter>
+        <WorkspaceProvider initialData={base} initialConnectionMode="server">
+          <Probe />
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+
+    // Load 5 concurrently first, then the remaining 25 in batches
+    await act(async () => {
+      await Promise.all([0, 1, 2, 3, 4].map((i) => api.loadDocumentHtml(`doc_cap_${i}`)));
+    });
+    expect(document.querySelector('[data-loaded-count]')?.getAttribute('data-loaded-count')).toBe('5');
+
+    await act(async () => {
+      for (let i = 5; i < 30; i++) {
+        await api.loadDocumentHtml(`doc_cap_${i}`);
+      }
+    });
+    expect(Number(document.querySelector('[data-loaded-count]')?.getAttribute('data-loaded-count'))).toBeLessThanOrEqual(24);
   });
 
   it('discovers and parses slim boards via hasBoard + boardJson even when full HTML is omitted', () => {

@@ -10,8 +10,9 @@ const MAX_SECTION_TITLE_CHARS = 80;
 const MAX_BOARD_JSON_CHARS = 100_000;
 
 const STRIP_NON_BODY_RE = /<!--[\s\S]*?-->|<(nav|script|style)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const OPEN_TAG_RE = /<([a-z][a-z0-9:-]*)\b([^>]*?)>/gi;
 const DATA_SECTION_ATTR_RE =
-  /\bdata-section\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
+  /(?:^|\s)data-section\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`/]+))/i;
 const H2_ELEMENT_RE = /<h2\b[^>]*>([\s\S]*?)<\/h2>/gi;
 const SCRIPT_BLOCK_RE = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
 
@@ -22,6 +23,9 @@ const BASIC_ENTITIES: Record<string, string> = {
   quot: '"',
   apos: "'",
   nbsp: ' ',
+  ensp: ' ',
+  emsp: ' ',
+  thinsp: ' ',
   ndash: '–',
   mdash: '—',
   hellip: '…',
@@ -30,14 +34,100 @@ const BASIC_ENTITIES: Record<string, string> = {
   rsquo: '’',
   ldquo: '“',
   rdquo: '”',
+  sbquo: '‚',
+  bdquo: '„',
+  laquo: '«',
+  raquo: '»',
+  lsaquo: '‹',
+  rsaquo: '›',
   copy: '©',
   reg: '®',
   trade: '™',
   times: '×',
+  divide: '÷',
   plusmn: '±',
+  deg: '°',
+  sect: '§',
+  para: '¶',
   bull: '•',
+  dagger: '†',
+  Dagger: '‡',
+  permil: '‰',
+  prime: '′',
+  Prime: '″',
   rarr: '→',
   larr: '←',
+  uarr: '↑',
+  darr: '↓',
+  harr: '↔',
+  ne: '≠',
+  le: '≤',
+  ge: '≥',
+  euro: '€',
+  pound: '£',
+  yen: '¥',
+  cent: '¢',
+  frac14: '¼',
+  frac12: '½',
+  frac34: '¾',
+  aacute: 'á',
+  agrave: 'à',
+  acirc: 'â',
+  auml: 'ä',
+  atilde: 'ã',
+  aring: 'å',
+  aelig: 'æ',
+  ccedil: 'ç',
+  eacute: 'é',
+  egrave: 'è',
+  ecirc: 'ê',
+  euml: 'ë',
+  iacute: 'í',
+  igrave: 'ì',
+  icirc: 'î',
+  iuml: 'ï',
+  ntilde: 'ñ',
+  oacute: 'ó',
+  ograve: 'ò',
+  ocirc: 'ô',
+  ouml: 'ö',
+  otilde: 'õ',
+  oslash: 'ø',
+  uacute: 'ú',
+  ugrave: 'ù',
+  ucirc: 'û',
+  uuml: 'ü',
+  yacute: 'ý',
+  yuml: 'ÿ',
+  szlig: 'ß',
+  Aacute: 'Á',
+  Agrave: 'À',
+  Acirc: 'Â',
+  Auml: 'Ä',
+  Atilde: 'Ã',
+  Aring: 'Å',
+  AElig: 'Æ',
+  Ccedil: 'Ç',
+  Eacute: 'É',
+  Egrave: 'È',
+  Ecirc: 'Ê',
+  Euml: 'Ë',
+  Iacute: 'Í',
+  Igrave: 'Ì',
+  Icirc: 'Î',
+  Iuml: 'Ï',
+  Ntilde: 'Ñ',
+  Oacute: 'Ó',
+  Ograve: 'Ò',
+  Ocirc: 'Ô',
+  Ouml: 'Ö',
+  Otilde: 'Õ',
+  Oslash: 'Ø',
+  Uacute: 'Ú',
+  Ugrave: 'Ù',
+  Ucirc: 'Û',
+  Uuml: 'Ü',
+  Yacute: 'Ý',
 };
 
 /**
@@ -60,7 +150,7 @@ function detachString(value: string): string {
 
 function decodeBasicEntities(raw: string): string {
   if (!raw.includes('&')) return raw;
-  return raw.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (full, body: string) => {
+  return raw.replace(/&(#x[0-9a-f]+|#\d+|[a-zA-Z][a-zA-Z0-9]*);/g, (full, body: string) => {
     const lower = body.toLowerCase();
     if (lower.startsWith('#x')) {
       const cp = Number.parseInt(lower.slice(2), 16);
@@ -70,7 +160,7 @@ function decodeBasicEntities(raw: string): string {
       const cp = Number.parseInt(lower.slice(1), 10);
       return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
     }
-    return BASIC_ENTITIES[lower] ?? full;
+    return BASIC_ENTITIES[body] ?? BASIC_ENTITIES[lower] ?? full;
   });
 }
 
@@ -94,18 +184,23 @@ export function hashReportHtml(html: string): string {
 
 /**
  * Extracts section titles from a visual report without requiring a DOM:
- * prefers `[data-section]` attributes outside `<nav>`, falling back to `<h2>` headings
- * matching `DOMParser` `textContent` normalization. Returned strings are detached from `html`.
+ * prefers `[data-section]` attributes on actual HTML opening tags outside `<nav>`,
+ * falling back to `<h2>` headings matching `DOMParser` `textContent` normalization.
+ * Returned strings are detached from `html`.
  */
 export function extractReportSectionTitles(html: string): string[] {
   if (!html) return [];
   const cleaned = html.replace(STRIP_NON_BODY_RE, ' ');
 
   const fromDataSection: string[] = [];
-  DATA_SECTION_ATTR_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = DATA_SECTION_ATTR_RE.exec(cleaned)) !== null) {
-    const title = cleanSectionTitle(m[1] ?? m[2] ?? m[3] ?? '');
+  OPEN_TAG_RE.lastIndex = 0;
+  let tagMatch: RegExpExecArray | null;
+  while ((tagMatch = OPEN_TAG_RE.exec(cleaned)) !== null) {
+    const attrs = tagMatch[2] ?? '';
+    if (!attrs || !/data-section/i.test(attrs)) continue;
+    const attrMatch = DATA_SECTION_ATTR_RE.exec(attrs);
+    if (!attrMatch) continue;
+    const title = cleanSectionTitle(attrMatch[1] ?? attrMatch[2] ?? attrMatch[3] ?? '');
     if (!title) continue;
     fromDataSection.push(title);
     if (fromDataSection.length >= MAX_REPORT_SECTIONS) break;
@@ -114,6 +209,7 @@ export function extractReportSectionTitles(html: string): string[] {
 
   const fromH2: string[] = [];
   H2_ELEMENT_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
   while ((m = H2_ELEMENT_RE.exec(cleaned)) !== null) {
     // Strip inline tags without adding artificial spaces so textContent matches DOMParser
     const innerText = (m[1] ?? '').replace(/<[^>]*>/g, '');

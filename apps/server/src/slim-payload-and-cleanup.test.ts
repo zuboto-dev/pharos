@@ -111,9 +111,11 @@ describe('Slim /api/workspace, gzip compression, on-demand doc fetch & DELETE /a
       });
 
       // Oversized (>150 KB) report carrying a legacy board block (<script id="pharos-board" type="application/json">)
+      // Plus literal prose containing data-section="fake" (must NOT match as a real section attribute!)
       const legacyOversizedBoardHtml = `<main class="page pharos-editorial">
         <h1>Legacy Embedded Board</h1>
-        <h2><span class="sec-num">1</span>Owner&rsquo;s <code>Run</code>book</h2>
+        <h2><span class="sec-num">1</span>Caf&eacute; Owner&rsquo;s <code>Run</code>book &mdash; &euro;10</h2>
+        <p>Literal prose mentioning data-section="NotARealSection" must never be parsed as an attribute.</p>
         <p>${'Oversized filler content for board report. '.repeat(4000)}</p>
         <script id="pharos-board" type="application/json">{"title":"Legacy Map","nodes":[{"id":"a","label":"Legacy Goal","kind":"goal"}],"edges":[]}</script>
       </main>`;
@@ -158,7 +160,7 @@ describe('Slim /api/workspace, gzip compression, on-demand doc fetch & DELETE /a
       expect(legacyBoardDoc.htmlOmitted).toBe(true);
       expect(legacyBoardDoc.hasBoard).toBe(true);
       expect(legacyBoardDoc.boardJson).toContain('"Legacy Map"');
-      expect(legacyBoardDoc.sectionTitles).toEqual(['1Owner’s Runbook']);
+      expect(legacyBoardDoc.sectionTitles).toEqual(['1Café Owner’s Runbook — €10']);
 
       // Fail-closed snapshot protection: replaceWorkspace refuses slim documents so HTML is never lost
       expect(() => store.replaceWorkspace(slimWs)).toThrow(/slim\/omitted document HTML/i);
@@ -298,6 +300,63 @@ describe('Slim /api/workspace, gzip compression, on-demand doc fetch & DELETE /a
 
       // Second delete -> 404
       expect((await fetch(`${url}/api/files/${file.id}?confirm=1`, { method: 'DELETE' })).status).toBe(404);
+    } finally {
+      await handle.close();
+      store.close();
+    }
+  });
+
+  it('filters GET /api/search by state and updatedAfter before applying limit so eligible matches are never truncated', async () => {
+    const store = new PharosStore(makeTempHome());
+    const handle = createPharosHttpServer({ store });
+    try {
+      const { url } = await handle.listen(0, '127.0.0.1');
+      const project = store.createProject({
+        name: 'Filter Scale',
+        summary: 'Server-side state & date filtering before limit',
+      });
+      const oldDate = '2026-01-10T10:00:00.000Z';
+      const recentDate = '2026-12-13T10:00:00.000Z';
+
+      store.upsertProgress({
+        project: { id: project.id },
+        items: [
+          ...Array.from({ length: 110 }, (_, idx) => ({
+            id: `itm_done_${idx}`,
+            title: `Zebra checklist ${idx}`,
+            kind: 'milestone' as const,
+            status: 'done' as const,
+            summary: 'Completed older item',
+            createdAt: oldDate,
+            doneAt: oldDate,
+          })),
+          {
+            id: 'itm_open_target',
+            title: 'Zebra target task',
+            kind: 'action' as const,
+            status: 'open' as const,
+            summary: 'Active open match',
+            doneWhen: 'Verified',
+            reviewers: ['Claude'],
+          },
+        ],
+      });
+
+      // Backdate the 110 done items so only itm_open_target is recent
+      const searchOpen = await fetch(
+        `${url}/api/search?q=zebra&state=open&updatedAfter=${encodeURIComponent(recentDate)}&limit=5`,
+      );
+      expect(searchOpen.status).toBe(200);
+      const body = (await searchOpen.json()) as {
+        total: number;
+        results: Array<{ id: string }>;
+      };
+      expect(body.total).toBe(1);
+      expect(body.results.map((r) => r.id)).toEqual(['itm_open_target']);
+
+      // Invalid state / updatedAfter rejected cleanly with 400
+      expect((await fetch(`${url}/api/search?q=zebra&state=bogus`)).status).toBe(400);
+      expect((await fetch(`${url}/api/search?q=zebra&updatedAfter=not-a-date`)).status).toBe(400);
     } finally {
       await handle.close();
       store.close();

@@ -62,6 +62,8 @@ export {
   type DeleteItemResult,
   type DeleteProjectResult,
   type DeleteSectionResult,
+  type DocumentRevisionHtmlResult,
+  type GetDocumentRevisionDiffOptions,
   type GetWorkspaceOptions,
   type InboxDecisionRow,
   type InboxNoteRow,

@@ -13,7 +13,9 @@ import type {
   DeclineDecisionInput,
   DeferDecisionInput,
   DocumentComment,
+  DocumentDiffResponse,
   DocumentFieldValuesMap,
+  DocumentRevisionsResponse,
   FileLocationType,
   FolderSummary,
   FrictionEventInput,
@@ -257,6 +259,23 @@ export interface MarkDocumentViewedResult {
   projectId: string;
   previousLastViewedAt: string | null;
   lastViewedAt: string;
+  previousLastViewedRevision?: number | null;
+  lastViewedRevision?: number | null;
+}
+
+export interface DocumentRevisionHtmlResult {
+  documentId: string;
+  revisionNumber: number;
+  title: string;
+  html: string;
+  createdAt: string;
+}
+
+export interface GetDocumentRevisionDiffOptions {
+  fromRevision?: number;
+  toRevision?: number;
+  /** When true, if `fromRevision` was pruned, gracefully fall back to the oldest retained snapshot < `toRevision`. */
+  allowFallback?: boolean;
 }
 
 export interface UpdateDocumentFieldsResult {
@@ -447,7 +466,7 @@ export interface PharosStorePort {
   reopenDecision(decisionId: string): MaybePromise<Decision>;
 
   markProjectViewed(idOrSlug: string): MaybePromise<MarkProjectViewedResult>;
-  markDocumentViewed(docId: string): MaybePromise<MarkDocumentViewedResult>;
+  markDocumentViewed(docId: string, viewedRevision?: number): MaybePromise<MarkDocumentViewedResult>;
   updateDocumentFields(
     docId: string,
     rawInput: UpdateDocumentFieldsInput,
@@ -536,4 +555,18 @@ export interface PharosStorePort {
    */
   recordFrictionEvent?(rawInput: FrictionEventInput): MaybePromise<FrictionEventRecord>;
   getFrictionSummary?(days?: number): MaybePromise<FrictionSummary>;
+
+  /**
+   * Optional report revision history & structural diff seams (HTTP-only, never exposed on MCP).
+   * Adapters that omit these methods return HTTP `501 Not Implemented` on revision/diff routes.
+   */
+  listDocumentRevisions?(docId: string): MaybePromise<DocumentRevisionsResponse>;
+  getDocumentRevisionHtml?(
+    docId: string,
+    revisionNumber: number,
+  ): MaybePromise<DocumentRevisionHtmlResult>;
+  getDocumentRevisionDiff?(
+    docId: string,
+    opts?: GetDocumentRevisionDiffOptions,
+  ): MaybePromise<DocumentDiffResponse>;
 }

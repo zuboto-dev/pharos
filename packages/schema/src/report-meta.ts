@@ -5,7 +5,7 @@
  * is loaded or omitted.
  */
 
-const MAX_REPORT_SECTIONS = 50;
+export const MAX_REPORT_SECTIONS = 50;
 const MAX_SECTION_TITLE_CHARS = 80;
 const MAX_BOARD_JSON_CHARS = 100_000;
 
@@ -115,7 +115,7 @@ const WIN1252_REMAP: Record<number, number> = {
  * Forces a fresh flat string allocation detached from any parent V8 SlicedString
  * so caching short extracted metadata never pins multi-megabyte report HTML in memory.
  */
-function detachString(value: string): string {
+export function detachString(value: string): string {
   if (value.length === 0) return '';
   let out = '';
   for (let i = 0; i < value.length; i += 4096) {
@@ -138,7 +138,7 @@ function decodeNumericCodePoint(cp: number): string {
   return String.fromCodePoint(mapped);
 }
 
-function decodeHtmlEntities(raw: string): string {
+export function decodeHtmlEntities(raw: string): string {
   if (!raw.includes('&')) return raw;
   return raw.replace(/&(#x[0-9a-fA-F]+|#X[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]*);/g, (full, body: string) => {
     if (body.charCodeAt(0) === 35 /* '#' */) {
@@ -150,7 +150,7 @@ function decodeHtmlEntities(raw: string): string {
   });
 }
 
-function cleanSectionTitle(raw: string): string {
+export function cleanSectionTitle(raw: string): string {
   const normalized = decodeHtmlEntities(raw)
     .replace(/\s+/g, ' ')
     .trim()
@@ -158,7 +158,7 @@ function cleanSectionTitle(raw: string): string {
   return detachString(normalized);
 }
 
-function isAsciiWhitespace(ch: number): boolean {
+export function isAsciiWhitespace(ch: number): boolean {
   return ch === 32 || ch === 9 || ch === 10 || ch === 12 || ch === 13;
 }
 
@@ -166,11 +166,11 @@ function isAsciiAlpha(ch: number): boolean {
   return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
 }
 
-function isTagNameChar(ch: number): boolean {
+export function isTagNameChar(ch: number): boolean {
   return isAsciiAlpha(ch) || (ch >= 48 && ch <= 57) || ch === 45 || ch === 58;
 }
 
-interface ParsedOpenTag {
+export interface ParsedOpenTag {
   tagName: string;
   attrs: Map<string, string>;
   selfClosing: boolean;
@@ -183,7 +183,7 @@ interface ParsedOpenTag {
  * attribute names separate from attribute values (so `title='data-section="x"'`
  * never matches `data-section`).
  */
-function parseOpenTag(html: string, startIdx: number): ParsedOpenTag | null {
+export function parseOpenTag(html: string, startIdx: number): ParsedOpenTag | null {
   const len = html.length;
   let i = startIdx + 1;
   if (i >= len || !isAsciiAlpha(html.charCodeAt(i))) return null;
@@ -265,7 +265,7 @@ function parseOpenTag(html: string, startIdx: number): ParsedOpenTag | null {
 }
 
 /** Finds the end index of a raw-text element (`<script>` or `<style>`) starting right after its opening tag. */
-function findRawTextClose(html: string, fromIdx: number, tagName: string): { contentEnd: number; closeEnd: number } {
+export function findRawTextClose(html: string, fromIdx: number, tagName: string): { contentEnd: number; closeEnd: number } {
   const len = html.length;
   const tagLen = tagName.length;
   let i = fromIdx;

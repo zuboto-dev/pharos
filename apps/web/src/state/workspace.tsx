@@ -156,7 +156,7 @@ interface WorkspaceContextValue {
   declineDecision: (decisionId: string, note?: string) => void;
   reopenDecision: (decisionId: string) => void;
   markProjectViewed: (projectId: string) => void;
-  markDocumentViewed: (docId: string) => void;
+  markDocumentViewed: (docId: string, revisionNumber?: number) => void;
   saveDocumentFields: (docId: string, values: DocumentFieldValuesInput) => Promise<boolean>;
   updateProjectAppearance: (
     projectId: string,
@@ -1076,15 +1076,40 @@ export function WorkspaceProvider({
     }
   }, []);
 
-  const markDocumentViewed = useCallback((docId: string) => {
+  const markDocumentViewed = useCallback((docId: string, revisionNumber?: number) => {
     const now = new Date().toISOString();
     setData((prev) => ({
       ...prev,
-      documents: prev.documents.map((d) => (d.id === docId ? { ...d, lastViewedAt: now } : d)),
+      documents: prev.documents.map((d) => {
+        if (d.id !== docId) return d;
+        const currentRev = d.revisionNumber ?? 1;
+        const target =
+          revisionNumber !== undefined ? Math.min(currentRev, revisionNumber) : currentRev;
+        const nextViewedRev = Math.max(d.lastViewedRevision ?? 0, target);
+        // Only advance lastViewedAt to `now` when the owner has caught up to the latest revision;
+        // always keep lastViewedAt strictly monotonic even under client/server clock skew.
+        const candidateViewedAt =
+          nextViewedRev < currentRev ? (d.lastViewedAt ?? d.lastContentUpdatedAt ?? now) : now;
+        const nextViewedAt =
+          d.lastViewedAt && candidateViewedAt < d.lastViewedAt ? d.lastViewedAt : candidateViewedAt;
+        return {
+          ...d,
+          lastViewedAt: nextViewedAt,
+          lastViewedRevision: nextViewedRev,
+        };
+      }),
     }));
-    if (modeRef.current === 'server') {
+    if (modeRef.current === 'server' && !demoSandboxRef.current) {
+      const hasRev =
+        revisionNumber !== undefined && Number.isInteger(revisionNumber) && revisionNumber >= 1;
       void fetch(`/api/documents/${encodeURIComponent(docId)}/seen`, {
         method: 'POST',
+        ...(hasRev
+          ? {
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ revisionNumber }),
+            }
+          : {}),
         keepalive: true,
       }).catch(() => {});
     }

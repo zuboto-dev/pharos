@@ -75,7 +75,13 @@ export function reportSeenAt(doc: PharosDocument, project?: Project): string | u
   return doc.lastViewedAt ?? project?.lastViewedAt;
 }
 
+/** True when the report has a newer content revision than the one the owner last displayed. */
+export function hasUnseenRevision(doc: PharosDocument): boolean {
+  return doc.lastViewedRevision != null && (doc.revisionNumber ?? 1) > doc.lastViewedRevision;
+}
+
 export function isReportChanged(doc: PharosDocument, project?: Project): boolean {
+  if (hasUnseenRevision(doc)) return true;
   const seen = reportSeenAt(doc, project);
   return Boolean(seen) && isUpdatedAfter(doc.updatedAt, seen);
 }
@@ -84,12 +90,13 @@ export function isReportChanged(doc: PharosDocument, project?: Project): boolean
 export type LibraryReportMark = 'unread' | 'changed' | null;
 
 export function isReportUnread(doc: PharosDocument): boolean {
-  return !doc.lastViewedAt;
+  return !doc.lastViewedAt && doc.lastViewedRevision == null;
 }
 
 export function libraryReportMark(doc: PharosDocument): LibraryReportMark {
-  if (!doc.lastViewedAt) return 'unread';
-  return isUpdatedAfter(doc.updatedAt, doc.lastViewedAt) ? 'changed' : null;
+  if (!doc.lastViewedAt && doc.lastViewedRevision == null) return 'unread';
+  if (hasUnseenRevision(doc)) return 'changed';
+  return doc.lastViewedAt && isUpdatedAfter(doc.updatedAt, doc.lastViewedAt) ? 'changed' : null;
 }
 
 /** How many of these reports the owner has never opened. */

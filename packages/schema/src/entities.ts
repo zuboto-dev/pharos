@@ -404,6 +404,12 @@ export const DocumentSchema = z.object({
   pinned: z.boolean().default(false),
   fieldValues: DocumentFieldValuesMapSchema.optional(),
   lastViewedAt: z.string().optional(),
+  /** Monotonic content revision number (starts at 1; increments only when title/takeaway/HTML changes). */
+  revisionNumber: z.number().int().positive().optional(),
+  /** Revision number the owner last finished viewing (never exposed in MCP responses). */
+  lastViewedRevision: z.number().int().positive().optional(),
+  /** ISO timestamp of the last content revision (excludes metadata-only edits like pinning or form fills). */
+  lastContentUpdatedAt: z.string().min(1).optional(),
   /** Set when the owner archives the report: hidden by default, kept. */
   archivedAt: z.string().min(1).optional(),
   comments: z.array(DocumentCommentSchema).optional(),

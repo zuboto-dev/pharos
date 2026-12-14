@@ -300,6 +300,16 @@ function TaskPhaseSection({
   } | null>(null);
   const selectedIdx = selectedId ? phase.items.findIndex((i) => i.id === selectedId) : -1;
 
+  // Clear dismissedSelectedId once selection leaves that task so reselecting it later
+  // expands its phase cleanly on the first render.
+  useEffect(() => {
+    setOverride((prev) =>
+      prev?.dismissedSelectedId && prev.dismissedSelectedId !== selectedId
+        ? { resetKey: prev.resetKey, collapsed: prev.collapsed }
+        : prev,
+    );
+  }, [selectedId]);
+
   // Derive selected phase expansion synchronously during render so parent mount effects
   // (e.g. ListView scrollIntoView) immediately find the selected row on render #1, while
   // preserving manual expansion independently across unrelated selection changes.

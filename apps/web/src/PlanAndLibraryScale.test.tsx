@@ -887,5 +887,45 @@ describe('Inbox & TaskList long-list management', () => {
       </WorkspaceProvider>,
     );
     expect(tlC.querySelectorAll('[data-phase-group="stg_long_0"] [data-task-row]')).toHaveLength(50);
+    // Select task A, manually collapse its phase, close details (null), then reselect A -> phase expands!
+    tlRerender(
+      <WorkspaceProvider initialData={tlData} initialConnectionMode="offline">
+        <TaskList
+          stages={tlData.stages}
+          items={tlData.items}
+          filters={{ ...DEFAULT_TASK_FILTERS, status: 'all' }}
+          onlyChanged={false}
+          selectedId="itm_long_0_29"
+          onOpen={() => undefined}
+        />
+      </WorkspaceProvider>,
+    );
+    fireEvent.click(tlC.querySelector<HTMLElement>('[data-phase-toggle="stg_long_0"]')!);
+    expect(tlC.querySelectorAll('[data-phase-group="stg_long_0"] [data-task-row]')).toHaveLength(0);
+    tlRerender(
+      <WorkspaceProvider initialData={tlData} initialConnectionMode="offline">
+        <TaskList
+          stages={tlData.stages}
+          items={tlData.items}
+          filters={{ ...DEFAULT_TASK_FILTERS, status: 'all' }}
+          onlyChanged={false}
+          selectedId={null}
+          onOpen={() => undefined}
+        />
+      </WorkspaceProvider>,
+    );
+    tlRerender(
+      <WorkspaceProvider initialData={tlData} initialConnectionMode="offline">
+        <TaskList
+          stages={tlData.stages}
+          items={tlData.items}
+          filters={{ ...DEFAULT_TASK_FILTERS, status: 'all' }}
+          onlyChanged={false}
+          selectedId="itm_long_0_29"
+          onOpen={() => undefined}
+        />
+      </WorkspaceProvider>,
+    );
+    expect(tlC.querySelectorAll('[data-phase-group="stg_long_0"] [data-task-row]')).toHaveLength(50);
   });
 });

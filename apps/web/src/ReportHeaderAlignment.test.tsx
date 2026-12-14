@@ -6,10 +6,11 @@
  * jsdom has no layout, so these check the classes that produce the alignment; the pixel numbers
  * were measured in a real browser.
  */
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { AppShell } from './components/AppShell';
+import { ReportChangesBar } from './components/ReportChangesBar';
 import { PAGE_COLUMN, crumbLayout } from './components/TopBar';
 import { INITIAL_WORKSPACE } from './data/fixtures';
 import { ReportReaderPage } from './pages/ReportReaderPage';
@@ -184,18 +185,123 @@ describe('The connected strip lines up and owns report sources alone', () => {
     }
   });
 
-  it('renders linked sources once in ConnectedStrip with wrapped items aligned under the first source', () => {
+  it('renders each connected category as its own single-line row and unfolds only when +N more is clicked', () => {
     const { container } = renderReport();
     expect(screen.queryByRole('button', { name: /^Sources \(\d+\)$/ })).toBeNull();
     expect(container.querySelector('[data-sources-row]')).toBeNull();
+
+    const strip = container.querySelector('[data-connected-strip="report"]')!;
+    expect(classes(strip)).toEqual(expect.arrayContaining(['flex', 'flex-col']));
+    expect(classes(strip)).not.toContain('flex-wrap');
+
+    const topRow = container.querySelector('[data-top-bar-row]')!;
+    expect(classes(topRow)).toContain('flex-nowrap');
+
+    const groups = [...strip.querySelectorAll('[data-connected-group]')];
+    expect(groups.length).toBeGreaterThan(0);
+    for (const group of groups) {
+      expect(classes(group)).toEqual(expect.arrayContaining(['flex', 'w-full', 'min-w-0']));
+      const items = group.querySelector('[data-connected-items]');
+      expect(items).not.toBeNull();
+      expect(classes(items)).toEqual(
+        expect.arrayContaining(['flex', 'min-w-0', 'flex-1', 'flex-nowrap', 'items-center', 'overflow-hidden']),
+      );
+      for (const el of items!.querySelectorAll('a, button')) {
+        expect(classes(el)).toContain('whitespace-nowrap');
+      }
+    }
+
     const filesGroup = container.querySelector(
       '[data-connected-strip="report"] [data-connected-group="files"]',
     )!;
     expect(filesGroup).not.toBeNull();
     expect(filesGroup.querySelectorAll('[data-connected-file]').length).toBeGreaterThan(0);
-    const [, items] = [...filesGroup.children];
-    expect(classes(items)).toEqual(
-      expect.arrayContaining(['flex', 'min-w-0', 'flex-wrap', 'items-center']),
+
+    // Expanding a folded group (tasks has 6 items on doc_prm_escrow) switches that row to flex-wrap
+    const tasksToggle = strip.querySelector<HTMLButtonElement>('[data-connected-toggle="tasks"]');
+    expect(tasksToggle).not.toBeNull();
+    expect(classes(tasksToggle)).toEqual(expect.arrayContaining(['shrink-0', 'whitespace-nowrap']));
+    const tasksItems = strip.querySelector('[data-connected-items="tasks"]')!;
+    expect(classes(tasksItems)).toContain('flex-nowrap');
+    fireEvent.click(tasksToggle!);
+    expect(classes(tasksItems)).toContain('flex-wrap');
+    expect(classes(tasksItems)).not.toContain('flex-nowrap');
+    fireEvent.click(tasksToggle!);
+    expect(classes(tasksItems)).toContain('flex-nowrap');
+  });
+
+  it('keeps ReportChangesBar single-line in both diff and snapshot modes', () => {
+    const { container, rerender } = render(
+      <ReportChangesBar
+        currentRevision={3}
+        initialLastViewedRevision={1}
+        selectedCompareFrom={1}
+        revisions={[
+          { revisionNumber: 3, title: 'Brief', summary: 'S', takeaway: 'T', htmlHash: 'h3', createdAt: '2026-12-14T10:00:00Z' },
+          { revisionNumber: 2, title: 'Brief', summary: 'S', takeaway: 'T', htmlHash: 'h2', createdAt: '2026-12-13T10:00:00Z' },
+          { revisionNumber: 1, title: 'Brief', summary: 'S', takeaway: 'T', htmlHash: 'h1', createdAt: '2026-12-12T10:00:00Z' },
+        ]}
+        diff={{
+          fromRevision: 1,
+          toRevision: 3,
+          hasChanges: true,
+          titleChanged: false,
+          takeawayChanged: false,
+          introChanged: false,
+          introChangedBlockCount: 0,
+          introRemovedBlockCount: 0,
+          introChangedBlockFingerprints: [],
+          introChangedFigureIndices: [],
+          introChangedSvgIndices: [],
+          boardChanged: false,
+          addedSections: 1,
+          modifiedSections: 2,
+          removedSections: [],
+          sections: [],
+        }}
+        loadingDiff={false}
+        isUnseenUpdate={true}
+        highlightsEnabled={true}
+        viewingRevision={null}
+        jumpCount={3}
+        activeJumpIndex={0}
+        activeJumpLabel="Overview"
+        onToggleHighlights={() => {}}
+        onJumpToNextChange={() => {}}
+        onSelectCompareFrom={() => {}}
+        onSelectViewRevision={() => {}}
+        onDismiss={() => {}}
+      />,
     );
+    const diffRow = container.querySelector('[data-changes-bar-row]')!;
+    expect(classes(diffRow)).toEqual(expect.arrayContaining(['flex', 'flex-nowrap', 'items-center']));
+    expect(classes(diffRow)).not.toContain('flex-wrap');
+
+    rerender(
+      <ReportChangesBar
+        currentRevision={3}
+        initialLastViewedRevision={1}
+        selectedCompareFrom={1}
+        revisions={[
+          { revisionNumber: 3, title: 'Brief', summary: 'S', takeaway: 'T', htmlHash: 'h3', createdAt: '2026-12-14T10:00:00Z' },
+          { revisionNumber: 1, title: 'Brief', summary: 'S', takeaway: 'T', htmlHash: 'h1', createdAt: '2026-12-12T10:00:00Z' },
+        ]}
+        diff={null}
+        loadingDiff={false}
+        isUnseenUpdate={false}
+        highlightsEnabled={false}
+        viewingRevision={1}
+        jumpCount={0}
+        activeJumpIndex={-1}
+        onToggleHighlights={() => {}}
+        onJumpToNextChange={() => {}}
+        onSelectCompareFrom={() => {}}
+        onSelectViewRevision={() => {}}
+        onDismiss={() => {}}
+      />,
+    );
+    const snapRow = container.querySelector('[data-changes-bar-row]')!;
+    expect(classes(snapRow)).toEqual(expect.arrayContaining(['flex', 'flex-nowrap', 'items-center']));
+    expect(classes(snapRow)).not.toContain('flex-wrap');
   });
 });

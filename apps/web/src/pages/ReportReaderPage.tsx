@@ -876,7 +876,7 @@ export function ReportReaderPage() {
         chips={
           <>
             <Chip kind="kind" title={`Topic: ${doc.folder}`}>
-              {doc.folder}
+              <span className="max-w-36 truncate">{doc.folder}</span>
             </Chip>
             <Chip kind="state" fg={cert.fg} mark={false} title={cert.hint}>
               {cert.label}
@@ -944,7 +944,7 @@ export function ReportReaderPage() {
                     ? `Updated to v${currentRevision} since your last read — show what changed`
                     : `Version v${currentRevision} — compare revisions and view history`
                 }
-                className="ph-icon-btn inline-flex items-center gap-1 border-[var(--line)] px-2 text-small font-semibold hover:border-[var(--line-strong)]"
+                className="ph-icon-btn inline-flex items-center gap-1 whitespace-nowrap border-[var(--line)] px-1.5 text-small font-semibold hover:border-[var(--line-strong)] sm:px-2"
                 style={
                   showChangesBar || viewingRevision !== null || isUnseenUpdate
                     ? { color: 'var(--accent)', borderColor: 'var(--accent)' }
@@ -967,7 +967,7 @@ export function ReportReaderPage() {
                   aria-haspopup="menu"
                   data-toc-trigger=""
                   // A hairline at rest, so it reads as a button and not as more of the path
-                  className="ph-icon-btn inline-flex items-center gap-1.5 border-[var(--line)] px-2 text-body font-normal hover:border-[var(--line-strong)]"
+                  className="ph-icon-btn inline-flex items-center gap-1 whitespace-nowrap border-[var(--line)] px-1.5 text-body font-normal hover:border-[var(--line-strong)] sm:gap-1.5 sm:px-2"
                   style={
                     showTocMenu ? { color: 'var(--accent)', borderColor: 'var(--accent)' } : undefined
                   }
@@ -1052,7 +1052,7 @@ export function ReportReaderPage() {
             <CopyReferenceButton
               kind="report"
               id={doc.id}
-              className="ph-icon-btn w-ctl-sm px-0"
+              className="ph-icon-btn hidden w-ctl-sm px-0 sm:inline-flex"
             />
             <button
               type="button"
@@ -1062,7 +1062,7 @@ export function ReportReaderPage() {
               data-copy-report-link=""
               data-copy-icon="link"
               data-copied={linkCopied ? 'true' : undefined}
-              className="ph-icon-btn w-ctl-sm px-0"
+              className="ph-icon-btn hidden w-ctl-sm px-0 sm:inline-flex"
             >
               {linkCopied ? (
                 <Check className="h-3.5 w-3.5" style={{ color: 'var(--ok)' }} aria-hidden="true" />

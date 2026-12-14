@@ -50,10 +50,14 @@ function TaskKindIcon({ task }: { task: Item }) {
   return <Icon className={ICON} style={{ color: meta.fg }} aria-hidden="true" />;
 }
 
-function TaskStatusWord({ task }: { task: Item }) {
+function TaskStatusWord({ task, strip }: { task: Item; strip: boolean }) {
   return (
     <span
-      className="shrink-0 text-small"
+      className={
+        strip
+          ? 'hidden shrink-0 whitespace-nowrap text-small md:inline'
+          : 'shrink-0 whitespace-nowrap text-small'
+      }
       data-connected-status={task.status}
       style={{ color: statusTone(task.status).fg }}
     >
@@ -160,15 +164,17 @@ export function ConnectedStrip({
 
   const strip = layout === 'strip';
   const row = strip
-    ? 'inline-flex min-h-6 min-w-0 max-w-full cursor-pointer items-center gap-1.5 py-0.5 text-body font-normal text-inherit no-underline transition hover:text-[var(--accent)]'
+    ? 'inline-flex min-h-6 min-w-8 shrink max-w-full cursor-pointer items-center gap-1.5 overflow-hidden whitespace-nowrap rounded-ctl py-0.5 text-body font-normal text-inherit no-underline transition hover:text-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)] sm:min-w-10'
     : 'flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 border-b py-2 text-left text-body font-normal text-inherit no-underline transition hover:text-[var(--accent)]';
+  const taskRowClass = strip ? `${row} md:min-w-28` : row;
   const rowStyle = strip ? undefined : { borderColor: 'var(--line)' };
-  const titleClass = strip ? 'max-w-60 truncate' : 'min-w-0 truncate';
+  const titleClassFor = (count: number) =>
+    strip ? (count === 1 ? 'min-w-0 truncate' : 'min-w-0 max-w-64 truncate') : 'min-w-0 truncate';
 
-  const lead = (icon: ReactNode, text: string) => (
-    <span className="flex min-w-0 items-center gap-1.5">
+  const lead = (icon: ReactNode, text: string, count: number) => (
+    <span className="flex min-w-0 flex-1 items-center gap-1.5">
       {icon}
-      <span className={titleClass}>{text}</span>
+      <span className={titleClassFor(count)}>{text}</span>
     </span>
   );
   const arrow = strip ? null : (
@@ -193,7 +199,7 @@ export function ConnectedStrip({
         aria-label={label}
         aria-expanded={open}
         data-connected-toggle={key}
-        className="inline-flex min-h-6 cursor-pointer items-center gap-1 rounded-ctl px-1.5 py-0.5 text-small font-semibold transition hover:bg-[var(--surface-2)]"
+        className="inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-ctl px-1.5 py-0.5 text-small font-semibold transition hover:bg-[var(--surface-2)]"
         style={{ color: 'var(--accent)' }}
       >
         {open ? (
@@ -208,12 +214,11 @@ export function ConnectedStrip({
 
   const group = (key: GroupKey, count: number, rows: ReactNode[]) => {
     if (count === 0) return null;
-    let children: ReactNode = rows;
-    if (compacts(key, count)) {
-      const open = Boolean(expanded[key]);
-      const hidden = count - DEFAULT_VISIBLE;
-      children = [...(open ? rows : rows.slice(0, DEFAULT_VISIBLE)), toggle(key, hidden)];
-    }
+    const isCompact = compacts(key, count);
+    const open = Boolean(expanded[key]);
+    const hidden = count - DEFAULT_VISIBLE;
+    const visibleRows = isCompact && !open ? rows.slice(0, DEFAULT_VISIBLE) : rows;
+    const toggleControl = isCompact ? toggle(key, hidden) : null;
     const label = count === 1 ? GROUP_LABEL[key].one : GROUP_LABEL[key].many;
     return (
       <div
@@ -221,15 +226,15 @@ export function ConnectedStrip({
         role="group"
         aria-label={`Connected ${label.toLowerCase()}`}
         data-connected-group={key}
-        className={strip ? 'flex min-w-0 max-w-full items-start gap-x-3' : 'min-w-0'}
+        className={strip ? 'flex w-full min-w-0 items-start gap-x-2 sm:gap-x-3' : 'min-w-0'}
       >
         {/* In the strip the label is as tall as one row, so it centres on the first row; its
-            minimum width puts every group's first icon on one line when groups stack */}
+            minimum width puts every group's first icon on one line across stacked rows */}
         <span
           data-connected-label=""
           className={
             strip
-              ? 'inline-flex min-h-6 min-w-14 shrink-0 items-center text-small font-semibold'
+              ? 'inline-flex min-h-6 min-w-14 shrink-0 items-center whitespace-nowrap text-small font-semibold'
               : 'ph-heading mb-1 block'
           }
           style={strip ? { color: 'var(--mute)' } : undefined}
@@ -237,11 +242,24 @@ export function ConnectedStrip({
           {label}
         </span>
         {strip ? (
-          // Wrapped rows hang under the first row, not under the label
-          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5">{children}</div>
+          <>
+            {/* Strictly single-line by default; unfolds cleanly only when "+N more" is expanded */}
+            <div
+              data-connected-items={key}
+              className={
+                open
+                  ? 'flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 sm:gap-x-3'
+                  : 'flex min-w-0 flex-1 flex-nowrap items-center gap-x-2 overflow-hidden sm:gap-x-3'
+              }
+            >
+              {visibleRows}
+            </div>
+            {toggleControl}
+          </>
         ) : (
           <div className="border-t" style={{ borderColor: 'var(--line)' }}>
-            {children}
+            {visibleRows}
+            {toggleControl}
           </div>
         )}
       </div>
@@ -257,11 +275,11 @@ export function ConnectedStrip({
         title={`Open task: ${task.title} · ${STATUS_WORD[task.status]}`}
         aria-label={`Open task: ${task.title}, ${STATUS_WORD[task.status]}`}
         data-connected-task={task.id}
-        className={row}
+        className={taskRowClass}
         style={rowStyle}
       >
-        {lead(<TaskKindIcon task={task} />, task.title)}
-        <TaskStatusWord task={task} />
+        {lead(<TaskKindIcon task={task} />, task.title, tasks.length)}
+        <TaskStatusWord task={task} strip={strip} />
       </button>
     ) : (
       <Link
@@ -271,11 +289,11 @@ export function ConnectedStrip({
         title={`Open task: ${task.title} · ${STATUS_WORD[task.status]}`}
         aria-label={`Open task: ${task.title}, ${STATUS_WORD[task.status]}`}
         data-connected-task={task.id}
-        className={row}
+        className={taskRowClass}
         style={rowStyle}
       >
-        {lead(<TaskKindIcon task={task} />, task.title)}
-        <TaskStatusWord task={task} />
+        {lead(<TaskKindIcon task={task} />, task.title, tasks.length)}
+        <TaskStatusWord task={task} strip={strip} />
       </Link>
     ),
   );
@@ -294,6 +312,7 @@ export function ConnectedStrip({
       {lead(
         <FileText className={ICON} style={{ color: 'var(--mute)' }} aria-hidden="true" />,
         doc.title,
+        reports.length,
       )}
       {arrow}
     </Link>
@@ -311,7 +330,7 @@ export function ConnectedStrip({
       className={row}
       style={rowStyle}
     >
-      {lead(<DecisionStateIcon decision={dec} />, dec.title)}
+      {lead(<DecisionStateIcon decision={dec} />, dec.title, decisions.length)}
       {arrow}
     </Link>
   ));
@@ -332,6 +351,7 @@ export function ConnectedStrip({
           <FileTypeIcon type={file.fileType} className="h-3.5 w-3.5" />
         </span>,
         file.name,
+        files.length,
       )}
       {strip ? null : (
         <span className="shrink-0 text-small" style={{ color: 'var(--mute)' }}>
@@ -353,7 +373,7 @@ export function ConnectedStrip({
       <nav
         aria-label="Connected"
         data-connected-strip={surface}
-        className="flex flex-wrap items-start gap-x-8 gap-y-1.5 border-t border-b py-2"
+        className="flex flex-col gap-1 border-t border-b py-2"
         style={{ borderColor: 'var(--line)' }}
       >
         {groups}

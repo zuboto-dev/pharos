@@ -91,27 +91,38 @@ export function ReportChangesBar({
           background: 'var(--surface-2)',
         }}
       >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-body">
+        <div
+          data-changes-bar-row=""
+          className="flex flex-nowrap items-center justify-between gap-2"
+        >
+          <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-x-2 overflow-hidden whitespace-nowrap text-body">
             <History
               className="h-3.5 w-3.5 shrink-0"
               style={{ color: 'var(--ink)' }}
               aria-hidden="true"
             />
-            <span className="font-semibold" style={{ color: 'var(--ink)' }}>
+            <span
+              className="min-w-0 truncate font-semibold"
+              style={{ color: 'var(--ink)' }}
+              title={`Viewing v${viewingRevision}`}
+            >
               Viewing v{viewingRevision}
             </span>
             {revMeta && (
-              <span className="tabular text-small" style={{ color: 'var(--mute)' }}>
+              <span className="tabular hidden shrink-0 text-small sm:inline" style={{ color: 'var(--mute)' }}>
                 {formatShortDate(revMeta.createdAt)}
               </span>
             )}
-            <span className="text-small" style={{ color: 'var(--faint)' }}>
+            <span
+              className="sr-only md:not-sr-only md:inline md:min-w-0 md:truncate text-small"
+              style={{ color: 'var(--faint)' }}
+              title="Read-only snapshot"
+            >
               · Read-only snapshot
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex shrink-0 flex-nowrap items-center gap-1 whitespace-nowrap sm:gap-1.5">
             {revisions.length > 1 && (
               <select
                 aria-label="Choose report revision"
@@ -125,7 +136,7 @@ export function ReportChangesBar({
                     if (Number.isInteger(num) && num >= 1) onSelectViewRevision(num);
                   }
                 }}
-                className="h-ctl-sm cursor-pointer rounded-ctl border px-2 text-small"
+                className="h-ctl-sm max-w-20 cursor-pointer truncate rounded-ctl border px-1.5 text-small sm:max-w-44 sm:px-2"
                 style={{
                   borderColor: 'var(--line-control)',
                   background: 'var(--card)',
@@ -144,7 +155,9 @@ export function ReportChangesBar({
             <button
               type="button"
               onClick={() => onSelectViewRevision(null)}
-              className="inline-flex h-ctl-sm cursor-pointer items-center gap-1.5 rounded-ctl border px-2.5 text-small font-semibold transition"
+              aria-label={`Back to latest (v${currentRevision})`}
+              title={`Back to latest (v${currentRevision})`}
+              className="inline-flex h-ctl-sm shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-ctl border px-2 text-small font-semibold transition sm:gap-1.5 sm:px-2.5"
               style={{
                 borderColor: 'var(--accent)',
                 background: 'var(--card)',
@@ -152,7 +165,8 @@ export function ReportChangesBar({
               }}
             >
               <ArrowLeft className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              Back to latest (v{currentRevision})
+              <span className="hidden sm:inline">Back to latest (v{currentRevision})</span>
+              <span className="sm:hidden">Latest</span>
             </button>
           </div>
         </div>
@@ -178,35 +192,54 @@ export function ReportChangesBar({
         background: 'var(--surface-2)',
       }}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+      <div
+        data-changes-bar-row=""
+        className="flex flex-nowrap items-center justify-between gap-2"
+      >
+        <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-x-2 overflow-hidden whitespace-nowrap">
           <span
             className="inline-block h-2 w-2 shrink-0"
             style={{ background: 'var(--accent)' }}
             aria-hidden="true"
           />
-          <span className="text-body font-semibold" style={{ color: 'var(--ink)' }}>
+          <span
+            className="min-w-0 truncate text-body font-semibold"
+            style={{ color: 'var(--ink)' }}
+            title={
+              isUnseenUpdate
+                ? 'Updated since your last read'
+                : `Changes from v${compareFrom} to v${currentRevision}`
+            }
+          >
             {isUnseenUpdate
               ? 'Updated since your last read'
               : `Changes from v${compareFrom} to v${currentRevision}`}
           </span>
           {isUnseenUpdate && (
-            <span className="tabular text-small" style={{ color: 'var(--faint)' }}>
+            <span className="tabular hidden shrink-0 text-small sm:inline" style={{ color: 'var(--faint)' }}>
               v{compareFrom} → v{currentRevision}
             </span>
           )}
           {loadingDiff ? (
-            <span className="text-small" style={{ color: 'var(--mute)' }}>
+            <span
+              className="sr-only md:not-sr-only md:inline md:min-w-0 md:truncate text-small"
+              style={{ color: 'var(--mute)' }}
+            >
               · Comparing revisions…
             </span>
           ) : diffError ? (
-            <span className="inline-flex items-center gap-2 text-small" style={{ color: 'var(--danger)' }}>
-              <span>· {diffError}</span>
+            <span
+              className="inline-flex min-w-0 items-center gap-2 text-small"
+              style={{ color: 'var(--danger)' }}
+            >
+              <span className="min-w-0 truncate" title={diffError}>
+                · {diffError}
+              </span>
               {onRetryDiff && (
                 <button
                   type="button"
                   onClick={onRetryDiff}
-                  className="cursor-pointer underline font-semibold"
+                  className="shrink-0 cursor-pointer font-semibold underline"
                   style={{ color: 'var(--accent)' }}
                 >
                   Retry
@@ -214,17 +247,25 @@ export function ReportChangesBar({
               )}
             </span>
           ) : diff && summaryParts.length > 0 ? (
-            <span className="text-small" style={{ color: 'var(--mute)' }}>
+            <span
+              className="sr-only lg:not-sr-only lg:inline lg:min-w-0 lg:truncate text-small"
+              style={{ color: 'var(--mute)' }}
+              title={summaryParts.join(' · ')}
+            >
               · {summaryParts.join(' · ')}
             </span>
           ) : diff && !diff.hasChanges ? (
-            <span className="text-small" style={{ color: 'var(--mute)' }}>
+            <span
+              className="sr-only lg:not-sr-only lg:inline lg:min-w-0 lg:truncate text-small"
+              style={{ color: 'var(--mute)' }}
+              title={`No visible content changes between v${diff.fromRevision} and v${diff.toRevision}`}
+            >
               · No visible content changes between v{diff.fromRevision} and v{diff.toRevision}
             </span>
           ) : null}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 flex-nowrap items-center gap-1 whitespace-nowrap sm:gap-1.5">
           {diff?.hasChanges && jumpCount > 0 && (
             <button
               type="button"
@@ -240,7 +281,7 @@ export function ReportChangesBar({
                   ? `Currently on ${activeJumpLabel} — click for next change`
                   : 'Jump to the first updated section or block'
               }
-              className="inline-flex h-ctl-sm cursor-pointer items-center gap-1.5 rounded-ctl border px-2 text-small font-semibold transition"
+              className="inline-flex h-ctl-sm shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-ctl border px-1.5 text-small font-semibold transition sm:gap-1.5 sm:px-2"
               style={{
                 borderColor: 'var(--accent)',
                 background: 'var(--card)',
@@ -248,7 +289,9 @@ export function ReportChangesBar({
               }}
             >
               <ArrowDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>{activeJumpIndex >= 0 ? 'Next change' : 'Jump to change'}</span>
+              <span className="hidden sm:inline">
+                {activeJumpIndex >= 0 ? 'Next change' : 'Jump to change'}
+              </span>
               <span className="tabular" style={{ color: 'var(--mute)' }}>
                 {activeJumpIndex >= 0 ? `${activeJumpIndex + 1}/${jumpCount}` : jumpCount}
               </span>
@@ -263,8 +306,10 @@ export function ReportChangesBar({
               type="button"
               onClick={onToggleHighlights}
               aria-pressed={highlightsEnabled}
+              aria-label="Highlight updates"
+              title={highlightsEnabled ? 'Hide update highlights' : 'Highlight updates'}
               data-toggle-change-highlights=""
-              className="inline-flex h-ctl-sm cursor-pointer items-center gap-1.5 rounded-ctl border px-2 text-small font-semibold transition"
+              className="inline-flex h-ctl-sm shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-ctl border px-1.5 text-small font-semibold transition sm:px-2"
               style={{
                 borderColor: highlightsEnabled ? 'var(--accent)' : 'var(--line-strong)',
                 background: highlightsEnabled ? 'var(--accent)' : 'var(--card)',
@@ -276,7 +321,7 @@ export function ReportChangesBar({
               ) : (
                 <EyeOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               )}
-              <span>Highlight updates</span>
+              <span className="hidden xl:inline">Highlight updates</span>
             </button>
           )}
 
@@ -295,7 +340,7 @@ export function ReportChangesBar({
                   if (Number.isInteger(num) && num >= 1) onSelectViewRevision(num);
                 }
               }}
-              className="h-ctl-sm cursor-pointer rounded-ctl border px-2 text-small"
+              className="h-ctl-sm max-w-20 cursor-pointer truncate rounded-ctl border px-1.5 text-small sm:max-w-36 sm:px-2"
               style={{
                 borderColor: 'var(--line-control)',
                 background: 'var(--card)',
@@ -326,7 +371,7 @@ export function ReportChangesBar({
             title="Dismiss update summary"
             aria-label="Dismiss update summary"
             data-dismiss-changes-bar=""
-            className="ph-icon-btn w-ctl-sm px-0"
+            className="ph-icon-btn w-ctl-sm shrink-0 px-0"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
@@ -339,7 +384,14 @@ export function ReportChangesBar({
           style={{ borderColor: 'var(--line)', color: 'var(--mute)' }}
         >
           {diff.takeawayChanged && diff.currentTakeaway && (
-            <p className="m-0">
+            <p
+              className="m-0 truncate"
+              title={
+                diff.previousTakeaway
+                  ? `Takeaway updated: ${diff.currentTakeaway} (was: ${diff.previousTakeaway})`
+                  : `Takeaway updated: ${diff.currentTakeaway}`
+              }
+            >
               <span className="font-semibold" style={{ color: 'var(--ink)' }}>
                 Takeaway updated:
               </span>{' '}
@@ -350,7 +402,10 @@ export function ReportChangesBar({
             </p>
           )}
           {diff.removedSections.length > 0 && (
-            <p className="m-0">
+            <p
+              className="m-0 truncate"
+              title={`Removed ${diff.removedSections.length === 1 ? 'section' : 'sections'}: ${diff.removedSections.join(', ')}`}
+            >
               <span className="font-semibold" style={{ color: 'var(--ink)' }}>
                 Removed {diff.removedSections.length === 1 ? 'section' : 'sections'}:
               </span>{' '}

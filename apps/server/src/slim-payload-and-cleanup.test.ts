@@ -515,4 +515,50 @@ describe('Slim /api/workspace, gzip compression, on-demand doc fetch & DELETE /a
       store.close();
     }
   });
+
+  it('supports idempotent explicit { pinned: boolean } and legacy toggle on POST /api/documents/:id/pin', async () => {
+    const store = new PharosStore(makeTempHome());
+    const handle = createPharosHttpServer({ store });
+    try {
+      const { url } = await handle.listen(0, '127.0.0.1');
+      const project = store.createProject({ name: 'Pin API', summary: 'Test idempotent pin' });
+      const pub = store.publishDocument({
+        id: 'doc_pin_api',
+        projectId: project.id,
+        topic: 'Notes',
+        title: 'Pin Target',
+        summary: 'Summary',
+        takeaway: 'Takeaway',
+        html: '<main><h1>Pin Target</h1></main>',
+      });
+      expect(pub.document.pinned).toBe(false);
+
+      // Legacy empty POST toggles false -> true
+      const toggle1 = await fetch(`${url}/api/documents/${pub.document.id}/pin`, { method: 'POST' });
+      expect(toggle1.status).toBe(200);
+      expect(((await toggle1.json()) as { document: { pinned: boolean } }).document.pinned).toBe(true);
+
+      // Explicit { pinned: false } unpins idempotently even when called twice
+      for (let i = 0; i < 2; i++) {
+        const res = await fetch(`${url}/api/documents/${pub.document.id}/pin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pinned: false }),
+        });
+        expect(res.status).toBe(200);
+        expect(((await res.json()) as { document: { pinned: boolean } }).document.pinned).toBe(false);
+      }
+
+      // Invalid non-boolean pinned returns 400
+      const bad = await fetch(`${url}/api/documents/${pub.document.id}/pin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pinned: 'nope' }),
+      });
+      expect(bad.status).toBe(400);
+    } finally {
+      await handle.close();
+      store.close();
+    }
+  });
 });

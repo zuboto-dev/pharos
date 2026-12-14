@@ -1,10 +1,11 @@
-import { useMemo, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router';
-import { CircleHelp, CornerDownRight, FileText, MessageSquareText } from 'lucide-react';
+import { ChevronDown, ChevronRight, CircleHelp, CornerDownRight, FileText, MessageSquareText } from 'lucide-react';
 import { DecisionDetailsPanel } from '../components/DecisionDetails';
 import { EmptyLine } from '../components/EmptyLine';
 import { DecisionRow } from '../components/DecisionRow';
 import { COMMENT_TONE, CommentRow } from '../components/InboxRows';
+import { ShowMoreBar, useProgressiveList } from '../components/ListScaleControls';
 import { UnreadMark } from '../components/Marks';
 import { Picker } from '../components/Picker';
 import { ProjectIcon } from '../components/ProjectIcon';
@@ -13,6 +14,7 @@ import { isReportUnread, unreadCountTooltip } from '../lib/changes';
 import { buildSidebarTree } from '../lib/sidebarTree';
 import { DECISION_TONE, ownerComments, waitingCounts, waitingTooltip } from '../lib/counts';
 import { useDecisionParam } from '../lib/decisionDetails';
+import { DEFAULT_ANSWERED_VISIBLE, DEFAULT_INBOX_VISIBLE } from '../lib/libraryPrefs';
 import { formatShortDate } from '../lib/theme';
 import { useWorkspace } from '../state/workspace';
 
@@ -24,6 +26,9 @@ function Section({
   countKey,
   color,
   icon,
+  collapseKey,
+  collapsed,
+  onToggleCollapse,
   children,
 }: {
   label: string;
@@ -32,17 +37,39 @@ function Section({
   /** Kept for callers; headings are ink, the orange is on the row that waits. */
   color?: string;
   icon?: ReactNode;
+  collapseKey?: string;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
   children: ReactNode;
 }) {
   return (
     <section className="space-y-3" aria-label={label}>
-      <h2 className="ph-heading flex items-baseline gap-2 text-lead">
-        {label}
-        <span className="tabular font-normal" style={{ color: 'var(--mute)' }} data-count={countKey}>
-          {count}
-        </span>
-      </h2>
-      {children}
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="ph-heading flex items-baseline gap-2 text-lead">
+          {onToggleCollapse && (
+            <button
+              type="button"
+              data-section-collapse={collapseKey}
+              aria-expanded={!collapsed}
+              aria-label={`${collapsed ? 'Expand' : 'Collapse'} ${label}`}
+              onClick={onToggleCollapse}
+              className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-ctl transition hover:bg-[var(--surface-2)]"
+              style={{ color: 'var(--mute)' }}
+            >
+              {collapsed ? (
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+          )}
+          {label}
+          <span className="tabular font-normal" style={{ color: 'var(--mute)' }} data-count={countKey}>
+            {count}
+          </span>
+        </h2>
+      </div>
+      {!collapsed && children}
     </section>
   );
 }
@@ -124,6 +151,37 @@ export function NeedsYouPage() {
   const { openId, close } = useDecisionParam();
   const selected = openId ? data.decisions.find((d) => d.id === openId) : undefined;
   const shows = (kind: Show) => show === 'all' || show === kind;
+  const [answeredCollapsed, setAnsweredCollapsed] = useState(false);
+
+  const filterResetKey = `${projectId ?? 'all'}:${show}`;
+  const openSelectedIdx = selected ? openDecisions.findIndex((d) => d.id === selected.id) : -1;
+  const resolvedSelectedIdx = selected
+    ? resolvedDecisions.findIndex((d) => d.id === selected.id)
+    : -1;
+
+  const openDecProg = useProgressiveList(openDecisions.length, {
+    initial: DEFAULT_INBOX_VISIBLE,
+    step: DEFAULT_INBOX_VISIBLE,
+    resetKey: `open-dec:${filterResetKey}`,
+    ensureMin: openSelectedIdx >= 0 ? openSelectedIdx + 1 : 0,
+  });
+  const commentsProg = useProgressiveList(comments.length, {
+    initial: DEFAULT_INBOX_VISIBLE,
+    step: DEFAULT_INBOX_VISIBLE,
+    resetKey: `comments:${filterResetKey}`,
+  });
+  const reportsProg = useProgressiveList(unreadReports.length, {
+    initial: DEFAULT_INBOX_VISIBLE,
+    step: DEFAULT_INBOX_VISIBLE,
+    resetKey: `reports:${filterResetKey}`,
+  });
+  const answeredProg = useProgressiveList(resolvedDecisions.length, {
+    initial: DEFAULT_ANSWERED_VISIBLE,
+    step: 20,
+    resetKey: `answered:${filterResetKey}`,
+    ensureMin: resolvedSelectedIdx >= 0 ? resolvedSelectedIdx + 1 : 0,
+  });
+
   // Nothing at all to show: one quiet line instead of empty sections
   const allEmpty =
     show === 'all' &&
@@ -251,11 +309,24 @@ export function NeedsYouPage() {
                 {openDecisions.length === 0 ? (
                   <EmptyLine text="No decisions to answer" />
                 ) : (
-                  <RowList>
-                    {openDecisions.map((dec) => (
-                      <DecisionRow key={dec.id} decision={dec} showProject />
-                    ))}
-                  </RowList>
+                  <>
+                    <RowList>
+                      {openDecisions.slice(0, openDecProg.shown).map((dec) => (
+                        <DecisionRow key={dec.id} decision={dec} showProject />
+                      ))}
+                    </RowList>
+                    <ShowMoreBar
+                      sectionKey="inbox-decisions"
+                      shown={openDecProg.shown}
+                      total={openDecisions.length}
+                      initial={DEFAULT_INBOX_VISIBLE}
+                      step={DEFAULT_INBOX_VISIBLE}
+                      noun="decisions"
+                      onMore={openDecProg.showMore}
+                      onAll={openDecProg.showAll}
+                      onFewer={openDecProg.showFewer}
+                    />
+                  </>
                 )}
               </Section>
             )}
@@ -270,11 +341,24 @@ export function NeedsYouPage() {
                 {comments.length === 0 ? (
                   <EmptyLine text="No comments for you" />
                 ) : (
-                  <RowList>
-                    {comments.map((c) => (
-                      <CommentRow key={c.id} comment={c} />
-                    ))}
-                  </RowList>
+                  <>
+                    <RowList>
+                      {comments.slice(0, commentsProg.shown).map((c) => (
+                        <CommentRow key={c.id} comment={c} />
+                      ))}
+                    </RowList>
+                    <ShowMoreBar
+                      sectionKey="inbox-comments"
+                      shown={commentsProg.shown}
+                      total={comments.length}
+                      initial={DEFAULT_INBOX_VISIBLE}
+                      step={DEFAULT_INBOX_VISIBLE}
+                      noun="comments"
+                      onMore={commentsProg.showMore}
+                      onAll={commentsProg.showAll}
+                      onFewer={commentsProg.showFewer}
+                    />
+                  </>
                 )}
               </Section>
             )}
@@ -289,55 +373,68 @@ export function NeedsYouPage() {
                 {unreadReports.length === 0 ? (
                   <EmptyLine text="All reports opened" />
                 ) : (
-                  <RowList>
-                    {unreadReports.map((doc) => {
-                      const docProject = data.projects.find((p) => p.id === doc.projectId);
-                      return (
-                        <div
-                          key={doc.id}
-                          data-new-report-row={doc.id}
-                          className="relative flex items-center gap-3 px-2 py-3 transition hover:bg-[var(--surface-2)]"
-                        >
-                          <UnreadMark title="Not opened yet" />
-                          {docProject && (
-                            <span title={docProject.name} className="inline-flex shrink-0">
-                              <ProjectIcon project={docProject} size="sm" />
-                            </span>
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-baseline gap-2">
-                              <Link
-                                to={`/projects/${doc.projectId}/docs/${doc.id}`}
-                                className="truncate text-body font-semibold text-inherit no-underline after:absolute after:inset-0 hover:text-[var(--accent)]"
-                              >
-                                {doc.title}
-                              </Link>
-                              <span
-                                className="shrink-0 text-small"
-                                style={{ color: 'var(--faint)' }}
-                              >
-                                {doc.topic ?? doc.folder}
-                              </span>
-                            </div>
-                            {doc.takeaway && (
-                              <span
-                                className="mt-0.5 block truncate text-small"
-                                style={{ color: 'var(--mute)' }}
-                              >
-                                {doc.takeaway}
+                  <>
+                    <RowList>
+                      {unreadReports.slice(0, reportsProg.shown).map((doc) => {
+                        const docProject = data.projects.find((p) => p.id === doc.projectId);
+                        return (
+                          <div
+                            key={doc.id}
+                            data-new-report-row={doc.id}
+                            className="relative flex items-center gap-3 px-2 py-3 transition hover:bg-[var(--surface-2)]"
+                          >
+                            <UnreadMark title="Not opened yet" />
+                            {docProject && (
+                              <span title={docProject.name} className="inline-flex shrink-0">
+                                <ProjectIcon project={docProject} size="sm" />
                               </span>
                             )}
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-baseline gap-2">
+                                <Link
+                                  to={`/projects/${doc.projectId}/docs/${doc.id}`}
+                                  className="truncate text-body font-semibold text-inherit no-underline after:absolute after:inset-0 hover:text-[var(--accent)]"
+                                >
+                                  {doc.title}
+                                </Link>
+                                <span
+                                  className="shrink-0 text-small"
+                                  style={{ color: 'var(--faint)' }}
+                                >
+                                  {doc.topic ?? doc.folder}
+                                </span>
+                              </div>
+                              {doc.takeaway && (
+                                <span
+                                  className="mt-0.5 block truncate text-small"
+                                  style={{ color: 'var(--mute)' }}
+                                >
+                                  {doc.takeaway}
+                                </span>
+                              )}
+                            </div>
+                            <span
+                              className="tabular shrink-0 text-small"
+                              style={{ color: 'var(--faint)' }}
+                            >
+                              {formatShortDate(doc.updatedAt)}
+                            </span>
                           </div>
-                          <span
-                            className="tabular shrink-0 text-small"
-                            style={{ color: 'var(--faint)' }}
-                          >
-                            {formatShortDate(doc.updatedAt)}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </RowList>
+                        );
+                      })}
+                    </RowList>
+                    <ShowMoreBar
+                      sectionKey="inbox-reports"
+                      shown={reportsProg.shown}
+                      total={unreadReports.length}
+                      initial={DEFAULT_INBOX_VISIBLE}
+                      step={DEFAULT_INBOX_VISIBLE}
+                      noun="reports"
+                      onMore={reportsProg.showMore}
+                      onAll={reportsProg.showAll}
+                      onFewer={reportsProg.showFewer}
+                    />
+                  </>
                 )}
               </Section>
             )}
@@ -347,12 +444,26 @@ export function NeedsYouPage() {
                 label="Answered"
                 count={resolvedDecisions.length}
                 color="var(--mute)"
+                collapseKey="answered"
+                collapsed={answeredCollapsed && resolvedSelectedIdx === -1}
+                onToggleCollapse={() => setAnsweredCollapsed((v) => !v)}
               >
                 <RowList>
-                  {resolvedDecisions.map((dec) => (
+                  {resolvedDecisions.slice(0, answeredProg.shown).map((dec) => (
                     <DecisionRow key={dec.id} decision={dec} showProject />
                   ))}
                 </RowList>
+                <ShowMoreBar
+                  sectionKey="inbox-answered"
+                  shown={answeredProg.shown}
+                  total={resolvedDecisions.length}
+                  initial={DEFAULT_ANSWERED_VISIBLE}
+                  step={20}
+                  noun="answered decisions"
+                  onMore={answeredProg.showMore}
+                  onAll={answeredProg.showAll}
+                  onFewer={answeredProg.showFewer}
+                />
               </Section>
             )}
           </div>

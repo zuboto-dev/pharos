@@ -1,0 +1,560 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import type { AttachedFile, Decision, Item, PharosDocument, Stage, WorkspaceData } from '@pharos/schema';
+import { INITIAL_WORKSPACE } from './data/fixtures';
+import { computePlanLayout, PLAN_W_HISTORY } from './components/map/views/plan/planLayout';
+import { groupOnStages, mapContextFor } from './lib/mapPlaces';
+import { TaskList, DEFAULT_TASK_FILTERS } from './components/TaskList';
+import { NeedsYouPage } from './pages/NeedsYouPage';
+import { ProjectProgressPage } from './pages/ProjectProgressPage';
+import { ReportsLibraryPage } from './pages/ReportsLibraryPage';
+import { WorkspaceProvider } from './state/workspace';
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  window.localStorage.clear();
+  window.history.pushState({}, '', '/');
+});
+
+function makeLargePlanWorkspace(doneStagesCount = 10): WorkspaceData {
+  const base = structuredClone(INITIAL_WORKSPACE);
+  const project = {
+    ...base.projects[0]!,
+    id: 'prj_long',
+    slug: 'long-project',
+    name: 'Long Roadmap',
+    currentStageId: `stg_long_${doneStagesCount}`,
+    isSample: false,
+  };
+  const stages: Stage[] = [];
+  const items: Item[] = [];
+  const templateItem = base.items[0]!;
+  for (let i = 0; i < doneStagesCount; i++) {
+    const sid = `stg_long_${i}`;
+    stages.push({
+      id: sid,
+      projectId: project.id,
+      title: `M${i + 1} · Completed Phase ${i + 1}`,
+      order: i,
+      status: 'done',
+      summary: `Completed stage ${i + 1}`,
+    });
+    for (let t = 0; t < 3; t++) {
+      items.push({
+        ...templateItem,
+        id: `itm_long_${i}_${t}`,
+        projectId: project.id,
+        stageId: sid,
+        title: `Completed task ${i + 1}.${t + 1}`,
+        status: 'done',
+        dependsOnItemIds: [],
+        relatedDocumentIds: [],
+        evidenceFileIds: [],
+        comments: [],
+      });
+    }
+  }
+  const activeSid = `stg_long_${doneStagesCount}`;
+  const nextSid = `stg_long_${doneStagesCount + 1}`;
+  stages.push(
+    {
+      id: activeSid,
+      projectId: project.id,
+      title: `M${doneStagesCount + 1} · Active Work`,
+      order: doneStagesCount,
+      status: 'active',
+      summary: 'Active stage',
+    },
+    {
+      id: nextSid,
+      projectId: project.id,
+      title: `M${doneStagesCount + 2} · Upcoming`,
+      order: doneStagesCount + 1,
+      status: 'upcoming',
+      summary: 'Next stage',
+    },
+  );
+  items.push(
+    {
+      ...templateItem,
+      id: 'itm_long_active_1',
+      projectId: project.id,
+      stageId: activeSid,
+      title: 'Current open deliverable',
+      status: 'in_progress',
+      dependsOnItemIds: [],
+      relatedDocumentIds: [],
+      evidenceFileIds: [],
+      comments: [],
+    },
+    {
+      ...templateItem,
+      id: 'itm_long_next_1',
+      projectId: project.id,
+      stageId: nextSid,
+      title: 'Upcoming milestone',
+      status: 'open',
+      dependsOnItemIds: [],
+      relatedDocumentIds: [],
+      evidenceFileIds: [],
+      comments: [],
+    },
+  );
+
+  return {
+    ...base,
+    projects: [project],
+    stages,
+    items,
+    documents: [],
+    decisions: [],
+    files: [],
+    requests: [],
+  };
+}
+
+function makeLargeLibraryWorkspace(): WorkspaceData {
+  const base = structuredClone(INITIAL_WORKSPACE);
+  const project = {
+    ...base.projects[0]!,
+    id: 'prj_scale',
+    slug: 'scale-lib',
+    name: 'Scale Library',
+    isSample: false,
+  };
+  const docTemplate = base.documents[0]!;
+  const fileTemplate = base.files[0]!;
+  const topics = Array.from({ length: 16 }, (_, idx) => `Topic ${String(idx + 1).padStart(2, '0')}`);
+
+  const documents: PharosDocument[] = [];
+  // 10 pinned reports across multiple topics
+  for (let i = 0; i < 10; i++) {
+    documents.push({
+      ...docTemplate,
+      id: `doc_pin_${i}`,
+      projectId: project.id,
+      folder: topics[i % 4]!,
+      topic: topics[i % 4]!,
+      title: `Pinned Report ${String(i + 1).padStart(2, '0')}`,
+      takeaway: `Pinned summary ${i + 1}`,
+      pinned: true,
+      html: '<main><h1>Pinned</h1></main>',
+      htmlOmitted: undefined,
+      sourceFileIds: [],
+      comments: [],
+      updatedAt: `2026-12-${String(14 - (i % 9)).padStart(2, '0')}T10:00:00.000Z`,
+      lastViewedAt: '2026-12-14T11:00:00.000Z',
+    });
+  }
+  // 95 non-pinned reports (including 35 older than 30 days and some unread)
+  for (let i = 0; i < 95; i++) {
+    const isOld = i >= 60;
+    const isUnread = i === 90 || i === 91;
+    documents.push({
+      ...docTemplate,
+      id: `doc_reg_${i}`,
+      projectId: project.id,
+      folder: topics[i % topics.length]!,
+      topic: topics[i % topics.length]!,
+      title: `${isUnread ? 'AAA Unread' : 'Regular'} Report ${String(i + 1).padStart(3, '0')}`,
+      takeaway: `Takeaway ${i + 1}`,
+      pinned: false,
+      html: '<main><h1>Report</h1></main>',
+      htmlOmitted: undefined,
+      sourceFileIds: [],
+      comments: [],
+      updatedAt: isOld
+        ? `2026-09-${String((i % 28) + 1).padStart(2, '0')}T10:00:00.000Z`
+        : `2026-12-${String(14 - (i % 13)).padStart(2, '0')}T10:00:00.000Z`,
+      lastViewedAt: isUnread ? undefined : '2026-12-14T11:00:00.000Z',
+    });
+  }
+
+  const files: AttachedFile[] = Array.from({ length: 60 }, (_, idx) => ({
+    ...fileTemplate,
+    id: `file_scale_${idx}`,
+    projectId: project.id,
+    folder: topics[idx % 4]!,
+    topic: topics[idx % 4]!,
+    name: idx % 3 === 0 ? `spec-${idx}.pdf` : `diagram-${idx}.png`,
+    fileType: idx % 3 === 0 ? 'pdf' : 'image',
+    updatedAt: '2026-12-10T10:00:00.000Z',
+  }));
+
+  return {
+    ...base,
+    projects: [project],
+    stages: [],
+    items: [],
+    documents,
+    decisions: [],
+    files,
+    requests: [],
+  };
+}
+
+describe('Plan auto-fold completed past stages', () => {
+  it('auto-folds 10 completed prior stages into a compact left-edge Completed stack and expands/re-folds inline in 1 click', () => {
+    const data = makeLargePlanWorkspace(10);
+    const ctx = mapContextFor(data, 'prj_long')!;
+    const foldedLayout = computePlanLayout({
+      stages: ctx.stages,
+      items: ctx.items,
+      documents: ctx.documents,
+      decisions: ctx.decisions,
+      files: ctx.files,
+      stageRelated: groupOnStages(ctx),
+      currentStageId: ctx.project.currentStageId ?? undefined,
+    });
+
+    expect(foldedLayout.plan?.history?.folded).toBe(true);
+    expect(foldedLayout.plan?.history?.stageIds).toHaveLength(10);
+    expect(foldedLayout.plan?.history?.rect.w).toBe(PLAN_W_HISTORY);
+    expect(foldedLayout.plan?.total.done).toBe(30);
+    expect(foldedLayout.plan?.total.all).toBe(32);
+    // Compact width keeps active/upcoming stages near 100% scale vs 12 expanded columns
+    const expandedLayout = computePlanLayout({
+      stages: ctx.stages,
+      items: ctx.items,
+      documents: ctx.documents,
+      decisions: ctx.decisions,
+      files: ctx.files,
+      stageRelated: groupOnStages(ctx),
+      planHistoryOpen: true,
+      currentStageId: ctx.project.currentStageId ?? undefined,
+    });
+    expect(foldedLayout.width).toBeLessThan(850);
+    expect(expandedLayout.width).toBeGreaterThan(1800);
+
+    // Interactive render: 2 visible phase columns + 1 Completed history stack
+    const { container } = render(
+      <WorkspaceProvider initialData={data} initialConnectionMode="offline">
+        <MemoryRouter initialEntries={['/projects/prj_long']}>
+          <Routes>
+            <Route path="/projects/:projectId" element={<ProjectProgressPage />} />
+          </Routes>
+        </MemoryRouter>
+      </WorkspaceProvider>,
+    );
+
+    const historyCard = container.querySelector<HTMLElement>('[data-plan-history]')!;
+    expect(historyCard).toBeTruthy();
+    expect(historyCard.dataset['planHistoryCount']).toBe('10');
+    expect(container.querySelectorAll('[data-map-phase]')).toHaveLength(2);
+    expect(container.querySelector('[data-plan-total]')?.textContent).toContain('30 of 32 tasks done');
+
+    // 1-click inline expand shows all 12 phases + Fold button
+    fireEvent.click(historyCard);
+    expect(container.querySelector('[data-plan-history]')).toBeNull();
+    expect(container.querySelectorAll('[data-map-phase]')).toHaveLength(12);
+    const foldBtn = container.querySelector<HTMLElement>('[data-plan-history-fold]')!;
+    expect(foldBtn).toBeTruthy();
+    expect(foldBtn.textContent).toContain('Fold 10 completed');
+
+    // 1-click re-fold restores compact Completed stack
+    fireEvent.click(foldBtn);
+    expect(container.querySelector('[data-plan-history]')).toBeTruthy();
+    expect(container.querySelectorAll('[data-map-phase]')).toHaveLength(2);
+  });
+
+  it('safety guard surfaces a completed prior stage whenever it has a waiting owner comment or open decision', () => {
+    const data = makeLargePlanWorkspace(6);
+    // Add an owner-addressed waiting comment to completed stage 2 (stg_long_2)
+    const targetItem = data.items.find((i) => i.stageId === 'stg_long_2')!;
+    targetItem.comments = [
+      {
+        id: 'cmt_wait_hist',
+        itemId: targetItem.id,
+        author: 'claude',
+        to: 'owner',
+        body: 'Needs quick double-check',
+        requiresAck: true,
+        createdAt: '2026-12-14T10:00:00.000Z',
+      },
+    ];
+
+    const { container } = render(
+      <WorkspaceProvider initialData={data} initialConnectionMode="offline">
+        <MemoryRouter initialEntries={['/projects/prj_long']}>
+          <Routes>
+            <Route path="/projects/:projectId" element={<ProjectProgressPage />} />
+          </Routes>
+        </MemoryRouter>
+      </WorkspaceProvider>,
+    );
+
+    // Stage 2 is surfaced visibly instead of hidden in the Completed stack; the other 5 stay folded
+    expect(container.querySelector('[data-map-phase="stg_long_2"]')).toBeTruthy();
+    expect(container.querySelector<HTMLElement>('[data-plan-history]')?.dataset['planHistoryCount']).toBe('5');
+    expect(container.querySelectorAll('[data-map-phase]')).toHaveLength(3);
+  });
+});
+
+describe('Library pinned management & long-list controls (100+ items)', () => {
+  it('folds overflow pinned items (>6), collapses Pinned, persists reorder across remounts, preserves unfiltered order, and bulk unpins', async () => {
+    const data = makeLargeLibraryWorkspace();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/pin') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ document: {} }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify(data), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mount = () =>
+      render(
+        <WorkspaceProvider initialData={data} initialConnectionMode="server">
+          <MemoryRouter initialEntries={['/projects/prj_scale/docs']}>
+            <Routes>
+              <Route path="/projects/:projectId/docs" element={<ReportsLibraryPage />} />
+            </Routes>
+          </MemoryRouter>
+        </WorkspaceProvider>,
+      );
+
+    const { container } = mount();
+
+    // Pinned group shows 6 by default with "+4 more" expand button
+    const pinnedGroup = () => container.querySelector<HTMLElement>('[data-library-group="pinned"]')!;
+    const pinnedIds = () =>
+      [...pinnedGroup().querySelectorAll<HTMLElement>('[data-library-item]')].map(
+        (el) => el.dataset['libraryItem'],
+      );
+    expect(pinnedIds()).toHaveLength(6);
+    const moreBtn = container.querySelector<HTMLElement>('[data-library-pinned-more]')!;
+    expect(moreBtn.textContent).toContain('+4 more');
+    fireEvent.click(moreBtn);
+    expect(pinnedIds()).toHaveLength(10);
+
+    // Open Manage panel and move doc_pin_1 above doc_pin_0
+    fireEvent.click(container.querySelector<HTMLElement>('[data-pinned-manage-toggle]')!);
+    expect(container.querySelector('[data-pinned-manager]')).toBeTruthy();
+    fireEvent.click(container.querySelector<HTMLElement>('[data-pin-move-up="doc_pin_1"]')!);
+    expect(pinnedIds().slice(0, 2)).toEqual(['doc_pin_1', 'doc_pin_0']);
+
+    // Filter to Topic 01 (contains doc_pin_0, doc_pin_4, doc_pin_8) and move doc_pin_4 above doc_pin_0:
+    // unfiltered pins (like doc_pin_1 at index 0) must keep their positions!
+    fireEvent.click(within(container.querySelector('[data-library-topic="Topic 01"]')!).getByRole('button', { name: /Topic 01/ }));
+    fireEvent.click(container.querySelector<HTMLElement>('[data-pin-move-up="doc_pin_4"]')!);
+    fireEvent.click(screen.getByRole('button', { name: /All reports/ }));
+    expect(pinnedIds().slice(0, 3)).toEqual(['doc_pin_1', 'doc_pin_4', 'doc_pin_2']);
+
+    // Collapse Pinned section and verify persistence across remount
+    fireEvent.click(container.querySelector<HTMLElement>('[data-library-pinned-toggle]')!);
+    expect(pinnedIds()).toHaveLength(0);
+    cleanup();
+
+    const remounted = mount();
+    expect(
+      remounted.container.querySelectorAll('[data-library-group="pinned"] [data-library-item]'),
+    ).toHaveLength(0);
+    fireEvent.click(remounted.container.querySelector<HTMLElement>('[data-library-pinned-toggle]')!);
+    const reorderedIds = [
+      ...remounted.container.querySelectorAll<HTMLElement>('[data-library-group="pinned"] [data-library-item]'),
+    ].map((el) => el.dataset['libraryItem']);
+    expect(reorderedIds.slice(0, 3)).toEqual(['doc_pin_1', 'doc_pin_4', 'doc_pin_2']);
+
+    // Bulk Unpin all sends idempotent { pinned: false } requests
+    fireEvent.click(remounted.container.querySelector<HTMLElement>('[data-pinned-manage-toggle]')!);
+    fireEvent.click(remounted.container.querySelector<HTMLElement>('[data-pin-clear-all]')!);
+    await act(async () => {
+      fireEvent.click(remounted.container.querySelector<HTMLElement>('[data-pin-clear-confirm]')!);
+    });
+
+    await waitFor(() => {
+      const pinCalls = fetchMock.mock.calls.filter(([u, init]) =>
+        String(u).endsWith('/pin') && init?.method === 'POST',
+      );
+      expect(pinCalls).toHaveLength(10);
+      expect(JSON.parse(String(pinCalls[0]?.[1]?.body))).toEqual({ pinned: false });
+    });
+  });
+
+  it('paginates 105 reports, folds 16 topics, sorts, bulk archives older reports, and filters/paginates 60 sources', async () => {
+    const data = makeLargeLibraryWorkspace();
+    const { container } = render(
+      <WorkspaceProvider initialData={data} initialConnectionMode="offline">
+        <MemoryRouter initialEntries={['/projects/prj_scale/docs']}>
+          <Routes>
+            <Route path="/projects/:projectId/docs" element={<ReportsLibraryPage />} />
+          </Routes>
+        </MemoryRouter>
+      </WorkspaceProvider>,
+    );
+
+    // Topics rail shows 12 of 16 topics + "+4 more topics"
+    expect(container.querySelectorAll('[data-library-topic]')).toHaveLength(12);
+    const moreTopics = container.querySelector<HTMLElement>('[data-library-topics-more]')!;
+    expect(moreTopics.textContent).toContain('+4 more topics');
+    fireEvent.click(moreTopics);
+    expect(container.querySelectorAll('[data-library-topic]')).toHaveLength(16);
+
+    // Other reports (95 total) paginate at 24 -> 48 -> all 95
+    const otherCount = () =>
+      container.querySelectorAll('[data-library-group="other"] [data-library-item]').length;
+    expect(otherCount()).toBe(24);
+    fireEvent.click(container.querySelector<HTMLElement>('[data-list-more-btn="library-other"]')!);
+    expect(otherCount()).toBe(48);
+    fireEvent.click(container.querySelector<HTMLElement>('[data-list-show-all="library-other"]')!);
+    expect(otherCount()).toBe(95);
+
+    // Sort by Unread first brings unread reports to the top of Other reports
+    fireEvent.click(within(container.querySelector('[data-library-sort]')!).getByRole('button'));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Unread first' }));
+    const firstOtherId = container
+      .querySelector<HTMLElement>('[data-library-group="other"] [data-library-item]')
+      ?.dataset['libraryItem'];
+    expect(firstOtherId === 'doc_reg_90' || firstOtherId === 'doc_reg_91').toBe(true);
+
+    // Bulk select older (30d+) and archive 35 older non-pinned reports in one click
+    fireEvent.click(container.querySelector<HTMLElement>('[data-library-select-toggle]')!);
+    expect(container.querySelector('[data-library-bulk-bar]')).toBeTruthy();
+    fireEvent.click(container.querySelector<HTMLElement>('[data-bulk-select-older]')!);
+    const bulkArchiveBtn = container.querySelector<HTMLElement>('[data-bulk-archive]')!;
+    expect(bulkArchiveBtn.textContent).toContain('Archive (35)');
+    await act(async () => {
+      fireEvent.click(bulkArchiveBtn);
+    });
+    // Remaining active reports: 105 - 35 = 70
+    expect(screen.getByRole('button', { name: /All reports/ }).textContent).toContain('70');
+
+    // Sources tab: 60 sources paginate at 25 and filter by type (20 PDFs vs 40 Images)
+    fireEvent.click(screen.getByRole('button', { name: /^Sources/ }));
+    expect(container.querySelectorAll('[data-source-row]')).toHaveLength(25);
+    fireEvent.click(container.querySelector<HTMLElement>('[data-list-more-btn="library-sources"]')!);
+    expect(container.querySelectorAll('[data-source-row]')).toHaveLength(50);
+
+    fireEvent.click(within(container.querySelector('[data-library-file-type-filter]')!).getByRole('button'));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'PDF' }));
+    expect(container.querySelectorAll('[data-source-row]')).toHaveLength(20);
+  });
+});
+
+describe('Inbox & TaskList long-list management', () => {
+  it('paginates 40 open decisions, 35 answered decisions (collapsible), and 40 new reports in Inbox', () => {
+    const base = structuredClone(INITIAL_WORKSPACE);
+    const project = { ...base.projects[0]!, id: 'prj_inbox_scale', isSample: false };
+    const decTemplate = base.decisions[0]!;
+    const docTemplate = base.documents[0]!;
+
+    const openDecs: Decision[] = Array.from({ length: 40 }, (_, i) => ({
+      ...decTemplate,
+      id: `dec_open_${i}`,
+      projectId: project.id,
+      title: `Open Decision ${i + 1}`,
+      status: 'open',
+      comments: [],
+    }));
+    const answeredDecs: Decision[] = Array.from({ length: 35 }, (_, i) => ({
+      ...decTemplate,
+      id: `dec_done_${i}`,
+      projectId: project.id,
+      title: `Answered Decision ${i + 1}`,
+      status: 'decided',
+      chosenOptionId: decTemplate.options[0]!.id,
+      comments: [],
+    }));
+    const unreadDocs: PharosDocument[] = Array.from({ length: 40 }, (_, i) => ({
+      ...docTemplate,
+      id: `doc_unread_${i}`,
+      projectId: project.id,
+      title: `Unread Brief ${i + 1}`,
+      lastViewedAt: undefined,
+      archivedAt: undefined,
+      comments: [],
+    }));
+
+    const data: WorkspaceData = {
+      ...base,
+      projects: [project],
+      decisions: [...openDecs, ...answeredDecs],
+      documents: unreadDocs,
+      items: [],
+      stages: [],
+      files: [],
+      requests: [],
+    };
+
+    const { container } = render(
+      <WorkspaceProvider initialData={data} initialConnectionMode="offline">
+        <MemoryRouter initialEntries={['/inbox']}>
+          <Routes>
+            <Route path="/inbox" element={<NeedsYouPage />} />
+          </Routes>
+        </MemoryRouter>
+      </WorkspaceProvider>,
+    );
+
+    // 25 open + 10 answered initially rendered = 35 decision rows (instead of 75)
+    expect(container.querySelectorAll('[data-decision-row]')).toHaveLength(35);
+    expect(container.querySelectorAll('[data-new-report-row]')).toHaveLength(25);
+
+    // Expand open decisions + collapse Answered section
+    fireEvent.click(container.querySelector<HTMLElement>('[data-list-more-btn="inbox-decisions"]')!);
+    expect(container.querySelectorAll('[data-decision-row]')).toHaveLength(50);
+
+    fireEvent.click(container.querySelector<HTMLElement>('[data-section-collapse="answered"]')!);
+    expect(container.querySelectorAll('[data-decision-row]')).toHaveLength(40);
+  });
+
+  it('auto-collapses >= 3 completed phases in TaskList All view and paginates phases with > 25 tasks', () => {
+    const data = makeLargePlanWorkspace(4);
+    const activeStageId = 'stg_long_4';
+    const template = data.items[0]!;
+    for (let i = 0; i < 40; i++) {
+      data.items.push({
+        ...template,
+        id: `itm_bulk_open_${i}`,
+        projectId: 'prj_long',
+        stageId: activeStageId,
+        title: `Active task ${i + 1}`,
+        status: 'open',
+      });
+    }
+
+    const { container } = render(
+      <WorkspaceProvider initialData={data} initialConnectionMode="offline">
+        <TaskList
+          stages={data.stages}
+          items={data.items}
+          filters={{ ...DEFAULT_TASK_FILTERS, status: 'all' }}
+          onlyChanged={false}
+          selectedId={null}
+          onOpen={() => undefined}
+        />
+      </WorkspaceProvider>,
+    );
+
+    // 4 completed stages auto-collapsed; active stage shows 25 of 41 tasks initially
+    expect(
+      container.querySelectorAll('[data-phase-group="stg_long_0"] [data-task-row]'),
+    ).toHaveLength(0);
+    expect(
+      container.querySelectorAll(`[data-phase-group="${activeStageId}"] [data-task-row]`),
+    ).toHaveLength(25);
+
+    // 1-click expands a collapsed completed stage
+    fireEvent.click(container.querySelector<HTMLElement>('[data-phase-toggle="stg_long_0"]')!);
+    expect(
+      container.querySelectorAll('[data-phase-group="stg_long_0"] [data-task-row]'),
+    ).toHaveLength(3);
+
+    // Show more expands the 41-task active phase cleanly
+    fireEvent.click(
+      container.querySelector<HTMLElement>(`[data-list-more-btn="phase-tasks-${activeStageId}"]`)!,
+    );
+    expect(
+      container.querySelectorAll(`[data-phase-group="${activeStageId}"] [data-task-row]`),
+    ).toHaveLength(41);
+  });
+});

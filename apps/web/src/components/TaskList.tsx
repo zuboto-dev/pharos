@@ -1,11 +1,22 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Check, Flag, Link2, MessageSquare, UserRound, UserRoundCheck } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Flag,
+  Link2,
+  MessageSquare,
+  UserRound,
+  UserRoundCheck,
+} from 'lucide-react';
 import { daysBetween, type Item, type Stage } from '@pharos/schema';
 import { changedSinceTooltip } from '../lib/changes';
 import { isTaskStuck } from '../lib/counts';
+import { DEFAULT_PHASE_TASKS_VISIBLE } from '../lib/libraryPrefs';
 import { formatShortDate } from '../lib/theme';
 import { useWorkspace } from '../state/workspace';
 import { EmptyLine } from './EmptyLine';
+import { ShowMoreBar, useProgressiveList } from './ListScaleControls';
 import { InfoPopover, TaskMarksLegend, TaskStatusLegend } from './MarkLegends';
 import { ChangedMark, DueDateText, TaskStatusMark } from './Marks';
 import { Picker } from './Picker';
@@ -258,93 +269,74 @@ interface PhaseGroup {
   key: string;
   title: string;
   items: Item[];
+  isCompletedStage: boolean;
 }
 
-export function TaskList({
-  stages,
-  items,
-  filters,
-  onlyChanged,
+function TaskPhaseSection({
+  phase,
+  defaultCollapsed,
+  selectedId,
+  itemById,
   changedItemIds,
   changedSince,
-  selectedId,
+  today,
+  resetKey,
   onOpen,
 }: {
-  stages: readonly Stage[];
-  items: readonly Item[];
-  filters: TaskListFilters;
-  onlyChanged: boolean;
+  phase: PhaseGroup;
+  defaultCollapsed: boolean;
+  selectedId?: string | null;
+  itemById: ReadonlyMap<string, Item>;
   changedItemIds?: ReadonlySet<string>;
   changedSince?: string;
-  selectedId?: string | null;
+  today: string;
+  resetKey: string;
   onOpen: (itemId: string) => void;
 }) {
-  const { data, today } = useWorkspace();
-  const itemById = useMemo(() => new Map(data.items.map((item) => [item.id, item])), [data.items]);
+  const [userCollapsed, setUserCollapsed] = useState<boolean | null>(null);
+  const selectedIdx = selectedId ? phase.items.findIndex((i) => i.id === selectedId) : -1;
+  useEffect(() => {
+    setUserCollapsed(null);
+  }, [resetKey]);
+  useEffect(() => {
+    if (selectedIdx >= 0) setUserCollapsed(false);
+  }, [selectedId, selectedIdx]);
 
-  const phases = useMemo<PhaseGroup[]>(() => {
-    const { status, assignee, reviewer, priority } = filters;
-    const matching = items.filter((item) => {
-      if (status === 'open' && item.status === 'done') return false;
-      if (status === 'done' && item.status !== 'done') return false;
-      if (status === 'stuck' && !isTaskStuck(item, itemById)) return false;
-      if (onlyChanged && !changedItemIds?.has(item.id)) return false;
-      if (assignee === NOBODY && item.assignee) return false;
-      if (assignee && assignee !== NOBODY && item.assignee !== assignee) return false;
-      const reviewers = item.reviewers ?? [];
-      if (reviewer === NOBODY && reviewers.length > 0) return false;
-      if (reviewer && reviewer !== NOBODY && !reviewers.includes(reviewer)) return false;
-      if (priority && (item.priority ?? 'normal') !== priority) return false;
-      return true;
-    });
-    const stageIds = new Set(stages.map((s) => s.id));
-    const out: PhaseGroup[] = [];
-    for (const stage of stages) {
-      const phaseItems = matching.filter((item) => item.stageId === stage.id);
-      if (phaseItems.length > 0) out.push({ key: stage.id, title: stage.title, items: phaseItems });
-    }
-    const other = matching.filter((item) => !item.stageId || !stageIds.has(item.stageId));
-    if (other.length > 0) out.push({ key: 'other', title: 'Other', items: other });
-    return out;
-  }, [changedItemIds, filters, itemById, items, onlyChanged, stages]);
+  const collapsed = userCollapsed ?? defaultCollapsed;
+  const prog = useProgressiveList(phase.items.length, {
+    initial: DEFAULT_PHASE_TASKS_VISIBLE,
+    step: DEFAULT_PHASE_TASKS_VISIBLE,
+    resetKey: `${phase.key}:${resetKey}`,
+    ensureMin: selectedIdx >= 0 ? selectedIdx + 1 : 0,
+  });
 
-  if (phases.length === 0) {
-    const emptyText =
-      filters.assignee || filters.reviewer || filters.priority
-        ? 'No matching tasks'
-        : onlyChanged
-          ? 'No changed tasks'
-          : filters.status === 'stuck'
-            ? 'No stuck tasks'
-            : filters.status === 'done'
-              ? 'No completed tasks'
-              : filters.status === 'all'
-                ? 'No tasks yet'
-                : 'No open tasks';
-    return (
-      <div className="px-5 py-3">
-        <EmptyLine icon={<Check className="h-4 w-4" />} text={emptyText} />
-      </div>
-    );
-  }
+  const visibleItems = phase.items.slice(0, prog.shown);
 
   return (
-    <div className="pb-1" data-task-list="">
-      {phases.map((phase) => (
-        // A phase is a small label on a thin rule, not a shaded band
-        <div key={phase.key} data-phase-group={phase.key}>
-          <div className="flex items-center gap-3 px-5 pb-1 pt-3">
-            <span className="shrink-0 text-small font-semibold" style={{ color: 'var(--faint)' }}>
-              {phase.title}
-            </span>
-            <span
-              aria-hidden="true"
-              className="h-px flex-1"
-              style={{ background: 'var(--line)' }}
-            />
-          </div>
+    <div data-phase-group={phase.key}>
+      <div className="flex items-center gap-2 px-5 pb-1 pt-3">
+        <button
+          type="button"
+          data-phase-toggle={phase.key}
+          aria-expanded={!collapsed}
+          onClick={() => setUserCollapsed(!collapsed)}
+          className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-ctl text-small font-semibold transition hover:text-[var(--ink)]"
+          style={{ color: 'var(--faint)' }}
+        >
+          {collapsed ? (
+            <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+          ) : (
+            <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+          )}
+          <span>{phase.title}</span>
+          <span className="tabular font-normal">{phase.items.length}</span>
+        </button>
+        <span aria-hidden="true" className="h-px flex-1" style={{ background: 'var(--line)' }} />
+      </div>
+      {!collapsed && (
+        <>
           <div className="divide-y" style={{ borderColor: 'var(--line)' }}>
-            {phase.items.map((item) => {
+            {visibleItems.map((item) => {
               const commentCount = item.comments?.length ?? 0;
               const isStuck = isTaskStuck(item, itemById);
               const isChanged = changedItemIds?.has(item.id) ?? false;
@@ -430,7 +422,126 @@ export function TaskList({
               );
             })}
           </div>
-        </div>
+          {phase.items.length > DEFAULT_PHASE_TASKS_VISIBLE && (
+            <div className="px-5">
+              <ShowMoreBar
+                sectionKey={`phase-tasks-${phase.key}`}
+                shown={prog.shown}
+                total={phase.items.length}
+                initial={DEFAULT_PHASE_TASKS_VISIBLE}
+                step={DEFAULT_PHASE_TASKS_VISIBLE}
+                noun="tasks"
+                onMore={prog.showMore}
+                onAll={prog.showAll}
+                onFewer={prog.showFewer}
+              />
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+export function TaskList({
+  stages,
+  items,
+  filters,
+  onlyChanged,
+  changedItemIds,
+  changedSince,
+  selectedId,
+  onOpen,
+}: {
+  stages: readonly Stage[];
+  items: readonly Item[];
+  filters: TaskListFilters;
+  onlyChanged: boolean;
+  changedItemIds?: ReadonlySet<string>;
+  changedSince?: string;
+  selectedId?: string | null;
+  onOpen: (itemId: string) => void;
+}) {
+  const { data, today } = useWorkspace();
+  const itemById = useMemo(() => new Map(data.items.map((item) => [item.id, item])), [data.items]);
+
+  const phases = useMemo<PhaseGroup[]>(() => {
+    const { status, assignee, reviewer, priority } = filters;
+    const matching = items.filter((item) => {
+      if (status === 'open' && item.status === 'done') return false;
+      if (status === 'done' && item.status !== 'done') return false;
+      if (status === 'stuck' && !isTaskStuck(item, itemById)) return false;
+      if (onlyChanged && !changedItemIds?.has(item.id)) return false;
+      if (assignee === NOBODY && item.assignee) return false;
+      if (assignee && assignee !== NOBODY && item.assignee !== assignee) return false;
+      const reviewers = item.reviewers ?? [];
+      if (reviewer === NOBODY && reviewers.length > 0) return false;
+      if (reviewer && reviewer !== NOBODY && !reviewers.includes(reviewer)) return false;
+      if (priority && (item.priority ?? 'normal') !== priority) return false;
+      return true;
+    });
+    const stageIds = new Set(stages.map((s) => s.id));
+    const out: PhaseGroup[] = [];
+    for (const stage of stages) {
+      const phaseItems = matching.filter((item) => item.stageId === stage.id);
+      if (phaseItems.length > 0) {
+        const allStageItems = items.filter((item) => item.stageId === stage.id);
+        const isCompletedStage =
+          stage.status === 'done' &&
+          allStageItems.length > 0 &&
+          allStageItems.every((i) => i.status === 'done');
+        out.push({ key: stage.id, title: stage.title, items: phaseItems, isCompletedStage });
+      }
+    }
+    const other = matching.filter((item) => !item.stageId || !stageIds.has(item.stageId));
+    if (other.length > 0) {
+      out.push({ key: 'other', title: 'Other', items: other, isCompletedStage: false });
+    }
+    return out;
+  }, [changedItemIds, filters, itemById, items, onlyChanged, stages]);
+
+  if (phases.length === 0) {
+    const emptyText =
+      filters.assignee || filters.reviewer || filters.priority
+        ? 'No matching tasks'
+        : onlyChanged
+          ? 'No changed tasks'
+          : filters.status === 'stuck'
+            ? 'No stuck tasks'
+            : filters.status === 'done'
+              ? 'No completed tasks'
+              : filters.status === 'all'
+                ? 'No tasks yet'
+                : 'No open tasks';
+    return (
+      <div className="px-5 py-3">
+        <EmptyLine icon={<Check className="h-4 w-4" />} text={emptyText} />
+      </div>
+    );
+  }
+
+  // When showing 'all' with >= 3 completed stages, auto-collapse completed phases cleanly
+  // (never when filtering specifically by 'done' or 'onlyChanged', or when a task inside is selected).
+  const completedPhaseCount = phases.filter((p) => p.isCompletedStage).length;
+  const autoCollapseCompleted =
+    filters.status === 'all' && !onlyChanged && completedPhaseCount >= 3;
+  const filterResetKey = `${filters.status}:${filters.assignee}:${filters.reviewer}:${filters.priority}:${onlyChanged ? '1' : '0'}`;
+
+  return (
+    <div className="pb-1" data-task-list="">
+      {phases.map((phase) => (
+        <TaskPhaseSection
+          key={phase.key}
+          phase={phase}
+          defaultCollapsed={autoCollapseCompleted && phase.isCompletedStage}
+          selectedId={selectedId}
+          itemById={itemById}
+          changedItemIds={changedItemIds}
+          changedSince={changedSince}
+          today={today}
+          resetKey={filterResetKey}
+          onOpen={onOpen}
+        />
       ))}
     </div>
   );

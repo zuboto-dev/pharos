@@ -1,16 +1,43 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ImageIcon, LayoutGrid, List, Pin, Rows3 } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronRight,
+  ImageIcon,
+  LayoutGrid,
+  List,
+  Pin,
+  PinOff,
+  Rows3,
+  SlidersHorizontal,
+} from 'lucide-react';
 import { Link } from 'react-router';
 import type { Decision, PharosDocument, Project } from '@pharos/schema';
 import { reportPictureDoc } from './DecisionPicture';
+import { ShowMoreBar, useProgressiveList } from './ListScaleControls';
 import { ChangedMark, UnreadMark, WaitingCount } from './Marks';
 import { Spinner } from './WorkingSign';
 import { useDecisionParam } from '../lib/decisionDetails';
 import { changedSinceTooltip, libraryReportMark, UNREAD_TOOLTIP } from '../lib/changes';
+import {
+  DEFAULT_PINNED_VISIBLE,
+  DEFAULT_REPORTS_VISIBLE,
+  movePinnedId,
+  orderPinnedDocs,
+  readPinnedCollapsed,
+  writePinnedCollapsed,
+} from '../lib/libraryPrefs';
 import { countAnswered, hashHtml, loadCountedFields } from '../lib/reportFields';
 import { formatShortDate } from '../lib/theme';
 import { OwnerMenu } from './OwnerMenu';
 import { useWorkspace } from '../state/workspace';
+
+export interface LibrarySelection {
+  active: boolean;
+  selectedIds: ReadonlySet<string>;
+  onToggle: (docId: string) => void;
+}
 
 /** How the Library shows reports: one line each, cards, cards with a picture, or rows with a picture. */
 export type LibraryView = 'list' | 'grid' | 'media' | 'rows';
@@ -270,7 +297,49 @@ function RowEndSlots({ doc }: { doc: PharosDocument }) {
   );
 }
 
-function CompactRow({ doc, project }: { doc: PharosDocument; project: Project }) {
+function SelectCheckbox({
+  doc,
+  selection,
+  overlay = false,
+}: {
+  doc: PharosDocument;
+  selection?: LibrarySelection;
+  overlay?: boolean;
+}) {
+  if (!selection?.active) return null;
+  const checked = selection.selectedIds.has(doc.id);
+  return (
+    <label
+      onClick={(e) => e.stopPropagation()}
+      className={
+        overlay
+          ? 'absolute top-2 left-1 z-20 inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-ctl'
+          : 'relative z-20 inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-ctl'
+      }
+      style={overlay ? { background: 'var(--bg)' } : undefined}
+      title={checked ? `Deselect ${doc.title}` : `Select ${doc.title}`}
+    >
+      <input
+        type="checkbox"
+        data-library-select-item={doc.id}
+        aria-label={`Select ${doc.title}`}
+        checked={checked}
+        onChange={() => selection.onToggle(doc.id)}
+        className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent)]"
+      />
+    </label>
+  );
+}
+
+function CompactRow({
+  doc,
+  project,
+  selection,
+}: {
+  doc: PharosDocument;
+  project: Project;
+  selection?: LibrarySelection;
+}) {
   return (
     <div
       data-library-item={doc.id}
@@ -278,6 +347,7 @@ function CompactRow({ doc, project }: { doc: PharosDocument; project: Project })
       data-library-unread={libraryReportMark(doc) === 'unread' ? '' : undefined}
       className="group relative flex h-11 items-center gap-2.5 pr-1 transition hover:bg-[var(--surface-2)]"
     >
+      <SelectCheckbox doc={doc} selection={selection} />
       <UnreadSlot doc={doc} />
       <Link
         to={`/projects/${project.id}/docs/${doc.id}`}
@@ -427,7 +497,15 @@ function CardTitle({
 const CARD = 'group relative flex flex-col border-t transition';
 const CARD_STYLE = { borderColor: 'var(--ink)' } as const;
 
-function MediaCard({ doc, project }: { doc: PharosDocument; project: Project }) {
+function MediaCard({
+  doc,
+  project,
+  selection,
+}: {
+  doc: PharosDocument;
+  project: Project;
+  selection?: LibrarySelection;
+}) {
   return (
     <div
       data-library-item={doc.id}
@@ -436,6 +514,7 @@ function MediaCard({ doc, project }: { doc: PharosDocument; project: Project }) 
       className={`${CARD} pt-3`}
       style={CARD_STYLE}
     >
+      <SelectCheckbox doc={doc} selection={selection} overlay />
       <ReportMedia doc={doc} />
       <div className="flex flex-1 flex-col gap-1.5 pt-2 pl-4">
         <div className="flex h-ctl-sm items-center justify-between gap-2">
@@ -460,7 +539,15 @@ function MediaCard({ doc, project }: { doc: PharosDocument; project: Project }) 
 }
 
 /** One row per report: a small picture on the left, then title, topic and project, date and marks. */
-function PictureRow({ doc, project }: { doc: PharosDocument; project: Project }) {
+function PictureRow({
+  doc,
+  project,
+  selection,
+}: {
+  doc: PharosDocument;
+  project: Project;
+  selection?: LibrarySelection;
+}) {
   return (
     <div
       data-library-item={doc.id}
@@ -468,6 +555,7 @@ function PictureRow({ doc, project }: { doc: PharosDocument; project: Project })
       data-library-unread={libraryReportMark(doc) === 'unread' ? '' : undefined}
       className="group relative flex h-[100px] items-center gap-2.5 pr-1 transition hover:bg-[var(--surface-2)]"
     >
+      <SelectCheckbox doc={doc} selection={selection} />
       <Slot name="picture" className="mr-1.5">
         <ReportMedia doc={doc} small />
       </Slot>
@@ -504,7 +592,15 @@ function PictureRow({ doc, project }: { doc: PharosDocument; project: Project })
 }
 
 /** A card with topic, title, takeaway, sources and date. */
-function GridCard({ doc, project }: { doc: PharosDocument; project: Project }) {
+function GridCard({
+  doc,
+  project,
+  selection,
+}: {
+  doc: PharosDocument;
+  project: Project;
+  selection?: LibrarySelection;
+}) {
   const sources = doc.sourceFileIds.length;
   return (
     <div
@@ -514,6 +610,7 @@ function GridCard({ doc, project }: { doc: PharosDocument; project: Project }) {
       className={`${CARD} pt-2 pb-3 pl-4`}
       style={CARD_STYLE}
     >
+      <SelectCheckbox doc={doc} selection={selection} overlay />
       <div className="flex h-ctl-sm items-center justify-between gap-2">
         <Slot name="topic" className="min-w-0 flex-1 text-small">
           <span className="truncate" style={{ color: 'var(--mute)' }} title={doc.folder}>
@@ -551,41 +648,278 @@ function GridCard({ doc, project }: { doc: PharosDocument; project: Project }) {
   );
 }
 
-function GroupLabel({ group, label, count }: { group: string; label: string; count: number }) {
+function GroupLabel({
+  group,
+  label,
+  count,
+  leading,
+  actions,
+}: {
+  group: string;
+  label: string;
+  count: number;
+  leading?: ReactNode;
+  actions?: ReactNode;
+}) {
   return (
     <div
       data-library-group-label={group}
-      className="ph-heading mb-3 flex items-baseline gap-2 text-lead"
+      className="mb-3 flex items-center justify-between gap-3"
     >
-      <span>{label}</span>
-      <span className="tabular font-normal" style={{ color: 'var(--mute)' }}>
-        {count}
-      </span>
+      <div className="ph-heading flex items-baseline gap-2 text-lead">
+        {leading}
+        <span>{label}</span>
+        <span className="tabular font-normal" style={{ color: 'var(--mute)' }}>
+          {count}
+        </span>
+      </div>
+      {actions && <div className="flex items-center gap-2">{actions}</div>}
     </div>
   );
 }
 
 /**
- * The reports with the pinned ones first, as a "Pinned" group, in the order they come
- * (the same order as the project page's pinned reports). With nothing pinned, or when the
- * list is already only pinned reports, it stays one plain list.
+ * Compact inline manager for pinned reports: reorder priority (persisted per project),
+ * quick single unpin, and bulk unpin-all with inline confirmation.
+ */
+export function PinnedManagerPanel({
+  pinned,
+  onReorder,
+  onUnpinOne,
+  onUnpinAll,
+  onClose,
+}: {
+  pinned: readonly PharosDocument[];
+  onReorder: (nextIds: string[]) => void;
+  onUnpinOne: (docId: string) => void;
+  onUnpinAll: (docIds: string[]) => void;
+  onClose: () => void;
+}) {
+  const [confirmClear, setConfirmClear] = useState(false);
+  const ids = useMemo(() => pinned.map((d) => d.id), [pinned]);
+
+  useEffect(() => {
+    if (pinned.length === 0) onClose();
+  }, [onClose, pinned.length]);
+
+  if (pinned.length === 0) return null;
+
+  return (
+    <div
+      data-pinned-manager=""
+      className="mb-4 rounded-box border p-3"
+      style={{ borderColor: 'var(--line-strong)', background: 'var(--surface-2)' }}
+    >
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="text-small font-semibold" style={{ color: 'var(--ink)' }}>
+          Manage pinned order ({pinned.length})
+        </div>
+        <div className="flex items-center gap-2">
+          {!confirmClear ? (
+            <button
+              type="button"
+              data-pin-clear-all=""
+              onClick={() => setConfirmClear(true)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-ctl border px-2 py-0.5 text-small font-medium transition hover:border-[var(--danger)] hover:text-[var(--danger)]"
+              style={{ borderColor: 'var(--line-control)', color: 'var(--mute)' }}
+            >
+              <PinOff className="h-3 w-3" aria-hidden="true" />
+              Unpin all ({pinned.length})
+            </button>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-small">
+              <span style={{ color: 'var(--mute)' }}>Unpin all {pinned.length}?</span>
+              <button
+                type="button"
+                data-pin-clear-confirm=""
+                onClick={() => {
+                  onUnpinAll(ids);
+                  setConfirmClear(false);
+                  onClose();
+                }}
+                className="cursor-pointer rounded-ctl px-2 py-0.5 text-small font-semibold"
+                style={{ background: 'var(--danger)', color: 'var(--bg)' }}
+              >
+                Confirm
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmClear(false)}
+                className="cursor-pointer rounded-ctl px-1.5 py-0.5 text-small"
+                style={{ color: 'var(--mute)' }}
+              >
+                Cancel
+              </button>
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="cursor-pointer rounded-ctl px-2 py-0.5 text-small font-semibold transition hover:bg-[var(--card)]"
+            style={{ color: 'var(--ink)' }}
+          >
+            Done
+          </button>
+        </div>
+      </div>
+      <div
+        className="max-h-60 divide-y divide-[var(--line)] overflow-y-auto rounded-ctl border"
+        style={{ borderColor: 'var(--line)', background: 'var(--card)' }}
+      >
+        {pinned.map((doc, idx) => (
+          <div
+            key={doc.id}
+            data-pinned-manager-row={doc.id}
+            className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-small"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <span className="tabular w-5 shrink-0 text-right" style={{ color: 'var(--faint)' }}>
+                {idx + 1}
+              </span>
+              <span className="truncate font-medium" style={{ color: 'var(--ink)' }} title={doc.title}>
+                {doc.title}
+              </span>
+              <span className="hidden shrink-0 truncate sm:inline" style={{ color: 'var(--faint)' }}>
+                {doc.folder}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                data-pin-move-up={doc.id}
+                disabled={idx === 0}
+                onClick={() => onReorder(movePinnedId(ids, doc.id, -1))}
+                aria-label={`Move ${doc.title} up`}
+                title="Move up"
+                className="ph-icon-btn ghost h-6 w-6 px-0 disabled:opacity-30"
+              >
+                <ArrowUp className="h-3 w-3" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                data-pin-move-down={doc.id}
+                disabled={idx === pinned.length - 1}
+                onClick={() => onReorder(movePinnedId(ids, doc.id, 1))}
+                aria-label={`Move ${doc.title} down`}
+                title="Move down"
+                className="ph-icon-btn ghost h-6 w-6 px-0 disabled:opacity-30"
+              >
+                <ArrowDown className="h-3 w-3" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                data-pin-remove={doc.id}
+                onClick={() => onUnpinOne(doc.id)}
+                aria-label={`Remove pin from ${doc.title}`}
+                title="Unpin"
+                className="ph-icon-btn ghost h-6 w-6 px-0 hover:text-[var(--danger)]"
+              >
+                <PinOff className="h-3 w-3" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The reports with the pinned ones first, as a "Pinned" group, in user-saved or default order.
+ * Supports overflow folding (> 6 pinned), collapsing the Pinned band, inline pinned management
+ * (reorder & bulk unpin), and progressive disclosure on long report lists (> 24 reports).
  */
 export function LibraryReportGroups({
   view,
   docs,
   project,
   groupPinned = true,
+  pinnedOrder = [],
+  onReorderPinned,
+  selection,
+  resetKey = '',
+  pageSize = DEFAULT_REPORTS_VISIBLE,
 }: {
   view: LibraryView;
   docs: readonly PharosDocument[];
   project: Project;
   groupPinned?: boolean;
+  pinnedOrder?: readonly string[];
+  onReorderPinned?: (nextIds: string[]) => void;
+  selection?: LibrarySelection;
+  resetKey?: string;
+  pageSize?: number;
 }) {
-  const pinned = docs.filter((d) => d.pinned);
-  const rest = docs.filter((d) => !d.pinned);
+  const { togglePinDocument, unpinDocuments } = useWorkspace();
+  const [pinnedCollapsed, setPinnedCollapsed] = useState(() => readPinnedCollapsed(project.id));
+  const [showAllPinned, setShowAllPinned] = useState(false);
+  const [manageOpen, setManageOpen] = useState(false);
+
+  useEffect(() => {
+    setPinnedCollapsed(readPinnedCollapsed(project.id));
+    setShowAllPinned(false);
+    setManageOpen(false);
+  }, [project.id]);
+
+  useEffect(() => {
+    setShowAllPinned(false);
+  }, [resetKey]);
+
+  const togglePinnedCollapsed = () => {
+    setPinnedCollapsed((prev) => {
+      const next = !prev;
+      writePinnedCollapsed(project.id, next);
+      return next;
+    });
+  };
+
+  const pinnedRaw = useMemo(() => docs.filter((d) => d.pinned), [docs]);
+  const pinned = useMemo(
+    () => orderPinnedDocs(pinnedRaw, pinnedOrder),
+    [pinnedOrder, pinnedRaw],
+  );
+  const rest = useMemo(() => docs.filter((d) => !d.pinned), [docs]);
+
+  const flatDocs = useMemo(
+    () => (!groupPinned && pinned.length === docs.length ? pinned : docs),
+    [docs, groupPinned, pinned],
+  );
+  const flatProg = useProgressiveList(flatDocs.length, {
+    initial: pageSize,
+    step: pageSize,
+    resetKey: `flat:${project.id}:${resetKey}`,
+  });
+  const restProg = useProgressiveList(rest.length, {
+    initial: pageSize,
+    step: pageSize,
+    resetKey: `rest:${project.id}:${resetKey}`,
+  });
+
   if (!groupPinned || pinned.length === 0) {
-    return <LibraryReports view={view} docs={docs} project={project} />;
+    const visible = flatDocs.slice(0, flatProg.shown);
+    return (
+      <>
+        <LibraryReports view={view} docs={visible} project={project} selection={selection} />
+        <ShowMoreBar
+          sectionKey="library-reports"
+          shown={flatProg.shown}
+          total={flatDocs.length}
+          initial={pageSize}
+          step={pageSize}
+          noun="reports"
+          onMore={flatProg.showMore}
+          onAll={flatProg.showAll}
+          onFewer={flatProg.showFewer}
+        />
+      </>
+    );
   }
+
+  const hasPinnedOverflow = pinned.length > DEFAULT_PINNED_VISIBLE;
+  const visiblePinned = showAllPinned ? pinned : pinned.slice(0, DEFAULT_PINNED_VISIBLE);
+  const hiddenPinnedCount = Math.max(0, pinned.length - visiblePinned.length);
+  const visibleRest = rest.slice(0, restProg.shown);
+
   return (
     <div className="space-y-8">
       <section data-library-group="pinned" aria-label="Pinned">
@@ -593,17 +927,101 @@ export function LibraryReportGroups({
           group="pinned"
           label="Pinned"
           count={pinned.length}
+          leading={
+            <button
+              type="button"
+              data-library-pinned-toggle=""
+              onClick={togglePinnedCollapsed}
+              aria-expanded={!pinnedCollapsed}
+              aria-label={pinnedCollapsed ? 'Expand pinned section' : 'Collapse pinned section'}
+              title={pinnedCollapsed ? 'Expand pinned section' : 'Collapse pinned section'}
+              className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-ctl transition hover:bg-[var(--surface-2)]"
+              style={{ color: 'var(--mute)' }}
+            >
+              {pinnedCollapsed ? (
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+          }
+          actions={
+            onReorderPinned && (
+              <button
+                type="button"
+                data-pinned-manage-toggle=""
+                aria-expanded={manageOpen}
+                onClick={() => {
+                  if (pinnedCollapsed) {
+                    setPinnedCollapsed(false);
+                    writePinnedCollapsed(project.id, false);
+                  }
+                  setManageOpen((v) => !v);
+                }}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-ctl px-2 py-0.5 text-small font-medium transition hover:bg-[var(--surface-2)] hover:text-[var(--ink)]"
+                style={{ color: manageOpen ? 'var(--ink)' : 'var(--mute)' }}
+                title="Reorder or bulk unpin pinned reports"
+              >
+                <SlidersHorizontal className="h-3 w-3" aria-hidden="true" />
+                <span>Manage</span>
+              </button>
+            )
+          }
         />
-        <LibraryReports view={view} docs={pinned} project={project} />
+        {manageOpen && onReorderPinned && (
+          <PinnedManagerPanel
+            pinned={pinned}
+            onReorder={onReorderPinned}
+            onUnpinOne={togglePinDocument}
+            onUnpinAll={(ids) => void unpinDocuments(ids)}
+            onClose={() => setManageOpen(false)}
+          />
+        )}
+        {!pinnedCollapsed && (
+          <>
+            <LibraryReports
+              view={view}
+              docs={visiblePinned}
+              project={project}
+              selection={selection}
+            />
+            {hasPinnedOverflow && (
+              <div className="mt-2.5 flex items-center justify-between text-small" style={{ color: 'var(--mute)' }}>
+                <span className="tabular">
+                  Showing {visiblePinned.length} of {pinned.length} pinned
+                </span>
+                <button
+                  type="button"
+                  data-library-pinned-more=""
+                  aria-expanded={showAllPinned}
+                  onClick={() => setShowAllPinned((v) => !v)}
+                  className="cursor-pointer rounded-ctl border px-2.5 py-1 text-small font-semibold transition hover:border-[var(--ink)]"
+                  style={{ borderColor: 'var(--line-control)', color: 'var(--ink)' }}
+                >
+                  {showAllPinned
+                    ? 'Show fewer pinned'
+                    : `Show all ${pinned.length} pinned (+${hiddenPinnedCount} more)`}
+                </button>
+              </div>
+            )}
+          </>
+        )}
       </section>
       {rest.length > 0 && (
         <section data-library-group="other" aria-label="Other reports">
-          <GroupLabel
-            group="other"
-            label="Other reports"
-            count={rest.length}
+          <GroupLabel group="other" label="Other reports" count={rest.length} />
+          <LibraryReports view={view} docs={visibleRest} project={project} selection={selection} />
+          <ShowMoreBar
+            sectionKey="library-other"
+            shown={restProg.shown}
+            total={rest.length}
+            initial={pageSize}
+            step={pageSize}
+            noun="reports"
+            onMore={restProg.showMore}
+            onAll={restProg.showAll}
+            onFewer={restProg.showFewer}
           />
-          <LibraryReports view={view} docs={rest} project={project} />
         </section>
       )}
     </div>
@@ -615,16 +1033,18 @@ export function LibraryReports({
   view,
   docs,
   project,
+  selection,
 }: {
   view: LibraryView;
   docs: readonly PharosDocument[];
   project: Project;
+  selection?: LibrarySelection;
 }) {
   if (view === 'grid') {
     return (
       <div data-library-layout="grid" className="grid grid-cols-2 gap-x-8 gap-y-6">
         {docs.map((doc) => (
-          <GridCard key={doc.id} doc={doc} project={project} />
+          <GridCard key={doc.id} doc={doc} project={project} selection={selection} />
         ))}
       </div>
     );
@@ -637,7 +1057,7 @@ export function LibraryReports({
         style={{ borderColor: 'var(--ink)' }}
       >
         {docs.map((doc) => (
-          <PictureRow key={doc.id} doc={doc} project={project} />
+          <PictureRow key={doc.id} doc={doc} project={project} selection={selection} />
         ))}
       </div>
     );
@@ -650,7 +1070,7 @@ export function LibraryReports({
         style={{ borderColor: 'var(--ink)' }}
       >
         {docs.map((doc) => (
-          <CompactRow key={doc.id} doc={doc} project={project} />
+          <CompactRow key={doc.id} doc={doc} project={project} selection={selection} />
         ))}
       </div>
     );
@@ -658,7 +1078,7 @@ export function LibraryReports({
   return (
     <div data-library-layout="media" className="grid grid-cols-3 gap-x-8 gap-y-6">
       {docs.map((doc) => (
-        <MediaCard key={doc.id} doc={doc} project={project} />
+        <MediaCard key={doc.id} doc={doc} project={project} selection={selection} />
       ))}
     </div>
   );

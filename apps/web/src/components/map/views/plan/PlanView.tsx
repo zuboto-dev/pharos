@@ -212,6 +212,66 @@ export function PlanView({
   };
   // On the plan (layer 1): the piles opened in place, by `<stageId>:<pile>`
   const [planOpen, setPlanOpen] = useState<ReadonlySet<string>>(() => new Set<string>());
+  // Completed prior stages folded into the left-edge Completed history stack unless expanded inline
+  const [planHistoryOpen, setPlanHistoryOpen] = useState(false);
+  useEffect(() => {
+    setPlanHistoryOpen(false);
+  }, [project.id]);
+
+  // Safety guard: never auto-fold a completed prior stage that holds waiting owner items,
+  // unread reports, currently selected/open entities, or changed items when filtering by changes.
+  const unsafeStageIds = useMemo(() => {
+    const unsafe = new Set<string>();
+    for (const thing of waitingThings(data, project.id)) {
+      const place = placeOf(thing.find, mapCtx);
+      if (place?.stageId) unsafe.add(place.stageId);
+    }
+    for (const [stageId, rel] of stageRelated.entries()) {
+      if (rel.docs.some((doc) => !doc.archivedAt && isReportUnread(doc))) {
+        unsafe.add(stageId);
+      }
+      if (rel.decisions.some((dec) => dec.status === 'open')) {
+        unsafe.add(stageId);
+      }
+    }
+    if (selected) {
+      if (selected.kind === 'stage') {
+        unsafe.add(selected.id);
+      } else {
+        const selKind = selected.kind === 'item' ? 'task' : selected.kind;
+        const place = placeOf({ kind: selKind, id: selected.id }, mapCtx);
+        if (place?.stageId) unsafe.add(place.stageId);
+      }
+    }
+    if (openDecision) {
+      const place = placeOf({ kind: 'decision', id: openDecision.id }, mapCtx);
+      if (place?.stageId) unsafe.add(place.stageId);
+    }
+    if (onlyChanged && changedSince) {
+      for (const item of items) {
+        if (item.stageId && changedItemIds?.has(item.id)) unsafe.add(item.stageId);
+      }
+      for (const [stageId, rel] of stageRelated.entries()) {
+        if (rel.docs.some((d) => changedDocIds?.has(d.id))) unsafe.add(stageId);
+        if (rel.decisions.some((d) => changedDecisionIds?.has(d.id))) unsafe.add(stageId);
+      }
+    }
+    return unsafe;
+  }, [
+    changedDecisionIds,
+    changedDocIds,
+    changedItemIds,
+    changedSince,
+    data,
+    items,
+    mapCtx,
+    onlyChanged,
+    openDecision,
+    project.id,
+    selected,
+    stageRelated,
+  ]);
+
   const layoutInput = useMemo(
     () => ({
       stages,
@@ -222,9 +282,23 @@ export function PlanView({
       stageRelated,
       openPiles,
       planOpen,
+      planHistoryOpen,
+      unsafeStageIds,
       currentStageId: project.currentStageId ?? undefined,
     }),
-    [decisions, documents, files, items, stageRelated, stages, openPiles, planOpen, project.currentStageId],
+    [
+      decisions,
+      documents,
+      files,
+      items,
+      stageRelated,
+      stages,
+      openPiles,
+      planOpen,
+      planHistoryOpen,
+      unsafeStageIds,
+      project.currentStageId,
+    ],
   );
   const layout = useMemo<PlanMapLayout>(() => layoutOf(path, layoutInput), [layoutInput, path]);
   const plan: PlanOverview | undefined = layout.plan;
@@ -1969,6 +2043,124 @@ export function PlanView({
     );
   };
 
+  const renderPlanHistory = () => {
+    const history = plan?.history;
+    if (!history) return null;
+    if (!history.folded) {
+      const btnRect = history.foldButtonRect;
+      if (!btnRect) return null;
+      return (
+        <button
+          key="plan-history-fold"
+          type="button"
+          data-plan-history-fold=""
+          aria-expanded
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!camera.dragged()) setPlanHistoryOpen(false);
+          }}
+          title={`Fold ${history.stageIds.length} completed prior phases back into a compact history stack`}
+          style={{ left: btnRect.x, top: btnRect.y, height: btnRect.h }}
+          className="absolute inline-flex cursor-pointer items-center gap-1 rounded-ctl px-1.5 text-small font-semibold text-[var(--mute)] transition hover:bg-[var(--surface-2)] hover:text-[var(--ink)]"
+        >
+          <ChevronRight className="h-3 w-3 rotate-180" aria-hidden="true" />
+          <span>Fold {history.stageIds.length} completed</span>
+        </button>
+      );
+    }
+
+    const r = history.rect;
+    const faceH = r.h - STACK_OFFSET * 2;
+    const face: React.CSSProperties = { borderColor: 'var(--ink)', background: 'var(--surface-2)' };
+    const previewTitles = history.stageTitles.slice(0, 4);
+    const extraCount = Math.max(0, history.stageTitles.length - previewTitles.length);
+    const detailParts = [
+      `${history.stageIds.length} completed ${history.stageIds.length === 1 ? 'phase' : 'phases'}`,
+      `${history.doneCount} ${history.doneCount === 1 ? 'task' : 'tasks'} done`,
+      ...(history.reportCount > 0
+        ? [`${history.reportCount} ${history.reportCount === 1 ? 'report' : 'reports'}`]
+        : []),
+      ...(history.decisionCount > 0
+        ? [`${history.decisionCount} ${history.decisionCount === 1 ? 'decision' : 'decisions'}`]
+        : []),
+    ];
+    const tip = `${detailParts.join(' · ')} — click to expand inline`;
+    const lit = focusKey
+      ? history.stageIds.some((id) => highlightedKeys.has(`stage:${id}`))
+      : null;
+
+    return (
+      <div
+        key="plan-history-stack"
+        data-plan-history=""
+        data-plan-history-count={history.stageIds.length}
+        data-map-card=""
+        data-spotlight={lit === null ? undefined : lit ? 'on' : 'off'}
+        onClick={() => {
+          if (!camera.dragged()) setPlanHistoryOpen(true);
+        }}
+        title={tip}
+        style={{ left: r.x, top: r.y, width: r.w, height: r.h, opacity: lit === false ? 0.28 : 1 }}
+        className={`group absolute cursor-pointer ${cardMotion}`}
+      >
+        {[2, 1].map((n) => (
+          <div
+            key={n}
+            aria-hidden="true"
+            className="ph-map-card absolute"
+            style={{ ...face, left: n * 3, right: n * 3, top: n * STACK_OFFSET, height: faceH }}
+          />
+        ))}
+        <div
+          className="ph-map-card absolute inset-x-0 top-0 flex flex-col justify-between px-2 pb-2 pt-1.5 group-hover:border-[var(--accent)]"
+          style={{ ...face, height: faceH }}
+        >
+          <div className="space-y-1">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setPlanHistoryOpen(true);
+              }}
+              aria-expanded={false}
+              aria-label={tip}
+              title={tip}
+              className="flex w-full cursor-pointer items-center justify-between gap-1 text-left text-small font-semibold text-[var(--ink)]"
+            >
+              <span className="inline-flex min-w-0 items-center gap-1">
+                <CircleCheck className="h-3.5 w-3.5 shrink-0 text-[var(--ink)]" aria-hidden="true" />
+                <span className="truncate">Completed</span>
+              </span>
+              <span className="tabular shrink-0 text-small font-bold text-[var(--mute)]">
+                {history.stageIds.length}
+              </span>
+            </button>
+            <div className="tabular text-small text-[var(--mute)]">
+              {history.doneCount} {history.doneCount === 1 ? 'task' : 'tasks'} done
+            </div>
+            <ul className="space-y-0.5 pt-0.5 text-small text-[var(--mute)]">
+              {previewTitles.map((title, idx) => (
+                <li key={history.stageIds[idx]} className="flex items-center gap-1 truncate" title={title}>
+                  <Check className="h-2.5 w-2.5 shrink-0 text-[var(--faint)]" aria-hidden="true" />
+                  <span className="truncate">{title}</span>
+                </li>
+              ))}
+              {extraCount > 0 && (
+                <li className="tabular pl-3.5 text-small font-medium text-[var(--faint)]">
+                  +{extraCount} more
+                </li>
+              )}
+            </ul>
+          </div>
+          <div className="flex items-center justify-between pt-1 text-small font-semibold text-[var(--accent)]">
+            <span>Expand</span>
+            <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   const renderPlan = () => {
     if (!plan) return null;
     const { spine, total } = plan;
@@ -1992,12 +2184,30 @@ export function PlanView({
             );
           })}
         </svg>
-        {spine.marks.map((m, idx) => {
+        {spine.marks.map((m) => {
+          if (m.stageId === '__history__') {
+            return (
+              <div
+                key="mark:__history__"
+                className="absolute"
+                style={{ left: m.x - 10, top: spine.y - 10 }}
+                data-plan-history-mark={String(m.historyCount ?? 0)}
+                title={`${m.historyCount ?? 0} completed prior phases`}
+              >
+                <span
+                  className="inline-flex h-5 w-5 items-center justify-center rounded-full text-small font-bold"
+                  style={{ background: 'var(--ink)', color: 'var(--bg)' }}
+                >
+                  <Check className="h-3 w-3" aria-hidden="true" />
+                </span>
+              </div>
+            );
+          }
           const stage = stages.find((s) => s.id === m.stageId);
           if (!stage) return null;
           return (
             <div key={`mark:${m.stageId}`} className="absolute" style={{ left: m.x - 10, top: spine.y - 10 }} data-plan-mark={m.stageId}>
-              <PhaseMark status={stage.status} number={idx + 1} />
+              <PhaseMark status={stage.status} number={m.number} />
               {stage.targetDate && (
                 <span
                   className="tabular absolute bottom-full left-full mb-0.5 ml-1 whitespace-nowrap text-small text-[var(--mute)]"
@@ -2025,6 +2235,7 @@ export function PlanView({
         >
           {total.done} of {total.all} tasks done · {pct}%
         </div>
+        {renderPlanHistory()}
         {plan.piles.map((pile) => (
           <PlanPileFragment key={pile.key}>
             {pile.head && renderPlanPileHead(pile)}
@@ -2279,6 +2490,7 @@ export function PlanView({
       openPiles,
       listOn,
       planOpen,
+      planHistoryOpen,
     ],
   );
 

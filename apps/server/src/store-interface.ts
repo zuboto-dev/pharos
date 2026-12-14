@@ -453,7 +453,7 @@ export interface PharosStorePort {
     rawInput: UpdateDocumentFieldsInput,
     updatedBy?: string,
   ): MaybePromise<UpdateDocumentFieldsResult>;
-  togglePinDocument(docId: string): MaybePromise<PharosDocument>;
+  togglePinDocument(docId: string, pinned?: boolean): MaybePromise<PharosDocument>;
 
   createProject(rawInput: CreateProjectInput): MaybePromise<Project>;
   updateProject(idOrSlug: string, rawInput: UpdateProjectInput): MaybePromise<Project>;

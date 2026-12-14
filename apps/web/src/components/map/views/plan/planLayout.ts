@@ -39,20 +39,51 @@ export interface PlanPile {
   open: boolean;
 }
 
+export interface PlanHistory {
+  /** Compact left-edge Completed history stack rect when folded (or bounding rect of folded stages when expanded). */
+  rect: Rect;
+  /** IDs of completed prior stages folded into (or managed by) the history stack, in chronological order. */
+  stageIds: string[];
+  /** Titles of those completed prior stages, matching stageIds order. */
+  stageTitles: string[];
+  /** Total completed tasks across the folded stages. */
+  doneCount: number;
+  /** Total reports mapped to the folded stages. */
+  reportCount: number;
+  /** Total decisions mapped to the folded stages. */
+  decisionCount: number;
+  /** True while folded into the compact left-edge stack; false when expanded inline by the user. */
+  folded: boolean;
+  /** Top-left "Fold N completed" toggle button rect when expanded inline. */
+  foldButtonRect?: Rect;
+}
+
+export interface PlanSpineMark {
+  stageId: string;
+  x: number;
+  complete: boolean;
+  /** 1-based phase number in the full project stage sequence (0 for the folded Completed stack). */
+  number: number;
+  /** Present only on the folded Completed stack mark. */
+  historyCount?: number;
+}
+
 export interface PlanOverview {
-  /** The progress line on top: one mark per phase, a line between them. */
+  /** The progress line on top: one mark per visible phase (plus optional leading Completed stack), a line between them. */
   spine: {
     y: number;
-    marks: Array<{ stageId: string; x: number; complete: boolean }>;
+    marks: PlanSpineMark[];
     /** The phase the project is in now. */
     here?: { stageId: string; x: number };
   };
   /** "n of m tasks done" over the last phase. */
   total: { done: number; all: number; rect: Rect };
+  /** Compact left-edge Completed history stack for eligible prior completed stages. */
+  history?: PlanHistory;
   piles: PlanPile[];
   /** Each row's place by its key. */
   rowRects: Map<string, Rect>;
-  /** A member folded into a stack → the stack's place. */
+  /** A member folded into a stack (or Completed history) → the stack's place. */
   stackOf: Map<string, Rect>;
   legend: Rect;
 }
@@ -62,6 +93,13 @@ export type PlanMapLayout = MapLayout & { plan?: PlanOverview };
 export interface PlanLayoutInput extends LayoutInput {
   /** Piles opened in place by the person, by `<stageId>:<kind>`. */
   planOpen?: ReadonlySet<string>;
+  /** True when the user clicked to expand folded completed prior stages inline. */
+  planHistoryOpen?: boolean;
+  /**
+   * Safety guard: stage IDs that must NEVER be auto-folded into the Completed history stack
+   * (e.g., stages with waiting owner comments, unread reports, active selection, or changed items).
+   */
+  unsafeStageIds?: ReadonlySet<string>;
   currentStageId?: string;
 }
 
@@ -88,6 +126,12 @@ export const PLAN_ROWS_MAX = 12;
 export const PLAN_W_DONE = 148;
 export const PLAN_W_OPEN = 196;
 export const PLAN_W_MOST = 240;
+/** Compact left-edge Completed history stack width (~120 px). */
+export const PLAN_W_HISTORY = 128;
+/** Auto-fold completed prior stages once at least this many accumulate (or >= 2 on 6+ stage plans). */
+export const PLAN_AUTO_FOLD_MIN_DONE = 3;
+export const PLAN_AUTO_FOLD_TOTAL_STAGES = 6;
+const PLAN_HISTORY_STAGE_PREVIEW_MAX = 4;
 
 /** A phase's width: narrow with nothing open; wider the more open work it holds. */
 export function planStageWidth(open: number, maxOpen: number): number {
@@ -119,26 +163,124 @@ export function computePlanLayout(input: PlanLayoutInput): PlanMapLayout {
     else byStage.set(i.stageId, [i]);
   }
   const openCount = (stageId: string) => (byStage.get(stageId) ?? []).filter(notDone).length;
+  const hasOpenDecision = (stageId: string) =>
+    (stageRelated.get(stageId)?.decisions ?? []).some((d) => d.status === 'open');
   const maxOpen = Math.max(0, ...stages.map((s) => openCount(s.id)));
 
-  const marks: PlanOverview['spine']['marks'] = [];
+  // Determine eligible completed prior stages before the first active/upcoming/open stage.
+  // Any stage with open tasks, open decisions, waiting owner items, or unread alerts is
+  // excluded by the safety guard so it always surfaces visibly on the canvas.
+  const firstLiveRaw = stages.findIndex(
+    (s) =>
+      s.status !== 'done' ||
+      s.id === input.currentStageId ||
+      openCount(s.id) > 0 ||
+      hasOpenDecision(s.id),
+  );
+  const firstLiveIdx = firstLiveRaw === -1 ? Math.max(0, stages.length - 1) : firstLiveRaw;
+  const priorDoneStages = stages.slice(0, firstLiveIdx).filter(
+    (s) =>
+      s.status === 'done' &&
+      s.id !== input.currentStageId &&
+      openCount(s.id) === 0 &&
+      !hasOpenDecision(s.id) &&
+      !input.unsafeStageIds?.has(s.id),
+  );
+  const qualifiesForHistory =
+    priorDoneStages.length >= PLAN_AUTO_FOLD_MIN_DONE ||
+    (stages.length >= PLAN_AUTO_FOLD_TOTAL_STAGES && priorDoneStages.length >= 2);
+  const foldedStageIds =
+    qualifiesForHistory && !input.planHistoryOpen
+      ? new Set(priorDoneStages.map((s) => s.id))
+      : new Set<string>();
+
+  const stageNumberById = new Map(stages.map((s, idx) => [s.id, idx + 1]));
+  const marks: PlanSpineMark[] = [];
   let here: PlanOverview['spine']['here'];
   let x = PAD_X;
   let bottom = HEAD_Y + PLAN_HEAD_H;
   let doneAll = 0;
   let all = 0;
+  let history: PlanHistory | undefined;
 
+  if (qualifiesForHistory) {
+    let histDone = 0;
+    let histReports = 0;
+    let histDecisions = 0;
+    for (const s of priorDoneStages) {
+      const its = byStage.get(s.id) ?? [];
+      const rel = stageRelated.get(s.id);
+      histDone += its.filter((i) => !notDone(i)).length;
+      histReports += rel?.docs.length ?? 0;
+      histDecisions += rel?.decisions.length ?? 0;
+    }
+
+    if (foldedStageIds.size > 0) {
+      const previewLines = Math.min(PLAN_HISTORY_STAGE_PREVIEW_MAX, priorDoneStages.length);
+      const extraOverflowLine = priorDoneStages.length > PLAN_HISTORY_STAGE_PREVIEW_MAX ? 16 : 0;
+      const histH = Math.max(PLAN_HEAD_H + 34, 86 + previewLines * 17 + extraOverflowLine + STACK_EXTRA);
+      const histRect: Rect = { x, y: HEAD_Y, w: PLAN_W_HISTORY, h: histH };
+      history = {
+        rect: histRect,
+        stageIds: priorDoneStages.map((s) => s.id),
+        stageTitles: priorDoneStages.map((s) => s.title),
+        doneCount: histDone,
+        reportCount: histReports,
+        decisionCount: histDecisions,
+        folded: true,
+      };
+      marks.push({
+        stageId: '__history__',
+        x: x + PLAN_W_HISTORY / 2,
+        complete: true,
+        number: 0,
+        historyCount: priorDoneStages.length,
+      });
+      for (const s of priorDoneStages) {
+        const its = byStage.get(s.id) ?? [];
+        const rel = stageRelated.get(s.id);
+        doneAll += its.filter((i) => !notDone(i)).length;
+        all += its.length;
+        stackOf.set(`stage:${s.id}`, histRect);
+        for (const it of its) stackOf.set(`item:${it.id}`, histRect);
+        for (const dec of rel?.decisions ?? []) stackOf.set(`decision:${dec.id}`, histRect);
+        for (const doc of rel?.docs ?? []) stackOf.set(`doc:${doc.id}`, histRect);
+      }
+      bottom = Math.max(bottom, HEAD_Y + histH + 8);
+      x += PLAN_W_HISTORY + GAP;
+    } else {
+      history = {
+        rect: { x: PAD_X, y: HEAD_Y, w: PLAN_W_HISTORY, h: PLAN_HEAD_H },
+        stageIds: priorDoneStages.map((s) => s.id),
+        stageTitles: priorDoneStages.map((s) => s.title),
+        doneCount: histDone,
+        reportCount: histReports,
+        decisionCount: histDecisions,
+        folded: false,
+        foldButtonRect: { x: PAD_X, y: 0, w: 184, h: 20 },
+      };
+    }
+  }
+
+  let lastVisibleHead: Rect | undefined;
   for (const stage of stages) {
+    if (foldedStageIds.has(stage.id)) continue;
     const w = planStageWidth(openCount(stage.id), maxOpen);
     const head = { x, y: HEAD_Y, w, h: PLAN_HEAD_H };
     stageRects.set(stage.id, head);
+    lastVisibleHead = head;
     markable.add(`stage:${stage.id}`);
     const its = byStage.get(stage.id) ?? [];
     const done = its.filter((i) => !notDone(i));
     doneAll += done.length;
     all += its.length;
     const cx = x + w / 2;
-    marks.push({ stageId: stage.id, x: cx, complete: its.length > 0 && done.length === its.length });
+    marks.push({
+      stageId: stage.id,
+      x: cx,
+      complete: its.length > 0 && done.length === its.length,
+      number: stageNumberById.get(stage.id) ?? marks.length + 1,
+    });
     if (stage.id === input.currentStageId) here = { stageId: stage.id, x: cx };
 
     const rel = stageRelated.get(stage.id);
@@ -218,14 +360,23 @@ export function computePlanLayout(input: PlanLayoutInput): PlanMapLayout {
   }
 
   const width = Math.max(760, x - GAP + PAD_X);
-  const lastHead = stages.length > 0 ? stageRects.get(stages[stages.length - 1]!.id) : undefined;
+  const lastHead = lastVisibleHead;
+  const minTotalX = history && !history.folded ? PAD_X + 196 : PAD_X;
   const total = {
     done: doneAll,
     all,
-    rect: lastHead ? { x: lastHead.x + lastHead.w - 240, y: 0, w: 240, h: 16 } : { x: PAD_X, y: 0, w: 240, h: 16 },
+    rect: lastHead ? { x: Math.max(minTotalX, lastHead.x + lastHead.w - 240), y: 0, w: 240, h: 16 } : { x: minTotalX, y: 0, w: 240, h: 16 },
   };
   const legend = { x: PAD_X, y: bottom + 8, w: width - PAD_X * 2, h: 16 };
-  const plan: PlanOverview = { spine: { y: SPINE_Y, marks, here }, total, piles, rowRects, stackOf, legend };
+  const plan: PlanOverview = {
+    spine: { y: SPINE_Y, marks, here },
+    total,
+    ...(history ? { history } : {}),
+    piles,
+    rowRects,
+    stackOf,
+    legend,
+  };
 
   return {
     layer: 1,

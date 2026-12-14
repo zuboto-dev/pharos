@@ -180,6 +180,44 @@ export function useOwnerActions() {
     [saveArchived, titleOf],
   );
 
+  /** Bulk archives or restores multiple reports or tasks with a single Undo action. */
+  const setArchivedMany = useCallback(
+    async (kind: OwnerThing, ids: readonly string[], on: boolean) => {
+      const unique = [...new Set(ids)];
+      if (unique.length === 0) return false;
+      const saveMany = (nextOn: boolean) =>
+        run(
+          (d) => {
+            const at = nextOn ? new Date().toISOString() : null;
+            return unique.reduce((acc, id) => archived(acc, kind, id, at), d);
+          },
+          async () => {
+            // Bounded concurrency avoids saturating SQLite write locks on large selections
+            const BATCH = 8;
+            for (let i = 0; i < unique.length; i += BATCH) {
+              await Promise.all(
+                unique.slice(i, i + BATCH).map((id) =>
+                  send('POST', `/api/${PATH[kind]}/${encodeURIComponent(id)}/archive`, {
+                    archived: nextOn,
+                  }),
+                ),
+              );
+            }
+          },
+        );
+      const ok = await saveMany(on);
+      if (ok) {
+        const noun = kind === 'report' ? (unique.length === 1 ? 'report' : 'reports') : (unique.length === 1 ? 'task' : 'tasks');
+        sidebarLayer.showUndo({
+          label: `${on ? 'Archived' : 'Unarchived'} ${unique.length} ${noun}`,
+          undo: async () => void (await saveMany(!on)),
+        });
+      }
+      return ok;
+    },
+    [run],
+  );
+
   const saveTopic = useCallback(
     (projectId: string, from: string, to: string) => {
       const move = <T extends { projectId: string; folder: string; topic?: string }>(row: T): T =>
@@ -236,5 +274,5 @@ export function useOwnerActions() {
     [run],
   );
 
-  return { rename, remove, removeFile, setArchived, renameTopic };
+  return { rename, remove, removeFile, setArchived, setArchivedMany, renameTopic };
 }

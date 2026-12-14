@@ -4468,12 +4468,12 @@ export class PharosStore implements PharosStorePort {
     });
   }
 
-  togglePinDocument(docId: string): PharosDocument {
+  togglePinDocument(docId: string, pinned?: boolean): PharosDocument {
     const row = this.db.prepare('SELECT * FROM documents WHERE id = ?').get(docId) as
       RawDocumentRow | undefined;
     if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
 
-    const nextPinned = row.pinned === 1 ? 0 : 1;
+    const nextPinned = typeof pinned === 'boolean' ? (pinned ? 1 : 0) : row.pinned === 1 ? 0 : 1;
     this.db.prepare('UPDATE documents SET pinned = ? WHERE id = ?').run(nextPinned, docId);
     const updated = this.db
       .prepare('SELECT * FROM documents WHERE id = ?')

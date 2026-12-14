@@ -119,6 +119,7 @@ interface WorkspaceContextValue {
 
   // Interactive mutations (persisted to local SQLite when connected; localStorage fallback offline)
   togglePinDocument: (docId: string) => void;
+  unpinDocuments: (docIds: readonly string[]) => Promise<void>;
   answerDecision: (decisionId: string, optionId: string, note?: string) => void;
   deferDecision: (decisionId: string, note?: string) => void;
   declineDecision: (decisionId: string, note?: string) => void;
@@ -689,6 +690,57 @@ export function WorkspaceProvider({
     [pushToast, refreshFromServer, track],
   );
 
+  const unpinDocuments = useCallback(
+    async (docIds: readonly string[]) => {
+      const unique = [...new Set(docIds)];
+      if (unique.length === 0) return;
+      const targetSet = new Set(unique);
+      setData((prev) => ({
+        ...prev,
+        documents: prev.documents.map((d) =>
+          targetSet.has(d.id) && d.pinned ? { ...d, pinned: false } : d,
+        ),
+      }));
+      if (modeRef.current !== 'server') {
+        pushToast(
+          unique.length === 1 ? 'Report unpinned' : `Unpinned ${unique.length} reports`,
+          'info',
+        );
+        return;
+      }
+      const work = (async () => {
+        let failed = 0;
+        const BATCH = 8;
+        for (let i = 0; i < unique.length; i += BATCH) {
+          const results = await Promise.allSettled(
+            unique.slice(i, i + BATCH).map((id) =>
+              fetch(`/api/documents/${encodeURIComponent(id)}/pin`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ pinned: false }),
+              }),
+            ),
+          );
+          for (const r of results) {
+            if (r.status === 'rejected' || !r.value.ok) failed += 1;
+          }
+        }
+        await refreshFromServer();
+        if (failed > 0) {
+          pushToast(`Could not unpin ${failed} ${failed === 1 ? 'report' : 'reports'}`, 'info');
+        } else {
+          pushToast(
+            unique.length === 1 ? 'Report unpinned' : `Unpinned ${unique.length} reports`,
+            'info',
+          );
+        }
+      })();
+      track('pin:bulk', work);
+      await work;
+    },
+    [pushToast, refreshFromServer, track],
+  );
+
   const answerDecision = useCallback(
     (decisionId: string, optionId: string, note?: string) => {
       const now = new Date().toISOString();
@@ -1141,6 +1193,7 @@ export function WorkspaceProvider({
       getDocument,
       loadDocumentHtml,
       togglePinDocument,
+      unpinDocuments,
       answerDecision,
       deferDecision,
       declineDecision,
@@ -1184,6 +1237,7 @@ export function WorkspaceProvider({
       getDocument,
       loadDocumentHtml,
       togglePinDocument,
+      unpinDocuments,
       answerDecision,
       deferDecision,
       declineDecision,

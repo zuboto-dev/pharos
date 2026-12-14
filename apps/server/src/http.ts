@@ -1151,12 +1151,21 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       return;
     }
 
-    // ── Documents Pin Toggle ────────────────────────────────────────────────
+    // ── Documents Pin Toggle (optional explicit { pinned: boolean } for idempotent bulk updates) ──
     const pinMatch = pathname.match(/^\/api\/documents\/([^/]+)\/pin$/);
     if (pinMatch && method === 'POST') {
       assertEmptyOrJsonContentType(req);
+      const body = await readJsonBody(req, { requireJsonContentType: false });
+      let explicitPinned: boolean | undefined;
+      if (body && typeof body === 'object' && 'pinned' in body) {
+        const rawPinned = (body as { pinned?: unknown }).pinned;
+        if (rawPinned !== undefined && typeof rawPinned !== 'boolean') {
+          throw new PharosStoreError('pinned must be a boolean', 400);
+        }
+        explicitPinned = rawPinned;
+      }
       const docId = decodeURIComponent(pinMatch[1]!);
-      const updated = await store.togglePinDocument(docId);
+      const updated = await store.togglePinDocument(docId, explicitPinned);
       sseHub.broadcast('document_pin_toggled', {
         projectId: updated.projectId,
         entityId: updated.id,

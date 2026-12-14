@@ -184,6 +184,64 @@ export function detectInstalledAgentClients(userHome: string): SupportedAgentCli
   return found;
 }
 
+export interface LocalAgentSetupSummary {
+  detected: SupportedAgentClient[];
+  configured: SupportedAgentClient[];
+}
+
+function readJsonMcpConfigured(filePath: string): boolean {
+  try {
+    if (!existsSync(filePath)) return false;
+    if (lstatSync(filePath).isSymbolicLink()) return false;
+    const parsed = JSON.parse(readFileSync(filePath, 'utf-8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const servers = (parsed as { mcpServers?: unknown }).mcpServers;
+    return Boolean(
+      servers &&
+        typeof servers === 'object' &&
+        !Array.isArray(servers) &&
+        Object.prototype.hasOwnProperty.call(servers, 'pharos'),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function readCodexConfigured(filePath: string): boolean {
+  try {
+    if (!existsSync(filePath)) return false;
+    if (lstatSync(filePath).isSymbolicLink()) return false;
+    const raw = readFileSync(filePath, 'utf-8');
+    return raw.includes(CODEX_MCP_BEGIN) || hasUnmanagedCodexPharosEntry(raw);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read-only inspection of locally installed agent clients and whether Pharos MCP is already
+ * registered in their user config files. Never follows symlinks or throws on corrupt configs.
+ */
+export function inspectLocalAgentSetup(userHome: string = homedir()): LocalAgentSetupSummary {
+  const detected = detectInstalledAgentClients(userHome);
+  const configured: SupportedAgentClient[] = [];
+  for (const client of detected) {
+    if (
+      client === 'antigravity' &&
+      readJsonMcpConfigured(join(userHome, '.gemini', 'config', 'mcp_config.json'))
+    ) {
+      configured.push(client);
+    } else if (client === 'claude' && readJsonMcpConfigured(join(userHome, '.claude.json'))) {
+      configured.push(client);
+    } else if (client === 'codex' && readCodexConfigured(join(userHome, '.codex', 'config.toml'))) {
+      configured.push(client);
+    } else if (client === 'cursor' && readJsonMcpConfigured(join(userHome, '.cursor', 'mcp.json'))) {
+      configured.push(client);
+    }
+  }
+  return { detected, configured };
+}
+
 export function upsertManagedBlock(
   existing: string,
   beginMarker: string,

@@ -21,6 +21,7 @@ import {
   unreadCountTooltip,
   unreadReportCount,
 } from '../lib/changes';
+import { useOnboardingTour } from '../state/onboardingTour';
 import { useWorkspace } from '../state/workspace';
 import { useCollapsedGroups } from '../lib/projectGroups';
 import { buildSidebarTree, liveProjects, showsSectionHeader, type TreeEntry } from '../lib/sidebarTree';
@@ -30,6 +31,7 @@ import type { Project } from '@pharos/schema';
 
 export function PortfolioPage() {
   const { data, today, ownProjectCount } = useWorkspace();
+  const tour = useOnboardingTour();
 
   const waiting = waitingCounts(data);
   // Archived projects are kept (the sidebar's Archived drawer) but not shown or counted here
@@ -238,8 +240,9 @@ export function PortfolioPage() {
     ...e.children.map((c) => projectRow(c, true, inGroup)),
   ];
 
-  // No project of their own yet: the first screen instead of the Portfolio.
-  if (ownProjectCount === 0) {
+  // No project of their own yet: the first screen instead of the Portfolio (except during an
+  // active interactive tour, which reveals starter projects so Step 1 can spotlight real rows).
+  if (ownProjectCount === 0 && !tour.active) {
     return (
       <>
         <TopBar crumbs={[{ label: 'Portfolio' }]} />
@@ -256,7 +259,7 @@ export function PortfolioPage() {
       <div className={`${PAGE_COLUMN} py-7`}>
         <h1 className="ph-title">Portfolio</h1>
 
-        <FirstRunDone />
+        {ownProjectCount > 0 && <FirstRunDone />}
         {projects.length > 0 && (
           <>
             {/* Three numbers, each shown once on this screen: no boxes, a rule above */}

@@ -61,6 +61,12 @@ import {
   parseImportRoots,
 } from './paths.js';
 import { parseSearchQueryParams } from './search.js';
+import {
+  inspectLocalAgentSetup,
+  runSetupCommand,
+  SUPPORTED_AGENT_CLIENTS,
+  type SupportedAgentClient,
+} from './setup.js';
 
 const MAX_JSON_BODY_BYTES = 35 * 1024 * 1024; // Supports 25 MB base64 file uploads
 const MAX_BINARY_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB raw binary stream uploads (e.g. MP4/WebM)
@@ -163,6 +169,9 @@ const STATIC_MIME: Record<string, string> = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
   '.ico': 'image/x-icon',
   '.json': 'application/json; charset=utf-8',
   '.woff2': 'font/woff2',
@@ -209,6 +218,7 @@ async function sendBodyMaybeGzip(
   headers: Record<string, string>,
   payload: string | Buffer,
 ): Promise<void> {
+  const isHead = req?.method === 'HEAD';
   const rawBuf = typeof payload === 'string' ? Buffer.from(payload, 'utf-8') : payload;
   if (rawBuf.byteLength >= MIN_GZIP_BYTES) {
     const nextHeaders: Record<string, string> = { ...headers, Vary: 'Accept-Encoding' };
@@ -218,16 +228,16 @@ async function sendBodyMaybeGzip(
       nextHeaders['Content-Encoding'] = 'gzip';
       nextHeaders['Content-Length'] = String(gz.byteLength);
       res.writeHead(status, nextHeaders);
-      res.end(gz);
+      res.end(isHead ? undefined : gz);
       return;
     }
     nextHeaders['Content-Length'] = String(rawBuf.byteLength);
     res.writeHead(status, nextHeaders);
-    res.end(rawBuf);
+    res.end(isHead ? undefined : rawBuf);
     return;
   }
   res.writeHead(status, { ...headers, 'Content-Length': String(rawBuf.byteLength) });
-  res.end(rawBuf);
+  res.end(isHead ? undefined : rawBuf);
 }
 
 function slimWorkspaceFallback(ws: WorkspaceData): WorkspaceData {
@@ -481,9 +491,47 @@ async function tryServeStatic(
     if (COMPRESSIBLE_STATIC_EXTS.has(ext)) {
       await sendBodyMaybeGzip(req, res, 200, headers, content);
     } else {
-      headers['Content-Length'] = String(content.byteLength);
-      res.writeHead(200, headers);
-      res.end(content);
+      const isHead = req.method === 'HEAD';
+      const total = content.byteLength;
+      headers['Accept-Ranges'] = 'bytes';
+      // RFC 9110 §14.2 & §13.1.5: HEAD must ignore Range, and without validators an If-Range
+      // cannot match so we fall back to sending the full 200 representation.
+      const hasIfRange = req.headers['if-range'] !== undefined;
+      const rangeHeader =
+        !isHead && !hasIfRange && typeof req.headers.range === 'string'
+          ? req.headers.range.trim()
+          : '';
+      const rangeMatch = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
+      if (rangeMatch && total > 0 && (rangeMatch[1] !== '' || rangeMatch[2] !== '')) {
+        let start: number;
+        let end: number;
+        if (rangeMatch[1] === '') {
+          const suffix = Number(rangeMatch[2]);
+          start = Math.max(0, total - suffix);
+          end = total - 1;
+        } else {
+          start = Number(rangeMatch[1]);
+          end = rangeMatch[2] === '' ? total - 1 : Math.min(total - 1, Number(rangeMatch[2]));
+        }
+        if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
+          res.writeHead(416, {
+            'Content-Range': `bytes */${total}`,
+            'Accept-Ranges': 'bytes',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end();
+          return true;
+        }
+        const slice = content.subarray(start, end + 1);
+        headers['Content-Range'] = `bytes ${start}-${end}/${total}`;
+        headers['Content-Length'] = String(slice.byteLength);
+        res.writeHead(206, headers);
+        res.end(slice);
+      } else {
+        headers['Content-Length'] = String(total);
+        res.writeHead(200, headers);
+        res.end(isHead ? undefined : content);
+      }
     }
     return true;
   }
@@ -525,7 +573,20 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
   const allowUnauthenticatedLan =
     options.allowUnauthenticatedLan ?? process.env['PHAROS_ALLOW_UNAUTHENTICATED_LAN'] === '1';
   let boundHost = '127.0.0.1';
+  let boundPort = 4310;
   const sseHub = new SseHub(store);
+
+  function isLoopbackLocalSetupAllowed(req: IncomingMessage): boolean {
+    if (!isLoopbackHost(boundHost)) return false;
+    // Never write unauthenticated localhost configs when auth or custom allowedHosts are active
+    if (authEnabled || allowedHosts.length > 0) return false;
+    if (process.env['PHAROS_DISABLE_LOCAL_SETUP'] === '1') return false;
+    if (req.headers['x-forwarded-for'] || req.headers['x-forwarded-host'] || req.headers['forwarded']) {
+      return false;
+    }
+    const remote = req.socket?.remoteAddress ?? '';
+    return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  }
   const hasCustomAgentConnection = Boolean(
     store.readAgentConnection && store.recordAgentConnection,
   );
@@ -857,6 +918,77 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         return;
       }
       sendJson(res, 200, fallbackAgentConnection);
+      return;
+    }
+
+    if (pathname === '/api/local-agents' && method === 'GET') {
+      if (!isLoopbackLocalSetupAllowed(req)) {
+        sendJson(res, 200, { available: false, detected: [], configured: [] });
+        return;
+      }
+      const summary = inspectLocalAgentSetup();
+      sendJson(res, 200, { available: true, ...summary });
+      return;
+    }
+
+    if (pathname === '/api/local-agents/connect' && method === 'POST') {
+      if (!isLoopbackLocalSetupAllowed(req)) {
+        sendJson(res, 403, {
+          error: 'Local agent auto-connect is only available on loopback local Pharos instances.',
+        });
+        return;
+      }
+      assertEmptyOrJsonContentType(req);
+      const rawBody = (await readJsonBody(req)) as { agents?: unknown };
+      let requestedAgents: SupportedAgentClient[] | undefined;
+      if (rawBody?.agents !== undefined) {
+        if (!Array.isArray(rawBody.agents)) {
+          sendJson(res, 400, { error: 'agents must be an array of supported client names.' });
+          return;
+        }
+        if (rawBody.agents.length === 0) {
+          sendJson(res, 400, { error: 'agents cannot be empty.' });
+          return;
+        }
+        const allowed = new Set<string>(SUPPORTED_AGENT_CLIENTS);
+        const invalid = rawBody.agents.filter((a) => typeof a !== 'string' || !allowed.has(a));
+        if (invalid.length > 0) {
+          sendJson(res, 400, { error: `Unsupported agent client(s): ${invalid.join(', ')}` });
+          return;
+        }
+        requestedAgents = [...new Set(rawBody.agents as SupportedAgentClient[])];
+      }
+      const before = inspectLocalAgentSetup();
+      const detectedSet = new Set(before.detected);
+      const configuredSet = new Set(before.configured);
+      // Only wire detected, unconfigured clients so undetected clients are never scaffolded and
+      // existing remote/custom MCP URLs are never clobbered.
+      const targetClients = (requestedAgents ?? before.detected).filter(
+        (c) => detectedSet.has(c) && !configuredSet.has(c),
+      );
+      if (targetClients.length === 0) {
+        sendJson(res, 200, {
+          ok: true,
+          available: true,
+          connected: [],
+          ...before,
+        });
+        return;
+      }
+      const hostForUrl = boundHost.includes(':') ? `[${boundHost}]` : boundHost;
+      const localMcpUrl = `http://${hostForUrl}:${boundPort}/mcp`;
+      const result = runSetupCommand({
+        agents: targetClients,
+        url: localMcpUrl,
+        writeOut: () => undefined,
+      });
+      const summary = inspectLocalAgentSetup();
+      sendJson(res, 200, {
+        ok: true,
+        available: true,
+        connected: result.targetClients,
+        ...summary,
+      });
       return;
     }
 
@@ -1554,7 +1686,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     }
 
     // ── Static Desktop Web App (Production) ─────────────────────────────────
-    if (staticDir && method === 'GET' && !pathname.startsWith('/api/')) {
+    if (staticDir && (method === 'GET' || method === 'HEAD') && !pathname.startsWith('/api/')) {
       if (await tryServeStatic(staticDir, pathname, { envLabel, version, commitSha }, req, res))
         return;
     }
@@ -1584,6 +1716,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           server.removeListener('error', rejectListen);
           const addr = server.address();
           const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+          boundPort = actualPort;
           resolveListen({
             port: actualPort,
             host,

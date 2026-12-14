@@ -5,6 +5,7 @@ import { AgentsPage } from './pages/AgentsPage';
 import { BookmarksPage } from './pages/BookmarksPage';
 import { GuidesPage } from './pages/GuidesPage';
 import { NeedsYouPage } from './pages/NeedsYouPage';
+import { OnboardingPage } from './pages/OnboardingPage';
 import { PortfolioPage } from './pages/PortfolioPage';
 import { ProjectProgressPage } from './pages/ProjectProgressPage';
 import { ReportReaderPage } from './pages/ReportReaderPage';
@@ -29,6 +30,7 @@ export function App() {
               <Route path="/inbox" element={<NeedsYouPage />} />
               <Route path="/settings" element={<SettingsPage />} />
               <Route path="/guides" element={<GuidesPage />} />
+              <Route path="/onboarding" element={<OnboardingPage />} />
               <Route path="/bookmarks" element={<BookmarksPage />} />
               <Route path="/agents" element={<AgentsPage />} />
               <Route path="/projects/:projectId" element={<ProjectProgressPage />} />

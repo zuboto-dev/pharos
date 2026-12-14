@@ -1,5 +1,19 @@
-import { ArrowRight, Copy, Crosshair, Eye, Link2, Plug, Search, X } from 'lucide-react';
+import { useState } from 'react';
+import {
+  ArrowRight,
+  Compass,
+  Copy,
+  Crosshair,
+  Eye,
+  Link2,
+  Play,
+  Plug,
+  Search,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { Link, useNavigate } from 'react-router';
+import { ExampleVideoModal } from '../components/ExampleVideoModal';
 import { CopyBlock, FIRST_PROJECT_PROMPT } from '../components/FirstRunPanel';
 import {
   ProjectStatusLegend,
@@ -7,6 +21,7 @@ import {
   TaskStatusLegend,
 } from '../components/MarkLegends';
 import { MorePage, MoreRow, MoreSection } from '../components/MorePage';
+import { onboardingTour } from '../state/onboardingTour';
 import { useWorkspace } from '../state/workspace';
 
 function Keys({ keys }: { keys: string[] }) {
@@ -29,6 +44,7 @@ function Keys({ keys }: { keys: string[] }) {
 export function GuidesPage() {
   const { exampleProjectId, setSamplesHidden } = useWorkspace();
   const navigate = useNavigate();
+  const [videoOpen, setVideoOpen] = useState(false);
 
   return (
     <MorePage title="Guides">
@@ -84,6 +100,58 @@ export function GuidesPage() {
             </Link>
           }
         />
+        <MoreRow
+          icon={<Sparkles className="h-4 w-4" />}
+          label="Onboarding & setup guide"
+          value="Revisit the full Start with Pharos setup screen anytime"
+          dataAttrs={{ 'data-guide': 'onboarding' }}
+          actions={
+            <Link
+              to="/onboarding"
+              title="Open onboarding page"
+              aria-label="Open onboarding page"
+              className="ph-icon-btn ph-press"
+            >
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
+          }
+        />
+        <MoreRow
+          icon={<Play className="h-4 w-4" />}
+          label="Example usage walkthrough video"
+          value="21s clip: prompt → live Plan → visual brief → 1-click Inbox decision"
+          dataAttrs={{ 'data-guide': 'video' }}
+          actions={
+            <button
+              type="button"
+              data-watch-example-video=""
+              title="Watch 21s example usage"
+              aria-label="Watch 21s example usage"
+              className="ph-icon-btn ph-press"
+              onClick={() => setVideoOpen(true)}
+            >
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          }
+        />
+        <MoreRow
+          icon={<Compass className="h-4 w-4" />}
+          label="Interactive product tour"
+          value="5-step guided walkthrough across Portfolio, Plan, Library, Inbox, and ⌘K"
+          dataAttrs={{ 'data-guide': 'tour' }}
+          actions={
+            <button
+              type="button"
+              data-tour-start=""
+              title="Start interactive tour"
+              aria-label="Start interactive tour"
+              className="ph-icon-btn ph-press"
+              onClick={() => onboardingTour.start()}
+            >
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          }
+        />
         {exampleProjectId && (
           <MoreRow
             icon={<Eye className="h-4 w-4" />}
@@ -125,6 +193,11 @@ export function GuidesPage() {
           </div>
         </div>
       </section>
+      <ExampleVideoModal
+        open={videoOpen}
+        onClose={() => setVideoOpen(false)}
+        onStartTour={() => onboardingTour.start()}
+      />
     </MorePage>
   );
 }

@@ -11,15 +11,21 @@ import {
   setupCommand,
 } from './components/FirstRunPanel';
 import { INITIAL_WORKSPACE } from './data/fixtures';
+import { GuidesPage } from './pages/GuidesPage';
 import { NeedsYouPage } from './pages/NeedsYouPage';
+import { OnboardingPage } from './pages/OnboardingPage';
 import { PortfolioPage } from './pages/PortfolioPage';
+import { SettingsPage } from './pages/SettingsPage';
+import { onboardingTour, TOUR_DONE_KEY } from './state/onboardingTour';
 import { WorkspaceProvider } from './state/workspace';
 
 afterEach(() => {
+  onboardingTour.reset();
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   window.localStorage.clear();
+  window.sessionStorage.clear();
 });
 
 const emptyWorkspace: WorkspaceData = {
@@ -47,15 +53,26 @@ function onlySamples(): WorkspaceData {
   };
 }
 
-function renderOnboarding(data: WorkspaceData, mode?: 'server') {
+function renderOnboarding(
+  data: WorkspaceData,
+  mode?: 'server',
+  initialEntries: string[] = ['/'],
+) {
   return render(
     <WorkspaceProvider initialData={data} initialConnectionMode={mode} agentPollMs={20}>
-      <MemoryRouter initialEntries={['/']}>
+      <MemoryRouter initialEntries={initialEntries}>
         <Routes>
           <Route element={<AppShell />}>
             <Route path="/" element={<PortfolioPage />} />
             <Route path="/inbox" element={<NeedsYouPage />} />
+            <Route path="/guides" element={<GuidesPage />} />
+            <Route path="/onboarding" element={<OnboardingPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
             <Route path="/projects/:projectId" element={<div data-testid="project-route" />} />
+            <Route
+              path="/projects/:projectId/docs"
+              element={<div data-testid="library-route" />}
+            />
             <Route
               path="/projects/:projectId/docs/:docId"
               element={<div data-testid="report-route" />}
@@ -175,7 +192,7 @@ describe('First-time onboarding alignment with pnpm pharos setup', () => {
     expect(window.localStorage.getItem('pharos-v2-hide-samples')).toBe('1');
   });
 
-  it('lets a user peek at Step 2 prompt before connection and reopen Step 1 after connection', async () => {
+  it('always shows Step 2 prompt before connection and lets a user reopen Step 1 after connection', async () => {
     let connectedAt: string | null = null;
     vi.stubGlobal(
       'fetch',
@@ -193,11 +210,11 @@ describe('First-time onboarding alignment with pnpm pharos setup', () => {
     renderOnboarding(emptyWorkspace, 'server');
     await screen.findByRole('combobox', { name: /Agent/ });
 
-    // Before connection: Step 2 prompt is collapsed, but expandable for lazy-connecting clients.
+    // Before connection: Step 2 prompt is ALREADY visible with zero extra clicks.
     const step2 = document.querySelector('[data-step="2"]') as HTMLElement;
-    expect(within(step2).queryByText(/Use Pharos to set up a project/)).toBeNull();
-    fireEvent.click(within(step2).getByRole('button', { name: 'Show prompt' }));
+    expect(within(step2).getByText(/Use Pharos to set up a project/)).toBeTruthy();
     expect(within(step2).getByText(/visual brief on where it stands/)).toBeTruthy();
+    expect(within(step2).queryByRole('button', { name: /Show prompt/ })).toBeNull();
 
     // Once Antigravity connects: Step 1 marks done, Step 2 becomes active, and "Add another" reopens setup.
     connectedAt = '2026-12-12T10:00:00.000Z';
@@ -208,6 +225,25 @@ describe('First-time onboarding alignment with pnpm pharos setup', () => {
 
     fireEvent.click(within(step1).getByRole('button', { name: 'Add another' }));
     expect(within(step1).getByRole('combobox', { name: /Agent/ })).toBeTruthy();
+  });
+
+  it('opens the 21s example usage video modal from FirstRunPanel and hands off cleanly to the interactive tour', async () => {
+    renderOnboarding(onlySamples());
+    fireEvent.click(document.querySelector('[data-watch-example-video]')!);
+    const dialog = screen.getByRole('dialog', { name: 'Pharos example usage walkthrough' });
+    expect(dialog).toBeTruthy();
+    expect(within(dialog).getByRole('button', { name: /1\. Kick off from chat/ })).toBeTruthy();
+    expect(within(dialog).getByRole('button', { name: /2\. Visual briefs/ })).toBeTruthy();
+    expect(within(dialog).getByRole('button', { name: /3\. Decide & cite/ })).toBeTruthy();
+
+    // Clicking "Try the interactive tour now" closes the video modal and launches Step 1 of the tour
+    fireEvent.click(within(dialog).getByRole('button', { name: /Try the interactive tour now/ }));
+    await waitFor(() => {
+      expect(document.querySelector('[data-example-video-modal]')).toBeNull();
+      expect(document.querySelector('[data-onboarding-tour]')?.getAttribute('data-tour-step')).toBe(
+        'portfolio',
+      );
+    });
   });
 
   it('links directly to the first live visual brief in FirstRunDone once a project and brief arrive', () => {
@@ -230,5 +266,260 @@ describe('First-time onboarding alignment with pnpm pharos setup', () => {
       `/projects/${own.id}/docs/${ownDoc.id}`,
     );
     expect(within(done).getByRole('link', { name: /Inbox/ }).getAttribute('href')).toBe('/inbox');
+    expect(within(done).getByRole('button', { name: /Take 30s tour/ })).toBeTruthy();
+  });
+
+  it('walks through all 5 interactive tour steps from FirstRunPanel and opens FindBox on step 5', async () => {
+    const data = onlySamples();
+    renderOnboarding(data);
+
+    // Demo controls bar must never render in normal workspace usage
+    expect(document.querySelector('[data-onboarding-demo-bar]')).toBeNull();
+
+    // Clicking "Take interactive tour" reveals starter examples and opens step 1 (Portfolio)
+    fireEvent.click(screen.getByRole('button', { name: /Take interactive tour/ }));
+    await waitFor(() => {
+      const tourEl = document.querySelector('[data-onboarding-tour]');
+      expect(tourEl?.getAttribute('data-tour-step')).toBe('portfolio');
+    });
+
+    // Step 2: Plan route
+    fireEvent.click(document.querySelector('[data-tour-next]')!);
+    await waitFor(() => {
+      expect(document.querySelector('[data-onboarding-tour]')?.getAttribute('data-tour-step')).toBe(
+        'plan',
+      );
+      expect(screen.getByTestId('project-route')).toBeTruthy();
+    });
+
+    // Step 3: Library route
+    fireEvent.click(document.querySelector('[data-tour-next]')!);
+    await waitFor(() => {
+      expect(document.querySelector('[data-onboarding-tour]')?.getAttribute('data-tour-step')).toBe(
+        'library',
+      );
+      expect(screen.getByTestId('library-route')).toBeTruthy();
+    });
+
+    // Back returns to Plan
+    fireEvent.click(document.querySelector('[data-tour-prev]')!);
+    await waitFor(() => {
+      expect(document.querySelector('[data-onboarding-tour]')?.getAttribute('data-tour-step')).toBe(
+        'plan',
+      );
+    });
+
+    // Forward to Library -> Inbox -> Find & Pick
+    fireEvent.click(document.querySelector('[data-tour-next]')!);
+    fireEvent.click(document.querySelector('[data-tour-next]')!);
+    await waitFor(() => {
+      expect(document.querySelector('[data-onboarding-tour]')?.getAttribute('data-tour-step')).toBe(
+        'inbox',
+      );
+    });
+
+    fireEvent.click(document.querySelector('[data-tour-next]')!);
+    await waitFor(() => {
+      expect(document.querySelector('[data-onboarding-tour]')?.getAttribute('data-tour-step')).toBe(
+        'finder',
+      );
+    });
+
+    // Step 5 button opens Cmd+K FindBox directly
+    fireEvent.click(document.querySelector('[data-tour-try-finder]')!);
+    await waitFor(() => {
+      expect(screen.getByRole('dialog', { name: /Find/ })).toBeTruthy();
+    });
+
+    // Finishing the tour closes it and marks TOUR_DONE_KEY
+    fireEvent.click(document.querySelector('[data-tour-next]')!);
+    await waitFor(() => {
+      expect(document.querySelector('[data-onboarding-tour]')).toBeNull();
+    });
+    expect(window.localStorage.getItem(TOUR_DONE_KEY)).toBe('1');
+  });
+
+  it('can launch the interactive tour and return to /onboarding from GuidesPage', async () => {
+    renderOnboarding(INITIAL_WORKSPACE, undefined, ['/guides']);
+    expect(screen.getByRole('link', { name: 'Open onboarding page' }).getAttribute('href')).toBe(
+      '/onboarding',
+    );
+    const startBtn = screen.getByRole('button', { name: /Start interactive tour/ });
+    fireEvent.click(startBtn);
+    await waitFor(() => {
+      expect(document.querySelector('[data-onboarding-tour]')?.getAttribute('data-tour-step')).toBe(
+        'portfolio',
+      );
+    });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(document.querySelector('[data-onboarding-tour]')).toBeNull();
+    });
+  });
+
+  it('allows revisiting /onboarding with active projects without re-triggering FirstRunDone, and surfaces 1-click connect in Settings', async () => {
+    window.localStorage.setItem('pharos-v2-first-screen', 'done');
+    const first = renderOnboarding(INITIAL_WORKSPACE, undefined, ['/onboarding']);
+    expect(screen.getByRole('region', { name: 'Start with Pharos' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: /Back to Portfolio/ }).getAttribute('href')).toBe('/');
+    expect(window.localStorage.getItem('pharos-v2-first-screen')).toBe('done');
+    first.unmount();
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/health')) {
+          return new Response(JSON.stringify({ ok: true, mcpEndpoint: '/mcp', toolCount: 7 }), {
+            status: 200,
+          });
+        }
+        if (url.includes('/api/local-agents')) {
+          return new Response(
+            JSON.stringify({
+              available: true,
+              detected: ['antigravity', 'claude'],
+              configured: ['antigravity'],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    renderOnboarding(INITIAL_WORKSPACE, 'server', ['/settings']);
+    expect(screen.getByRole('link', { name: /Open onboarding/ }).getAttribute('href')).toBe(
+      '/onboarding',
+    );
+    expect(await screen.findByRole('button', { name: /Connect detected agents/ })).toBeTruthy();
+  });
+
+  it('supports 1-click local agent auto-connect when loopback /api/local-agents detects installed clients', async () => {
+    let configured: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/health')) {
+          return new Response(JSON.stringify({ ok: true, mcpEndpoint: '/mcp' }), { status: 200 });
+        }
+        if (url.includes('/api/agent-connection')) {
+          return new Response(JSON.stringify({ lastConnectedAt: null, client: null }), {
+            status: 200,
+          });
+        }
+        if (url.includes('/api/local-agents/connect') && init?.method === 'POST') {
+          configured = ['antigravity', 'claude'];
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              available: true,
+              detected: ['antigravity', 'claude'],
+              configured,
+              connected: configured,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/local-agents')) {
+          return new Response(
+            JSON.stringify({
+              available: true,
+              detected: ['antigravity', 'claude'],
+              configured,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    renderOnboarding(emptyWorkspace, 'server');
+    const connectBtn = await screen.findByRole('button', { name: /Connect detected agents/ });
+    expect(connectBtn).toBeTruthy();
+
+    // Prompt is STILL visible right below without needing any clicks
+    expect(screen.getByText(/Use Pharos to set up a project/)).toBeTruthy();
+
+    fireEvent.click(connectBtn);
+    await waitFor(() => {
+      expect(screen.getByText(/Configured for Antigravity, Claude Code/)).toBeTruthy();
+    });
+  });
+
+  it('greets a first-time visitor with FirstRunDone even if their agent already created a project before they opened Pharos', () => {
+    const own = INITIAL_WORKSPACE.projects.find((p) => !p.isSample)!;
+    const ownDoc = INITIAL_WORKSPACE.documents.find((d) => d.projectId === own.id)!;
+    const withBrief: WorkspaceData = {
+      ...emptyWorkspace,
+      projects: [own],
+      documents: [ownDoc],
+    };
+
+    // Browser has NEVER opened Pharos before (localStorage empty)
+    expect(window.localStorage.getItem('pharos-v2-first-screen')).toBeNull();
+
+    const first = renderOnboarding(withBrief, 'server');
+    const done = screen.getByRole('region', { name: 'Your first project is in' });
+    expect(done.textContent).toContain('Your first visual brief is live');
+    expect(within(done).getByRole('button', { name: /21s video/ })).toBeTruthy();
+    expect(within(done).getByRole('button', { name: /Take 30s tour/ })).toBeTruthy();
+    first.unmount();
+
+    // Subsequent visit does not repeat the welcome banner
+    renderOnboarding(withBrief, 'server');
+    expect(screen.queryByRole('region', { name: 'Your first project is in' })).toBeNull();
+  });
+
+  it('renders isolated onboarding demo controls only with ?demo=onboarding and cycles all 4 stages safely', async () => {
+    renderOnboarding(onlySamples(), undefined, ['/?demo=onboarding']);
+    const bar = document.querySelector('[data-onboarding-demo-bar]') as HTMLElement;
+    expect(bar).toBeTruthy();
+
+    // Stage 1 (default): Already connected — compact done bar + focused prompt card
+    expect(screen.getByRole('region', { name: 'Start with Pharos' })).toBeTruthy();
+    expect(document.querySelector('[data-step="1"]')?.getAttribute('data-step-state')).toBe('done');
+    expect(document.querySelector('[data-step="2"]')?.getAttribute('data-step-state')).toBe(
+      'current',
+    );
+
+    // Stage 2: 1-Click local connect shows detected clients and connects cleanly in memory on click
+    fireEvent.click(within(bar).getByRole('button', { name: /2\. 1-Click local connect/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Connect detected agents/ })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Connect detected agents/ }));
+    await waitFor(() => {
+      expect(document.querySelector('[data-step="1"]')?.getAttribute('data-step-state')).toBe(
+        'done',
+      );
+      expect(document.querySelector('[data-step="2"]')?.getAttribute('data-step-state')).toBe(
+        'current',
+      );
+    });
+
+    // Stage 3: First brief lands adds demo project and reveals FirstRunDone banner (even with cleared first-screen flag)
+    fireEvent.click(within(bar).getByRole('button', { name: /3\. First brief lands/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: 'Your first project is in' })).toBeTruthy();
+      expect(screen.getAllByText('Q1 Launch Readiness').length).toBeGreaterThan(0);
+    });
+
+    // Stage 4: Interactive tour launches directly on the demo project
+    fireEvent.click(within(bar).getByRole('button', { name: /4\. Interactive tour/ }));
+    await waitFor(() => {
+      expect(document.querySelector('[data-onboarding-tour]')?.getAttribute('data-tour-step')).toBe(
+        'portfolio',
+      );
+    });
+
+    // Hiding demo controls cleans up bar and tour
+    fireEvent.click(within(bar).getByRole('button', { name: 'Hide demo controls' }));
+    await waitFor(() => {
+      expect(document.querySelector('[data-onboarding-demo-bar]')).toBeNull();
+      expect(document.querySelector('[data-onboarding-tour]')).toBeNull();
+    });
   });
 });

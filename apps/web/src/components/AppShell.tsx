@@ -27,7 +27,9 @@ import { PICK_TOGGLE_ATTR, usePickMode } from './ClipboardPicker';
 import { CopiedIcon, useCopiedTick } from './CopyReferenceButton';
 import { FindBox, type FindContext } from './FindBox';
 import { FilePreviewDrawer } from './FilePreviewDrawer';
+import { InteractiveTour } from './InteractiveTour';
 import { ConnectionDot, WaitingCount, useConnectionState } from './Marks';
+import { OnboardingDemoBar } from './OnboardingDemoBar';
 import { PharosMark } from './PharosMark';
 import { SidebarMore } from './SidebarMore';
 import { SidebarProjects, SidebarTreeLayer } from './SidebarProjects';
@@ -597,6 +599,12 @@ export function AppShell() {
       {findContext && (
         <FindBox context={findContext} onClose={() => setFindContext(null)} onCopied={flashCopied} />
       )}
+      <InteractiveTour
+        onOpenFinder={() =>
+          setFindContext(onScreenNow(data, location.pathname, params, previewFileId))
+        }
+      />
+      <OnboardingDemoBar sidebarPinned={showFull} />
       {pick.layer}
       <SidebarTreeLayer sidebarPinned={showFull} />
 

@@ -5,8 +5,10 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -70,6 +72,45 @@ const CODEX_MCP_END = '# pharos:mcp:end';
 const MANAGED_SKILL_MARKER = '.pharos-managed';
 const MANAGED_HOOK_MARKER = '// pharos-managed-hook';
 const CLAUDE_HOOK_FILENAME = 'pharos-session-orient.mjs';
+const LEGACY_ANTIGRAVITY_NUDGE_PREFIX =
+  '#!/usr/bin/env node\n// Lightweight PostToolUse hook for Antigravity:';
+
+/**
+ * Shared identifier format enforced by both `pharos setup --project <id>` and
+ * the generated SessionStart workspace-anchor reader.
+ */
+export const WORKSPACE_PROJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
+
+export function validateWorkspaceProjectId(projectId: string): string {
+  const trimmed = projectId.trim();
+  if (!WORKSPACE_PROJECT_ID_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid Pharos project ID "${projectId}". Expected 1-80 characters matching [A-Za-z0-9][A-Za-z0-9_-]* (no spaces or special characters).`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Serializes a `node <scriptPath>` shell command using platform-appropriate literal quoting
+ * so spaces, `$VARS`, quotes, backticks, punctuation, and Unicode paths never break or expand.
+ */
+export function formatShellNodeCommand(
+  scriptPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (!scriptPath || /[\r\n\0]/.test(scriptPath)) {
+    throw new Error('Hook script path contains unsupported control characters.');
+  }
+  if (platform === 'win32') {
+    if (scriptPath.includes('"')) {
+      throw new Error('Hook script path contains unsupported quote character on Windows.');
+    }
+    return `node "${scriptPath}"`;
+  }
+  const escaped = scriptPath.replace(/'/g, `'\\''`);
+  return `node '${escaped}'`;
+}
 
 export const PHAROS_AGENT_RULES = [
   '# Pharos Workspace Reporting Rules',
@@ -110,7 +151,30 @@ import { join, resolve } from 'node:path';
 
 const MAX_STDIN_BYTES = 65536;
 const MAX_AGENTS_MD_BYTES = 32768;
-const PROJECT_ID_RE = /Pharos Project ID:\\*{0,2}\\s*\`?([A-Za-z0-9_-]{3,80})\`?/;
+const PROJECT_BEGIN = ${JSON.stringify(PROJECT_BEGIN)};
+const PROJECT_END = ${JSON.stringify(PROJECT_END)};
+const PROJECT_LINE_RE =
+  /^\\s*-\\s*(?:\\*\\*Pharos Project ID:\\*\\*|Pharos Project ID:)\\s*(?:\`([A-Za-z0-9][A-Za-z0-9_-]{0,79})\`|([A-Za-z0-9][A-Za-z0-9_-]{0,79}))\\s*$/;
+
+function parseManagedProjectBlock(text) {
+  const startIdx = text.indexOf(PROJECT_BEGIN);
+  if (startIdx < 0) return null;
+  if (text.indexOf(PROJECT_BEGIN, startIdx + PROJECT_BEGIN.length) >= 0) return null;
+  const endIdx = text.indexOf(PROJECT_END, startIdx + PROJECT_BEGIN.length);
+  if (endIdx < 0) return null;
+  if (text.indexOf(PROJECT_END, endIdx + PROJECT_END.length) >= 0) return null;
+  const block = text.slice(startIdx + PROJECT_BEGIN.length, endIdx);
+  let matchedId = null;
+  for (const line of block.split(/\\r?\\n/)) {
+    if (!line.includes('Pharos Project ID:')) continue;
+    const match = line.match(PROJECT_LINE_RE);
+    if (!match) return null;
+    const id = match[1] || match[2];
+    if (matchedId !== null) return null;
+    matchedId = id;
+  }
+  return matchedId;
+}
 
 function detectWorkspaceProjectId(candidateDir) {
   if (typeof candidateDir !== 'string' || !candidateDir || candidateDir.includes('\\0')) {
@@ -118,7 +182,8 @@ function detectWorkspaceProjectId(candidateDir) {
   }
   try {
     const dir = resolve(candidateDir);
-    if (lstatSync(dir).isSymbolicLink()) return null;
+    const dirStat = lstatSync(dir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
     const agentsPath = join(dir, 'AGENTS.md');
     const st = lstatSync(agentsPath);
     if (st.isSymbolicLink() || !st.isFile()) return null;
@@ -127,8 +192,7 @@ function detectWorkspaceProjectId(candidateDir) {
       const buf = Buffer.alloc(Math.min(st.size, MAX_AGENTS_MD_BYTES));
       const bytes = readSync(fd, buf, 0, buf.length, 0);
       const text = buf.subarray(0, bytes).toString('utf8');
-      const match = text.match(PROJECT_ID_RE);
-      return match ? match[1] : null;
+      return parseManagedProjectBlock(text);
     } finally {
       closeSync(fd);
     }
@@ -137,25 +201,40 @@ function detectWorkspaceProjectId(candidateDir) {
   }
 }
 
-let raw = '';
+const chunks = [];
+let totalBytes = 0;
 let truncated = false;
-process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
   if (truncated) return;
-  if (raw.length + chunk.length > MAX_STDIN_BYTES) {
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  totalBytes += buf.length;
+  if (totalBytes > MAX_STDIN_BYTES) {
     truncated = true;
-    raw = '';
+    chunks.length = 0;
     return;
   }
-  raw += chunk;
+  chunks.push(buf);
 });
 process.stdin.on('end', () => {
   try {
-    const payload = raw.trim() ? JSON.parse(raw) : {};
+    if (truncated) {
+      ${emitFallback}
+      return;
+    }
+    const raw = Buffer.concat(chunks).toString('utf8').trim();
+    if (!raw) {
+      ${emitFallback}
+      return;
+    }
+    const payload = JSON.parse(raw);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      ${emitFallback}
+      return;
+    }
     const wsDir =
-      (typeof payload?.cwd === 'string' && payload.cwd) ||
-      (Array.isArray(payload?.workspacePaths) && typeof payload.workspacePaths[0] === 'string'
-        ? payload.workspacePaths[0]
+      (typeof payload.cwd === 'string' && payload.cwd.trim()) ||
+      (Array.isArray(payload.workspacePaths)
+        ? payload.workspacePaths.find((p) => typeof p === 'string' && p.trim()) || ''
         : '') ||
       process.cwd();
     const projectId = detectWorkspaceProjectId(wsDir);
@@ -176,10 +255,12 @@ const ANTIGRAVITY_SESSION_ORIENT_HOOK = buildSessionOrientHook('antigravity');
 const CLAUDE_SESSION_ORIENT_HOOK = buildSessionOrientHook('claude');
 
 const ANTIGRAVITY_REPORT_NUDGE_HOOK = `#!/usr/bin/env node
+${MANAGED_HOOK_MARKER}
 // Lightweight PostToolUse hook for Antigravity: nudges agents to publish owner-facing
 // Markdown deliverables to Pharos without interrupting normal code or docs edits.
 import { basename } from 'node:path';
 
+const MAX_STDIN_BYTES = 65536;
 const IGNORED_FILES = new Set([
   'readme.md',
   'changelog.md',
@@ -199,15 +280,33 @@ const IGNORED_FILES = new Set([
 const REPORT_NAME_RE =
   /(^|[-_.\\s])(report|summary|eval|evaluation|audit|plan|research|brief|scorecard|analysis|proposal|findings|synthesis|retrospective|postmortem)([-_.\\s.]|$)/i;
 
-let raw = '';
-process.stdin.setEncoding('utf8');
+const chunks = [];
+let totalBytes = 0;
+let truncated = false;
 process.stdin.on('data', (chunk) => {
-  raw += chunk;
+  if (truncated) return;
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  totalBytes += buf.length;
+  if (totalBytes > MAX_STDIN_BYTES) {
+    truncated = true;
+    chunks.length = 0;
+    return;
+  }
+  chunks.push(buf);
 });
 process.stdin.on('end', () => {
   try {
-    const payload = JSON.parse(raw || '{}');
-    if (payload.error) {
+    if (truncated) {
+      process.stdout.write('{}\\n');
+      return;
+    }
+    const raw = Buffer.concat(chunks).toString('utf8').trim();
+    if (!raw) {
+      process.stdout.write('{}\\n');
+      return;
+    }
+    const payload = JSON.parse(raw);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || payload.error) {
       process.stdout.write('{}\\n');
       return;
     }
@@ -274,9 +373,23 @@ export function detectInstalledAgentClients(userHome: string): SupportedAgentCli
   return found;
 }
 
+export type LocalAgentHookStatus =
+  | 'installed'
+  | 'disabled'
+  | 'missing_script'
+  | 'unregistered'
+  | 'custom'
+  | 'invalid_config';
+
+export interface LocalAgentHookHealth {
+  status: LocalAgentHookStatus;
+  detail: string;
+}
+
 export interface LocalAgentSetupSummary {
   detected: SupportedAgentClient[];
   configured: SupportedAgentClient[];
+  hooks: Partial<Record<SupportedAgentClient, LocalAgentHookHealth>>;
 }
 
 function readJsonMcpConfigured(filePath: string): boolean {
@@ -308,28 +421,189 @@ function readCodexConfigured(filePath: string): boolean {
   }
 }
 
+function isManagedAntigravityHookScript(
+  scriptPath: string,
+  userHome: string,
+  kind: 'session' | 'nudge',
+): boolean {
+  assertNotSymlink(scriptPath, userHome);
+  if (!pathExistsNoFollow(scriptPath)) return false;
+  if (!lstatSync(scriptPath).isFile()) return false;
+  const raw = readNonSymlinkTextFile(scriptPath, userHome);
+  if (raw.includes(MANAGED_HOOK_MARKER)) return true;
+  if (
+    kind === 'nudge' &&
+    raw.startsWith(LEGACY_ANTIGRAVITY_NUDGE_PREFIX) &&
+    raw.includes('pharos:publish_document')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function inspectAntigravityHookHealth(userHome: string): LocalAgentHookHealth {
+  try {
+    const pluginDir = join(userHome, '.gemini', 'config', 'plugins', 'pharos');
+    assertNotSymlink(pluginDir, userHome);
+    if (!pathExistsNoFollow(pluginDir)) {
+      return { status: 'disabled', detail: 'Antigravity Pharos plugin not installed' };
+    }
+    if (!lstatSync(pluginDir).isDirectory()) {
+      return { status: 'invalid_config', detail: 'Antigravity Pharos plugin path is not a directory' };
+    }
+    if (!isPharosManagedDir(pluginDir, userHome)) {
+      return {
+        status: 'custom',
+        detail: 'User-customized Antigravity plugin (no .pharos-managed marker)',
+      };
+    }
+
+    const hooksJsonPath = join(pluginDir, 'hooks.json');
+    const sessionScriptPath = join(pluginDir, 'hooks', 'session-orient.mjs');
+    assertNotSymlink(hooksJsonPath, userHome);
+    assertNotSymlink(sessionScriptPath, userHome);
+
+    let registered = false;
+    if (pathExistsNoFollow(hooksJsonPath)) {
+      const hooksDoc = safeParseJsonConfig(hooksJsonPath, userHome);
+      const orientGroup = hooksDoc['pharos-session-orient'];
+      if (orientGroup && typeof orientGroup === 'object' && !Array.isArray(orientGroup)) {
+        const list = (orientGroup as { SessionStart?: unknown }).SessionStart;
+        if (Array.isArray(list)) {
+          registered = list.some(
+            (h) =>
+              Boolean(h && typeof h === 'object' && !Array.isArray(h)) &&
+              (h as { type?: unknown }).type === 'command' &&
+              (h as { command?: unknown }).command === 'node ./hooks/session-orient.mjs',
+          );
+        }
+      }
+    }
+
+    const hasScript = pathExistsNoFollow(sessionScriptPath);
+    if (hasScript && !lstatSync(sessionScriptPath).isFile()) {
+      return {
+        status: 'invalid_config',
+        detail: 'Antigravity SessionStart hook path is not a regular file',
+      };
+    }
+    const scriptManaged = hasScript
+      ? isManagedAntigravityHookScript(sessionScriptPath, userHome, 'session')
+      : false;
+
+    if (registered && hasScript && scriptManaged) {
+      return { status: 'installed', detail: 'SessionStart orientation hook active' };
+    }
+    if (registered && hasScript && !scriptManaged) {
+      return {
+        status: 'custom',
+        detail: 'SessionStart hook points to a user-customized script',
+      };
+    }
+    if (registered && !hasScript) {
+      return {
+        status: 'missing_script',
+        detail: 'SessionStart hook registered in hooks.json, but script is missing',
+      };
+    }
+    if (!registered && hasScript && !scriptManaged) {
+      return { status: 'custom', detail: 'User-customized SessionStart hook script present' };
+    }
+    if (!registered && hasScript && scriptManaged) {
+      return {
+        status: 'unregistered',
+        detail: 'SessionStart hook script exists without hooks.json registration',
+      };
+    }
+    return { status: 'disabled', detail: 'Proactive hooks not registered (--no-hook)' };
+  } catch {
+    return { status: 'invalid_config', detail: 'Invalid or symlinked Antigravity hook configuration' };
+  }
+}
+
+function inspectClaudeHookHealth(userHome: string): LocalAgentHookHealth {
+  try {
+    const hooksDir = join(userHome, '.claude', 'hooks');
+    const hookScriptPath = join(hooksDir, CLAUDE_HOOK_FILENAME);
+    const settingsPath = join(userHome, '.claude', 'settings.json');
+    assertNotSymlink(hooksDir, userHome);
+    assertNotSymlink(hookScriptPath, userHome);
+    assertNotSymlink(settingsPath, userHome);
+
+    let registeredCount = 0;
+    if (pathExistsNoFollow(settingsPath)) {
+      const settingsDoc = safeParseJsonConfig(settingsPath, userHome);
+      validateClaudeSettingsHooks(settingsDoc, settingsPath);
+      const sessionStart = (settingsDoc.hooks as Record<string, unknown> | undefined)?.SessionStart;
+      if (Array.isArray(sessionStart)) {
+        registeredCount = stripPharosClaudeSessionHooks(sessionStart, hookScriptPath).removedCount;
+      }
+    }
+
+    const hasScript = pathExistsNoFollow(hookScriptPath);
+    if (hasScript && !lstatSync(hookScriptPath).isFile()) {
+      return {
+        status: 'invalid_config',
+        detail: 'Claude SessionStart hook path is not a regular file',
+      };
+    }
+    const scriptManaged = hasScript
+      ? readNonSymlinkTextFile(hookScriptPath, userHome).includes(MANAGED_HOOK_MARKER)
+      : false;
+
+    if (hasScript && !scriptManaged) {
+      return {
+        status: 'custom',
+        detail: 'User-customized Claude SessionStart hook (no managed marker)',
+      };
+    }
+    if (registeredCount > 0 && hasScript && scriptManaged) {
+      return { status: 'installed', detail: 'SessionStart orientation hook active' };
+    }
+    if (registeredCount > 0 && !hasScript) {
+      return {
+        status: 'missing_script',
+        detail: 'SessionStart hook registered in settings.json, but script is missing',
+      };
+    }
+    if (registeredCount === 0 && hasScript && scriptManaged) {
+      return {
+        status: 'unregistered',
+        detail: 'SessionStart hook script exists without settings.json registration',
+      };
+    }
+    return { status: 'disabled', detail: 'Proactive hook not registered (--no-hook)' };
+  } catch {
+    return { status: 'invalid_config', detail: 'Invalid or symlinked Claude hook configuration' };
+  }
+}
+
 /**
- * Read-only inspection of locally installed agent clients and whether Pharos MCP is already
- * registered in their user config files. Never follows symlinks or throws on corrupt configs.
+ * Read-only inspection of locally installed agent clients, whether Pharos MCP is already
+ * registered, and per-client proactive hook health. Never follows symlinks or throws on corrupt configs.
  */
 export function inspectLocalAgentSetup(userHome: string = homedir()): LocalAgentSetupSummary {
   const detected = detectInstalledAgentClients(userHome);
   const configured: SupportedAgentClient[] = [];
+  const hooks: Partial<Record<SupportedAgentClient, LocalAgentHookHealth>> = {};
   for (const client of detected) {
-    if (
-      client === 'antigravity' &&
-      readJsonMcpConfigured(join(userHome, '.gemini', 'config', 'mcp_config.json'))
-    ) {
-      configured.push(client);
-    } else if (client === 'claude' && readJsonMcpConfigured(join(userHome, '.claude.json'))) {
-      configured.push(client);
+    if (client === 'antigravity') {
+      if (readJsonMcpConfigured(join(userHome, '.gemini', 'config', 'mcp_config.json'))) {
+        configured.push(client);
+      }
+      hooks.antigravity = inspectAntigravityHookHealth(userHome);
+    } else if (client === 'claude') {
+      if (readJsonMcpConfigured(join(userHome, '.claude.json'))) {
+        configured.push(client);
+      }
+      hooks.claude = inspectClaudeHookHealth(userHome);
     } else if (client === 'codex' && readCodexConfigured(join(userHome, '.codex', 'config.toml'))) {
       configured.push(client);
     } else if (client === 'cursor' && readJsonMcpConfigured(join(userHome, '.cursor', 'mcp.json'))) {
       configured.push(client);
     }
   }
-  return { detected, configured };
+  return { detected, configured, hooks };
 }
 
 export function upsertManagedBlock(
@@ -525,14 +799,26 @@ function enforceFileMode(filePath: string, mode: number): void {
   }
 }
 
+function assertValidBackupTarget(filePath: string, boundaryDir?: string): void {
+  const bakPath = `${resolve(filePath)}.pre-pharos.bak`;
+  assertNotSymlink(bakPath, boundaryDir);
+  if (pathExistsNoFollow(bakPath) && !lstatSync(bakPath).isFile()) {
+    throw new Error(`Refusing to use non-regular backup file: ${bakPath}`);
+  }
+}
+
 function writeAtomicTextFile(
   path: string,
   content: string,
   dryRun: boolean,
   options?: { mode?: number; backupOnce?: boolean; boundaryDir?: string },
 ): void {
-  // Always reject symlinked destinations (and symlinked ancestor dirs within boundaryDir).
+  // Always reject symlinked destinations (and symlinked ancestor dirs within boundaryDir),
+  // and validate backup targets before dry-run returns so dry-run surfaces safety errors too.
   assertNotSymlink(path, options?.boundaryDir);
+  if (options?.backupOnce) {
+    assertValidBackupTarget(path, options?.boundaryDir);
+  }
   if (dryRun) return;
 
   const targetPath = resolve(path);
@@ -614,6 +900,7 @@ function writeAtomicTextFile(
 
 function isPharosManagedDir(dir: string, boundaryDir?: string): boolean {
   assertNotSymlink(dir, boundaryDir);
+  if (!pathExistsNoFollow(dir) || !lstatSync(dir).isDirectory()) return false;
   const marker = join(dir, MANAGED_SKILL_MARKER);
   assertNotSymlink(marker, boundaryDir);
   if (!pathExistsNoFollow(marker)) return false;
@@ -976,6 +1263,49 @@ function prevalidateJsonMcpCredTransport(
   }
 }
 
+function validateClaudeSettingsHooks(
+  settingsDoc: Record<string, unknown>,
+  settingsPath: string,
+): void {
+  if (settingsDoc.hooks === undefined) return;
+  if (
+    typeof settingsDoc.hooks !== 'object' ||
+    settingsDoc.hooks === null ||
+    Array.isArray(settingsDoc.hooks)
+  ) {
+    throw new Error(`Invalid "hooks" field in ${settingsPath} (expected JSON object).`);
+  }
+  const sessionStart = (settingsDoc.hooks as Record<string, unknown>).SessionStart;
+  if (sessionStart === undefined) return;
+  if (!Array.isArray(sessionStart)) {
+    throw new Error(`Invalid "hooks.SessionStart" field in ${settingsPath} (expected JSON array).`);
+  }
+  for (let i = 0; i < sessionStart.length; i += 1) {
+    const group = sessionStart[i];
+    if (!group || typeof group !== 'object' || Array.isArray(group)) {
+      throw new Error(
+        `Invalid "hooks.SessionStart[${i}]" entry in ${settingsPath} (expected JSON object).`,
+      );
+    }
+    const nestedHooks = (group as { hooks?: unknown }).hooks;
+    if (nestedHooks !== undefined) {
+      if (!Array.isArray(nestedHooks)) {
+        throw new Error(
+          `Invalid "hooks.SessionStart[${i}].hooks" field in ${settingsPath} (expected JSON array).`,
+        );
+      }
+      for (let j = 0; j < nestedHooks.length; j += 1) {
+        const hookItem = nestedHooks[j];
+        if (!hookItem || typeof hookItem !== 'object' || Array.isArray(hookItem)) {
+          throw new Error(
+            `Invalid "hooks.SessionStart[${i}].hooks[${j}]" entry in ${settingsPath} (expected JSON object).`,
+          );
+        }
+      }
+    }
+  }
+}
+
 function prevalidateTargets(
   userHome: string,
   targetClients: readonly SupportedAgentClient[],
@@ -987,17 +1317,39 @@ function prevalidateTargets(
     uninstall: boolean;
   },
 ): void {
-  // Validate JSON configs, symlink safety, credential transport, and managed-marker integrity
-  // up front so a broken or unsafe target never leaves earlier clients partially mutated.
+  // Validate JSON configs, symlink safety, backup targets, credential transport, project IDs,
+  // and managed-marker integrity up front so a broken or unsafe target never leaves earlier
+  // clients partially mutated (and dry-run surfaces errors identically to live runs).
+  if (options.projectId !== undefined && !options.uninstall) {
+    validateWorkspaceProjectId(options.projectId);
+  }
+
   if (!options.uninstall) {
     for (const client of targetClients) {
       if (client === 'antigravity') {
-        assertNotSymlink(
-          join(userHome, '.gemini', 'config', 'plugins', 'pharos', 'skills', 'pharos-reporter'),
-          userHome,
-        );
+        const pluginDir = join(userHome, '.gemini', 'config', 'plugins', 'pharos');
+        assertNotSymlink(pluginDir, userHome);
+        const pluginExisted = pathExistsNoFollow(pluginDir);
+        if (pluginExisted && !lstatSync(pluginDir).isDirectory()) {
+          throw new Error(`Refusing to overwrite non-directory Antigravity plugin path: ${pluginDir}`);
+        }
+        const willManagePlugin = !pluginExisted || isPharosManagedDir(pluginDir, userHome);
+        if (willManagePlugin) {
+          assertNotSymlink(join(pluginDir, MANAGED_SKILL_MARKER), userHome);
+          assertNotSymlink(join(pluginDir, 'plugin.json'), userHome);
+          assertNotSymlink(join(pluginDir, 'rules'), userHome);
+          assertNotSymlink(join(pluginDir, 'rules', 'AGENTS.md'), userHome);
+          assertNotSymlink(join(pluginDir, 'skills', 'pharos-reporter'), userHome);
+          assertNotSymlink(join(pluginDir, 'hooks'), userHome);
+          assertNotSymlink(join(pluginDir, 'hooks', 'session-orient.mjs'), userHome);
+          assertNotSymlink(join(pluginDir, 'hooks', 'report-nudge.mjs'), userHome);
+          const hooksJsonPath = join(pluginDir, 'hooks.json');
+          safeParseJsonConfig(hooksJsonPath, userHome);
+          assertValidBackupTarget(hooksJsonPath, userHome);
+        }
         const mcpPath = join(userHome, '.gemini', 'config', 'mcp_config.json');
         const doc = safeParseJsonConfig(mcpPath, userHome);
+        assertValidBackupTarget(mcpPath, userHome);
         prevalidateJsonMcpCredTransport(doc, options);
       } else if (client === 'claude') {
         assertNotSymlink(join(userHome, '.claude', 'skills', 'pharos-reporter'), userHome);
@@ -1005,26 +1357,15 @@ function prevalidateTargets(
         assertNotSymlink(join(userHome, '.claude', 'hooks', CLAUDE_HOOK_FILENAME), userHome);
         const claudeJson = join(userHome, '.claude.json');
         const doc = safeParseJsonConfig(claudeJson, userHome);
+        assertValidBackupTarget(claudeJson, userHome);
         prevalidateJsonMcpCredTransport(doc, options);
         const claudeSettingsPath = join(userHome, '.claude', 'settings.json');
         const claudeSettings = safeParseJsonConfig(claudeSettingsPath, userHome);
-        if (claudeSettings.hooks !== undefined) {
-          if (
-            typeof claudeSettings.hooks !== 'object' ||
-            claudeSettings.hooks === null ||
-            Array.isArray(claudeSettings.hooks)
-          ) {
-            throw new Error(`Invalid "hooks" field in ${claudeSettingsPath} (expected JSON object).`);
-          }
-          const sessionStart = (claudeSettings.hooks as Record<string, unknown>).SessionStart;
-          if (sessionStart !== undefined && !Array.isArray(sessionStart)) {
-            throw new Error(
-              `Invalid "hooks.SessionStart" field in ${claudeSettingsPath} (expected JSON array).`,
-            );
-          }
-        }
+        assertValidBackupTarget(claudeSettingsPath, userHome);
+        validateClaudeSettingsHooks(claudeSettings, claudeSettingsPath);
         const claudeMd = join(userHome, '.claude', 'CLAUDE.md');
         assertNotSymlink(claudeMd, userHome);
+        assertValidBackupTarget(claudeMd, userHome);
         if (pathExistsNoFollow(claudeMd)) {
           upsertManagedBlock(
             readNonSymlinkTextFile(claudeMd, userHome),
@@ -1038,6 +1379,7 @@ function prevalidateTargets(
         assertNotSymlink(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
         const agentsMd = join(userHome, '.codex', 'AGENTS.md');
         assertNotSymlink(agentsMd, userHome);
+        assertValidBackupTarget(agentsMd, userHome);
         if (pathExistsNoFollow(agentsMd)) {
           upsertManagedBlock(
             readNonSymlinkTextFile(agentsMd, userHome),
@@ -1049,6 +1391,7 @@ function prevalidateTargets(
         }
         const tomlPath = join(userHome, '.codex', 'config.toml');
         assertNotSymlink(tomlPath, userHome);
+        assertValidBackupTarget(tomlPath, userHome);
         if (pathExistsNoFollow(tomlPath)) {
           const rawToml = readNonSymlinkTextFile(tomlPath, userHome);
           upsertManagedBlock(rawToml, CODEX_MCP_BEGIN, CODEX_MCP_END, '', tomlPath);
@@ -1079,36 +1422,26 @@ function prevalidateTargets(
         assertNotSymlink(rulePath, userHome);
         const mcpPath = join(userHome, '.cursor', 'mcp.json');
         const doc = safeParseJsonConfig(mcpPath, userHome);
+        assertValidBackupTarget(mcpPath, userHome);
         prevalidateJsonMcpCredTransport(doc, options);
       }
     }
   } else {
     for (const client of targetClients) {
       if (client === 'antigravity') {
-        assertNotSymlink(join(userHome, '.gemini', 'config', 'plugins', 'pharos'), userHome);
+        const pluginDir = join(userHome, '.gemini', 'config', 'plugins', 'pharos');
+        assertNotSymlink(pluginDir, userHome);
+        if (pathExistsNoFollow(pluginDir) && !lstatSync(pluginDir).isDirectory()) {
+          throw new Error(`Refusing to touch non-directory Antigravity plugin path: ${pluginDir}`);
+        }
       } else if (client === 'claude') {
         assertNotSymlink(join(userHome, '.claude', 'skills', 'pharos-reporter'), userHome);
         assertNotSymlink(join(userHome, '.claude', 'hooks'), userHome);
         assertNotSymlink(join(userHome, '.claude', 'hooks', CLAUDE_HOOK_FILENAME), userHome);
         const claudeSettingsPath = join(userHome, '.claude', 'settings.json');
         const claudeSettings = safeParseJsonConfig(claudeSettingsPath, userHome);
-        if (
-          claudeSettings.hooks !== undefined &&
-          (typeof claudeSettings.hooks !== 'object' ||
-            claudeSettings.hooks === null ||
-            Array.isArray(claudeSettings.hooks))
-        ) {
-          throw new Error(`Invalid "hooks" field in ${claudeSettingsPath} (expected JSON object).`);
-        }
-        if (
-          claudeSettings.hooks &&
-          (claudeSettings.hooks as Record<string, unknown>).SessionStart !== undefined &&
-          !Array.isArray((claudeSettings.hooks as Record<string, unknown>).SessionStart)
-        ) {
-          throw new Error(
-            `Invalid "hooks.SessionStart" field in ${claudeSettingsPath} (expected JSON array).`,
-          );
-        }
+        assertValidBackupTarget(claudeSettingsPath, userHome);
+        validateClaudeSettingsHooks(claudeSettings, claudeSettingsPath);
         const claudeMd = join(userHome, '.claude', 'CLAUDE.md');
         assertNotSymlink(claudeMd, userHome);
         if (pathExistsNoFollow(claudeMd)) {
@@ -1142,6 +1475,7 @@ function prevalidateTargets(
     const projectDir = resolve(options.projectDir ?? process.cwd());
     const agentsPath = join(projectDir, 'AGENTS.md');
     assertNotSymlink(agentsPath, projectDir);
+    assertValidBackupTarget(agentsPath, projectDir);
     if (pathExistsNoFollow(agentsPath)) {
       const raw = readNonSymlinkTextFile(agentsPath, projectDir);
       if (options.uninstall) {
@@ -1153,6 +1487,238 @@ function prevalidateTargets(
   }
 }
 
+const ANTIGRAVITY_SESSION_ORIENT_ENTRY = {
+  SessionStart: [
+    {
+      type: 'command',
+      command: 'node ./hooks/session-orient.mjs',
+      timeout: 5,
+    },
+  ],
+};
+
+const ANTIGRAVITY_REPORT_NUDGE_ENTRY = {
+  PostToolUse: [
+    {
+      matcher: 'write_file',
+      hooks: [
+        {
+          type: 'command',
+          command: 'node ./hooks/report-nudge.mjs',
+          timeout: 5,
+        },
+      ],
+    },
+  ],
+};
+
+function syncAntigravityHooks(
+  pluginDir: string,
+  userHome: string,
+  opts: { includeHook: boolean; dryRun: boolean },
+  actions: SetupActionRecord[],
+): void {
+  const hooksJsonPath = join(pluginDir, 'hooks.json');
+  const hooksDir = join(pluginDir, 'hooks');
+  const sessionHookPath = join(hooksDir, 'session-orient.mjs');
+  const nudgeHookPath = join(hooksDir, 'report-nudge.mjs');
+
+  assertNotSymlink(hooksJsonPath, userHome);
+  assertNotSymlink(hooksDir, userHome);
+  assertNotSymlink(sessionHookPath, userHome);
+  assertNotSymlink(nudgeHookPath, userHome);
+
+  const sessionExisted = pathExistsNoFollow(sessionHookPath);
+  const nudgeExisted = pathExistsNoFollow(nudgeHookPath);
+  const sessionManaged =
+    !sessionExisted || isManagedAntigravityHookScript(sessionHookPath, userHome, 'session');
+  const nudgeManaged =
+    !nudgeExisted || isManagedAntigravityHookScript(nudgeHookPath, userHome, 'nudge');
+
+  if (opts.includeHook) {
+    const prevSession = sessionExisted && sessionManaged ? readNonSymlinkTextFile(sessionHookPath, userHome) : null;
+    const prevNudge = nudgeExisted && nudgeManaged ? readNonSymlinkTextFile(nudgeHookPath, userHome) : null;
+    let sessionWritten = false;
+    let nudgeWritten = false;
+
+    const restoreScriptsOnFailure = () => {
+      if (opts.dryRun) return;
+      try {
+        if (sessionWritten) {
+          if (prevSession === null) rmSync(sessionHookPath, { force: true });
+          else writeAtomicTextFile(sessionHookPath, prevSession, false, { mode: 0o755, boundaryDir: userHome });
+        }
+        if (nudgeWritten) {
+          if (prevNudge === null) rmSync(nudgeHookPath, { force: true });
+          else writeAtomicTextFile(nudgeHookPath, prevNudge, false, { mode: 0o755, boundaryDir: userHome });
+        }
+      } catch {
+        /* ignore secondary rollback error */
+      }
+    };
+
+    try {
+      if (!sessionManaged) {
+        actions.push({
+          client: 'antigravity',
+          action: 'preserve',
+          path: sessionHookPath,
+          detail: 'kept user-customized Antigravity SessionStart hook (no managed marker)',
+        });
+      } else if (prevSession !== ANTIGRAVITY_SESSION_ORIENT_HOOK) {
+        writeAtomicTextFile(sessionHookPath, ANTIGRAVITY_SESSION_ORIENT_HOOK, opts.dryRun, {
+          mode: 0o755,
+          boundaryDir: userHome,
+        });
+        sessionWritten = true;
+      }
+
+      if (!nudgeManaged) {
+        actions.push({
+          client: 'antigravity',
+          action: 'preserve',
+          path: nudgeHookPath,
+          detail: 'kept user-customized Antigravity PostToolUse hook (no managed marker)',
+        });
+      } else if (prevNudge !== ANTIGRAVITY_REPORT_NUDGE_HOOK) {
+        writeAtomicTextFile(nudgeHookPath, ANTIGRAVITY_REPORT_NUDGE_HOOK, opts.dryRun, {
+          mode: 0o755,
+          boundaryDir: userHome,
+        });
+        nudgeWritten = true;
+      }
+
+      const hooksJsonExisted = pathExistsNoFollow(hooksJsonPath);
+      const existingRaw = hooksJsonExisted ? readNonSymlinkTextFile(hooksJsonPath, userHome) : '';
+      const hooksDoc = safeParseJsonConfig(hooksJsonPath, userHome);
+      const nextDoc: Record<string, unknown> = { ...hooksDoc };
+      if (sessionManaged) nextDoc['pharos-session-orient'] = ANTIGRAVITY_SESSION_ORIENT_ENTRY;
+      if (nudgeManaged) nextDoc['pharos-report-nudge'] = ANTIGRAVITY_REPORT_NUDGE_ENTRY;
+
+      const nextSerialized = `${JSON.stringify(nextDoc, null, 2)}\n`;
+      if (existingRaw === nextSerialized) {
+        actions.push({
+          client: 'antigravity',
+          action: 'preserve',
+          path: hooksJsonPath,
+          detail: 'Antigravity hooks.json already up to date',
+        });
+      } else {
+        writeAtomicTextFile(hooksJsonPath, nextSerialized, opts.dryRun, {
+          backupOnce: hooksJsonExisted,
+          boundaryDir: userHome,
+        });
+        actions.push({
+          client: 'antigravity',
+          action: hooksJsonExisted ? 'update' : 'create',
+          path: hooksJsonPath,
+          detail: 'SessionStart orientation and PostToolUse report-nudge hooks',
+        });
+      }
+    } catch (err) {
+      restoreScriptsOnFailure();
+      throw err;
+    }
+    return;
+  }
+
+  // --no-hook: remove registrations from hooks.json FIRST, then delete ONLY verified managed scripts.
+  const hooksJsonExisted = pathExistsNoFollow(hooksJsonPath);
+  const prevHooksJsonRaw = hooksJsonExisted ? readNonSymlinkTextFile(hooksJsonPath, userHome) : null;
+  let hooksJsonMutated = false;
+
+  if (hooksJsonExisted) {
+    const hooksDoc = safeParseJsonConfig(hooksJsonPath, userHome);
+    const nextDoc: Record<string, unknown> = { ...hooksDoc };
+    let changed = false;
+    if (sessionManaged && Object.prototype.hasOwnProperty.call(nextDoc, 'pharos-session-orient')) {
+      delete nextDoc['pharos-session-orient'];
+      changed = true;
+    }
+    if (nudgeManaged && Object.prototype.hasOwnProperty.call(nextDoc, 'pharos-report-nudge')) {
+      delete nextDoc['pharos-report-nudge'];
+      changed = true;
+    }
+    if (changed) {
+      if (Object.keys(nextDoc).length > 0) {
+        writeAtomicTextFile(hooksJsonPath, `${JSON.stringify(nextDoc, null, 2)}\n`, opts.dryRun, {
+          backupOnce: true,
+          boundaryDir: userHome,
+        });
+        hooksJsonMutated = true;
+        actions.push({
+          client: 'antigravity',
+          action: 'remove',
+          path: hooksJsonPath,
+          detail: 'removed Pharos hooks from hooks.json (--no-hook; custom hooks preserved)',
+        });
+      } else {
+        if (!opts.dryRun) rmSync(hooksJsonPath, { force: true });
+        hooksJsonMutated = true;
+        actions.push({
+          client: 'antigravity',
+          action: 'remove',
+          path: hooksJsonPath,
+          detail: 'removed Pharos hooks (--no-hook)',
+        });
+      }
+    }
+  }
+
+  const removedScripts: Array<{ path: string; content: string }> = [];
+  try {
+    for (const entry of [
+      { path: sessionHookPath, existed: sessionExisted, managed: sessionManaged, label: 'SessionStart' },
+      { path: nudgeHookPath, existed: nudgeExisted, managed: nudgeManaged, label: 'PostToolUse' },
+    ]) {
+      if (!entry.existed) continue;
+      if (!entry.managed) {
+        actions.push({
+          client: 'antigravity',
+          action: 'preserve',
+          path: entry.path,
+          detail: `kept user-customized Antigravity ${entry.label} hook (no managed marker)`,
+        });
+        continue;
+      }
+      const prevContent = readNonSymlinkTextFile(entry.path, userHome);
+      if (!opts.dryRun) {
+        rmSync(entry.path, { force: true });
+        removedScripts.push({ path: entry.path, content: prevContent });
+      }
+      if (!hooksJsonMutated) {
+        actions.push({
+          client: 'antigravity',
+          action: 'remove',
+          path: entry.path,
+          detail: `removed Pharos Antigravity ${entry.label} hook (--no-hook)`,
+        });
+      }
+    }
+
+    // Remove hooks/ directory ONLY if it is now completely empty (never delete unrelated user files).
+    if (!opts.dryRun && pathExistsNoFollow(hooksDir) && lstatSync(hooksDir).isDirectory()) {
+      if (readdirSync(hooksDir).length === 0) {
+        rmdirSync(hooksDir);
+      }
+    }
+  } catch (err) {
+    if (!opts.dryRun) {
+      try {
+        for (const item of removedScripts) {
+          writeAtomicTextFile(item.path, item.content, false, { mode: 0o755, boundaryDir: userHome });
+        }
+        if (hooksJsonMutated && prevHooksJsonRaw !== null) {
+          writeAtomicTextFile(hooksJsonPath, prevHooksJsonRaw, false, { boundaryDir: userHome });
+        }
+      } catch {
+        /* ignore secondary rollback error */
+      }
+    }
+    throw err;
+  }
+}
+
 function setupAntigravity(
   userHome: string,
   skillSourceDir: string,
@@ -1161,95 +1727,33 @@ function setupAntigravity(
 ): void {
   const configDir = join(userHome, '.gemini', 'config');
   const pluginDir = join(configDir, 'plugins', 'pharos');
-  const pluginExisted = existsSync(pluginDir);
+  assertNotSymlink(pluginDir, userHome);
+  const pluginExisted = pathExistsNoFollow(pluginDir);
 
-  ensureDir(pluginDir, opts.dryRun, userHome);
-  writeAtomicTextFile(
-    join(pluginDir, MANAGED_SKILL_MARKER),
-    'Managed by `pharos setup`. Delete this file if you customize this plugin manually.\n',
-    opts.dryRun,
-    { boundaryDir: userHome },
-  );
-  writeAtomicTextFile(
-    join(pluginDir, 'plugin.json'),
-    `${JSON.stringify(
-      {
-        name: 'pharos',
-        author: 'Pharos',
-        homepage: 'https://pharos.zuboto.com',
-        repository: 'https://github.com/zuboto-dev/pharos',
-      },
-      null,
-      2,
-    )}\n`,
-    opts.dryRun,
-    { boundaryDir: userHome },
-  );
-  actions.push({
-    client: 'antigravity',
-    action: pluginExisted ? 'update' : 'create',
-    path: join(pluginDir, 'plugin.json'),
-    detail: 'Antigravity global Pharos plugin manifest',
-  });
-
-  writeAtomicTextFile(join(pluginDir, 'rules', 'AGENTS.md'), `${PHAROS_AGENT_RULES}\n`, opts.dryRun, {
-    boundaryDir: userHome,
-  });
-  actions.push({
-    client: 'antigravity',
-    action: pluginExisted ? 'update' : 'create',
-    path: join(pluginDir, 'rules', 'AGENTS.md'),
-    detail: 'always-on Pharos reporting rules across all workspaces',
-  });
-
-  syncManagedSkillCopy(
-    skillSourceDir,
-    join(pluginDir, 'skills', 'pharos-reporter'),
-    'antigravity',
-    opts.dryRun,
-    actions,
-    userHome,
-  );
-
-  const hooksJsonPath = join(pluginDir, 'hooks.json');
-  const sessionHookPath = join(pluginDir, 'hooks', 'session-orient.mjs');
-  const hookScriptPath = join(pluginDir, 'hooks', 'report-nudge.mjs');
-  if (opts.includeHook) {
-    writeAtomicTextFile(sessionHookPath, ANTIGRAVITY_SESSION_ORIENT_HOOK, opts.dryRun, {
-      mode: 0o755,
-      boundaryDir: userHome,
+  if (pluginExisted && !isPharosManagedDir(pluginDir, userHome)) {
+    actions.push({
+      client: 'antigravity',
+      action: 'preserve',
+      path: pluginDir,
+      detail:
+        'kept user-customized Antigravity Pharos plugin (no .pharos-managed marker; plugin files and hooks left untouched)',
     });
-    writeAtomicTextFile(hookScriptPath, ANTIGRAVITY_REPORT_NUDGE_HOOK, opts.dryRun, {
-      mode: 0o755,
-      boundaryDir: userHome,
-    });
+  } else {
+    ensureDir(pluginDir, opts.dryRun, userHome);
     writeAtomicTextFile(
-      hooksJsonPath,
+      join(pluginDir, MANAGED_SKILL_MARKER),
+      'Managed by `pharos setup`. Delete this file if you customize this plugin manually.\n',
+      opts.dryRun,
+      { boundaryDir: userHome },
+    );
+    writeAtomicTextFile(
+      join(pluginDir, 'plugin.json'),
       `${JSON.stringify(
         {
-          'pharos-session-orient': {
-            SessionStart: [
-              {
-                type: 'command',
-                command: 'node ./hooks/session-orient.mjs',
-                timeout: 5,
-              },
-            ],
-          },
-          'pharos-report-nudge': {
-            PostToolUse: [
-              {
-                matcher: 'write_file',
-                hooks: [
-                  {
-                    type: 'command',
-                    command: 'node ./hooks/report-nudge.mjs',
-                    timeout: 5,
-                  },
-                ],
-              },
-            ],
-          },
+          name: 'pharos',
+          author: 'Pharos',
+          homepage: 'https://pharos.zuboto.com',
+          repository: 'https://github.com/zuboto-dev/pharos',
         },
         null,
         2,
@@ -1260,24 +1764,40 @@ function setupAntigravity(
     actions.push({
       client: 'antigravity',
       action: pluginExisted ? 'update' : 'create',
-      path: hooksJsonPath,
-      detail: 'SessionStart orientation and PostToolUse report-nudge hooks',
+      path: join(pluginDir, 'plugin.json'),
+      detail: 'Antigravity global Pharos plugin manifest',
     });
-  } else if (
-    existsSync(hooksJsonPath) ||
-    existsSync(hookScriptPath) ||
-    existsSync(sessionHookPath)
-  ) {
-    if (!opts.dryRun) {
-      rmSync(hooksJsonPath, { force: true });
-      rmSync(join(pluginDir, 'hooks'), { recursive: true, force: true });
-    }
+
+    writeAtomicTextFile(
+      join(pluginDir, 'rules', 'AGENTS.md'),
+      `${PHAROS_AGENT_RULES}\n`,
+      opts.dryRun,
+      {
+        boundaryDir: userHome,
+      },
+    );
     actions.push({
       client: 'antigravity',
-      action: 'remove',
-      path: hooksJsonPath,
-      detail: 'removed Pharos hooks (--no-hook)',
+      action: pluginExisted ? 'update' : 'create',
+      path: join(pluginDir, 'rules', 'AGENTS.md'),
+      detail: 'always-on Pharos reporting rules across all workspaces',
     });
+
+    syncManagedSkillCopy(
+      skillSourceDir,
+      join(pluginDir, 'skills', 'pharos-reporter'),
+      'antigravity',
+      opts.dryRun,
+      actions,
+      userHome,
+    );
+
+    syncAntigravityHooks(
+      pluginDir,
+      userHome,
+      { includeHook: opts.includeHook, dryRun: opts.dryRun },
+      actions,
+    );
   }
 
   upsertMcpJsonConfig({
@@ -1332,23 +1852,27 @@ function uninstallAntigravity(userHome: string, dryRun: boolean, actions: SetupA
   }
 }
 
-function isPharosClaudeHookItem(item: unknown): boolean {
-  return (
-    Boolean(item && typeof item === 'object' && !Array.isArray(item)) &&
-    typeof (item as { command?: unknown }).command === 'string' &&
-    (item as { command: string }).command.includes(CLAUDE_HOOK_FILENAME)
-  );
+function isPharosClaudeHookItem(item: unknown, hookScriptPath: string): boolean {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const rec = item as { type?: unknown; command?: unknown };
+  if (rec.type !== 'command' || typeof rec.command !== 'string') return false;
+  const expectedCommand = formatShellNodeCommand(hookScriptPath);
+  const legacyCommand = `node ${JSON.stringify(hookScriptPath)}`;
+  return rec.command === expectedCommand || rec.command === legacyCommand;
 }
 
 /**
- * Strips ONLY Pharos-managed hook items from a Claude Code SessionStart array while preserving
- * any unrelated user-authored groups and sibling hooks inside shared groups.
+ * Strips ONLY exact Pharos-managed hook items targeting the managed script path from a
+ * Claude Code SessionStart array while preserving all unrelated user groups and sibling hooks.
  */
-function stripPharosClaudeSessionHooks(entries: readonly unknown[]): {
+function stripPharosClaudeSessionHooks(
+  entries: readonly unknown[],
+  hookScriptPath: string,
+): {
   entries: unknown[];
-  removed: boolean;
+  removedCount: number;
 } {
-  let removed = false;
+  let removedCount = 0;
   const out: unknown[] = [];
   for (const entry of entries) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
@@ -1360,9 +1884,10 @@ function stripPharosClaudeSessionHooks(entries: readonly unknown[]): {
       out.push(entry);
       continue;
     }
-    const keptHooks = hooks.filter((h) => !isPharosClaudeHookItem(h));
-    if (keptHooks.length !== hooks.length) {
-      removed = true;
+    const keptHooks = hooks.filter((h) => !isPharosClaudeHookItem(h, hookScriptPath));
+    const delta = hooks.length - keptHooks.length;
+    if (delta > 0) {
+      removedCount += delta;
       if (keptHooks.length > 0) {
         out.push({ ...(entry as Record<string, unknown>), hooks: keptHooks });
       }
@@ -1370,7 +1895,7 @@ function stripPharosClaudeSessionHooks(entries: readonly unknown[]): {
     }
     out.push(entry);
   }
-  return { entries: out, removed };
+  return { entries: out, removedCount };
 }
 
 function syncClaudeSessionHook(
@@ -1387,20 +1912,29 @@ function syncClaudeSessionHook(
 
   if (opts.includeHook && !opts.uninstall) {
     const scriptExisted = pathExistsNoFollow(hookScriptPath);
+    let prevScript: string | null = null;
+    let wroteScript = false;
+
     if (scriptExisted) {
       const existingScript = readNonSymlinkTextFile(hookScriptPath, userHome);
       if (!existingScript.includes(MANAGED_HOOK_MARKER)) {
+        // Never register an unmanaged user script automatically; leave settings.json untouched.
         actions.push({
           client: 'claude',
           action: 'preserve',
           path: hookScriptPath,
-          detail: 'kept user-customized Claude SessionStart hook (no managed marker)',
+          detail:
+            'kept user-customized Claude SessionStart hook (no managed marker; settings.json registration left unchanged)',
         });
-      } else if (existingScript !== CLAUDE_SESSION_ORIENT_HOOK) {
+        return;
+      }
+      prevScript = existingScript;
+      if (existingScript !== CLAUDE_SESSION_ORIENT_HOOK) {
         writeAtomicTextFile(hookScriptPath, CLAUDE_SESSION_ORIENT_HOOK, opts.dryRun, {
           mode: 0o755,
           boundaryDir: userHome,
         });
+        wroteScript = true;
         actions.push({
           client: 'claude',
           action: 'update',
@@ -1420,6 +1954,7 @@ function syncClaudeSessionHook(
         mode: 0o755,
         boundaryDir: userHome,
       });
+      wroteScript = true;
       actions.push({
         client: 'claude',
         action: 'create',
@@ -1428,91 +1963,104 @@ function syncClaudeSessionHook(
       });
     }
 
-    const settingsExisted = pathExistsNoFollow(settingsPath);
-    const settingsDoc = safeParseJsonConfig(settingsPath, userHome);
-    const hooksObj =
-      settingsDoc.hooks && typeof settingsDoc.hooks === 'object' && !Array.isArray(settingsDoc.hooks)
-        ? { ...(settingsDoc.hooks as Record<string, unknown>) }
-        : {};
-    const existingList = Array.isArray(hooksObj.SessionStart) ? [...hooksObj.SessionStart] : [];
-    const desiredEntry = {
-      matcher: 'startup',
-      hooks: [
-        {
-          type: 'command',
-          command: `node ${JSON.stringify(hookScriptPath)}`,
-          timeout: 5,
+    try {
+      const settingsExisted = pathExistsNoFollow(settingsPath);
+      const settingsDoc = safeParseJsonConfig(settingsPath, userHome);
+      validateClaudeSettingsHooks(settingsDoc, settingsPath);
+      const hooksObj =
+        settingsDoc.hooks && typeof settingsDoc.hooks === 'object' && !Array.isArray(settingsDoc.hooks)
+          ? { ...(settingsDoc.hooks as Record<string, unknown>) }
+          : {};
+      const existingList = Array.isArray(hooksObj.SessionStart) ? [...hooksObj.SessionStart] : [];
+      const desiredEntry = {
+        matcher: 'startup',
+        hooks: [
+          {
+            type: 'command',
+            command: formatShellNodeCommand(hookScriptPath),
+            timeout: 5,
+          },
+        ],
+      };
+      const stripResult = stripPharosClaudeSessionHooks(existingList, hookScriptPath);
+      const nextList = [...stripResult.entries, desiredEntry];
+      const nextSettings = {
+        ...settingsDoc,
+        hooks: {
+          ...hooksObj,
+          SessionStart: nextList,
         },
-      ],
-    };
-    const filtered = stripPharosClaudeSessionHooks(existingList).entries;
-    const nextList = [...filtered, desiredEntry];
-    const nextSettings = {
-      ...settingsDoc,
-      hooks: {
-        ...hooksObj,
-        SessionStart: nextList,
-      },
-    };
-    const nextSerialized = `${JSON.stringify(nextSettings, null, 2)}\n`;
-    const existingRaw = settingsExisted ? readNonSymlinkTextFile(settingsPath, userHome) : '';
-    const alreadyMatches =
-      existingList.length === nextList.length &&
-      existingList.some((e) => JSON.stringify(e) === JSON.stringify(desiredEntry));
-    if (alreadyMatches) {
-      actions.push({
-        client: 'claude',
-        action: 'preserve',
-        path: settingsPath,
-        detail: 'Claude Code SessionStart hook entry already registered',
-      });
-    } else if (existingRaw !== nextSerialized) {
-      writeAtomicTextFile(settingsPath, nextSerialized, opts.dryRun, {
-        backupOnce: settingsExisted,
-        boundaryDir: userHome,
-      });
-      actions.push({
-        client: 'claude',
-        action: settingsExisted ? 'update' : 'create',
-        path: settingsPath,
-        detail: 'registered Pharos SessionStart hook (other settings preserved)',
-      });
+      };
+      const nextSerialized = `${JSON.stringify(nextSettings, null, 2)}\n`;
+      const existingRaw = settingsExisted ? readNonSymlinkTextFile(settingsPath, userHome) : '';
+      // Already matches ONLY when there is exactly 1 Pharos hook item across all groups,
+      // standing alone in its own canonical group matching desiredEntry.
+      const alreadyMatches =
+        stripResult.removedCount === 1 &&
+        existingList.length === stripResult.entries.length + 1 &&
+        existingList.some((e) => JSON.stringify(e) === JSON.stringify(desiredEntry));
+      if (alreadyMatches) {
+        actions.push({
+          client: 'claude',
+          action: 'preserve',
+          path: settingsPath,
+          detail: 'Claude Code SessionStart hook entry already registered',
+        });
+      } else if (existingRaw !== nextSerialized) {
+        writeAtomicTextFile(settingsPath, nextSerialized, opts.dryRun, {
+          backupOnce: settingsExisted,
+          boundaryDir: userHome,
+        });
+        actions.push({
+          client: 'claude',
+          action: settingsExisted ? 'update' : 'create',
+          path: settingsPath,
+          detail: 'registered Pharos SessionStart hook (other settings preserved)',
+        });
+      }
+    } catch (err) {
+      if (wroteScript && !opts.dryRun) {
+        try {
+          if (prevScript === null) rmSync(hookScriptPath, { force: true });
+          else writeAtomicTextFile(hookScriptPath, prevScript, false, { mode: 0o755, boundaryDir: userHome });
+        } catch {
+          /* ignore secondary rollback error */
+        }
+      }
+      throw err;
     }
     return;
   }
 
-  // Remove managed Claude hook script & settings entry (--no-hook or --uninstall)
-  if (pathExistsNoFollow(hookScriptPath)) {
+  // Remove managed Claude hook registration FIRST, then delete the managed script (--no-hook or --uninstall).
+  const scriptExisted = pathExistsNoFollow(hookScriptPath);
+  if (scriptExisted) {
     const existingScript = readNonSymlinkTextFile(hookScriptPath, userHome);
     if (!existingScript.includes(MANAGED_HOOK_MARKER)) {
       actions.push({
         client: 'claude',
         action: 'preserve',
         path: hookScriptPath,
-        detail: 'kept user-customized Claude SessionStart hook (no managed marker)',
+        detail:
+          'kept user-customized Claude SessionStart hook (no managed marker; settings.json left unchanged)',
       });
-    } else {
-      if (!opts.dryRun) rmSync(hookScriptPath, { force: true });
-      actions.push({
-        client: 'claude',
-        action: 'remove',
-        path: hookScriptPath,
-        detail: opts.uninstall
-          ? 'removed Claude Code Pharos SessionStart hook'
-          : 'removed Claude Code Pharos SessionStart hook (--no-hook)',
-      });
+      return;
     }
   }
 
+  let prevSettingsRaw: string | null = null;
+  let updatedSettings = false;
   if (pathExistsNoFollow(settingsPath)) {
+    prevSettingsRaw = readNonSymlinkTextFile(settingsPath, userHome);
     const settingsDoc = safeParseJsonConfig(settingsPath, userHome);
+    validateClaudeSettingsHooks(settingsDoc, settingsPath);
     const hooksObj =
       settingsDoc.hooks && typeof settingsDoc.hooks === 'object' && !Array.isArray(settingsDoc.hooks)
         ? { ...(settingsDoc.hooks as Record<string, unknown>) }
         : null;
     if (hooksObj && Array.isArray(hooksObj.SessionStart)) {
-      const stripped = stripPharosClaudeSessionHooks(hooksObj.SessionStart);
-      if (stripped.removed) {
+      const stripped = stripPharosClaudeSessionHooks(hooksObj.SessionStart, hookScriptPath);
+      if (stripped.removedCount > 0) {
         if (stripped.entries.length > 0) {
           hooksObj.SessionStart = stripped.entries;
         } else {
@@ -1525,8 +2073,10 @@ function syncClaudeSessionHook(
           delete nextSettings.hooks;
         }
         writeAtomicTextFile(settingsPath, `${JSON.stringify(nextSettings, null, 2)}\n`, opts.dryRun, {
+          backupOnce: true,
           boundaryDir: userHome,
         });
+        updatedSettings = true;
         actions.push({
           client: 'claude',
           action: 'remove',
@@ -1534,6 +2084,29 @@ function syncClaudeSessionHook(
           detail: 'removed Pharos SessionStart hook entry (other settings preserved)',
         });
       }
+    }
+  }
+
+  if (scriptExisted) {
+    try {
+      if (!opts.dryRun) rmSync(hookScriptPath, { force: true });
+      actions.push({
+        client: 'claude',
+        action: 'remove',
+        path: hookScriptPath,
+        detail: opts.uninstall
+          ? 'removed Claude Code Pharos SessionStart hook'
+          : 'removed Claude Code Pharos SessionStart hook (--no-hook)',
+      });
+    } catch (err) {
+      if (updatedSettings && prevSettingsRaw !== null && !opts.dryRun) {
+        try {
+          writeAtomicTextFile(settingsPath, prevSettingsRaw, false, { boundaryDir: userHome });
+        } catch {
+          /* ignore secondary rollback error */
+        }
+      }
+      throw err;
     }
   }
 }
@@ -1870,6 +2443,7 @@ function configureWorkspaceProjectAnchor(
     const res = removeManagedBlock(existing, PROJECT_BEGIN, PROJECT_END, agentsPath);
     if (res.removed) {
       writeAtomicTextFile(agentsPath, res.content, opts.dryRun, {
+        backupOnce: true,
         boundaryDir: resolvedProjectDir,
       });
       actions.push({
@@ -1882,11 +2456,12 @@ function configureWorkspaceProjectAnchor(
     return;
   }
 
+  const normalizedProjectId = validateWorkspaceProjectId(projectId);
   const blockBody = [
     '## Pharos Project Mapping',
-    `- **Pharos Project ID:** \`${projectId}\``,
-    `- At the start of substantive work in this workspace, proactively call \`project_snapshot\` (\`${projectId}\`) and \`list_inbox\` to check active tasks, owner answers, and open requests.`,
-    `- Report progress, attached deliverables, visual briefs, and owner decisions for this workspace to Pharos project \`${projectId}\` (or create subprojects with \`parentProjectId: "${projectId}"\`) using the \`pharos\` MCP tools — always use human-readable titles in replies to the owner, never raw IDs.`,
+    `- **Pharos Project ID:** \`${normalizedProjectId}\``,
+    `- At the start of substantive work in this workspace, proactively call \`project_snapshot\` (\`${normalizedProjectId}\`) and \`list_inbox\` to check active tasks, owner answers, and open requests.`,
+    `- Report progress, attached deliverables, visual briefs, and owner decisions for this workspace to Pharos project \`${normalizedProjectId}\` (or create subprojects with \`parentProjectId: "${normalizedProjectId}"\`) using the \`pharos\` MCP tools — always use human-readable titles in replies to the owner, never raw IDs.`,
   ].join('\n');
 
   const merged = upsertManagedBlock(existing, PROJECT_BEGIN, PROJECT_END, blockBody, agentsPath);
@@ -1899,14 +2474,14 @@ function configureWorkspaceProjectAnchor(
       client: 'workspace',
       action: merged.created ? 'create' : 'update',
       path: agentsPath,
-      detail: `anchored workspace to Pharos project ${projectId}`,
+      detail: `anchored workspace to Pharos project ${normalizedProjectId}`,
     });
   } else {
     actions.push({
       client: 'workspace',
       action: 'preserve',
       path: agentsPath,
-      detail: `workspace already anchored to ${projectId}`,
+      detail: `workspace already anchored to ${normalizedProjectId}`,
     });
   }
 }

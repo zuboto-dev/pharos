@@ -996,7 +996,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
 
     if (pathname === '/api/local-agents' && method === 'GET') {
       if (!isLoopbackLocalSetupAllowed(req)) {
-        sendJson(res, 200, { available: false, detected: [], configured: [] });
+        sendJson(res, 200, { available: false, detected: [], configured: [], hooks: {} });
         return;
       }
       const summary = inspectLocalAgentSetup();

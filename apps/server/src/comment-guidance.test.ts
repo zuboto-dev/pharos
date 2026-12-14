@@ -148,16 +148,24 @@ describe('Concise comment guidance & non-blocking length warnings', () => {
     }
   });
 
-  it('documents the proactive session rhythm, concise-comment, and human-readable-title rules in MCP instructions and setup rules', () => {
-    expect(PHAROS_MCP_INSTRUCTIONS).toMatch(/use Pharos proactively/i);
-    expect(PHAROS_MCP_INSTRUCTIONS).toMatch(/list_projects and list_inbox/);
-    expect(PHAROS_MCP_INSTRUCTIONS).toMatch(/1-3 sentences/);
-    expect(PHAROS_MCP_INSTRUCTIONS).toMatch(/publish_document/);
-    expect(PHAROS_MCP_INSTRUCTIONS).toMatch(/human-readable/i);
-    expect(PHAROS_AGENT_RULES).toMatch(/Use Pharos Proactively/i);
-    expect(PHAROS_AGENT_RULES).toMatch(/Orient automatically at session start/i);
-    expect(PHAROS_AGENT_RULES).toMatch(/Speak in human-readable titles, never raw IDs/);
-    expect(PHAROS_AGENT_RULES).toMatch(/Keep comments short and link reports/);
-    expect(PHAROS_AGENT_RULES).toMatch(/1–3 sentences/);
+  it('documents proactive orientation, delivery, trivial-work exemption, concise comments, and human-readable titles across MCP instructions and agent rules', () => {
+    for (const guidance of [PHAROS_MCP_INSTRUCTIONS, PHAROS_AGENT_RULES]) {
+      // Substantive multi-step work trigger
+      expect(guidance).toMatch(/substantive multi-step work/i);
+      // Session-start orientation tools
+      expect(guidance).toContain('list_projects');
+      expect(guidance).toContain('list_inbox');
+      expect(guidance).toContain('project_snapshot');
+      // Progress, visual report, and decision tools
+      expect(guidance).toContain('upsert_progress');
+      expect(guidance).toContain('publish_document');
+      expect(guidance).toContain('ask_decision');
+      // Trivial one-off Q&A write exemption (avoid spam)
+      expect(guidance).toMatch(/trivial one-off Q&A/i);
+      // Concise comment guidance & human-readable title policy (never raw IDs)
+      expect(guidance).toMatch(/1[-–]3 sentences/);
+      expect(guidance).toMatch(/human-readable/i);
+      expect(guidance).toMatch(/never (?:bare )?(?:raw )?internal Pharos IDs|never raw IDs/i);
+    }
   });
 });

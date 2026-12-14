@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -1384,5 +1385,189 @@ describe('runSetupCommand', () => {
       }),
     ).toThrow(/Invalid Pharos project ID/);
     expect(existsSync(join(badProjectHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+
+    // 7. Symlinked nested .pharos-managed inside a skill directory fails upfront on BOTH install and uninstall
+    const badMarkerHome = makeTempDir('pharos-bad-skill-marker-');
+    mkdirSync(join(badMarkerHome, '.gemini', 'config'), { recursive: true });
+    const claudeSkillDir = join(badMarkerHome, '.claude', 'skills', 'pharos-reporter');
+    mkdirSync(claudeSkillDir, { recursive: true });
+    symlinkSync(secretFile, join(claudeSkillDir, '.pharos-managed'));
+    expect(() =>
+      runSetupCommand({
+        userHome: badMarkerHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/symlink/i);
+    expect(existsSync(join(badMarkerHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+    expect(() =>
+      runSetupCommand({
+        userHome: badMarkerHome,
+        agents: ['claude'],
+        uninstall: true,
+      }),
+    ).toThrow(/symlink/i);
+  });
+
+  it('preserves user files in managed skill dirs, protects customized legacy hooks, preserves distinct backups, allows reinstall after backup-only uninstall, and restores exact POSIX modes on script rollback', () => {
+    // 1. User-added files inside a managed skill dir survive reinstall AND --uninstall
+    const skillHome = makeTempDir('pharos-skill-user-files-');
+    mkdirSync(join(skillHome, '.gemini', 'config'), { recursive: true });
+    runSetupCommand({
+      userHome: skillHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    const agyPluginDir = join(skillHome, '.gemini', 'config', 'plugins', 'pharos');
+    const agySkillDir = join(agyPluginDir, 'skills', 'pharos-reporter');
+    const customSkillNote = join(agySkillDir, 'my-notes.md');
+    writeFileSync(customSkillNote, '# User custom note\n');
+    runSetupCommand({
+      userHome: skillHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(readFileSync(customSkillNote, 'utf8')).toBe('# User custom note\n');
+
+    runSetupCommand({
+      userHome: skillHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(readFileSync(customSkillNote, 'utf8')).toBe('# User custom note\n');
+    expect(existsSync(join(agySkillDir, 'SKILL.md'))).toBe(false);
+    expect(existsSync(join(agySkillDir, '.pharos-managed'))).toBe(false);
+
+    // 2. Customized legacy report-nudge.mjs (retaining legacy header + pharos:publish_document) is preserved (NOT overwritten or deleted)
+    const legacyHome = makeTempDir('pharos-legacy-custom-nudge-');
+    mkdirSync(join(legacyHome, '.gemini', 'config'), { recursive: true });
+    runSetupCommand({
+      userHome: legacyHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    const legacyNudgePath = join(
+      legacyHome,
+      '.gemini',
+      'config',
+      'plugins',
+      'pharos',
+      'hooks',
+      'report-nudge.mjs',
+    );
+    const customLegacyBody =
+      '#!/usr/bin/env node\n// Lightweight PostToolUse hook for Antigravity:\n// user edited pharos:publish_document\n';
+    writeFileSync(legacyNudgePath, customLegacyBody);
+    const legacyInstall = runSetupCommand({
+      userHome: legacyHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(legacyInstall.actions.find((a) => a.path === legacyNudgePath)?.action).toBe('preserve');
+    expect(readFileSync(legacyNudgePath, 'utf8')).toBe(customLegacyBody);
+    runSetupCommand({
+      userHome: legacyHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+      includeHook: false,
+    });
+    expect(readFileSync(legacyNudgePath, 'utf8')).toBe(customLegacyBody);
+
+    // 3. Upgrade creating hooks.json.pre-pharos.bak -> uninstall (preserving backup) -> reinstall succeeds AND preserves backup
+    //    Also deleting customized hooks.json when an older backup already exists saves a distinct backup of current contents!
+    const upgradeHome = makeTempDir('pharos-agy-upgrade-reinstall-');
+    const upgPluginDir = join(upgradeHome, '.gemini', 'config', 'plugins', 'pharos');
+    const upgHooksJson = join(upgPluginDir, 'hooks.json');
+    mkdirSync(join(upgPluginDir, 'hooks'), { recursive: true });
+    writeFileSync(join(upgPluginDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    const oldStockV1 = '{"pharos-report-nudge":{"PostToolUse":[]}}\n';
+    writeFileSync(upgHooksJson, oldStockV1);
+
+    // Upgrade creates hooks.json.pre-pharos.bak with oldStockV1
+    runSetupCommand({
+      userHome: upgradeHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(readFileSync(`${upgHooksJson}.pre-pharos.bak`, 'utf8')).toBe(oldStockV1);
+
+    // Customize hooks.json with a modified timeout on pharos-session-orient only, then uninstall
+    const customizedEmptyAfterStrip = JSON.stringify(
+      {
+        'pharos-session-orient': {
+          SessionStart: [{ type: 'command', command: 'node ./hooks/session-orient.mjs', timeout: 30 }],
+        },
+      },
+      null,
+      2,
+    );
+    writeFileSync(upgHooksJson, `${customizedEmptyAfterStrip}\n`);
+    runSetupCommand({
+      userHome: upgradeHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(existsSync(upgHooksJson)).toBe(false);
+    // Original primary backup AND distinct removed backup holding current customized content BOTH exist!
+    expect(readFileSync(`${upgHooksJson}.pre-pharos.bak`, 'utf8')).toBe(oldStockV1);
+    const removedBaks = readdirSync(upgPluginDir).filter((f) =>
+      /^hooks\.json\.pre-pharos-removed-[a-f0-9]+\.bak$/.test(f),
+    );
+    expect(removedBaks).toHaveLength(1);
+    expect(readFileSync(join(upgPluginDir, removedBaks[0]), 'utf8')).toBe(
+      `${customizedEmptyAfterStrip}\n`,
+    );
+    // Hook health reports disabled (NOT custom) when only backups remain
+    expect(inspectLocalAgentSetup(upgradeHome).hooks.antigravity?.status).toBe('disabled');
+
+    // Subsequent reinstall succeeds despite leftover backup files and keeps backups intact!
+    runSetupCommand({
+      userHome: upgradeHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(existsSync(join(upgPluginDir, '.pharos-managed'))).toBe(true);
+    expect(existsSync(join(upgPluginDir, 'plugin.json'))).toBe(true);
+    expect(existsSync(upgHooksJson)).toBe(true);
+    expect(readFileSync(`${upgHooksJson}.pre-pharos.bak`, 'utf8')).toBe(oldStockV1);
+    expect(inspectLocalAgentSetup(upgradeHome).hooks.antigravity?.status).toBe('installed');
+
+    // 4. Script update rollback restores the EXACT captured POSIX mode (e.g. 0775, NOT intersected 0755)
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const modeHome = makeTempDir('pharos-exact-mode-rollback-');
+      const claudeDir = join(modeHome, '.claude');
+      const hooksDir = join(claudeDir, 'hooks');
+      const scriptPath = join(hooksDir, 'pharos-session-orient.mjs');
+      mkdirSync(claudeDir, { recursive: true });
+      // First install so skill and CLAUDE.md are already up to date (no writes in ~/.claude before settings.json)
+      runSetupCommand({
+        userHome: modeHome,
+        agents: ['claude'],
+        skillSourceDir: skillDir,
+      });
+      // Replace managed script with older managed content at 0775 and clear settings.json registration so install must write both
+      const oldManagedScript = '#!/usr/bin/env node\n// pharos-managed-hook\n// v0\n';
+      writeFileSync(scriptPath, oldManagedScript);
+      chmodSync(scriptPath, 0o775);
+      expect(statSync(scriptPath).mode & 0o777).toBe(0o775);
+      rmSync(join(claudeDir, 'settings.json'));
+
+      // Make ~/.claude read-only (0500) while ~/.claude/hooks stays writable (0700):
+      // hookScriptPath updates to 0755, then settings.json creation fails -> rollback must restore exact 0775!
+      chmodSync(claudeDir, 0o500);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: modeHome,
+            agents: ['claude'],
+            skillSourceDir: skillDir,
+          }),
+        ).toThrow();
+      } finally {
+        chmodSync(claudeDir, 0o700);
+      }
+      expect(readFileSync(scriptPath, 'utf8')).toBe(oldManagedScript);
+      expect(statSync(scriptPath).mode & 0o777).toBe(0o775);
+    }
   });
 });

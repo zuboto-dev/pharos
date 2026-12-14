@@ -1,7 +1,7 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
-  cpSync,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -72,8 +72,10 @@ const CODEX_MCP_END = '# pharos:mcp:end';
 const MANAGED_SKILL_MARKER = '.pharos-managed';
 const MANAGED_HOOK_MARKER = '// pharos-managed-hook';
 const CLAUDE_HOOK_FILENAME = 'pharos-session-orient.mjs';
-const LEGACY_ANTIGRAVITY_NUDGE_PREFIX =
-  '#!/usr/bin/env node\n// Lightweight PostToolUse hook for Antigravity:';
+/** Exact SHA-256 (LF-normalized) of the unmodified legacy Antigravity report-nudge.mjs from main. */
+const LEGACY_ANTIGRAVITY_NUDGE_SHA256 =
+  '37d064309daabfe2fbe5ae2d0357f1e6f2dbe3afe1c0d29dccf01bf77efe57dc';
+const PHAROS_BACKUP_FILENAME_RE = /\.pre-pharos(?:-[A-Za-z0-9_-]+)?\.bak$/;
 
 /**
  * Shared identifier pattern & regex enforced by both `pharos setup --project <id>` and
@@ -437,12 +439,11 @@ function isManagedAntigravityHookScript(
   if (!pathExistsNoFollow(scriptPath)) return false;
   const raw = readNonSymlinkTextFile(scriptPath, userHome);
   if (raw.includes(MANAGED_HOOK_MARKER)) return true;
-  if (
-    kind === 'nudge' &&
-    raw.startsWith(LEGACY_ANTIGRAVITY_NUDGE_PREFIX) &&
-    raw.includes('pharos:publish_document')
-  ) {
-    return true;
+  if (kind === 'nudge') {
+    const digest = createHash('sha256')
+      .update(raw.replace(/\r\n/g, '\n'), 'utf8')
+      .digest('hex');
+    return digest === LEGACY_ANTIGRAVITY_NUDGE_SHA256;
   }
   return false;
 }
@@ -458,6 +459,12 @@ function inspectAntigravityHookHealth(userHome: string): LocalAgentHookHealth {
       return { status: 'invalid_config', detail: 'Antigravity Pharos plugin path is not a directory' };
     }
     if (!isPharosManagedDir(pluginDir, userHome)) {
+      if (containsOnlyPharosBackups(pluginDir, userHome)) {
+        return {
+          status: 'disabled',
+          detail: 'Antigravity Pharos plugin uninstalled (preserved backup files only)',
+        };
+      }
       return {
         status: 'custom',
         detail: 'User-customized Antigravity plugin (no .pharos-managed marker)',
@@ -858,6 +865,67 @@ function createBackupOnce(filePath: string, boundaryDir?: string): void {
   }
 }
 
+function createPreservingBackup(filePath: string, boundaryDir?: string): string | null {
+  const targetPath = resolve(filePath);
+  if (!pathExistsNoFollow(targetPath)) return null;
+  const existing = readFileSync(targetPath);
+  const primaryBak = `${targetPath}.pre-pharos.bak`;
+  assertNotSymlink(primaryBak, boundaryDir);
+  if (!pathExistsNoFollow(primaryBak)) {
+    writeFileSync(primaryBak, existing, { flag: 'wx', mode: 0o600 });
+    enforceFileMode(primaryBak, 0o600);
+    return primaryBak;
+  }
+  const primaryStat = lstatSync(primaryBak);
+  if (!primaryStat.isFile()) {
+    throw new Error(`Refusing to use non-regular backup file: ${primaryBak}`);
+  }
+  enforceFileMode(primaryBak, 0o600);
+  if (readFileSync(primaryBak).equals(existing)) {
+    return primaryBak;
+  }
+  // Primary backup holds an earlier version; preserve current contents under a distinct backup.
+  const digest = createHash('sha256').update(existing).digest('hex').slice(0, 8);
+  for (let seq = 0; seq < 100; seq += 1) {
+    const suffix = seq === 0 ? digest : `${digest}-${seq}`;
+    const distinctBak = `${targetPath}.pre-pharos-removed-${suffix}.bak`;
+    assertNotSymlink(distinctBak, boundaryDir);
+    if (!pathExistsNoFollow(distinctBak)) {
+      writeFileSync(distinctBak, existing, { flag: 'wx', mode: 0o600 });
+      enforceFileMode(distinctBak, 0o600);
+      return distinctBak;
+    }
+    const distinctStat = lstatSync(distinctBak);
+    if (!distinctStat.isFile()) {
+      throw new Error(`Refusing to use non-regular backup file: ${distinctBak}`);
+    }
+    enforceFileMode(distinctBak, 0o600);
+    if (readFileSync(distinctBak).equals(existing)) {
+      return distinctBak;
+    }
+  }
+  throw new Error(`Unable to allocate distinct backup file for ${targetPath}.`);
+}
+
+function containsOnlyPharosBackups(dirPath: string, boundaryDir?: string): boolean {
+  assertNotSymlink(dirPath, boundaryDir);
+  if (!pathExistsNoFollow(dirPath) || !lstatSync(dirPath).isDirectory()) return false;
+  const entries = readdirSync(dirPath);
+  for (const name of entries) {
+    const child = join(dirPath, name);
+    assertNotSymlink(child, boundaryDir);
+    const st = lstatSync(child);
+    if (st.isDirectory()) {
+      if (!containsOnlyPharosBackups(child, boundaryDir)) return false;
+    } else if (st.isFile()) {
+      if (!PHAROS_BACKUP_FILENAME_RE.test(name)) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
 interface FileSnapshot {
   content: string;
   mode?: number;
@@ -888,7 +956,7 @@ function restoreFileSnapshot(
     return;
   }
   writeAtomicTextFile(filePath, snapshot.content, false, {
-    ...(snapshot.mode !== undefined ? { mode: snapshot.mode } : {}),
+    ...(snapshot.mode !== undefined ? { mode: snapshot.mode, exactMode: true } : {}),
     boundaryDir,
   });
 }
@@ -907,7 +975,7 @@ function writeAtomicTextFile(
   path: string,
   content: string,
   dryRun: boolean,
-  options?: { mode?: number; backupOnce?: boolean; boundaryDir?: string },
+  options?: { mode?: number; exactMode?: boolean; backupOnce?: boolean; boundaryDir?: string },
 ): void {
   // Always reject symlinked destinations (and symlinked ancestor dirs within boundaryDir),
   // and validate backup targets before dry-run returns so dry-run surfaces safety errors too.
@@ -929,7 +997,8 @@ function writeAtomicTextFile(
     }
   }
 
-  // Preserve tighter permissions from existing files (e.g. 0600 files holding other servers' secrets).
+  // Preserve tighter permissions from existing files (e.g. 0600 files holding other servers' secrets),
+  // unless exactMode is explicitly requested (e.g. rollback restoring a previously captured mode).
   let existingMode: number | undefined;
   if (existed && process.platform !== 'win32') {
     try {
@@ -940,7 +1009,7 @@ function writeAtomicTextFile(
   }
 
   let effectiveMode = options?.mode ?? existingMode;
-  if (existingMode !== undefined && options?.mode !== undefined) {
+  if (!options?.exactMode && existingMode !== undefined && options?.mode !== undefined) {
     // Keep the stricter permission bits (never widen a 0600 file to 0644).
     effectiveMode = existingMode & options.mode;
     if ((effectiveMode & 0o600) === 0) {
@@ -984,6 +1053,55 @@ function isPharosManagedDir(dir: string, boundaryDir?: string): boolean {
   return lstatSync(marker).isFile();
 }
 
+function listRelativeSkillFiles(rootDir: string, currentDir = rootDir): string[] {
+  const out: string[] = [];
+  for (const name of readdirSync(currentDir)) {
+    if (currentDir === rootDir && name === MANAGED_SKILL_MARKER) continue;
+    const full = join(currentDir, name);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      out.push(...listRelativeSkillFiles(rootDir, full));
+    } else if (st.isFile()) {
+      out.push(relative(rootDir, full).split(sep).join('/'));
+    }
+  }
+  return out.sort();
+}
+
+function isSafeRelativePosixPath(rel: string): boolean {
+  if (!rel || rel.startsWith('/') || rel.includes('\0') || rel.includes('\\')) return false;
+  const parts = rel.split('/');
+  return parts.every((p) => p.length > 0 && p !== '.' && p !== '..');
+}
+
+function parseManagedSkillManifest(markerPath: string, boundaryDir?: string): string[] | null {
+  assertRegularFileOrAbsent(markerPath, boundaryDir);
+  if (!pathExistsNoFollow(markerPath)) return null;
+  const raw = readNonSymlinkTextFile(markerPath, boundaryDir);
+  const files: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.startsWith('managed-file: ')) continue;
+    const rel = line.slice('managed-file: '.length).trim();
+    if (isSafeRelativePosixPath(rel)) files.push(rel);
+  }
+  return files.length > 0 ? files : null;
+}
+
+function resolveFallbackManagedSkillFiles(): string[] {
+  try {
+    return listRelativeSkillFiles(resolveBundledSkillDir());
+  } catch {
+    return [];
+  }
+}
+
+function assertSkillDirPrevalidated(skillDir: string, boundaryDir?: string): void {
+  assertDirectoryOrAbsent(skillDir, boundaryDir);
+  if (pathExistsNoFollow(skillDir)) {
+    assertRegularFileOrAbsent(join(skillDir, MANAGED_SKILL_MARKER), boundaryDir);
+  }
+}
+
 function syncManagedSkillCopy(
   sourceDir: string,
   targetDir: string,
@@ -992,7 +1110,7 @@ function syncManagedSkillCopy(
   actions: SetupActionRecord[],
   boundaryDir?: string,
 ): void {
-  assertNotSymlink(targetDir, boundaryDir);
+  assertSkillDirPrevalidated(targetDir, boundaryDir);
   const existed = pathExistsNoFollow(targetDir);
   if (existed && !isPharosManagedDir(targetDir, boundaryDir)) {
     actions.push({
@@ -1005,17 +1123,50 @@ function syncManagedSkillCopy(
     return;
   }
 
+  const nextFiles = listRelativeSkillFiles(sourceDir);
+  const markerPath = join(targetDir, MANAGED_SKILL_MARKER);
+  const prevFiles = existed ? (parseManagedSkillManifest(markerPath, boundaryDir) ?? []) : [];
+
   if (!dryRun) {
     assertNotSymlink(dirname(targetDir), boundaryDir);
     mkdirSync(dirname(targetDir), { recursive: true });
-    assertNotSymlink(targetDir, boundaryDir);
-    rmSync(targetDir, { recursive: true, force: true });
-    cpSync(sourceDir, targetDir, { recursive: true, dereference: true });
-    writeFileSync(
-      join(targetDir, MANAGED_SKILL_MARKER),
-      'Managed by `pharos setup`. Delete this file if you customize this folder manually.\n',
-      'utf8',
-    );
+    ensureDir(targetDir, false, boundaryDir);
+
+    const nextSet = new Set(nextFiles);
+    for (const rel of nextFiles) {
+      const destFile = join(targetDir, ...rel.split('/'));
+      ensureDir(dirname(destFile), false, boundaryDir);
+      assertRegularFileOrAbsent(destFile, boundaryDir);
+      copyFileSync(join(sourceDir, ...rel.split('/')), destFile);
+    }
+
+    // Remove only stale previously-managed files no longer in sourceDir (preserve user-added files).
+    const dirsToPrune = new Set<string>();
+    const resolvedTarget = resolve(targetDir);
+    for (const rel of prevFiles) {
+      if (nextSet.has(rel) || !isSafeRelativePosixPath(rel)) continue;
+      const staleFile = resolve(targetDir, ...rel.split('/'));
+      if (!staleFile.startsWith(`${resolvedTarget}${sep}`)) continue;
+      assertNotSymlink(staleFile, boundaryDir);
+      if (pathExistsNoFollow(staleFile) && lstatSync(staleFile).isFile()) {
+        rmSync(staleFile, { force: true });
+        let cur = dirname(staleFile);
+        while (cur !== resolvedTarget && cur.startsWith(`${resolvedTarget}${sep}`)) {
+          dirsToPrune.add(cur);
+          cur = dirname(cur);
+        }
+      }
+    }
+    for (const dir of [...dirsToPrune].sort((a, b) => b.length - a.length)) {
+      rmdirIfEmpty(dir, boundaryDir);
+    }
+
+    const markerBody = [
+      'Managed by `pharos setup`. Delete this file if you customize this folder manually.',
+      ...nextFiles.map((f) => `managed-file: ${f}`),
+      '',
+    ].join('\n');
+    writeAtomicTextFile(markerPath, markerBody, false, { boundaryDir });
   }
   actions.push({
     client,
@@ -1033,7 +1184,7 @@ function removeManagedSkillDir(
   label: string,
   boundaryDir?: string,
 ): void {
-  assertNotSymlink(targetDir, boundaryDir);
+  assertSkillDirPrevalidated(targetDir, boundaryDir);
   if (!pathExistsNoFollow(targetDir)) return;
   if (!isPharosManagedDir(targetDir, boundaryDir)) {
     actions.push({
@@ -1044,16 +1195,50 @@ function removeManagedSkillDir(
     });
     return;
   }
+  const markerPath = join(targetDir, MANAGED_SKILL_MARKER);
+  const managedFiles =
+    parseManagedSkillManifest(markerPath, boundaryDir) ?? resolveFallbackManagedSkillFiles();
+  let removedDir = dryRun;
   if (!dryRun) {
-    assertNotSymlink(targetDir, boundaryDir);
-    rmSync(targetDir, { recursive: true, force: true });
+    const resolvedTarget = resolve(targetDir);
+    const dirsToPrune = new Set<string>();
+    for (const rel of managedFiles) {
+      if (!isSafeRelativePosixPath(rel)) continue;
+      const filePath = resolve(targetDir, ...rel.split('/'));
+      if (!filePath.startsWith(`${resolvedTarget}${sep}`)) continue;
+      assertNotSymlink(filePath, boundaryDir);
+      if (pathExistsNoFollow(filePath) && lstatSync(filePath).isFile()) {
+        rmSync(filePath, { force: true });
+      }
+      let cur = dirname(filePath);
+      while (cur !== resolvedTarget && cur.startsWith(`${resolvedTarget}${sep}`)) {
+        dirsToPrune.add(cur);
+        cur = dirname(cur);
+      }
+    }
+    for (const dir of [...dirsToPrune].sort((a, b) => b.length - a.length)) {
+      rmdirIfEmpty(dir, boundaryDir);
+    }
+    if (pathExistsNoFollow(markerPath)) {
+      rmSync(markerPath, { force: true });
+    }
+    removedDir = rmdirIfEmpty(targetDir, boundaryDir);
   }
-  actions.push({
-    client,
-    action: 'remove',
-    path: targetDir,
-    detail: `removed ${label}`,
-  });
+  if (removedDir) {
+    actions.push({
+      client,
+      action: 'remove',
+      path: targetDir,
+      detail: `removed ${label}`,
+    });
+  } else {
+    actions.push({
+      client,
+      action: 'preserve',
+      path: targetDir,
+      detail: `removed Pharos-managed files from ${label}; kept folder containing user-added files or backups`,
+    });
+  }
 }
 
 function upsertMcpJsonConfig(options: {
@@ -1485,14 +1670,17 @@ function prevalidateTargets(
         const pluginDir = join(userHome, '.gemini', 'config', 'plugins', 'pharos');
         assertDirectoryOrAbsent(pluginDir, userHome);
         const pluginExisted = pathExistsNoFollow(pluginDir);
-        const willManagePlugin = !pluginExisted || isPharosManagedDir(pluginDir, userHome);
+        const willManagePlugin =
+          !pluginExisted ||
+          isPharosManagedDir(pluginDir, userHome) ||
+          containsOnlyPharosBackups(pluginDir, userHome);
         if (willManagePlugin) {
           assertRegularFileOrAbsent(join(pluginDir, MANAGED_SKILL_MARKER), userHome);
           assertRegularFileOrAbsent(join(pluginDir, 'plugin.json'), userHome);
           assertDirectoryOrAbsent(join(pluginDir, 'rules'), userHome);
           assertRegularFileOrAbsent(join(pluginDir, 'rules', 'AGENTS.md'), userHome);
           assertDirectoryOrAbsent(join(pluginDir, 'skills'), userHome);
-          assertDirectoryOrAbsent(join(pluginDir, 'skills', 'pharos-reporter'), userHome);
+          assertSkillDirPrevalidated(join(pluginDir, 'skills', 'pharos-reporter'), userHome);
           assertDirectoryOrAbsent(join(pluginDir, 'hooks'), userHome);
           assertRegularFileOrAbsent(join(pluginDir, 'hooks', 'session-orient.mjs'), userHome);
           assertRegularFileOrAbsent(join(pluginDir, 'hooks', 'report-nudge.mjs'), userHome);
@@ -1508,7 +1696,7 @@ function prevalidateTargets(
         assertValidBackupTarget(mcpPath, userHome);
         prevalidateJsonMcpCredTransport(doc, options);
       } else if (client === 'claude') {
-        assertDirectoryOrAbsent(join(userHome, '.claude', 'skills', 'pharos-reporter'), userHome);
+        assertSkillDirPrevalidated(join(userHome, '.claude', 'skills', 'pharos-reporter'), userHome);
         assertDirectoryOrAbsent(join(userHome, '.claude', 'hooks'), userHome);
         assertRegularFileOrAbsent(join(userHome, '.claude', 'hooks', CLAUDE_HOOK_FILENAME), userHome);
         const claudeJson = join(userHome, '.claude.json');
@@ -1534,7 +1722,7 @@ function prevalidateTargets(
           );
         }
       } else if (client === 'codex') {
-        assertDirectoryOrAbsent(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
+        assertSkillDirPrevalidated(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
         const agentsMd = join(userHome, '.codex', 'AGENTS.md');
         assertRegularFileOrAbsent(agentsMd, userHome);
         assertValidBackupTarget(agentsMd, userHome);
@@ -1575,7 +1763,7 @@ function prevalidateTargets(
           }
         }
       } else if (client === 'cursor') {
-        assertDirectoryOrAbsent(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
+        assertSkillDirPrevalidated(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
         const rulePath = join(userHome, '.cursor', 'rules', 'pharos.mdc');
         assertRegularFileOrAbsent(rulePath, userHome);
         assertValidBackupTarget(rulePath, userHome);
@@ -1596,7 +1784,7 @@ function prevalidateTargets(
           assertDirectoryOrAbsent(join(pluginDir, 'rules'), userHome);
           assertRegularFileOrAbsent(join(pluginDir, 'rules', 'AGENTS.md'), userHome);
           assertDirectoryOrAbsent(join(pluginDir, 'skills'), userHome);
-          assertDirectoryOrAbsent(join(pluginDir, 'skills', 'pharos-reporter'), userHome);
+          assertSkillDirPrevalidated(join(pluginDir, 'skills', 'pharos-reporter'), userHome);
           assertDirectoryOrAbsent(join(pluginDir, 'hooks'), userHome);
           assertRegularFileOrAbsent(join(pluginDir, 'hooks', 'session-orient.mjs'), userHome);
           assertRegularFileOrAbsent(join(pluginDir, 'hooks', 'report-nudge.mjs'), userHome);
@@ -1607,7 +1795,7 @@ function prevalidateTargets(
           assertValidBackupTarget(hooksJsonPath, userHome);
         }
       } else if (client === 'claude') {
-        assertDirectoryOrAbsent(join(userHome, '.claude', 'skills', 'pharos-reporter'), userHome);
+        assertSkillDirPrevalidated(join(userHome, '.claude', 'skills', 'pharos-reporter'), userHome);
         assertDirectoryOrAbsent(join(userHome, '.claude', 'hooks'), userHome);
         assertRegularFileOrAbsent(join(userHome, '.claude', 'hooks', CLAUDE_HOOK_FILENAME), userHome);
         const claudeSettingsPath = join(userHome, '.claude', 'settings.json');
@@ -1626,7 +1814,7 @@ function prevalidateTargets(
           );
         }
       } else if (client === 'codex') {
-        assertDirectoryOrAbsent(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
+        assertSkillDirPrevalidated(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
         const agentsMd = join(userHome, '.codex', 'AGENTS.md');
         assertRegularFileOrAbsent(agentsMd, userHome);
         if (pathExistsNoFollow(agentsMd)) {
@@ -1641,7 +1829,7 @@ function prevalidateTargets(
         const rulePath = join(userHome, '.cursor', 'rules', 'pharos.mdc');
         assertRegularFileOrAbsent(rulePath, userHome);
         assertValidBackupTarget(rulePath, userHome);
-        assertDirectoryOrAbsent(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
+        assertSkillDirPrevalidated(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
       }
     }
   }
@@ -1951,7 +2139,7 @@ function syncAntigravityHooks(
         // Backup customized hooks.json before removing when content differs from unmodified stock Pharos output.
         if (hooksJsonSnapshot.content !== STOCK_ANTIGRAVITY_HOOKS_JSON) {
           assertValidBackupTarget(hooksJsonPath, userHome);
-          if (!opts.dryRun) createBackupOnce(hooksJsonPath, userHome);
+          if (!opts.dryRun) createPreservingBackup(hooksJsonPath, userHome);
         }
         if (!opts.dryRun) rmSync(hooksJsonPath, { force: true });
         hooksJsonMutated = true;
@@ -2030,7 +2218,11 @@ function setupAntigravity(
   assertNotSymlink(pluginDir, userHome);
   const pluginExisted = pathExistsNoFollow(pluginDir);
 
-  if (pluginExisted && !isPharosManagedDir(pluginDir, userHome)) {
+  if (
+    pluginExisted &&
+    !isPharosManagedDir(pluginDir, userHome) &&
+    !containsOnlyPharosBackups(pluginDir, userHome)
+  ) {
     actions.push({
       client: 'antigravity',
       action: 'preserve',

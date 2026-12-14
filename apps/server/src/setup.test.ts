@@ -15,7 +15,11 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CliUsageError, parseCliArgs } from './cli.js';
-import { hasUnmanagedCodexPharosEntry, runSetupCommand } from './setup.js';
+import {
+  hasUnmanagedCodexPharosEntry,
+  inspectLocalAgentSetup,
+  runSetupCommand,
+} from './setup.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const skillDir = resolve(__dirname, '../../../skills/pharos-reporter');
@@ -605,5 +609,31 @@ describe('runSetupCommand', () => {
         skillSourceDir: skillDir,
       }),
     ).toThrow(/symlink/i);
+  });
+
+  it('inspectLocalAgentSetup reports detected vs configured local clients read-only without following symlinks', () => {
+    const fakeHome = makeTempDir('pharos-inspect-local-');
+    mkdirSync(join(fakeHome, '.gemini', 'config'), { recursive: true });
+    mkdirSync(join(fakeHome, '.claude'), { recursive: true });
+    mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+
+    // Initially detected, none configured
+    expect(inspectLocalAgentSetup(fakeHome)).toEqual({
+      detected: ['antigravity', 'claude', 'codex'],
+      configured: [],
+    });
+
+    // After setup runs for antigravity + codex, only those two report configured
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['antigravity', 'codex'],
+      url: 'http://127.0.0.1:4310/mcp',
+      skillSourceDir: skillDir,
+      writeOut: () => undefined,
+    });
+    expect(inspectLocalAgentSetup(fakeHome)).toEqual({
+      detected: ['antigravity', 'claude', 'codex'],
+      configured: ['antigravity', 'codex'],
+    });
   });
 });

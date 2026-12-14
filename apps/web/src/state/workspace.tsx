@@ -86,6 +86,31 @@ interface ToastMessage {
   tone: 'ok' | 'info';
 }
 
+export interface LocalAgentSetupInfo {
+  available: boolean;
+  detected: string[];
+  configured: string[];
+}
+
+const EMPTY_LOCAL_AGENTS: LocalAgentSetupInfo = {
+  available: false,
+  detected: [],
+  configured: [],
+};
+
+function parseLocalAgentSetupInfo(raw: unknown): LocalAgentSetupInfo | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as { available?: unknown; detected?: unknown; configured?: unknown };
+  if (typeof obj.available !== 'boolean') return null;
+  const toList = (v: unknown): string[] =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+  return {
+    available: obj.available,
+    detected: toList(obj.detected),
+    configured: toList(obj.configured),
+  };
+}
+
 interface WorkspaceContextValue {
   /** The workspace as shown: without the sample projects when the owner hid them. */
   data: WorkspaceData;
@@ -101,6 +126,12 @@ interface WorkspaceContextValue {
   agentConnectedAt: string | null;
   /** The name the connected agent gave, when it gave one. */
   agentClient: string | null;
+  /** Local loopback agent auto-detection and configuration state (never active on remote hosts). */
+  localAgents: LocalAgentSetupInfo;
+  /** Refreshes local loopback agent detection on demand (called by onboarding & Settings). */
+  refreshLocalAgents: () => void;
+  /** Wires detected local agent clients in 1 click (loopback-only on real server; simulated in demo sandbox). */
+  connectLocalAgents: (agents?: string[]) => Promise<boolean>;
   today: string;
   theme: ThemeMode;
   connectionMode: ConnectionMode;
@@ -154,6 +185,12 @@ interface WorkspaceContextValue {
   // Sidebar project tree: change the workspace as shown at once, then read the server's copy again
   editWorkspace: (fn: (data: WorkspaceData) => WorkspaceData) => void;
   refreshWorkspace: () => Promise<boolean>;
+
+  // Isolated onboarding review sandbox (never writes to SQLite or localStorage)
+  demoSandbox: boolean;
+  setDemoSandbox: (active: boolean) => void;
+  setSimulatedAgentConnection: (at: string | null, client: string | null) => void;
+  setSimulatedLocalAgents: (info: LocalAgentSetupInfo) => void;
 
   // Toasts
   toasts: ToastMessage[];
@@ -258,6 +295,21 @@ export function WorkspaceProvider({
   const samplesHidden = samplesChoice === '1' || (samplesChoice === null && ownProjectCount === 0);
   const [agentConnectedAt, setAgentConnectedAt] = useState<string | null>(null);
   const [agentClient, setAgentClient] = useState<string | null>(null);
+  const [localAgents, setLocalAgents] = useState<LocalAgentSetupInfo>(EMPTY_LOCAL_AGENTS);
+  const [demoSandbox, setDemoSandboxState] = useState(false);
+  const demoSandboxRef = useRef(demoSandbox);
+  demoSandboxRef.current = demoSandbox;
+  const setDemoSandbox = useCallback((active: boolean) => {
+    demoSandboxRef.current = active;
+    setDemoSandboxState(active);
+  }, []);
+  const setSimulatedAgentConnection = useCallback((at: string | null, client: string | null) => {
+    setAgentConnectedAt(at);
+    setAgentClient(client);
+  }, []);
+  const setSimulatedLocalAgents = useCallback((info: LocalAgentSetupInfo) => {
+    setLocalAgents(info);
+  }, []);
   const [connectionMode, setConnectionMode] = useState<ConnectionMode>(
     initialConnectionMode ?? 'offline',
   );
@@ -284,7 +336,7 @@ export function WorkspaceProvider({
   const isPending = useCallback((key: string) => pending.has(key), [pending]);
 
   const modeRef = useRef<ConnectionMode>(connectionMode);
-  modeRef.current = connectionMode;
+  modeRef.current = demoSandbox ? 'offline' : connectionMode;
 
   const MAX_CLIENT_DOC_HTML_CACHE = 24;
   interface CachedDocHtmlEntry {
@@ -428,6 +480,10 @@ export function WorkspaceProvider({
           return doc;
         });
 
+        if (demoSandboxRef.current) {
+          setConnectionMode('server');
+          return true;
+        }
         // Update synchronous ref BEFORE queuing React setData so same-batch
         // loadDocumentHtml responses immediately see the newer version.
         syncLatestDocs(hydratedDocs);
@@ -554,29 +610,61 @@ export function WorkspaceProvider({
     let closeStream: () => void = () => undefined;
     let active = true;
 
-    void refreshFromServer(controller.signal).then((connected) => {
-      if (!active) return;
-      setHydrating(false);
-      if (!connected || typeof EventSource === 'undefined') return;
-      let dropped = false;
-      closeStream = openLiveStream({
-        onConnected: () => {
-          if (!active) return;
-          setSseConnected(true);
-          // Changes made while the stream was down sent no event: read them now.
-          if (dropped) void refreshFromServer();
-          dropped = false;
-        },
-        onUpdate: () => {
-          if (active) void refreshFromServer();
-        },
-        onDrop: () => {
-          if (!active) return;
-          dropped = true;
-          setSseConnected(false);
-        },
-      });
-    });
+    const loadAgentConnection = fetch('/api/agent-connection', {
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json: unknown) => {
+        if (!active || demoSandboxRef.current || !json || typeof json !== 'object') return;
+        const { lastConnectedAt: at, client } = json as {
+          lastConnectedAt?: unknown;
+          client?: unknown;
+        };
+        if (typeof at === 'string') {
+          setAgentClient(typeof client === 'string' ? client : null);
+          setAgentConnectedAt(at);
+        }
+      })
+      .catch(() => undefined);
+
+    const loadLocalAgents = fetch('/api/local-agents', {
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json: unknown) => {
+        if (!active || demoSandboxRef.current) return;
+        const parsed = parseLocalAgentSetupInfo(json);
+        if (parsed) setLocalAgents(parsed);
+      })
+      .catch(() => undefined);
+
+    void Promise.all([refreshFromServer(controller.signal), loadAgentConnection, loadLocalAgents]).then(
+      ([connected]) => {
+        if (!active) return;
+        setHydrating(false);
+        if (!connected || typeof EventSource === 'undefined') return;
+        let dropped = false;
+        closeStream = openLiveStream({
+          onConnected: () => {
+            if (!active) return;
+            setSseConnected(true);
+            // Changes made while the stream was down sent no event: read them now.
+            if (dropped) void refreshFromServer();
+            dropped = false;
+          },
+          onUpdate: () => {
+            if (active) void refreshFromServer();
+          },
+          onDrop: () => {
+            if (!active) return;
+            dropped = true;
+            setSseConnected(false);
+          },
+        });
+      },
+    );
 
     return () => {
       active = false;
@@ -593,13 +681,13 @@ export function WorkspaceProvider({
   // Only the first screen needs it: ask the server when an agent last connected, on load,
   // on every live update, and on a slow timer (an agent over stdio sends no event).
   useEffect(() => {
-    if (connectionMode !== 'server' || agentConnectedAt || ownProjectCount > 0) return;
+    if (connectionMode !== 'server' || demoSandbox || agentConnectedAt || ownProjectCount > 0) return;
     let active = true;
     const check = () => {
       fetch('/api/agent-connection', { cache: 'no-store' })
         .then((res) => (res.ok ? res.json() : null))
         .then((json: unknown) => {
-          if (!active || !json || typeof json !== 'object') return;
+          if (!active || demoSandboxRef.current || !json || typeof json !== 'object') return;
           const { lastConnectedAt: at, client } = json as {
             lastConnectedAt?: unknown;
             client?: unknown;
@@ -616,7 +704,62 @@ export function WorkspaceProvider({
       active = false;
       window.clearInterval(timer);
     };
-  }, [connectionMode, agentConnectedAt, revision, ownProjectCount, agentPollMs]);
+  }, [connectionMode, demoSandbox, agentConnectedAt, revision, ownProjectCount, agentPollMs]);
+
+  const refreshLocalAgents = useCallback(() => {
+    if (connectionMode !== 'server' || demoSandboxRef.current) return;
+    fetch('/api/local-agents', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json: unknown) => {
+        if (demoSandboxRef.current) return;
+        const parsed = parseLocalAgentSetupInfo(json);
+        if (parsed) setLocalAgents(parsed);
+      })
+      .catch(() => undefined);
+  }, [connectionMode]);
+
+  const connectLocalAgents = useCallback(
+    async (agents?: string[]): Promise<boolean> => {
+      if (demoSandboxRef.current) {
+        const targets =
+          agents && agents.length > 0
+            ? agents
+            : localAgents.detected.length > 0
+              ? localAgents.detected
+              : ['antigravity', 'claude', 'codex'];
+        setLocalAgents({
+          available: true,
+          detected: targets,
+          configured: targets,
+        });
+        setAgentClient(targets[0] ?? 'antigravity');
+        setAgentConnectedAt(new Date().toISOString());
+        pushToast('Agents connected');
+        return true;
+      }
+      if (connectionMode !== 'server') return false;
+      try {
+        const res = await fetch('/api/local-agents/connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(agents && agents.length > 0 ? { agents } : {}),
+        });
+        if (!res.ok) {
+          pushToast('Could not connect local agents', 'info');
+          return false;
+        }
+        const json: unknown = await res.json();
+        const parsed = parseLocalAgentSetupInfo(json);
+        if (parsed) setLocalAgents(parsed);
+        pushToast('Local agents configured');
+        return true;
+      } catch {
+        pushToast('Could not connect local agents', 'info');
+        return false;
+      }
+    },
+    [connectionMode, localAgents.detected, pushToast],
+  );
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -628,13 +771,13 @@ export function WorkspaceProvider({
   }, [theme]);
 
   useEffect(() => {
-    if (connectionMode === 'server') return;
+    if (connectionMode === 'server' || demoSandbox) return;
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
     } catch {
       // Ignore quota errors
     }
-  }, [connectionMode, data]);
+  }, [connectionMode, demoSandbox, data]);
 
   const today = useMemo(
     () => (connectionMode === 'server' ? new Date().toISOString().slice(0, 10) : REFERENCE_TODAY),
@@ -1180,6 +1323,9 @@ export function WorkspaceProvider({
       exampleProjectId,
       agentConnectedAt,
       agentClient,
+      localAgents,
+      refreshLocalAgents,
+      connectLocalAgents,
       today,
       theme,
       connectionMode,
@@ -1212,6 +1358,10 @@ export function WorkspaceProvider({
       isPending,
       editWorkspace,
       refreshWorkspace,
+      demoSandbox,
+      setDemoSandbox,
+      setSimulatedAgentConnection,
+      setSimulatedLocalAgents,
       toasts,
       pushToast,
     }),
@@ -1224,6 +1374,9 @@ export function WorkspaceProvider({
       exampleProjectId,
       agentConnectedAt,
       agentClient,
+      localAgents,
+      refreshLocalAgents,
+      connectLocalAgents,
       today,
       theme,
       connectionMode,
@@ -1254,6 +1407,10 @@ export function WorkspaceProvider({
       isPending,
       editWorkspace,
       refreshWorkspace,
+      demoSandbox,
+      setDemoSandbox,
+      setSimulatedAgentConnection,
+      setSimulatedLocalAgents,
       toasts,
       pushToast,
     ],

@@ -1,8 +1,10 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { ArrowRight, Check, Eye, Inbox, X } from 'lucide-react';
+import { ArrowRight, Check, Compass, Eye, Inbox, Play, Plug, X } from 'lucide-react';
 import { Link, useNavigate } from 'react-router';
+import { onboardingTour } from '../state/onboardingTour';
 import { useWorkspace } from '../state/workspace';
 import { CopiedIcon, copyToClipboard, useCopiedTick } from './CopyReferenceButton';
+import { ExampleVideoModal } from './ExampleVideoModal';
 import { Picker } from './Picker';
 
 /** Remembers that this browser saw the first screen, so the Inbox step shows once afterwards. */
@@ -209,7 +211,7 @@ export function CopyBlock({ text, where, label }: { text: string; where?: string
           title={copied ? 'Copied' : label}
           aria-label={label}
           data-copied={copied || undefined}
-          className="ph-icon-btn shrink-0"
+          className="ph-icon-btn ph-press shrink-0"
         >
           <CopiedIcon copied={copied} />
         </button>
@@ -253,7 +255,7 @@ function StepMark({ n, state }: { n: number; state: StepState }) {
       role="img"
       title={word}
       aria-label={word}
-      className="tabular grid h-7 w-7 shrink-0 place-items-center rounded-full text-small font-bold"
+      className="tabular grid h-7 w-7 shrink-0 place-items-center rounded-full text-small font-bold transition-colors duration-200"
       style={
         state === 'done'
           ? { background: 'var(--ok-soft)', color: 'var(--ok)' }
@@ -262,7 +264,11 @@ function StepMark({ n, state }: { n: number; state: StepState }) {
             : { background: 'var(--surface-2)', color: 'var(--mute)' }
       }
     >
-      {state === 'done' ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : n}
+      {state === 'done' ? (
+        <Check className="ph-step-check h-3.5 w-3.5" aria-hidden="true" />
+      ) : (
+        n
+      )}
     </span>
   );
 }
@@ -273,6 +279,7 @@ function Step({
   title,
   side,
   open,
+  delayClass,
   children,
 }: {
   n: number;
@@ -280,15 +287,16 @@ function Step({
   title: string;
   side?: ReactNode;
   open?: boolean;
+  delayClass?: string;
   children?: ReactNode;
 }) {
-  const showBody = (open ?? state === 'current') && Boolean(children);
+  const isOpen = (open ?? state === 'current') && Boolean(children);
   return (
     <li
       data-step={n}
       data-step-state={state}
       aria-current={state === 'current' ? 'step' : undefined}
-      className="ph-panel flex gap-3.5 px-5 py-4"
+      className={`ph-panel ph-step-card ph-onboard-enter flex gap-3.5 px-5 py-4 ${delayClass ?? ''}`}
       style={
         state === 'current'
           ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 3px var(--accent-soft)' }
@@ -299,14 +307,20 @@ function Step({
       <div className="min-w-0 flex-1">
         <div className="flex min-h-7 items-center justify-between gap-3">
           <h2
-            className="text-lead font-semibold"
-            style={{ color: state === 'next' ? 'var(--mute)' : 'var(--ink)' }}
+            className="text-lead font-semibold transition-colors duration-200"
+            style={{ color: state === 'next' ? 'var(--ink)' : 'var(--ink)' }}
           >
             {title}
           </h2>
           {side}
         </div>
-        {showBody && <div className="mt-3 space-y-3">{children}</div>}
+        {children && (
+          <div className="ph-collapse" data-open={isOpen ? 'true' : 'false'} aria-hidden={!isOpen}>
+            <div>
+              <div className="space-y-3 pt-3">{children}</div>
+            </div>
+          </div>
+        )}
       </div>
     </li>
   );
@@ -365,15 +379,34 @@ export function ConnectAgent({ address }: { address: string | null }) {
   );
 }
 
+const AGENT_DISPLAY_NAME: Record<string, string> = {
+  antigravity: 'Antigravity',
+  claude: 'Claude Code',
+  'claude-code': 'Claude Code',
+  codex: 'Codex',
+  cursor: 'Cursor',
+};
+
+function formatAgentName(id: string): string {
+  return AGENT_DISPLAY_NAME[id.toLowerCase()] ?? id;
+}
+
 /**
- * First screen for a workspace with no project of the person's own: connect an agent, have
- * it set up the first project and visual brief, see it arrive live. Gives way to the
- * Portfolio as soon as the first project arrives.
+ * First screen for a workspace with no project of the person's own.
+ * Adapts seamlessly to how Pharos was installed:
+ *   1. Already connected at install -> quiet status strip + single focused prompt card (zero Step-1 wall)
+ *   2. Setup already configured locally -> quiet "restart session" strip + focused prompt card
+ *   3. Local / Desktop fresh install -> 1-click "Connect detected agents" button + always-visible prompt
+ *   4. Remote / Docker server -> compact setup command + always-visible prompt
  */
-export function FirstRunPanel() {
+export function FirstRunPanel({ revisit = false }: { revisit?: boolean }) {
   const {
+    ownProjectCount,
     agentConnectedAt,
     agentClient,
+    localAgents,
+    refreshLocalAgents,
+    connectLocalAgents,
     exampleProjectId,
     sampleProjectCount,
     samplesHidden,
@@ -382,12 +415,40 @@ export function FirstRunPanel() {
   const address = useMcpAddress();
   const navigate = useNavigate();
   const connected = Boolean(agentConnectedAt);
-  const [peekPrompt, setPeekPrompt] = useState(false);
+  const hasConfiguredLocal = !connected && localAgents.configured.length > 0;
+  const hasDetectedLocal =
+    !connected && !hasConfiguredLocal && localAgents.available && localAgents.detected.length > 0;
+
   const [reopenConnect, setReopenConnect] = useState(false);
+  const [connectingLocal, setConnectingLocal] = useState(false);
+  const [videoOpen, setVideoOpen] = useState(false);
 
   useEffect(() => {
-    if (readFlag() !== 'done') writeFlag('shown');
-  }, []);
+    if (!revisit && readFlag() !== 'done') writeFlag('shown');
+  }, [revisit]);
+
+  useEffect(() => {
+    refreshLocalAgents();
+  }, [refreshLocalAgents]);
+
+  const handleConnectLocal = async () => {
+    if (connectingLocal) return;
+    setConnectingLocal(true);
+    try {
+      await connectLocalAgents(localAgents.detected);
+    } finally {
+      setConnectingLocal(false);
+    }
+  };
+
+  const startGuidedTour = () => {
+    if (exampleProjectId) {
+      setSamplesHidden(false);
+      onboardingTour.start(exampleProjectId);
+    } else {
+      onboardingTour.start();
+    }
+  };
 
   const lookAtExample = () => {
     if (!exampleProjectId) return;
@@ -397,110 +458,293 @@ export function FirstRunPanel() {
 
   const sampleNoun = sampleProjectCount === 1 ? 'project' : 'projects';
   const sampleVerb = sampleProjectCount === 1 ? 'is' : 'are';
+  const promptFocused = connected || hasConfiguredLocal;
+
+  const subtitle = connected
+    ? 'Your agent is ready — paste the prompt below and your first live project and visual brief will appear here automatically.'
+    : hasConfiguredLocal
+      ? 'Setup is ready — restart your agent session once, then paste the prompt below to start your first project.'
+      : hasDetectedLocal
+        ? 'Connect your local agents in one click, then paste the prompt below to start your first live project.'
+        : 'Connect an agent and paste the prompt below — your first project and visual brief appear here live.';
 
   return (
     <section className="mx-auto max-w-3xl" aria-label="Start with Pharos">
-      <h1 className="ph-title">Start with Pharos</h1>
-      <div className="mt-1.5 text-body" style={{ color: 'var(--mute)' }}>
-        Connect an agent, paste one prompt, and watch your first project and visual brief appear
-        live.
+      <div className="ph-onboard-enter">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="ph-title">Start with Pharos</h1>
+          {revisit && ownProjectCount > 0 && (
+            <Link
+              to="/"
+              className="ph-press inline-flex h-ctl items-center gap-1.5 rounded-ctl border px-3 text-body font-semibold no-underline hover:bg-[var(--surface-2)]"
+              style={{ borderColor: 'var(--line-strong)', color: 'var(--ink)' }}
+            >
+              Back to Portfolio
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
+          )}
+        </div>
+        <p className="mt-1.5 text-body" style={{ color: 'var(--mute)' }}>
+          {subtitle}
+        </p>
       </div>
 
       <ol className="mt-5 space-y-3">
-        <Step
-          n={1}
-          state={connected ? 'done' : 'current'}
-          open={!connected || reopenConnect}
-          title="Connect an agent"
-          side={
-            connected ? (
-              <div className="flex items-center gap-2">
+        {/* Single persistent Step 1 element so connecting animates smoothly via CSS grid-template-rows instead of unmounting */}
+        <li
+          data-step="1"
+          data-step-state={connected ? 'done' : 'current'}
+          aria-current={connected ? undefined : 'step'}
+          data-local-autoconnect={hasDetectedLocal ? '' : undefined}
+          className={`ph-panel ph-step-card ph-onboard-enter ph-onboard-delay-1 flex gap-3.5 px-5 ${
+            connected || hasConfiguredLocal ? 'py-3' : 'py-4'
+          }`}
+          style={
+            !connected && !hasConfiguredLocal
+              ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 3px var(--accent-soft)' }
+              : undefined
+          }
+        >
+          <StepMark n={1} state={connected || hasConfiguredLocal ? 'done' : 'current'} />
+          <div className="min-w-0 flex-1">
+            <div className="flex min-h-7 flex-wrap items-center justify-between gap-2">
+              {connected ? (
                 <span
                   role="status"
                   aria-label="An agent is connected"
                   title={`Connected ${new Date(agentConnectedAt!).toLocaleString()}`}
-                  className="truncate text-small font-semibold"
-                  style={{ color: 'var(--ok)' }}
+                  className="truncate text-body font-semibold"
+                  style={{ color: 'var(--ink)' }}
                 >
-                  {agentClient ?? ''}
+                  Connected ·{' '}
+                  <span style={{ color: 'var(--ok)' }}>{agentClient ?? 'Agent'}</span>
                 </span>
-                <button
-                  type="button"
-                  aria-expanded={reopenConnect}
-                  onClick={() => setReopenConnect((v) => !v)}
-                  className="inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl px-2 text-small font-semibold transition hover:bg-[var(--surface-2)]"
-                  style={{ color: 'var(--mute)' }}
-                >
-                  {reopenConnect ? 'Hide setup' : 'Add another'}
-                </button>
+              ) : hasConfiguredLocal ? (
+                <div className="min-w-0">
+                  <div className="text-body font-semibold" style={{ color: 'var(--ink)' }}>
+                    Configured for {localAgents.configured.map(formatAgentName).join(', ')}
+                  </div>
+                  <div className="text-small" style={{ color: 'var(--mute)' }}>
+                    Restart your open agent session once so it connects automatically.
+                  </div>
+                </div>
+              ) : hasDetectedLocal ? (
+                <h2 className="text-lead font-semibold" style={{ color: 'var(--ink)' }}>
+                  Connect your local agents in 1 click
+                </h2>
+              ) : (
+                <h2 className="text-lead font-semibold" style={{ color: 'var(--ink)' }}>
+                  Connect an agent
+                </h2>
+              )}
+
+              <div className="flex shrink-0 items-center gap-2">
+                {!connected && <LiveSign waiting="Waiting for an agent to connect" />}
+                {(connected || hasConfiguredLocal) && (
+                  <button
+                    type="button"
+                    aria-expanded={reopenConnect}
+                    onClick={() => setReopenConnect((v) => !v)}
+                    className="ph-press inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl px-2 text-small font-semibold hover:bg-[var(--surface-2)]"
+                    style={{ color: 'var(--mute)' }}
+                  >
+                    {reopenConnect ? 'Hide setup' : connected ? 'Add another' : 'Manual setup'}
+                  </button>
+                )}
               </div>
-            ) : (
-              <LiveSign waiting="Waiting for an agent to connect" />
-            )
-          }
-        >
-          <ConnectAgent address={address} />
-        </Step>
+            </div>
+
+            {hasDetectedLocal && (
+              <div className="mt-1.5">
+                <p className="text-small" style={{ color: 'var(--mute)' }}>
+                  Detected on this machine:{' '}
+                  <span className="font-semibold" style={{ color: 'var(--ink)' }}>
+                    {localAgents.detected.map(formatAgentName).join(', ')}
+                  </span>
+                  . Installs Pharos MCP, reporting rules, and the visual brief skill — no terminal
+                  needed.
+                </p>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-connect-local-btn=""
+                    disabled={connectingLocal}
+                    onClick={() => void handleConnectLocal()}
+                    className="ph-press inline-flex h-ctl cursor-pointer items-center gap-1.5 rounded-ctl px-3.5 text-body font-semibold hover:opacity-90 disabled:opacity-60"
+                    style={{ background: 'var(--ink)', color: 'var(--bg)' }}
+                  >
+                    <Plug className="h-3.5 w-3.5" aria-hidden="true" />
+                    {connectingLocal ? 'Connecting…' : 'Connect detected agents'}
+                  </button>
+                  <button
+                    type="button"
+                    aria-expanded={reopenConnect}
+                    onClick={() => setReopenConnect((v) => !v)}
+                    className="ph-press inline-flex h-ctl cursor-pointer items-center rounded-ctl border px-2.5 text-small font-semibold hover:bg-[var(--surface-2)]"
+                    style={{ borderColor: 'var(--line-strong)', color: 'var(--mute)' }}
+                  >
+                    {reopenConnect ? 'Hide manual setup' : 'Manual setup'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div
+              className="ph-collapse"
+              data-open={
+                (!connected && !hasConfiguredLocal && !hasDetectedLocal) || reopenConnect
+                  ? 'true'
+                  : 'false'
+              }
+              aria-hidden={
+                !((!connected && !hasConfiguredLocal && !hasDetectedLocal) || reopenConnect)
+              }
+            >
+              <div>
+                <div className="space-y-3 pt-3">
+                  <ConnectAgent address={address} />
+                </div>
+              </div>
+            </div>
+          </div>
+        </li>
+
+        {/* Primary prompt card: ALWAYS visible immediately — zero clicks to see what to paste */}
         <Step
           n={2}
-          state={connected ? 'current' : 'next'}
-          open={connected || peekPrompt}
+          state={promptFocused ? 'current' : 'next'}
+          open
+          delayClass="ph-onboard-delay-2"
           title="Ask it to set up your first project"
           side={
             connected ? (
               <LiveSign waiting="Waiting for your first project" />
             ) : (
-              <button
-                type="button"
-                aria-expanded={peekPrompt}
-                onClick={() => setPeekPrompt((v) => !v)}
-                className="inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl px-2 text-small font-semibold transition hover:bg-[var(--surface-2)]"
-                style={{ color: 'var(--mute)' }}
-              >
-                {peekPrompt ? 'Hide prompt' : 'Show prompt'}
-              </button>
+              <span className="text-small" style={{ color: 'var(--faint)' }}>
+                {hasConfiguredLocal ? 'Ready once restarted' : 'Ready after connecting'}
+              </span>
             )
           }
         >
           <CopyBlock
             text={FIRST_PROJECT_PROMPT}
-            where="Paste into your agent"
+            where="Paste into Antigravity, Claude Code, Codex, or Cursor"
             label="Copy prompt"
           />
           <div className="text-small" style={{ color: 'var(--mute)' }}>
-            Your project, phases, tasks, and first visual brief appear here live — no reload needed.
+            Phases, tasks, a visual brief, and any open decisions appear here live — no reload
+            needed.
           </div>
         </Step>
       </ol>
 
-      {sampleProjectCount > 0 && (
-        <div
-          data-starter-toggle=""
-          className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t pt-4"
-          style={{ borderColor: 'var(--line)' }}
-        >
-          <div className="min-w-0">
-            <div className="text-body font-semibold" style={{ color: 'var(--ink)' }}>
-              {samplesHidden ? 'Blank workspace' : 'Starter examples shown'}
+      {/* Single calm preview strip: watch 21s example usage OR take interactive tour */}
+      <div
+        className="ph-onboard-enter ph-onboard-delay-3 mt-6 border-t pt-5"
+        style={{ borderColor: 'var(--line)' }}
+      >
+        <div className="text-small font-semibold" style={{ color: 'var(--faint)' }}>
+          Want to see how it feels first?
+        </div>
+
+        <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <button
+            type="button"
+            data-watch-example-video=""
+            onClick={() => setVideoOpen(true)}
+            className="ph-panel ph-press group flex cursor-pointer items-center gap-3.5 p-3 text-left hover:border-[var(--ink)]"
+          >
+            <div
+              className="relative w-28 shrink-0 overflow-hidden rounded-ctl border"
+              style={{ borderColor: 'var(--line)', background: 'var(--ink)' }}
+            >
+              <img
+                src="/onboarding-walkthrough-poster.webp"
+                alt="Preview of Pharos 21-second example usage walkthrough"
+                className="block aspect-video w-full object-cover opacity-90 transition-opacity duration-200 group-hover:opacity-100"
+              />
+              <span
+                className="absolute inset-0 grid place-items-center"
+                aria-hidden="true"
+              >
+                <span
+                  className="grid h-7 w-7 place-items-center rounded-full"
+                  style={{ background: 'var(--accent)', color: 'var(--bg)' }}
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                </span>
+              </span>
             </div>
-            <div className="text-small" style={{ color: 'var(--mute)' }}>
+            <div className="min-w-0 flex-1">
+              <div className="text-body font-semibold" style={{ color: 'var(--ink)' }}>
+                Watch 21s example usage
+              </div>
+              <div className="mt-0.5 text-small" style={{ color: 'var(--mute)' }}>
+                Prompt → Plan → Visual brief → 1-click decision
+              </div>
+            </div>
+          </button>
+
+          {exampleProjectId && (
+            <div className="ph-panel flex items-center justify-between gap-3 p-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-body font-semibold" style={{ color: 'var(--ink)' }}>
+                  Try a 30s guided tour
+                </div>
+                <div className="mt-0.5 text-small" style={{ color: 'var(--mute)' }}>
+                  Step through live Portfolio, Plan, Library, Inbox, and ⌘K.
+                </div>
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-tour-start=""
+                    onClick={startGuidedTour}
+                    className="ph-press inline-flex h-ctl-sm cursor-pointer items-center gap-1.5 rounded-ctl px-2.5 text-small font-semibold hover:opacity-90"
+                    style={{ background: 'var(--ink)', color: 'var(--bg)' }}
+                  >
+                    <Compass className="h-3.5 w-3.5" aria-hidden="true" />
+                    Take interactive tour
+                  </button>
+                  <button
+                    type="button"
+                    onClick={lookAtExample}
+                    className="ph-press inline-flex h-ctl-sm cursor-pointer items-center gap-1 rounded-ctl border px-2 text-small font-normal hover:bg-[var(--surface-2)]"
+                    style={{ borderColor: 'var(--line-strong)', color: 'var(--ink)' }}
+                  >
+                    <Eye className="h-3 w-3" aria-hidden="true" />
+                    Look at an example
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {sampleProjectCount > 0 && (
+          <div
+            data-starter-toggle=""
+            className="ph-onboard-enter ph-onboard-delay-4 mt-4 flex flex-wrap items-center justify-between gap-3 pt-1"
+          >
+            <div className="min-w-0 text-small" style={{ color: 'var(--mute)' }}>
+              <span className="font-semibold" style={{ color: 'var(--ink)' }}>
+                {samplesHidden ? 'Blank workspace' : 'Starter examples shown'}
+              </span>
+              {' · '}
               {samplesHidden
                 ? `${sampleProjectCount} fictional starter ${sampleNoun} ${sampleVerb} tucked away until you want a tour.`
-                : `${sampleProjectCount} fictional starter ${sampleNoun} ${sampleVerb} visible in the sidebar. Switch back to blank anytime.`}
+                : `${sampleProjectCount} fictional starter ${sampleNoun} ${sampleVerb} visible in the sidebar.`}
             </div>
-          </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
             <div
               role="group"
               aria-label="Workspace starter mode"
-              className="inline-flex rounded-ctl border p-0.5"
+              className="inline-flex shrink-0 rounded-ctl border p-0.5"
               style={{ borderColor: 'var(--line-control)', background: 'var(--bg)' }}
             >
               <button
                 type="button"
                 aria-pressed={samplesHidden}
                 onClick={() => setSamplesHidden(true)}
-                className="inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl px-2.5 text-small font-semibold transition"
+                className="ph-press inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl px-2.5 text-small font-semibold"
                 style={
                   samplesHidden
                     ? { background: 'var(--ink)', color: 'var(--bg)' }
@@ -513,7 +757,7 @@ export function FirstRunPanel() {
                 type="button"
                 aria-pressed={!samplesHidden}
                 onClick={() => setSamplesHidden(false)}
-                className="inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl px-2.5 text-small font-semibold transition"
+                className="ph-press inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl px-2.5 text-small font-semibold"
                 style={
                   !samplesHidden
                     ? { background: 'var(--ink)', color: 'var(--bg)' }
@@ -523,81 +767,107 @@ export function FirstRunPanel() {
                 Starter examples
               </button>
             </div>
-            {exampleProjectId && (
-              <button
-                type="button"
-                onClick={lookAtExample}
-                className="inline-flex h-ctl cursor-pointer items-center gap-1.5 rounded-ctl border px-2.5 text-body font-normal transition hover:bg-[var(--surface-2)]"
-                style={{ borderColor: 'var(--line-strong)', color: 'var(--ink)' }}
-              >
-                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                Look at an example
-              </button>
-            )}
           </div>
-        </div>
-      )}
+        )}
+      </div>
+
+      <ExampleVideoModal
+        open={videoOpen}
+        onClose={() => setVideoOpen(false)}
+        onStartTour={exampleProjectId ? startGuidedTour : undefined}
+      />
     </section>
   );
 }
 
 /**
- * Shown once on the Portfolio right after the first project arrives: the two steps done and
- * where to look next.
+ * Shown once on the Portfolio when the first project lands — OR on the very first browser visit
+ * if the user's agent already installed Pharos and published a project before they opened the UI.
  */
 export function FirstRunDone() {
-  const { data } = useWorkspace();
+  const { data, connectionMode, demoSandbox } = useWorkspace();
   const [show, setShow] = useState(false);
+  const [videoOpen, setVideoOpen] = useState(false);
+
   useEffect(() => {
-    if (readFlag() === 'shown') {
+    const flag = readFlag();
+    if (flag === 'shown' || (flag === null && (connectionMode === 'server' || demoSandbox))) {
       setShow(true);
       writeFlag('done');
     }
-  }, []);
+  }, [connectionMode, demoSandbox]);
+
   if (!show) return null;
   const ownIds = new Set(data.projects.filter((p) => !p.isSample).map((p) => p.id));
   const firstBrief = data.documents.find((d) => ownIds.has(d.projectId) && !d.archivedAt);
+  const firstProjectId = firstBrief?.projectId ?? data.projects.find((p) => !p.isSample)?.id ?? null;
+
   return (
-    <section
-      aria-label="Your first project is in"
-      className="ph-panel mt-5 flex flex-wrap items-center gap-3.5 px-5 py-3.5"
-    >
-      <StepMark n={1} state="done" />
-      <StepMark n={2} state="done" />
-      <StepMark n={3} state="current" />
-      <span className="min-w-0 flex-1 text-lead font-semibold">
-        {firstBrief
-          ? 'Your first visual brief is live — what waits on you shows up in the Inbox'
-          : 'What waits on you shows up in the Inbox'}
-      </span>
-      {firstBrief && (
-        <Link
-          to={`/projects/${firstBrief.projectId}/docs/${firstBrief.id}`}
-          className="inline-flex h-ctl items-center gap-1.5 rounded-ctl border px-3 text-body font-semibold no-underline transition hover:bg-[var(--surface-2)]"
+    <>
+      <section
+        aria-label="Your first project is in"
+        className="ph-panel ph-onboard-enter mt-5 flex flex-wrap items-center gap-3 px-5 py-3.5"
+      >
+        <StepMark n={1} state="done" />
+        <span className="min-w-0 flex-1 text-lead font-semibold">
+          {firstBrief
+            ? 'Your first visual brief is live — what waits on you shows up in the Inbox'
+            : 'What waits on you shows up in the Inbox'}
+        </span>
+        {firstBrief && (
+          <Link
+            to={`/projects/${firstBrief.projectId}/docs/${firstBrief.id}`}
+            className="ph-press inline-flex h-ctl items-center gap-1.5 rounded-ctl border px-3 text-body font-semibold no-underline hover:bg-[var(--surface-2)]"
+            style={{ borderColor: 'var(--line-strong)', color: 'var(--ink)' }}
+          >
+            Open brief
+            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </Link>
+        )}
+        <button
+          type="button"
+          data-watch-example-video=""
+          onClick={() => setVideoOpen(true)}
+          className="ph-press inline-flex h-ctl cursor-pointer items-center gap-1.5 rounded-ctl border px-3 text-body font-semibold hover:bg-[var(--surface-2)]"
           style={{ borderColor: 'var(--line-strong)', color: 'var(--ink)' }}
         >
-          Open brief
+          <Play className="h-3.5 w-3.5" aria-hidden="true" />
+          21s video
+        </button>
+        <button
+          type="button"
+          data-tour-start=""
+          onClick={() => onboardingTour.start(firstProjectId)}
+          className="ph-press inline-flex h-ctl cursor-pointer items-center gap-1.5 rounded-ctl border px-3 text-body font-semibold hover:bg-[var(--surface-2)]"
+          style={{ borderColor: 'var(--line-strong)', color: 'var(--ink)' }}
+        >
+          <Compass className="h-3.5 w-3.5" aria-hidden="true" />
+          Take 30s tour
+        </button>
+        <Link
+          to="/inbox"
+          className="ph-press inline-flex h-ctl items-center gap-1.5 rounded-ctl px-3 text-body font-semibold no-underline hover:opacity-90"
+          style={{ background: 'var(--ink)', color: 'var(--bg)' }}
+        >
+          <Inbox className="h-3.5 w-3.5" aria-hidden="true" />
+          Inbox
           <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
         </Link>
-      )}
-      <Link
-        to="/inbox"
-        className="inline-flex h-ctl items-center gap-1.5 rounded-ctl px-3 text-body font-semibold no-underline transition hover:opacity-90"
-        style={{ background: 'var(--ink)', color: 'var(--bg)' }}
-      >
-        <Inbox className="h-3.5 w-3.5" aria-hidden="true" />
-        Inbox
-        <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-      </Link>
-      <button
-        type="button"
-        onClick={() => setShow(false)}
-        title="Close"
-        aria-label="Close"
-        className="ph-icon-btn shrink-0"
-      >
-        <X className="h-3.5 w-3.5" />
-      </button>
-    </section>
+        <button
+          type="button"
+          onClick={() => setShow(false)}
+          title="Close"
+          aria-label="Close"
+          className="ph-icon-btn ph-press shrink-0"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </section>
+      <ExampleVideoModal
+        open={videoOpen}
+        onClose={() => setVideoOpen(false)}
+        onStartTour={() => onboardingTour.start(firstProjectId)}
+      />
+    </>
   );
 }

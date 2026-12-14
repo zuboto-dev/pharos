@@ -49,6 +49,8 @@
 
   --shadow-card: none;
   --shadow-pop: 0 6px 20px rgb(0 0 0 / 0.1);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
 }
 
 html.dark {
@@ -312,6 +314,171 @@ body {
   animation: ph-layer-fade-0 0.15s ease-out both;
 }
 
+/* Smooth onboarding & interactive tour motions (Emil-style responsive ease-out & interruptible transitions) */
+.ph-press {
+  transition:
+    transform 150ms var(--ease-out),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    opacity 150ms ease;
+}
+.ph-press:active {
+  transform: scale(0.97);
+}
+
+.ph-step-card {
+  transition:
+    border-color 240ms var(--ease-out),
+    box-shadow 260ms var(--ease-out),
+    background-color 220ms ease;
+}
+
+.ph-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 260ms var(--ease-out),
+    opacity 200ms var(--ease-out);
+}
+.ph-collapse[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.ph-collapse > div {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.ph-step-check {
+  animation: ph-step-check-in 240ms var(--ease-out) both;
+}
+@keyframes ph-step-check-in {
+  from {
+    opacity: 0;
+    transform: scale(0.82);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.ph-rail-fill {
+  transform-origin: left center;
+  transition: transform 380ms var(--ease-in-out);
+}
+
+.ph-onboard-enter {
+  animation: ph-onboard-enter 280ms var(--ease-out) both;
+}
+.ph-onboard-delay-1 {
+  animation-delay: 45ms;
+}
+.ph-onboard-delay-2 {
+  animation-delay: 95ms;
+}
+.ph-onboard-delay-3 {
+  animation-delay: 145ms;
+}
+.ph-onboard-delay-4 {
+  animation-delay: 190ms;
+}
+@keyframes ph-onboard-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ph-tour-card {
+  animation: ph-tour-card-in 260ms var(--ease-out) both;
+}
+@keyframes ph-tour-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ph-tour-spotlight {
+  top: 0;
+  left: 0;
+  will-change: transform, width, height;
+  transition:
+    transform 320ms var(--ease-in-out),
+    width 320ms var(--ease-in-out),
+    height 320ms var(--ease-in-out),
+    opacity 200ms var(--ease-out);
+  animation: ph-spotlight-breathe 2.4s ease-in-out infinite;
+}
+@keyframes ph-spotlight-breathe {
+  0%,
+  100% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 20%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 7px color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+}
+
+.ph-tour-step-fwd {
+  animation: ph-tour-step-fwd 220ms var(--ease-out) both;
+}
+.ph-tour-step-back {
+  animation: ph-tour-step-back 220ms var(--ease-out) both;
+}
+@keyframes ph-tour-step-fwd {
+  from {
+    opacity: 0;
+    filter: blur(1.5px);
+    transform: translateX(10px);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+    transform: translateX(0);
+  }
+}
+@keyframes ph-tour-step-back {
+  from {
+    opacity: 0;
+    filter: blur(1.5px);
+    transform: translateX(-10px);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+    transform: translateX(0);
+  }
+}
+
+.ph-modal-backdrop {
+  animation: ph-layer-fade-0 180ms var(--ease-out) both;
+}
+.ph-modal-in {
+  animation: ph-modal-in 220ms var(--ease-out) both;
+}
+@keyframes ph-modal-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
 /* The full text of a cut-short path step, on hover (the last step of the top bar) */
 .ph-full-text[data-full-text] {
   position: relative;
@@ -356,7 +523,15 @@ body {
   .ph-locate-ring,
   .ph-peek-in,
   .ph-menu-in,
-  .ph-fade-in {
+  .ph-fade-in,
+  .ph-onboard-enter,
+  .ph-step-check,
+  .ph-tour-card,
+  .ph-tour-spotlight,
+  .ph-tour-step-fwd,
+  .ph-tour-step-back,
+  .ph-modal-backdrop,
+  .ph-modal-in {
     animation: none !important;
   }
 }

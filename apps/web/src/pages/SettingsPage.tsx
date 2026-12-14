@@ -1,6 +1,7 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   Archive,
+  ArrowRight,
   Database,
   Download,
   Eye,
@@ -13,6 +14,7 @@ import {
   Sun,
   Tag,
 } from 'lucide-react';
+import { Link } from 'react-router';
 import { ConnectAgent, useMcpAddress } from '../components/FirstRunPanel';
 import { CONNECTION_WORD, ConnectionDot } from '../components/Marks';
 import { CopyValueButton, LoadSign, MorePage, MoreRow, MoreSection } from '../components/MorePage';
@@ -29,11 +31,29 @@ export function SettingsPage() {
     samplesHidden,
     setSamplesHidden,
     connectionMode,
+    localAgents,
+    refreshLocalAgents,
+    connectLocalAgents,
     resetDemo,
   } = useWorkspace();
   const health = useServerHealth();
   const address = useMcpAddress();
   const h = health.state === 'ready' ? health.value : null;
+  const [connectingLocal, setConnectingLocal] = useState(false);
+
+  useEffect(() => {
+    refreshLocalAgents();
+  }, [refreshLocalAgents]);
+
+  const handleConnectLocal = async () => {
+    if (connectingLocal) return;
+    setConnectingLocal(true);
+    try {
+      await connectLocalAgents(localAgents.detected);
+    } finally {
+      setConnectingLocal(false);
+    }
+  };
 
   const themeButton = (mode: 'light' | 'dark') => {
     const label = mode === 'light' ? 'Light' : 'Dark';
@@ -206,20 +226,59 @@ export function SettingsPage() {
         id="connect"
         title="Connect an agent"
         side={
-          h?.toolCount !== undefined ? (
-            <span
-              className="tabular inline-flex items-center gap-1 text-small font-normal"
-              style={{ color: 'var(--mute)' }}
-              title={`${h.toolCount} agent tools`}
-              data-count="tools"
+          <div className="flex items-center gap-3">
+            <Link
+              to="/onboarding"
+              className="ph-press inline-flex items-center gap-1 text-small font-semibold no-underline hover:underline"
+              style={{ color: 'var(--accent)' }}
             >
-              <Plug className="h-3 w-3" aria-hidden="true" />
-              {h.toolCount}
-            </span>
-          ) : undefined
+              Open onboarding
+              <ArrowRight className="h-3 w-3" aria-hidden="true" />
+            </Link>
+            {h?.toolCount !== undefined && (
+              <span
+                className="tabular inline-flex items-center gap-1 text-small font-normal"
+                style={{ color: 'var(--mute)' }}
+                title={`${h.toolCount} agent tools`}
+                data-count="tools"
+              >
+                <Plug className="h-3 w-3" aria-hidden="true" />
+                {h.toolCount}
+              </span>
+            )}
+          </div>
         }
       >
         <div className="space-y-3 py-3">
+          {localAgents.available && localAgents.detected.length > 0 && (
+            <div
+              data-settings-local-connect=""
+              className="ph-panel flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="text-body font-semibold" style={{ color: 'var(--ink)' }}>
+                  1-click local setup
+                </div>
+                <div className="text-small" style={{ color: 'var(--mute)' }}>
+                  Detected on this machine: {localAgents.detected.join(', ')}
+                  {localAgents.configured.length > 0
+                    ? ` · configured: ${localAgents.configured.join(', ')}`
+                    : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                data-connect-local-btn=""
+                disabled={connectingLocal}
+                onClick={() => void handleConnectLocal()}
+                className="ph-press inline-flex h-ctl shrink-0 cursor-pointer items-center gap-1.5 rounded-ctl px-3 text-body font-semibold hover:opacity-90 disabled:opacity-60"
+                style={{ background: 'var(--ink)', color: 'var(--bg)' }}
+              >
+                <Plug className="h-3.5 w-3.5" aria-hidden="true" />
+                {connectingLocal ? 'Connecting…' : 'Connect detected agents'}
+              </button>
+            </div>
+          )}
           <ConnectAgent address={address} />
         </div>
       </MoreSection>

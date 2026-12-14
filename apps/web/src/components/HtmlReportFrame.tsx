@@ -116,6 +116,7 @@ export function HtmlReportFrame({
     getDocument,
     saveDocumentFields,
     connectionMode,
+    demoSandbox,
   } = useWorkspace();
   const navigate = useNavigate();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -156,7 +157,7 @@ export function HtmlReportFrame({
   // Key the server route by HTML content hash so field saves (which bump updatedAt / SSE)
   // do not reload the iframe while the owner is typing.
   const htmlKey = useMemo(() => htmlHash || hashHtml(html), [htmlHash, html]);
-  const useServerRoute = connectionMode === 'server' && Boolean(documentId);
+  const useServerRoute = connectionMode === 'server' && !demoSandbox && Boolean(documentId);
   // Offline (no server) the report is shown from memory: it gets the same bridge the server adds,
   // so it still reports its height and follows light and dark mode.
   const srcDocHtml = useMemo(

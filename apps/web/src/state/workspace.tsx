@@ -412,10 +412,10 @@ export function WorkspaceProvider({
               html: hit.html,
               htmlOmitted: undefined,
               updatedAt: hit.updatedAt,
-              ...(hit.htmlHash ? { htmlHash: hit.htmlHash } : {}),
-              ...(hit.sectionTitles ? { sectionTitles: hit.sectionTitles } : {}),
-              ...(hit.hasBoard ? { hasBoard: true } : {}),
-              ...(hit.boardJson !== undefined ? { boardJson: hit.boardJson } : {}),
+              htmlHash: hit.htmlHash,
+              sectionTitles: hit.sectionTitles,
+              hasBoard: hit.hasBoard,
+              boardJson: hit.boardJson,
             };
           }
           if (hit && hit.version === version) {
@@ -512,10 +512,10 @@ export function WorkspaceProvider({
                     html: hydrated.html,
                     htmlOmitted: undefined,
                     updatedAt: hydrated.updatedAt,
-                    ...(hydrated.htmlHash ? { htmlHash: hydrated.htmlHash } : {}),
-                    ...(hydrated.sectionTitles ? { sectionTitles: hydrated.sectionTitles } : {}),
-                    ...(hydrated.hasBoard ? { hasBoard: true } : {}),
-                    ...(hydrated.boardJson !== undefined ? { boardJson: hydrated.boardJson } : {}),
+                    htmlHash: hydrated.htmlHash,
+                    sectionTitles: hydrated.sectionTitles,
+                    hasBoard: hydrated.hasBoard,
+                    boardJson: hydrated.boardJson,
                   };
                 }
                 return d;

@@ -729,6 +729,8 @@ describe('Slim workspace hydration, FindBox /api/search integration & file delet
     doc.htmlOmitted = true;
     doc.htmlHash = v1Hash;
     doc.updatedAt = '2026-12-14T10:00:00.000Z';
+    doc.hasBoard = true;
+    doc.boardJson = JSON.stringify({ title: 'Stale Board', nodes: [], edges: [] });
 
     let resolveOldWorkspace!: (res: Response) => void;
     const oldWorkspacePromise = new Promise<Response>((resolve) => {
@@ -750,6 +752,9 @@ describe('Slim workspace hydration, FindBox /api/search integration & file delet
                   htmlOmitted: undefined,
                   htmlHash: v2Hash,
                   updatedAt: '2026-12-14T10:05:00.000Z',
+                  hasBoard: undefined,
+                  boardJson: undefined,
+                  sectionTitles: ['Fresh Section'],
                 },
               }),
               { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -769,6 +774,8 @@ describe('Slim workspace hydration, FindBox /api/search integration & file delet
           data-rev-html={cur?.html ?? ''}
           data-rev-hash={cur?.htmlHash ?? ''}
           data-rev-updated={cur?.updatedAt ?? ''}
+          data-rev-has-board={String(Boolean(cur?.hasBoard))}
+          data-rev-board-json={cur?.boardJson ?? ''}
         />
       );
     }
@@ -782,9 +789,9 @@ describe('Slim workspace hydration, FindBox /api/search integration & file delet
     );
 
     await act(async () => {
-      // 1. Start older workspace refresh (v1)
+      // 1. Start older workspace refresh (v1 with stale board metadata)
       const refreshP = api.refreshWorkspace();
-      // 2. Newer hydration (v2) completes first
+      // 2. Newer hydration (v2 with board removed) completes first
       const hydrated = await api.loadDocumentHtml(doc.id);
       expect(hydrated).toBe(v2Html);
       // 3. Earlier stale workspace snapshot (v1 slim) resolves afterwards
@@ -801,5 +808,7 @@ describe('Slim workspace hydration, FindBox /api/search integration & file delet
     expect(probe.getAttribute('data-rev-html')).toBe(v2Html);
     expect(probe.getAttribute('data-rev-hash')).toBe(v2Hash);
     expect(probe.getAttribute('data-rev-updated')).toBe('2026-12-14T10:05:00.000Z');
+    expect(probe.getAttribute('data-rev-has-board')).toBe('false');
+    expect(probe.getAttribute('data-rev-board-json')).toBe('');
   });
 });

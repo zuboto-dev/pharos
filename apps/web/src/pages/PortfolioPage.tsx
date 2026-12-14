@@ -259,7 +259,7 @@ export function PortfolioPage() {
       <div className={`${PAGE_COLUMN} py-7`}>
         <h1 className="ph-title">Portfolio</h1>
 
-        <FirstRunDone />
+        {ownProjectCount > 0 && <FirstRunDone />}
         {projects.length > 0 && (
           <>
             {/* Three numbers, each shown once on this screen: no boxes, a rule above */}

@@ -34,6 +34,8 @@ export function ExampleVideoModal({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [activeChapter, setActiveChapter] = useState(0);
 
   useEffect(() => {
@@ -46,7 +48,7 @@ export function ExampleVideoModal({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (e.key === 'Tab' && dialogRef.current) {
@@ -73,7 +75,7 @@ export function ExampleVideoModal({
       window.removeEventListener('keydown', onKey);
       previousFocus?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 

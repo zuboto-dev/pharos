@@ -959,10 +959,12 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         requestedAgents = [...new Set(rawBody.agents as SupportedAgentClient[])];
       }
       const before = inspectLocalAgentSetup();
+      const detectedSet = new Set(before.detected);
       const configuredSet = new Set(before.configured);
-      // Only wire unconfigured clients so existing remote/custom MCP URLs are never clobbered
+      // Only wire detected, unconfigured clients so undetected clients are never scaffolded and
+      // existing remote/custom MCP URLs are never clobbered.
       const targetClients = (requestedAgents ?? before.detected).filter(
-        (c) => !configuredSet.has(c),
+        (c) => detectedSet.has(c) && !configuredSet.has(c),
       );
       if (targetClients.length === 0) {
         sendJson(res, 200, {

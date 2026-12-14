@@ -797,11 +797,12 @@ export function FirstRunPanel({ revisit = false }: { revisit?: boolean }) {
  * if the user's agent already installed Pharos and published a project before they opened the UI.
  */
 export function FirstRunDone() {
-  const { data, connectionMode, demoSandbox } = useWorkspace();
+  const { data, ownProjectCount, connectionMode, demoSandbox } = useWorkspace();
   const [show, setShow] = useState(false);
   const [videoOpen, setVideoOpen] = useState(false);
 
   useEffect(() => {
+    if (ownProjectCount === 0) return;
     if (demoSandbox) {
       setShow(true);
       return;
@@ -811,7 +812,7 @@ export function FirstRunDone() {
       setShow(true);
       writeFlag('done');
     }
-  }, [connectionMode, demoSandbox]);
+  }, [connectionMode, demoSandbox, ownProjectCount]);
 
   if (!show) return null;
   const ownIds = new Set(data.projects.filter((p) => !p.isSample).map((p) => p.id));

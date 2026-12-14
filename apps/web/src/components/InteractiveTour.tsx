@@ -119,6 +119,8 @@ export function InteractiveTour({ onOpenFinder }: { onOpenFinder?: () => void })
   const prevStepRef = useRef(tour.stepIndex);
   const locationPathRef = useRef(location.pathname);
   locationPathRef.current = location.pathname;
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   const direction: 'fwd' | 'back' = tour.stepIndex < prevStepRef.current ? 'back' : 'fwd';
   useEffect(() => {
     prevStepRef.current = tour.stepIndex;
@@ -148,11 +150,11 @@ export function InteractiveTour({ onOpenFinder }: { onOpenFinder?: () => void })
   // (never hijack manual user navigation if they click a project or report while exploring).
   useEffect(() => {
     if (!tour.active) return;
-    const targetRoute = step.route(tourProjectId);
+    const targetRoute = (TOUR_STEPS[tour.stepIndex] ?? TOUR_STEPS[0]!).route(tourProjectId);
     if (locationPathRef.current !== targetRoute) {
-      void navigate(targetRoute);
+      void navigateRef.current(targetRoute);
     }
-  }, [navigate, step, tour.active, tour.stepIndex, tourProjectId]);
+  }, [tour.active, tour.stepIndex, tourProjectId]);
 
   // Measure and follow the highlighted DOM element smoothly
   useEffect(() => {

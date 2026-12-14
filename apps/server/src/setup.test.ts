@@ -1514,7 +1514,10 @@ describe('runSetupCommand', () => {
       /^hooks\.json\.pre-pharos-removed-[a-f0-9]+\.bak$/.test(f),
     );
     expect(removedBaks).toHaveLength(1);
-    expect(readFileSync(join(upgPluginDir, removedBaks[0]), 'utf8')).toBe(
+    const [removedBak] = removedBaks;
+    expect(removedBak).toBeDefined();
+    if (!removedBak) throw new Error('Expected distinct removed backup file');
+    expect(readFileSync(join(upgPluginDir, removedBak), 'utf8')).toBe(
       `${customizedEmptyAfterStrip}\n`,
     );
     // Hook health reports disabled (NOT custom) when only backups remain
@@ -1532,7 +1535,131 @@ describe('runSetupCommand', () => {
     expect(readFileSync(`${upgHooksJson}.pre-pharos.bak`, 'utf8')).toBe(oldStockV1);
     expect(inspectLocalAgentSetup(upgradeHome).hooks.antigravity?.status).toBe('installed');
 
-    // 4. Script update rollback restores the EXACT captured POSIX mode (e.g. 0775, NOT intersected 0755)
+    // 3b. Rewriting hooks.json during --no-hook when an older backup already exists AND unrelated handlers survive
+    //     preserves BOTH the original .pre-pharos.bak AND a distinct backup of the pre-rewrite customized hooks.json
+    const customizedWithUserHook = `${JSON.stringify(
+      {
+        'pharos-session-orient': {
+          SessionStart: [{ type: 'command', command: 'node ./hooks/session-orient.mjs', timeout: 45 }],
+        },
+        'my-extra': { SessionStart: [{ type: 'command', command: 'node ./hooks/extra.mjs' }] },
+      },
+      null,
+      2,
+    )}\n`;
+    writeFileSync(upgHooksJson, customizedWithUserHook);
+    runSetupCommand({
+      userHome: upgradeHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+      includeHook: false,
+    });
+    expect(readFileSync(`${upgHooksJson}.pre-pharos.bak`, 'utf8')).toBe(oldStockV1);
+    const allDistinctBaks = readdirSync(upgPluginDir).filter((f) =>
+      /^hooks\.json\.pre-pharos-removed-[a-f0-9]+\.bak$/.test(f),
+    );
+    expect(
+      allDistinctBaks.some((f) => readFileSync(join(upgPluginDir, f), 'utf8') === customizedWithUserHook),
+    ).toBe(true);
+
+    // 4. Skill upgrade preserves untracked user file colliding with a newly added bundle filename,
+    //    nested backup-only skill reinstalls SKILL.md, symlinked skill file fails upfront on dry-run,
+    //    and marker substring spoof ("// pharos-managed-hook-disabled") is treated as unmanaged!
+    const collisionHome = makeTempDir('pharos-skill-collision-');
+    const customBundle = makeTempDir('pharos-skill-bundle-v2-');
+    writeFileSync(join(customBundle, 'SKILL.md'), '# Skill v1\n');
+    mkdirSync(join(collisionHome, '.gemini', 'config'), { recursive: true });
+    runSetupCommand({
+      userHome: collisionHome,
+      agents: ['antigravity'],
+      skillSourceDir: customBundle,
+    });
+    const colSkillDir = join(
+      collisionHome,
+      '.gemini',
+      'config',
+      'plugins',
+      'pharos',
+      'skills',
+      'pharos-reporter',
+    );
+    // User adds extra-guide.md AND a backup inside the skill dir; v2 bundle introduces extra-guide.md
+    writeFileSync(join(colSkillDir, 'extra-guide.md'), '# User-authored guide\n');
+    writeFileSync(join(colSkillDir, 'notes.pre-pharos.bak'), 'backup-only\n');
+    writeFileSync(join(customBundle, 'extra-guide.md'), '# Bundled v2 guide\n');
+    const colRes = runSetupCommand({
+      userHome: collisionHome,
+      agents: ['antigravity'],
+      skillSourceDir: customBundle,
+    });
+    expect(colRes.actions.find((a) => a.path === join(colSkillDir, 'extra-guide.md'))?.action).toBe(
+      'preserve',
+    );
+    expect(readFileSync(join(colSkillDir, 'extra-guide.md'), 'utf8')).toBe('# User-authored guide\n');
+    // Uninstall preserves user's extra-guide.md and notes.pre-pharos.bak while removing SKILL.md
+    runSetupCommand({
+      userHome: collisionHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(readFileSync(join(colSkillDir, 'extra-guide.md'), 'utf8')).toBe('# User-authored guide\n');
+    expect(existsSync(join(colSkillDir, 'SKILL.md'))).toBe(false);
+
+    // Remove extra-guide.md so ONLY notes.pre-pharos.bak remains inside nested skill dir -> reinstall restores SKILL.md!
+    rmSync(join(colSkillDir, 'extra-guide.md'));
+    runSetupCommand({
+      userHome: collisionHome,
+      agents: ['antigravity'],
+      skillSourceDir: customBundle,
+    });
+    expect(readFileSync(join(colSkillDir, 'SKILL.md'), 'utf8')).toBe('# Skill v1\n');
+    expect(existsSync(join(colSkillDir, 'notes.pre-pharos.bak'))).toBe(true);
+
+    // Symlink occupying a managed skill file fails upfront BEFORE mutating earlier clients even on --dry-run
+    const symSkillHome = makeTempDir('pharos-symlink-skill-file-');
+    const outsideTarget = makeTempDir('pharos-outside-skill-');
+    const outsideFile = join(outsideTarget, 'outside.md');
+    writeFileSync(outsideFile, 'secret');
+    mkdirSync(join(symSkillHome, '.gemini', 'config'), { recursive: true });
+    const claudeSymSkill = join(symSkillHome, '.claude', 'skills', 'pharos-reporter');
+    mkdirSync(claudeSymSkill, { recursive: true });
+    writeFileSync(
+      join(claudeSymSkill, '.pharos-managed'),
+      'Managed by `pharos setup`.\nmanaged-file: SKILL.md\n',
+    );
+    symlinkSync(outsideFile, join(claudeSymSkill, 'SKILL.md'));
+    expect(() =>
+      runSetupCommand({
+        userHome: symSkillHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: customBundle,
+        dryRun: true,
+      }),
+    ).toThrow(/symlink/i);
+    expect(existsSync(join(symSkillHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+
+    // Marker substring spoof ("// pharos-managed-hook-disabled") is treated as user-customized (NOT managed)
+    const spoofHome = makeTempDir('pharos-marker-spoof-');
+    mkdirSync(join(spoofHome, '.claude', 'hooks'), { recursive: true });
+    const spoofScript = join(spoofHome, '.claude', 'hooks', 'pharos-session-orient.mjs');
+    const spoofBody = '#!/usr/bin/env node\n// pharos-managed-hook-disabled\nconsole.log("custom");\n';
+    writeFileSync(spoofScript, spoofBody);
+    expect(inspectLocalAgentSetup(spoofHome).hooks.claude?.status).toBe('custom');
+    const spoofInstall = runSetupCommand({
+      userHome: spoofHome,
+      agents: ['claude'],
+      skillSourceDir: skillDir,
+    });
+    expect(spoofInstall.actions.find((a) => a.path === spoofScript)?.action).toBe('preserve');
+    expect(readFileSync(spoofScript, 'utf8')).toBe(spoofBody);
+    runSetupCommand({
+      userHome: spoofHome,
+      agents: ['claude'],
+      uninstall: true,
+    });
+    expect(readFileSync(spoofScript, 'utf8')).toBe(spoofBody);
+
+    // 5. Script update rollback restores the EXACT captured POSIX mode (e.g. 0775, NOT intersected 0755)
     if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
       const modeHome = makeTempDir('pharos-exact-mode-rollback-');
       const claudeDir = join(modeHome, '.claude');

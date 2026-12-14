@@ -148,29 +148,43 @@ describe('Concise comment guidance & non-blocking length warnings', () => {
     }
   });
 
-  it('documents proactive orientation, delivery, non-negated trivial-work exemption, concise comments, and human-readable titles across MCP instructions and agent rules', () => {
+  it('documents affirmative proactive orientation, tracking, delivery, non-negated trivial-work exemption, concise comments, and human-readable titles across MCP instructions and agent rules', () => {
     // Strip the introductory tool-list sentence from PHAROS_AGENT_RULES so assertions verify
     // actual behavioral clauses rather than the opening tool inventory.
     const rulesBehaviorOnly = PHAROS_AGENT_RULES.slice(
       PHAROS_AGENT_RULES.indexOf('## Use Pharos Proactively'),
     );
+    const NEGATION = '(?:do not|don\'t|never|must not|should not)';
     for (const guidance of [PHAROS_MCP_INSTRUCTIONS, rulesBehaviorOnly]) {
-      // Substantive multi-step work + session-start orientation tools in the same clause
+      // Substantive multi-step work + affirmative session-start orientation tools in the same clause
       expect(guidance).toMatch(/substantive multi-step work/i);
-      expect(guidance).toMatch(/session start[^\n]*list_projects[^\n]*list_inbox/i);
+      expect(guidance).toMatch(/session start[^\n]*\bcall(?:ing)?\b[^\n]*list_projects[^\n]*list_inbox/i);
       expect(guidance).toMatch(
         /(?:call|calling)[^\n.;]*project_snapshot[^\n.;]*(?:stages|topics|IDs|anchored)/i,
       );
-      // Active milestone tracking & outcome/decision delivery clauses in context
-      expect(guidance).toMatch(/claim[^\n.;]*upsert_progress/i);
-      expect(guidance).toMatch(/(?:visual (?:reports?|briefs?))[^\n.;]*publish_document/i);
-      expect(guidance).toMatch(/attach[^\n.;]*attach_file/i);
-      expect(guidance).toMatch(/(?:owner choice|trade-off)[^\n.;]*ask_decision/i);
+      expect(guidance).not.toMatch(
+        new RegExp(`\\b${NEGATION}\\s+(?:use Pharos proactively|orient|call(?:ing)?\\s+\`?(?:list_projects|list_inbox|project_snapshot))`, 'i'),
+      );
+
+      // Affirmative active milestone tracking & outcome/decision delivery clauses
+      expect(guidance).toMatch(
+        /(?:claim(?:ing)? active tasks|claim it first)[^\n.;]*upsert_progress/i,
+      );
+      expect(guidance).toMatch(
+        /(?:publish(?: a)?[^\n.;]*visual (?:reports?|briefs?)|visual (?:reports?|briefs?))[^\n.;]*publish_document/i,
+      );
+      expect(guidance).toMatch(/(?:attach|register)[^\n.;]*attach_file/i);
+      expect(guidance).toMatch(
+        /(?:surface|post)[^\n.;]*(?:owner choice|decision card|trade-off)[^\n.;]*ask_decision|(?:owner choice|trade-off)[^\n.;]*(?:post|via)[^\n.;]*ask_decision/i,
+      );
+      expect(guidance).not.toMatch(
+        new RegExp(`\\b${NEGATION}\\s+(?:claim|update|publish|attach|post|surface|call)\\b[^\\n.;]*\\b(?:upsert_progress|publish_document|attach_file|ask_decision)\\b`, 'i'),
+      );
+
       // Explicit affirmative write exemption (rejects negated forms like "Do not skip Pharos writes")
       expect(guidance).toMatch(/(?:^|[:.\n]\s*\*{0,2}\s*)skip Pharos writes for trivial one-off Q&A\b/im);
-      expect(guidance).not.toMatch(
-        /\b(?:do not|don't|never|must not|should not)\s+skip Pharos writes\b/i,
-      );
+      expect(guidance).not.toMatch(new RegExp(`\\b${NEGATION}\\s+skip Pharos writes\\b`, 'i'));
+
       // Concise comment guidance & human-readable title policy (never raw IDs)
       expect(guidance).toMatch(/1[-–]3 sentences/);
       expect(guidance).toMatch(/human-readable/i);

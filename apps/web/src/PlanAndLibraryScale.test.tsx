@@ -6,9 +6,11 @@ import { INITIAL_WORKSPACE } from './data/fixtures';
 import { computePlanLayout, PLAN_W_HISTORY } from './components/map/views/plan/planLayout';
 import { groupOnStages, mapContextFor } from './lib/mapPlaces';
 import { TaskList, DEFAULT_TASK_FILTERS } from './components/TaskList';
+import { ListView } from './components/map/views/list/ListView';
 import { NeedsYouPage } from './pages/NeedsYouPage';
 import { ProjectProgressPage } from './pages/ProjectProgressPage';
 import { ReportsLibraryPage } from './pages/ReportsLibraryPage';
+import { sidebarLayer } from './state/sidebarLayer';
 import { WorkspaceProvider } from './state/workspace';
 
 afterEach(() => {
@@ -291,6 +293,39 @@ describe('Plan auto-fold completed past stages', () => {
     expect(container.querySelector<HTMLElement>('[data-plan-history]')?.dataset['planHistoryCount']).toBe('5');
     expect(container.querySelectorAll('[data-map-phase]')).toHaveLength(3);
   });
+
+  it('folds subsequent clean completed phases even when the first completed phase has an open decision', () => {
+    const data = makeLargePlanWorkspace(10);
+    const decTemplate = INITIAL_WORKSPACE.decisions[0]!;
+    data.decisions = [
+      {
+        ...decTemplate,
+        id: 'dec_early_open',
+        projectId: 'prj_long',
+        stageId: 'stg_long_0',
+        documentId: undefined,
+        title: 'Early stage follow-up decision',
+        status: 'open',
+        comments: [],
+      },
+    ];
+    const ctx = mapContextFor(data, 'prj_long')!;
+    const layout = computePlanLayout({
+      stages: ctx.stages,
+      items: ctx.items,
+      documents: ctx.documents,
+      decisions: ctx.decisions,
+      files: ctx.files,
+      stageRelated: groupOnStages(ctx),
+      currentStageId: ctx.project.currentStageId ?? undefined,
+    });
+
+    // Stage 0 surfaces visibly; stages 1..9 (9 clean completed stages) fold into the left history stack
+    expect(layout.plan?.history?.folded).toBe(true);
+    expect(layout.plan?.history?.stageIds).toHaveLength(9);
+    expect(layout.plan?.history?.stageIds).not.toContain('stg_long_0');
+    expect(layout.stageRects.has('stg_long_0')).toBe(true);
+  });
 });
 
 describe('Library pinned management & long-list controls (100+ items)', () => {
@@ -556,5 +591,200 @@ describe('Inbox & TaskList long-list management', () => {
     expect(
       container.querySelectorAll(`[data-phase-group="${activeStageId}"] [data-task-row]`),
     ).toHaveLength(41);
+  });
+
+  it('covers Codex R1 fixes: Undo skips pre-archived docs, partial failure still offers Undo, unpin confirm invalidates on topic switch, idempotent single unpin, pagination survives selection, and ListView scrolls to selected completed task on mount', async () => {
+    // 1. Bulk archive with mixed active + already-archived + partial server failure:
+    //    only newly archived IDs are sent & reverted by Undo, and Undo still appears on partial failure!
+    const data = makeLargeLibraryWorkspace();
+    data.documents[10]!.archivedAt = '2026-12-01T00:00:00.000Z'; // already archived
+    const archivedSent: Array<{ url: string; archived: boolean }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/archive') && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as { archived: boolean };
+          archivedSent.push({ url, archived: body.archived });
+          if (url.includes(data.documents[12]!.id)) {
+            return new Response('boom', { status: 500 });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (url.endsWith('/pin') && init?.method === 'POST') {
+          return new Response(JSON.stringify({ document: {} }), { status: 200 });
+        }
+        return new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+
+    const undoSpy = vi.spyOn(sidebarLayer, 'showUndo');
+    const { container } = render(
+      <WorkspaceProvider initialData={data} initialConnectionMode="server">
+        <MemoryRouter initialEntries={['/projects/prj_scale/docs']}>
+          <Routes>
+            <Route path="/projects/:projectId/docs" element={<ReportsLibraryPage />} />
+          </Routes>
+        </MemoryRouter>
+      </WorkspaceProvider>,
+    );
+
+    // Show archived, enable Select, pick pre-archived doc[10] + active doc[11] + failing doc[12]
+    fireEvent.click(container.querySelector<HTMLElement>('[data-show-archived="reports"]')!);
+    fireEvent.click(container.querySelector<HTMLElement>('[data-library-select-toggle]')!);
+    fireEvent.click(container.querySelector<HTMLElement>(`[data-library-select-item="${data.documents[10]!.id}"]`)!);
+    fireEvent.click(container.querySelector<HTMLElement>(`[data-library-select-item="${data.documents[11]!.id}"]`)!);
+    fireEvent.click(container.querySelector<HTMLElement>(`[data-library-select-item="${data.documents[12]!.id}"]`)!);
+
+    await act(async () => {
+      fireEvent.click(container.querySelector<HTMLElement>('[data-bulk-archive]')!);
+    });
+
+    // Only active docs [11] and [12] were requested (pre-archived [10] untouched)
+    expect(archivedSent.map((c) => c.url)).toEqual([
+      `/api/documents/${data.documents[11]!.id}/archive`,
+      `/api/documents/${data.documents[12]!.id}/archive`,
+    ]);
+    // Partial failure (doc[12] 500) still offers Undo scoped ONLY to succeeded doc[11]!
+    expect(undoSpy).toHaveBeenCalledTimes(1);
+    const undoStep = undoSpy.mock.calls[0]?.[0];
+    expect(undoStep?.label).toBe('Archived 1 report');
+    archivedSent.length = 0;
+    await act(async () => {
+      await undoStep?.undo();
+    });
+    expect(archivedSent).toEqual([
+      { url: `/api/documents/${data.documents[11]!.id}/archive`, archived: false },
+    ]);
+
+    // 1b. Filtered reorder while sorted by Title A-Z does not disturb pins outside that topic
+    fireEvent.click(within(container.querySelector('[data-library-sort]')!).getByRole('button'));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Title A–Z' }));
+    fireEvent.click(container.querySelector<HTMLElement>('[data-library-pinned-more]')!);
+    const beforeAllPinned = [
+      ...container.querySelectorAll<HTMLElement>('[data-library-group="pinned"] [data-library-item]'),
+    ].map((el) => el.dataset['libraryItem']);
+    fireEvent.click(
+      within(container.querySelector('[data-library-topic="Topic 01"]')!).getByRole('button', {
+        name: /Topic 01/,
+      }),
+    );
+    fireEvent.click(container.querySelector<HTMLElement>('[data-pinned-manage-toggle]')!);
+    fireEvent.click(container.querySelector<HTMLElement>('[data-pin-move-up="doc_pin_4"]')!);
+    fireEvent.click(screen.getByRole('button', { name: /All reports/ }));
+    fireEvent.click(container.querySelector<HTMLElement>('[data-library-pinned-more]')!);
+    const afterAllPinned = [
+      ...container.querySelectorAll<HTMLElement>('[data-library-group="pinned"] [data-library-item]'),
+    ].map((el) => el.dataset['libraryItem']);
+    // Unrelated pins (not in Topic 01: doc_pin_1, doc_pin_2, doc_pin_3, doc_pin_5...) keep exact indices
+    const topic01Pins = new Set(['doc_pin_0', 'doc_pin_4', 'doc_pin_8']);
+    expect(beforeAllPinned.filter((id) => !topic01Pins.has(id!))).toEqual(
+      afterAllPinned.filter((id) => !topic01Pins.has(id!)),
+    );
+    fireEvent.click(container.querySelector<HTMLElement>('[data-pinned-manage-toggle]')!);
+
+    // 2. Unpin-all confirmation invalidates when switching topics, and single unpin sends idempotent { pinned: false }
+    fireEvent.click(container.querySelector<HTMLElement>('[data-pinned-manage-toggle]')!);
+    fireEvent.click(container.querySelector<HTMLElement>('[data-pin-clear-all]')!);
+    expect(container.querySelector('[data-pin-clear-confirm]')).toBeTruthy();
+    fireEvent.click(
+      within(container.querySelector('[data-library-topic="Topic 01"]')!).getByRole('button', {
+        name: /Topic 01/,
+      }),
+    );
+    expect(container.querySelector('[data-pin-clear-confirm]')).toBeNull();
+
+    const pinBodies: unknown[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith('/pin') && init?.method === 'POST') {
+          pinBodies.push(JSON.parse(String(init.body)));
+        }
+        return new Response(JSON.stringify(data), { status: 200 });
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(container.querySelector<HTMLElement>('[data-pin-remove="doc_pin_0"]')!);
+    });
+    expect(pinBodies).toEqual([{ pinned: false }]);
+    cleanup();
+
+    // 3. Inbox pagination must NOT collapse when opening/closing a decision after expanding to 50
+    const inboxData = structuredClone(INITIAL_WORKSPACE);
+    const proj = { ...inboxData.projects[0]!, id: 'prj_pg_keep', isSample: false };
+    const decTpl = inboxData.decisions[0]!;
+    inboxData.projects = [proj];
+    inboxData.decisions = Array.from({ length: 60 }, (_, i) => ({
+      ...decTpl,
+      id: `dec_pg_${i}`,
+      projectId: proj.id,
+      title: `Decision ${i + 1}`,
+      status: 'open',
+      comments: [],
+    }));
+    inboxData.documents = [];
+    inboxData.items = [];
+    inboxData.stages = [];
+    inboxData.files = [];
+
+    const inboxView = render(
+      <WorkspaceProvider initialData={inboxData} initialConnectionMode="offline">
+        <MemoryRouter initialEntries={['/inbox']}>
+          <Routes>
+            <Route path="/inbox" element={<NeedsYouPage />} />
+          </Routes>
+        </MemoryRouter>
+      </WorkspaceProvider>,
+    );
+    expect(inboxView.container.querySelectorAll('[data-decision-row]')).toHaveLength(25);
+    fireEvent.click(
+      inboxView.container.querySelector<HTMLElement>('[data-list-more-btn="inbox-decisions"]')!,
+    );
+    expect(inboxView.container.querySelectorAll('[data-decision-row]')).toHaveLength(50);
+    // Open decision #30 -> list must stay at 50 (NOT collapse to 30!)
+    fireEvent.click(within(inboxView.container.querySelector('[data-decision-row="dec_pg_29"]')!).getByRole('link'));
+    expect(inboxView.container.querySelectorAll('[data-decision-row]')).toHaveLength(50);
+    cleanup();
+
+    // 4. ListView scrollIntoView finds a selected completed task synchronously on render #1
+    const planData = makeLargePlanWorkspace(4);
+    const selectedDone = planData.items.find((i) => i.stageId === 'stg_long_0')!;
+    const scrollSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollSpy;
+
+    render(
+      <WorkspaceProvider initialData={planData} initialConnectionMode="offline">
+        <ListView
+          data={{
+            project: planData.projects[0]!,
+            stages: planData.stages,
+            items: planData.items,
+            documents: [],
+            decisions: [],
+            files: [],
+          }}
+          changed={{ itemIds: new Set(), docIds: new Set(), decisionIds: new Set() }}
+          onlyChanged={false}
+          archived={{ count: 0, shown: false, toggle: () => undefined }}
+          highlight="all"
+          selected={{ kind: 'item', id: selectedDone.id }}
+          select={() => undefined}
+          openReport={() => undefined}
+          openTask={() => undefined}
+          setSelected={() => undefined}
+          openDecision={undefined}
+          arrivedBySwitch
+          box={{ width: 900, height: 600 }}
+          fullScreen={false}
+          panelWidth={0}
+          bar={{ left: null, right: null }}
+        />
+      </WorkspaceProvider>,
+    );
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
   });
 });

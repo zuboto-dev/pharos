@@ -549,13 +549,16 @@ describe('Slim /api/workspace, gzip compression, on-demand doc fetch & DELETE /a
         expect(((await res.json()) as { document: { pinned: boolean } }).document.pinned).toBe(false);
       }
 
-      // Invalid non-boolean pinned returns 400
-      const bad = await fetch(`${url}/api/documents/${pub.document.id}/pin`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pinned: 'nope' }),
-      });
-      expect(bad.status).toBe(400);
+      // Invalid non-boolean or non-object/unknown-key pin payloads return 400 without mutating state
+      for (const invalidBody of ['false', 'null', '[]', '{"pin":false}', '{"pinned":"nope"}']) {
+        const bad = await fetch(`${url}/api/documents/${pub.document.id}/pin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: invalidBody,
+        });
+        expect(bad.status).toBe(400);
+        expect(store.getWorkspace({ slim: true }).documents.find((d) => d.id === pub.document.id)?.pinned).toBe(false);
+      }
     } finally {
       await handle.close();
       store.close();

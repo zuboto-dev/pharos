@@ -695,8 +695,14 @@ export function PinnedManagerPanel({
   onUnpinAll: (docIds: string[]) => void;
   onClose: () => void;
 }) {
-  const [confirmClear, setConfirmClear] = useState(false);
+  const [confirmIds, setConfirmIds] = useState<string[] | null>(null);
   const ids = useMemo(() => pinned.map((d) => d.id), [pinned]);
+  const idsKey = ids.join(',');
+
+  // Invalidate pending bulk-unpin confirmation whenever the visible target set changes
+  useEffect(() => {
+    setConfirmIds(null);
+  }, [idsKey]);
 
   useEffect(() => {
     if (pinned.length === 0) onClose();
@@ -715,11 +721,11 @@ export function PinnedManagerPanel({
           Manage pinned order ({pinned.length})
         </div>
         <div className="flex items-center gap-2">
-          {!confirmClear ? (
+          {!confirmIds ? (
             <button
               type="button"
               data-pin-clear-all=""
-              onClick={() => setConfirmClear(true)}
+              onClick={() => setConfirmIds([...ids])}
               className="inline-flex cursor-pointer items-center gap-1 rounded-ctl border px-2 py-0.5 text-small font-medium transition hover:border-[var(--danger)] hover:text-[var(--danger)]"
               style={{ borderColor: 'var(--line-control)', color: 'var(--mute)' }}
             >
@@ -728,13 +734,14 @@ export function PinnedManagerPanel({
             </button>
           ) : (
             <span className="inline-flex items-center gap-1.5 text-small">
-              <span style={{ color: 'var(--mute)' }}>Unpin all {pinned.length}?</span>
+              <span style={{ color: 'var(--mute)' }}>Unpin all {confirmIds.length}?</span>
               <button
                 type="button"
                 data-pin-clear-confirm=""
                 onClick={() => {
-                  onUnpinAll(ids);
-                  setConfirmClear(false);
+                  const targets = confirmIds;
+                  setConfirmIds(null);
+                  onUnpinAll(targets);
                   onClose();
                 }}
                 className="cursor-pointer rounded-ctl px-2 py-0.5 text-small font-semibold"
@@ -744,7 +751,7 @@ export function PinnedManagerPanel({
               </button>
               <button
                 type="button"
-                onClick={() => setConfirmClear(false)}
+                onClick={() => setConfirmIds(null)}
                 className="cursor-pointer rounded-ctl px-1.5 py-0.5 text-small"
                 style={{ color: 'var(--mute)' }}
               >
@@ -850,7 +857,7 @@ export function LibraryReportGroups({
   resetKey?: string;
   pageSize?: number;
 }) {
-  const { togglePinDocument, unpinDocuments } = useWorkspace();
+  const { unpinDocuments } = useWorkspace();
   const [pinnedCollapsed, setPinnedCollapsed] = useState(() => readPinnedCollapsed(project.id));
   const [showAllPinned, setShowAllPinned] = useState(false);
   const [manageOpen, setManageOpen] = useState(false);
@@ -972,7 +979,7 @@ export function LibraryReportGroups({
           <PinnedManagerPanel
             pinned={pinned}
             onReorder={onReorderPinned}
-            onUnpinOne={togglePinDocument}
+            onUnpinOne={(id) => void unpinDocuments([id])}
             onUnpinAll={(ids) => void unpinDocuments(ids)}
             onClose={() => setManageOpen(false)}
           />

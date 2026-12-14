@@ -180,42 +180,62 @@ export function useOwnerActions() {
     [saveArchived, titleOf],
   );
 
-  /** Bulk archives or restores multiple reports or tasks with a single Undo action. */
+  /**
+   * Bulk archives or restores multiple reports or tasks with a single Undo action.
+   * Only targets items whose archived state actually changes, handles partial failures
+   * cleanly via Promise.allSettled, and scopes Undo strictly to succeeded IDs.
+   */
   const setArchivedMany = useCallback(
     async (kind: OwnerThing, ids: readonly string[], on: boolean) => {
-      const unique = [...new Set(ids)];
-      if (unique.length === 0) return false;
-      const saveMany = (nextOn: boolean) =>
-        run(
-          (d) => {
-            const at = nextOn ? new Date().toISOString() : null;
-            return unique.reduce((acc, id) => archived(acc, kind, id, at), d);
-          },
-          async () => {
-            // Bounded concurrency avoids saturating SQLite write locks on large selections
-            const BATCH = 8;
-            for (let i = 0; i < unique.length; i += BATCH) {
-              await Promise.all(
-                unique.slice(i, i + BATCH).map((id) =>
-                  send('POST', `/api/${PATH[kind]}/${encodeURIComponent(id)}/archive`, {
-                    archived: nextOn,
-                  }),
-                ),
-              );
-            }
-          },
-        );
-      const ok = await saveMany(on);
-      if (ok) {
-        const noun = kind === 'report' ? (unique.length === 1 ? 'report' : 'reports') : (unique.length === 1 ? 'task' : 'tasks');
+      const rows = kind === 'report' ? data.documents : data.items;
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      const changedIds = [...new Set(ids)].filter((id) => {
+        const row = byId.get(id);
+        return Boolean(row) && Boolean(row?.archivedAt) !== on;
+      });
+      if (changedIds.length === 0) return false;
+
+      const applyIds = async (targetIds: readonly string[], nextOn: boolean): Promise<string[]> => {
+        const at = nextOn ? new Date().toISOString() : null;
+        editWorkspace((d) => targetIds.reduce((acc, id) => archived(acc, kind, id, at), d));
+        if (!server) return [...targetIds];
+
+        const succeeded: string[] = [];
+        let failed = 0;
+        const BATCH = 8;
+        for (let i = 0; i < targetIds.length; i += BATCH) {
+          const chunk = targetIds.slice(i, i + BATCH);
+          const results = await Promise.allSettled(
+            chunk.map((id) =>
+              send('POST', `/api/${PATH[kind]}/${encodeURIComponent(id)}/archive`, {
+                archived: nextOn,
+              }),
+            ),
+          );
+          results.forEach((res, idx) => {
+            if (res.status === 'fulfilled') succeeded.push(chunk[idx]!);
+            else failed += 1;
+          });
+        }
+        await refreshWorkspace();
+        if (failed > 0) {
+          const noun = kind === 'report' ? (failed === 1 ? 'report' : 'reports') : (failed === 1 ? 'task' : 'tasks');
+          pushToast(`Could not ${nextOn ? 'archive' : 'unarchive'} ${failed} ${noun}`, 'info');
+        }
+        return succeeded;
+      };
+
+      const succeeded = await applyIds(changedIds, on);
+      if (succeeded.length > 0) {
+        const noun = kind === 'report' ? (succeeded.length === 1 ? 'report' : 'reports') : (succeeded.length === 1 ? 'task' : 'tasks');
         sidebarLayer.showUndo({
-          label: `${on ? 'Archived' : 'Unarchived'} ${unique.length} ${noun}`,
-          undo: async () => void (await saveMany(!on)),
+          label: `${on ? 'Archived' : 'Unarchived'} ${succeeded.length} ${noun}`,
+          undo: async () => void (await applyIds(succeeded, !on)),
         });
       }
-      return ok;
+      return succeeded.length > 0;
     },
-    [run],
+    [data.documents, data.items, editWorkspace, pushToast, refreshWorkspace, server],
   );
 
   const saveTopic = useCallback(

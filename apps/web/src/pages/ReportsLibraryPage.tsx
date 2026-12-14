@@ -67,8 +67,7 @@ const FILE_TYPE_LABELS: Record<FileType, string> = {
 
 export function ReportsLibraryPage() {
   const { projectId } = useParams();
-  const { data, today, getProject, openFilePreview, togglePinDocument, unpinDocuments } =
-    useWorkspace();
+  const { data, today, getProject, openFilePreview, unpinDocuments } = useWorkspace();
   const { setArchivedMany } = useOwnerActions();
   const [searchParams] = useSearchParams();
   const initialSection = (): LibrarySection => ({ type: 'all' });
@@ -118,8 +117,12 @@ export function ReportsLibraryPage() {
     [data.documents, projectId],
   );
   const allProjectPinnedIds = useMemo(
-    () => orderPinnedDocs(allProjectDocs.filter((d) => d.pinned), pinnedOrder).map((d) => d.id),
-    [allProjectDocs, pinnedOrder],
+    () =>
+      orderPinnedDocs(
+        sortLibraryDocs(allProjectDocs.filter((d) => d.pinned), sort),
+        pinnedOrder,
+      ).map((d) => d.id),
+    [allProjectDocs, pinnedOrder, sort],
   );
 
   const handleReorderPinned = useCallback(
@@ -253,9 +256,12 @@ export function ReportsLibraryPage() {
   const selectedPinnedIds = activeSelectedIds.filter((id) =>
     filteredDocs.some((d) => d.id === id && d.pinned),
   );
+  const selectedActiveIds = activeSelectedIds.filter((id) =>
+    filteredDocs.some((d) => d.id === id && !d.archivedAt),
+  );
   const allSelectedArchived =
-    activeSelectedIds.length > 0 &&
-    activeSelectedIds.every((id) => Boolean(filteredDocs.find((d) => d.id === id)?.archivedAt));
+    activeSelectedIds.length > 0 && selectedActiveIds.length === 0;
+  const archiveTargetIds = allSelectedArchived ? activeSelectedIds : selectedActiveIds;
   const visibleFiles = filteredFiles.slice(0, filesProg.shown);
   const pinnedTotal = projectDocs.filter((d) => d.pinned).length;
 
@@ -521,9 +527,9 @@ export function ReportsLibraryPage() {
                 <button
                   type="button"
                   data-bulk-archive=""
-                  disabled={activeSelectedIds.length === 0}
+                  disabled={archiveTargetIds.length === 0}
                   onClick={async () => {
-                    await setArchivedMany('report', activeSelectedIds, !allSelectedArchived);
+                    await setArchivedMany('report', archiveTargetIds, !allSelectedArchived);
                     setSelectedIds(new Set());
                     setSelectMode(false);
                   }}
@@ -532,8 +538,8 @@ export function ReportsLibraryPage() {
                 >
                   <Archive className="h-3 w-3" aria-hidden="true" />
                   {allSelectedArchived
-                    ? `Unarchive (${activeSelectedIds.length})`
-                    : `Archive (${activeSelectedIds.length})`}
+                    ? `Unarchive (${archiveTargetIds.length})`
+                    : `Archive (${archiveTargetIds.length})`}
                 </button>
                 <button
                   type="button"
@@ -658,7 +664,7 @@ export function ReportsLibraryPage() {
                 <PinnedManagerPanel
                   pinned={orderedPinnedInView}
                   onReorder={handleReorderPinned}
-                  onUnpinOne={togglePinDocument}
+                  onUnpinOne={(id) => void unpinDocuments([id])}
                   onUnpinAll={(ids) => void unpinDocuments(ids)}
                   onClose={() => setPinnedTabManage(false)}
                 />

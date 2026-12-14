@@ -1156,13 +1156,20 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     if (pinMatch && method === 'POST') {
       assertEmptyOrJsonContentType(req);
       const body = await readJsonBody(req, { requireJsonContentType: false });
+      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        throw new PharosStoreError('Invalid pin payload: expected JSON object', 400);
+      }
+      const record = body as Record<string, unknown>;
+      const keys = Object.keys(record);
+      if (keys.some((k) => k !== 'pinned')) {
+        throw new PharosStoreError('Invalid pin payload: unexpected properties', 400);
+      }
       let explicitPinned: boolean | undefined;
-      if (body && typeof body === 'object' && 'pinned' in body) {
-        const rawPinned = (body as { pinned?: unknown }).pinned;
-        if (rawPinned !== undefined && typeof rawPinned !== 'boolean') {
+      if ('pinned' in record) {
+        if (typeof record.pinned !== 'boolean') {
           throw new PharosStoreError('pinned must be a boolean', 400);
         }
-        explicitPinned = rawPinned;
+        explicitPinned = record.pinned;
       }
       const docId = decodeURIComponent(pinMatch[1]!);
       const updated = await store.togglePinDocument(docId, explicitPinned);

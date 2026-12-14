@@ -19,14 +19,16 @@ export function useProgressiveList(
   opts: { initial: number; step?: number; resetKey?: string; ensureMin?: number },
 ): ProgressiveListState {
   const step = opts.step ?? opts.initial;
-  const minVisible = Math.max(opts.initial, opts.ensureMin ?? 0);
-  const [limit, setLimit] = useState(minVisible);
+  const ensureMin = opts.ensureMin ?? 0;
+  const [limit, setLimit] = useState(opts.initial);
 
+  // Reset user-expanded pagination only when the list scope/resetKey or base page size changes,
+  // never when ensureMin changes (selecting/closing an item must not collapse revealed rows).
   useEffect(() => {
-    setLimit(Math.max(opts.initial, opts.ensureMin ?? 0));
-  }, [opts.initial, opts.resetKey, opts.ensureMin]);
+    setLimit(opts.initial);
+  }, [opts.initial, opts.resetKey]);
 
-  const effectiveLimit = Math.max(limit, opts.ensureMin ?? 0);
+  const effectiveLimit = Math.max(limit, ensureMin);
   const shown = Math.min(total, effectiveLimit);
   const remaining = Math.max(0, total - shown);
   const hasMore = remaining > 0;
@@ -37,7 +39,7 @@ export function useProgressiveList(
     hasMore,
     remaining,
     expanded,
-    showMore: () => setLimit((n) => Math.max(n, opts.initial) + step),
+    showMore: () => setLimit((n) => Math.max(n, opts.initial, ensureMin) + step),
     showAll: () => setLimit(total),
     showFewer: () => setLimit(opts.initial),
   };

@@ -167,15 +167,12 @@ export function computePlanLayout(input: PlanLayoutInput): PlanMapLayout {
     (stageRelated.get(stageId)?.decisions ?? []).some((d) => d.status === 'open');
   const maxOpen = Math.max(0, ...stages.map((s) => openCount(s.id)));
 
-  // Determine eligible completed prior stages before the first active/upcoming/open stage.
-  // Any stage with open tasks, open decisions, waiting owner items, or unread alerts is
-  // excluded by the safety guard so it always surfaces visibly on the canvas.
+  // Determine the historical stage boundary purely by milestone progression (everything
+  // before the first non-done or current stage), then apply the safety guard per stage so
+  // an early waiting/open decision surfaces only that stage while subsequent clean
+  // completed stages still fold into the compact left-edge Completed stack.
   const firstLiveRaw = stages.findIndex(
-    (s) =>
-      s.status !== 'done' ||
-      s.id === input.currentStageId ||
-      openCount(s.id) > 0 ||
-      hasOpenDecision(s.id),
+    (s) => s.status !== 'done' || s.id === input.currentStageId,
   );
   const firstLiveIdx = firstLiveRaw === -1 ? Math.max(0, stages.length - 1) : firstLiveRaw;
   const priorDoneStages = stages.slice(0, firstLiveIdx).filter(

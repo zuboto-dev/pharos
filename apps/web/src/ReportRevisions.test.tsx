@@ -204,6 +204,78 @@ describe('Report bridge visual revision highlights (pharos:highlight-changes)', 
       vi.useRealTimers();
     }
   });
+
+  it('highlights trailing prose, duplicate-paragraph occurrence only, nested-SVG table row, and CSS-hidden shifted sections accurately (P1 #2, P2 #4/#5/#6/#12)', () => {
+    vi.useFakeTimers();
+    const v1 = `<main>
+      <style>.hide-me{display:none}</style>
+      <section class="hide-me" data-section="Hidden Draft"><p>Hidden</p></section>
+      <section data-section="Metrics">
+        <h2>Metrics</h2>
+        <p id="dup-1">Approved.</p>
+        <table>
+          <tr id="svg-row"><td><svg><text>IconLabel</text></svg>Latency</td><td>40ms</td></tr>
+        </table>
+      </section>
+      <p id="trail">Launch on Friday.</p>
+    </main>`;
+    const v2 = `<main>
+      <style>.hide-me{display:none}</style>
+      <section class="hide-me" data-section="Hidden Draft"><p>Hidden</p></section>
+      <section data-section="Metrics">
+        <h2>Metrics</h2>
+        <p id="dup-1">Approved.</p>
+        <p id="dup-2">Approved.</p>
+        <table>
+          <tr id="svg-row"><td><svg><text>IconLabel</text></svg>Latency</td><td>12ms</td></tr>
+        </table>
+      </section>
+      <p id="trail">Launch postponed to Monday.</p>
+    </main>`;
+
+    const { win, diff, posted, fakeParent, dispatchFrom } = runBridgeHighlightScenario(v1, v2);
+    try {
+      // Simulate CSS-hidden first section in computed style
+      const hiddenSec = win.document.querySelector('.hide-me')!;
+      const origGetComputedStyle = win.getComputedStyle.bind(win);
+      win.getComputedStyle = ((el: Parameters<typeof origGetComputedStyle>[0]) => {
+        if (el === (hiddenSec as unknown as Parameters<typeof origGetComputedStyle>[0])) {
+          return { display: 'none', visibility: 'visible' } as ReturnType<typeof origGetComputedStyle>;
+        }
+        return origGetComputedStyle(el);
+      }) as typeof win.getComputedStyle;
+
+      dispatchFrom(fakeParent, {
+        type: 'pharos:highlight-changes',
+        enabled: true,
+        introChanged: diff.introChanged,
+        introChangedBlockFingerprints: diff.introChangedBlockFingerprints,
+        introChangedFigureIndices: diff.introChangedFigureIndices,
+        introChangedSvgIndices: diff.introChangedSvgIndices,
+        sections: diff.sections,
+      });
+
+      // Metrics matched via titleKey despite CSS-hidden preceding section!
+      const metricsSec = win.document.querySelector('[data-section="Metrics"]')!;
+      expect(metricsSec.getAttribute('data-pharos-change')).toBe('modified');
+      // Only the newly added 2nd duplicate paragraph is highlighted (NOT the unchanged 1st copy)
+      expect(win.document.getElementById('dup-1')?.hasAttribute('data-pharos-block-change')).toBe(false);
+      expect(win.document.getElementById('dup-2')?.getAttribute('data-pharos-block-change')).toBe('1');
+      // Modified table row containing an inline labeled <svg> STILL matches!
+      expect(win.document.getElementById('svg-row')?.getAttribute('data-pharos-block-change')).toBe('1');
+      // Trailing paragraph outside named containers is highlighted!
+      expect(win.document.getElementById('trail')?.getAttribute('data-pharos-block-change')).toBe('1');
+
+      // pharos:flush-fields responds with pharos:fields-flushed(seq)
+      dispatchFrom(fakeParent, { type: 'pharos:flush-fields', seq: 7 });
+      expect(
+        posted.some((m) => m.type === 'pharos:fields-flushed' && m.seq === 7),
+      ).toBe(true);
+    } finally {
+      win.close();
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical revisions', () => {
@@ -310,17 +382,19 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
         sections: [
           {
             sectionIndex: 0,
+            titleKey: 'overview',
             title: 'Overview',
             kind: 'modified',
             changedBlockCount: 1,
             removedBlockCount: 0,
-            changedBlockFingerprints: ['12-abc'],
+            changedBlockFingerprints: ['12-abc#0'],
             changedFigureIndices: [],
             changedSvgIndices: [],
             preview: 'Latency cut in half.',
           },
           {
             sectionIndex: 1,
+            titleKey: 'rollout plan',
             title: 'Rollout Plan',
             kind: 'added',
             changedBlockCount: 2,
@@ -335,6 +409,7 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
     };
 
     const fieldPutCalls: string[] = [];
+    const seenPayloads: Array<unknown> = [];
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.startsWith('/api/health')) {
@@ -356,6 +431,7 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
         return new Response(JSON.stringify(diffResponse), { status: 200 });
       }
       if (url === '/api/documents/doc_rev_1/seen') {
+        seenPayloads.push(init?.body ? JSON.parse(String(init.body)) : null);
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
       if (url === '/api/documents/doc_rev_1/fields' && init?.method === 'PUT') {
@@ -368,7 +444,7 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
       return new Response('{}', { status: 404 });
     });
 
-    return { ws, fetchSpy, fieldPutCalls };
+    return { ws, fetchSpy, fieldPutCalls, seenPayloads };
   }
 
   function renderReader(ws: WorkspaceData) {
@@ -391,8 +467,8 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
 
   it('auto-opens What changed bar on unseen revision, marks TOC sections, cycles Jump to change, and views read-only historical snapshot', async () => {
     const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
-    const { ws, fieldPutCalls } = mockServerFetch({ revisionNumber: 2, lastViewedRevision: 1 });
-    renderReader(ws);
+    const { ws, fieldPutCalls, seenPayloads } = mockServerFetch({ revisionNumber: 2, lastViewedRevision: 1 });
+    const view = renderReader(ws);
 
     // Auto-opens "Updated since your last read" bar
     const bar = await screen.findByLabelText('What changed in this report');
@@ -402,7 +478,8 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
     expect(bar.textContent).toContain('Takeaway updated:');
 
     const iframe = screen.getByTitle('Architecture Review') as HTMLIFrameElement;
-    expect(iframe.getAttribute('src')).toBe('/reports/doc_rev_1?h=h_v2');
+    // Live iframe URL is version-bound to rev=2
+    expect(iframe.getAttribute('src')).toBe('/reports/doc_rev_1?rev=2&h=h_v2');
 
     const sentToIframe: unknown[] = [];
     const fakeFrameWin = {
@@ -450,7 +527,7 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
     expect(within(toc).getByTitle('Updated section')).toBeTruthy();
     expect(within(toc).getByTitle('New section')).toBeTruthy();
 
-    // Jump to change cycles 1/2 -> 2/2 and sends pharos:pulse-change
+    // Jump to change cycles 1/2 -> 2/2, announces destination in live region, and sends pharos:pulse-change
     const jumpBtn = screen.getByRole('button', { name: /Jump to change/i });
     fireEvent.click(jumpBtn);
     expect(scrollToSpy).toHaveBeenCalled();
@@ -461,8 +538,17 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
       ),
     ).toBe(true);
     expect(screen.getByRole('button', { name: /Next change/i }).textContent).toContain('1/2');
+    expect(within(bar).getByRole('status').textContent).toContain('Overview');
 
-    // Switch to read-only v1 snapshot via dropdown
+    // Switch to read-only v1 snapshot via dropdown (reply immediately to pharos:flush-fields)
+    const origPostMessage = fakeFrameWin.postMessage;
+    fakeFrameWin.postMessage = ((msg: unknown) => {
+      origPostMessage(msg);
+      const rec = msg as { type?: string; seq?: number };
+      if (rec?.type === 'pharos:flush-fields') {
+        postFromIframe({ type: 'pharos:fields-flushed', seq: rec.seq });
+      }
+    }) as Window['postMessage'];
     const revSelect = screen.getByLabelText('Compare or open revision');
     fireEvent.change(revSelect, { target: { value: 'view:1' } });
     const snapshotBar = await screen.findByLabelText('Historical report snapshot');
@@ -483,13 +569,17 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
     fireEvent(window, fieldEv);
     expect(fieldPutCalls).toHaveLength(0);
 
-    // Back to latest restores latest src
+    // Back to latest restores version-bound latest src
     fireEvent.click(screen.getByRole('button', { name: /Back to latest/i }));
     await waitFor(() => {
       expect(screen.getByTitle('Architecture Review').getAttribute('src')).toBe(
-        '/reports/doc_rev_1?h=h_v2',
+        '/reports/doc_rev_1?rev=2&h=h_v2',
       );
     });
+
+    // Unmounting acknowledges the displayed live revision (2) on /seen
+    view.unmount();
+    expect(seenPayloads).toContainEqual({ revisionNumber: 2 });
   });
 
   it('stays closed when owner already read latest revision and reopens via TopBar v2 button', async () => {

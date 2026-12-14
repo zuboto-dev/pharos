@@ -2258,10 +2258,29 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
     if (fields.length > 0) msg.fields = { total: fields.length, answered: answeredAll, keys: keys };
     return msg;
   }
+  function sendChangeTargets(){
+    if (!changeTargetNodes || changeTargetNodes.length === 0) return;
+    var targets = [];
+    for (var i = 0; i < changeTargetNodes.length; i++) {
+      var item = changeTargetNodes[i];
+      if (!item || !item.el) continue;
+      targets.push({
+        key: item.key,
+        label: item.label,
+        kind: item.kind,
+        sectionIndex: item.sectionIndex,
+        top: getElementTop(item.el)
+      });
+    }
+    try {
+      window.parent.postMessage({ type: 'pharos:change-targets', targets: targets }, '*');
+    } catch (e) {}
+  }
   function sendSections(){
     try {
       window.parent.postMessage(collectSections(), '*');
     } catch (e) {}
+    sendChangeTargets();
   }
   var outlineTimer = null;
   var outlined = null;
@@ -2327,7 +2346,7 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
     }
     if (node.nodeType !== 1) return;
     var tag = (node.tagName || '').toUpperCase();
-    if (tag === 'SCRIPT' || tag === 'STYLE') return;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG') return;
     if (node.hasAttribute && node.hasAttribute('data-pharos-change-badge')) return;
     if (skipNestedList && (tag === 'UL' || tag === 'OL')) return;
     if (isHiddenEl(node)) return;
@@ -2428,6 +2447,72 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
     }
     return result;
   }
+  function isStaticHiddenEl(el){
+    var cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.hidden) return true;
+      if (cur.getAttribute && cur.getAttribute('aria-hidden') === 'true') return true;
+      if (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  function buildDomSectionKey(title, seen){
+    var base = String(title || '').toLowerCase().replace(/\\s+/g, ' ').trim();
+    var occ = (seen[base] || 0) + 1;
+    seen[base] = occ;
+    return occ === 1 ? base : (base + '#' + occ);
+  }
+  function collectContainerOwnElements(secNode){
+    var out = [];
+    if (!secNode || !secNode.querySelectorAll) return out;
+    var all = secNode.querySelectorAll('*');
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      if (el.closest && el.closest('[data-section]') !== secNode) continue;
+      out.push(el);
+    }
+    return out;
+  }
+  function collectOutsideSectionElements(sec){
+    if (!document.body) return [];
+    if (sec.list.length === 0) {
+      return Array.prototype.slice.call(document.body.querySelectorAll('*'));
+    }
+    if (!sec.contain) {
+      return collectElementsBetween(null, sec.list[0].node, false);
+    }
+    // Include ALL elements outside every container/heading section (leading intro, inter-section, and trailing)
+    var all = document.body.querySelectorAll('*');
+    var headingRanges = [];
+    for (var s = 0; s < sec.list.length; s++) {
+      var n = sec.list[s].node;
+      if (n && CHANGE_HEADING_TAGS[(n.tagName || '').toUpperCase()]) {
+        headingRanges.push({ start: n, end: sec.list[s + 1] ? sec.list[s + 1].node : null });
+      }
+    }
+    var out = [];
+    var activeHeadingRange = null;
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      if (activeHeadingRange && activeHeadingRange.end && el === activeHeadingRange.end) {
+        activeHeadingRange = null;
+      }
+      if (!activeHeadingRange) {
+        for (var h = 0; h < headingRanges.length; h++) {
+          if (headingRanges[h].start === el) {
+            activeHeadingRange = headingRanges[h];
+            break;
+          }
+        }
+      }
+      if (activeHeadingRange) continue;
+      if (el.hasAttribute && el.hasAttribute('data-section')) continue;
+      if (el.closest && el.closest('[data-section]')) continue;
+      out.push(el);
+    }
+    return out;
+  }
   function highlightMatchingBlocks(elements, rootBoundary, fpList, figIdxList, svgIdxList){
     var fpSet = {};
     for (var f = 0; f < (fpList || []).length; f++) fpSet[fpList[f]] = true;
@@ -2442,15 +2527,17 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
     var matched = [];
     var figIdx = 0;
     var svgIdx = 0;
+    var seenFpOcc = {};
     for (var i = 0; i < elements.length; i++) {
       var el = elements[i];
       if (!el || el.nodeType !== 1) continue;
       if (el.closest && el.closest('nav')) continue;
-      if (isHiddenEl(el)) continue;
+      if (isStaticHiddenEl(el)) continue;
+      var cssHidden = isHiddenEl(el);
       var tag = (el.tagName || '').toUpperCase();
       if (tag === 'FIGURE') {
         if (el.parentElement && el.parentElement.closest && el.parentElement.closest('figure')) continue;
-        if (figSet[figIdx]) {
+        if (figSet[figIdx] && !cssHidden) {
           el.setAttribute('data-pharos-block-change', '1');
           markDetailsAncestors(el);
           matched.push(el);
@@ -2461,7 +2548,7 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
       if (tag === 'SVG') {
         if (el.closest && el.closest('figure')) continue;
         if (el.parentElement && el.parentElement.closest && el.parentElement.closest('svg')) continue;
-        if (svgSet[svgIdx]) {
+        if (svgSet[svgIdx] && !cssHidden) {
           el.setAttribute('data-pharos-block-change', '1');
           markDetailsAncestors(el);
           matched.push(el);
@@ -2477,7 +2564,10 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
       if (!isAtomic && !isLi && !isLeaf) continue;
       var norm = blockNormText(el);
       if (!norm) continue;
-      if (fpSet[hashNormText(norm)]) {
+      var fp = hashNormText(norm);
+      var occ = seenFpOcc[fp] || 0;
+      seenFpOcc[fp] = occ + 1;
+      if (!cssHidden && (fpSet[fp + '#' + occ] || fpSet[fp])) {
         el.setAttribute('data-pharos-block-change', '1');
         markDetailsAncestors(el);
         matched.push(el);
@@ -2528,27 +2618,44 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
       return;
     }
     var sec = collectSectionNodes();
-    var targets = [];
-    // 1. Intro / header / KPI region before first section (or entire body if unsectioned)
+    // Build normalized titleKey -> DOM section index lookup so CSS-hidden sections never shift highlights
+    var domSeenTitles = {};
+    var domByTitleKey = {};
+    for (var d = 0; d < sec.list.length; d++) {
+      var tk = buildDomSectionKey(sec.list[d].title, domSeenTitles);
+      domByTitleKey[tk] = d;
+    }
+    // 1. Content outside named sections (leading intro/KPIs, inter-section prose, trailing notes, or whole body)
+    var outsideMatchedAfterIntro = [];
     if (payload.introChanged) {
       var firstSecNode = sec.list.length > 0 ? sec.list[0].node : null;
-      var introEls = collectElementsBetween(null, firstSecNode, false);
+      var outsideEls = collectOutsideSectionElements(sec);
       var introMatched = highlightMatchingBlocks(
-        introEls,
+        outsideEls,
         document.body,
         payload.introChangedBlockFingerprints,
         payload.introChangedFigureIndices,
         payload.introChangedSvgIndices
       );
-      if (introMatched.length > 0) {
-        var introAnchor = introMatched[0];
-        changeTargetNodes.push({ key: 'intro', el: introAnchor });
-        targets.push({
+      var beforeFirst = [];
+      for (var m = 0; m < introMatched.length; m++) {
+        var node = introMatched[m];
+        if (
+          !firstSecNode ||
+          (firstSecNode.compareDocumentPosition && (node.compareDocumentPosition(firstSecNode) & 4))
+        ) {
+          beforeFirst.push(node);
+        } else {
+          outsideMatchedAfterIntro.push(node);
+        }
+      }
+      if (beforeFirst.length > 0) {
+        changeTargetNodes.push({
           key: 'intro',
-          label: 'Summary & KPIs',
+          label: sec.list.length > 0 ? 'Summary & KPIs' : 'Updated content',
           kind: 'modified',
           sectionIndex: -1,
-          top: getElementTop(introAnchor)
+          el: beforeFirst[0]
         });
       }
     }
@@ -2556,8 +2663,15 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
     var secDiffs = Array.isArray(payload.sections) ? payload.sections : [];
     for (var i = 0; i < secDiffs.length; i++) {
       var sd = secDiffs[i];
-      if (!sd || typeof sd.sectionIndex !== 'number') continue;
-      var entry = sec.list[sd.sectionIndex];
+      if (!sd) continue;
+      var domIdx = -1;
+      if (typeof sd.titleKey === 'string' && Object.prototype.hasOwnProperty.call(domByTitleKey, sd.titleKey)) {
+        domIdx = domByTitleKey[sd.titleKey];
+      } else if (typeof sd.sectionIndex === 'number' && sec.list[sd.sectionIndex]) {
+        domIdx = sd.sectionIndex;
+      }
+      if (domIdx < 0) continue;
+      var entry = sec.list[domIdx];
       if (!entry || !entry.node) continue;
       var secNode = entry.node;
       var secTag = (secNode.tagName || '').toUpperCase();
@@ -2567,10 +2681,10 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
       appendSectionBadge(secNode, kind);
       var jumpAnchor = secNode;
       if (kind === 'modified') {
-        var nextEntry = sec.list[sd.sectionIndex + 1];
+        var nextEntry = sec.list[domIdx + 1];
         var sliceEls = isHeadingSec
           ? collectElementsBetween(secNode, nextEntry ? nextEntry.node : null, true)
-          : (secNode.querySelectorAll ? Array.prototype.slice.call(secNode.querySelectorAll('*')) : []);
+          : collectContainerOwnElements(secNode);
         var matchedBlocks = highlightMatchingBlocks(
           sliceEls,
           isHeadingSec ? document.body : secNode,
@@ -2584,19 +2698,25 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
           secNode.setAttribute('data-pharos-change-section-only', '1');
         }
       }
-      var targetKey = 'sec:' + sd.sectionIndex;
-      changeTargetNodes.push({ key: targetKey, el: jumpAnchor });
-      targets.push({
+      var targetKey = 'sec:' + domIdx;
+      changeTargetNodes.push({
         key: targetKey,
         label: sd.title || entry.title,
         kind: kind,
-        sectionIndex: sd.sectionIndex,
-        top: getElementTop(jumpAnchor)
+        sectionIndex: domIdx,
+        el: jumpAnchor
       });
     }
-    try {
-      window.parent.postMessage({ type: 'pharos:change-targets', targets: targets }, '*');
-    } catch (e) {}
+    if (outsideMatchedAfterIntro.length > 0) {
+      changeTargetNodes.push({
+        key: 'outside:after',
+        label: 'Additional notes',
+        kind: 'modified',
+        sectionIndex: -1,
+        el: outsideMatchedAfterIntro[0]
+      });
+    }
+    sendChangeTargets();
     scheduleLayout(40, false);
   }
   function pulseChangeTarget(key){
@@ -2687,6 +2807,11 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
       applyChangeHighlights(ev.data);
     } else if (ev.data.type === 'pharos:pulse-change' && ev.source === window.parent) {
       pulseChangeTarget(ev.data.key);
+    } else if (ev.data.type === 'pharos:flush-fields' && ev.source === window.parent) {
+      flushFields();
+      try {
+        window.parent.postMessage({ type: 'pharos:fields-flushed', seq: ev.data.seq }, '*');
+      } catch (e) {}
     }
   });
   document.addEventListener('input', onFieldEvent, true);

@@ -464,7 +464,7 @@ export interface PharosStorePort {
   reopenDecision(decisionId: string): MaybePromise<Decision>;
 
   markProjectViewed(idOrSlug: string): MaybePromise<MarkProjectViewedResult>;
-  markDocumentViewed(docId: string): MaybePromise<MarkDocumentViewedResult>;
+  markDocumentViewed(docId: string, viewedRevision?: number): MaybePromise<MarkDocumentViewedResult>;
   updateDocumentFields(
     docId: string,
     rawInput: UpdateDocumentFieldsInput,

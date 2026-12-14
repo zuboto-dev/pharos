@@ -7,12 +7,15 @@ export interface ReportChangesBarProps {
   initialLastViewedRevision: number | null;
   revisions: readonly DocumentRevisionSummary[];
   diff: ReportRevisionDiff | null;
+  diffError?: string | null;
   loadingDiff: boolean;
   isUnseenUpdate: boolean;
   highlightsEnabled: boolean;
   viewingRevision: number | null;
   jumpCount: number;
   activeJumpIndex: number;
+  activeJumpLabel?: string;
+  jumpAnnouncement?: string;
   onToggleHighlights: () => void;
   onJumpToNextChange: () => void;
   onSelectCompareFrom: (revNum: number) => void;
@@ -31,7 +34,7 @@ function buildChangeSummaryParts(diff: ReportRevisionDiff): string[] {
     );
   }
   if (diff.introChanged) {
-    parts.push('Summary & KPIs');
+    parts.push(diff.sections.length > 0 ? 'Summary & notes' : 'Content updated');
   }
   if (diff.titleChanged) {
     parts.push('Title');
@@ -52,12 +55,15 @@ export function ReportChangesBar({
   initialLastViewedRevision,
   revisions,
   diff,
+  diffError,
   loadingDiff,
   isUnseenUpdate,
   highlightsEnabled,
   viewingRevision,
   jumpCount,
   activeJumpIndex,
+  activeJumpLabel,
+  jumpAnnouncement,
   onToggleHighlights,
   onJumpToNextChange,
   onSelectCompareFrom,
@@ -186,6 +192,10 @@ export function ReportChangesBar({
             <span className="text-small" style={{ color: 'var(--mute)' }}>
               · Comparing revisions…
             </span>
+          ) : diffError ? (
+            <span className="text-small" style={{ color: 'var(--danger)' }}>
+              · {diffError}
+            </span>
           ) : diff && summaryParts.length > 0 ? (
             <span className="text-small" style={{ color: 'var(--mute)' }}>
               · {summaryParts.join(' · ')}
@@ -203,6 +213,16 @@ export function ReportChangesBar({
               type="button"
               onClick={onJumpToNextChange}
               data-jump-to-change=""
+              aria-label={
+                activeJumpIndex >= 0 && activeJumpLabel
+                  ? `Next change (${activeJumpIndex + 1} of ${jumpCount}): ${activeJumpLabel}`
+                  : `Jump to change (${jumpCount} total)`
+              }
+              title={
+                activeJumpIndex >= 0 && activeJumpLabel
+                  ? `Currently on ${activeJumpLabel} — click for next change`
+                  : 'Jump to the first updated section or block'
+              }
               className="inline-flex h-ctl-sm cursor-pointer items-center gap-1.5 rounded-ctl border px-2 text-small font-semibold transition"
               style={{
                 borderColor: 'var(--accent)',
@@ -217,6 +237,9 @@ export function ReportChangesBar({
               </span>
             </button>
           )}
+          <span className="sr-only" role="status" aria-live="polite">
+            {jumpAnnouncement ?? ''}
+          </span>
 
           {diff?.hasChanges && (
             <button

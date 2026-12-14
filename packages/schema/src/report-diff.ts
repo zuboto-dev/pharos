@@ -14,8 +14,10 @@ export const ReportSectionChangeKindSchema = z.enum(['added', 'modified']);
 export type ReportSectionChangeKind = z.infer<typeof ReportSectionChangeKindSchema>;
 
 export const ReportSectionDiffSchema = z.object({
-  /** 0-based index into current report's extracted section list (matches collectSectionNodes() in iframe). */
+  /** 0-based index into current report's extracted section list (fallback when titleKey is unavailable). */
   sectionIndex: z.number().int().nonnegative(),
+  /** Normalized title + duplicate occurrence key (e.g. "overview" or "findings#2") immune to CSS-hidden index shifts. */
+  titleKey: z.string().min(1).optional(),
   title: z.string().min(1),
   kind: ReportSectionChangeKindSchema,
   /** Number of newly added or edited blocks (text blocks + figures + standalone SVGs) in this section. */
@@ -353,18 +355,18 @@ function splitReportIntoSections(html: string): ParsedSectionSlices {
     }
     if (navDepth > 0) continue;
 
-    // Track depth of nested same-tag elements inside open data-section containers
-    if (!isVoid) {
-      for (let c = openDataContainers.length - 1; c >= 0; c--) {
-        if (openDataContainers[c]!.tagName === openTag.tagName) {
-          openDataContainers[c]!.depth++;
-          break;
-        }
-      }
-    }
-
+    let pushedDataContainer = false;
     if (hiddenDepth > 0) {
       if (!isVoid && openTag.tagName === hiddenTag) hiddenDepth++;
+      // Still track nested same-tag depth inside any open data-section container
+      if (!isVoid) {
+        for (let c = openDataContainers.length - 1; c >= 0; c--) {
+          if (openDataContainers[c]!.tagName === openTag.tagName) {
+            openDataContainers[c]!.depth++;
+            break;
+          }
+        }
+      }
       continue;
     }
 
@@ -373,6 +375,12 @@ function splitReportIntoSections(html: string): ParsedSectionSlices {
       if (!isVoid) {
         hiddenTag = openTag.tagName;
         hiddenDepth = 1;
+        for (let c = openDataContainers.length - 1; c >= 0; c--) {
+          if (openDataContainers[c]!.tagName === openTag.tagName) {
+            openDataContainers[c]!.depth++;
+            break;
+          }
+        }
       }
       continue;
     }
@@ -390,6 +398,17 @@ function splitReportIntoSections(html: string): ParsedSectionSlices {
         dataSections.push(range);
         if (!isHeading && !isVoid) {
           openDataContainers.push({ tagName: openTag.tagName, depth: 1, range });
+          pushedDataContainer = true;
+        }
+      }
+    }
+
+    // Track depth of nested non-data-section same-tag elements inside open data-section containers
+    if (!isVoid && !pushedDataContainer) {
+      for (let c = openDataContainers.length - 1; c >= 0; c--) {
+        if (openDataContainers[c]!.tagName === openTag.tagName) {
+          openDataContainers[c]!.depth++;
+          break;
         }
       }
     }
@@ -412,12 +431,42 @@ function splitReportIntoSections(html: string): ParsedSectionSlices {
     }
   }
 
-  const introHtml = chosen.length > 0 ? body.slice(0, chosen[0]!.start) : body;
-  const sections = chosen.map((sec, index) => ({
-    index,
-    title: sec.title,
-    html: body.slice(sec.start, Math.max(sec.start, sec.end)),
-  }));
+  // Extract a slice excluding any nested inner intervals so outer sections do not bleed into child sections
+  const sliceExcluding = (start: number, end: number, exclusions: Array<{ start: number; end: number }>): string => {
+    const clampedEnd = Math.max(start, end);
+    if (exclusions.length === 0) return body.slice(start, clampedEnd);
+    const sorted = exclusions
+      .filter((r) => r.end > start && r.start < clampedEnd)
+      .sort((a, b) => a.start - b.start);
+    if (sorted.length === 0) return body.slice(start, clampedEnd);
+    const chunks: string[] = [];
+    let cursor = start;
+    for (const ex of sorted) {
+      const exStart = Math.max(start, ex.start);
+      const exEnd = Math.min(clampedEnd, ex.end);
+      if (exStart > cursor) chunks.push(body.slice(cursor, exStart));
+      if (exEnd > cursor) cursor = exEnd;
+    }
+    if (cursor < clampedEnd) chunks.push(body.slice(cursor, clampedEnd));
+    return chunks.join('\n');
+  };
+
+  // Cover EVERY visible byte outside named sections (leading intro, inter-section gaps, and trailing prose)
+  const coveredIntervals = chosen
+    .map((s) => ({ start: s.start, end: Math.max(s.start, s.end) }))
+    .filter((r) => r.end > r.start);
+  const introHtml = chosen.length > 0 ? sliceExcluding(0, len, coveredIntervals) : body;
+
+  const sections = chosen.map((sec, index) => {
+    const nestedChildren = chosen
+      .filter((other, otherIdx) => otherIdx !== index && other.start > sec.start && other.end <= sec.end)
+      .map((other) => ({ start: other.start, end: Math.max(other.start, other.end) }));
+    return {
+      index,
+      title: sec.title,
+      html: sliceExcluding(sec.start, sec.end, nestedChildren),
+    };
+  });
 
   return { introHtml, sections };
 }
@@ -780,24 +829,28 @@ function diffExtractedBlocks(prev: ExtractedBlocks, curr: ExtractedBlocks): Slic
     prevTextCounts.set(b.fingerprint, (prevTextCounts.get(b.fingerprint) ?? 0) + 1);
   }
 
+  const seenCurrOcc = new Map<string, number>();
   const changedFpSet = new Set<string>();
   const changedBlockFingerprints: string[] = [];
   let changedTextCount = 0;
   let preview: string | undefined;
 
   for (const b of curr.textBlocks) {
+    const occ = seenCurrOcc.get(b.fingerprint) ?? 0;
+    seenCurrOcc.set(b.fingerprint, occ + 1);
     const remaining = prevTextCounts.get(b.fingerprint) ?? 0;
     if (remaining > 0) {
       prevTextCounts.set(b.fingerprint, remaining - 1);
     } else {
       changedTextCount++;
       if (!preview) preview = truncatePreview(b.text);
+      const occKey = `${b.fingerprint}#${occ}`;
       if (
-        !changedFpSet.has(b.fingerprint) &&
+        !changedFpSet.has(occKey) &&
         changedBlockFingerprints.length < MAX_DIFF_FINGERPRINTS_PER_SECTION
       ) {
-        changedFpSet.add(b.fingerprint);
-        changedBlockFingerprints.push(b.fingerprint);
+        changedFpSet.add(occKey);
+        changedBlockFingerprints.push(occKey);
       }
     }
   }
@@ -943,6 +996,7 @@ export function computeReportRevisionDiff(
           : undefined;
       sections.push({
         sectionIndex: sec.index,
+        titleKey: key,
         title: sec.title,
         kind: 'added',
         changedBlockCount: totalBlocks,
@@ -961,6 +1015,7 @@ export function computeReportRevisionDiff(
       modifiedSections++;
       sections.push({
         sectionIndex: sec.index,
+        titleKey: key,
         title: sec.title,
         kind: 'modified',
         changedBlockCount: secDiff.changedBlockCount,

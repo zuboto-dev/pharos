@@ -131,7 +131,7 @@ describe('Report revision history, bounded pruning & structural diff', () => {
       expect(diffRes.diff.modifiedSections).toBe(1);
       expect(diffRes.diff.addedSections).toBe(1);
       expect(diffRes.diff.sections[0]!.changedBlockFingerprints).toContain(
-        hashNormalizedBlockText('All 3 warnings are resolved.'),
+        `${hashNormalizedBlockText('All 3 warnings are resolved.')}#0`,
       );
       expect(diffRes.diff.sections[1]!.title).toBe('Next Steps');
       expect(diffRes.diff.sections[1]!.kind).toBe('added');
@@ -248,9 +248,115 @@ describe('Report revision history, bounded pruning & structural diff', () => {
       expect(diffRes.diff.hasChanges).toBe(true);
       expect(diffRes.diff.sections).toHaveLength(1);
       expect(diffRes.diff.sections[0]!.changedBlockFingerprints).toContain(
-        hashNormalizedBlockText('Fresh v2 copy.'),
+        `${hashNormalizedBlockText('Fresh v2 copy.')}#0`,
       );
     } finally {
+      store.close();
+    }
+  });
+
+  it('acknowledges only the displayed revision on /seen, prevents read-state regression, syncs owner rename titles, and binds /reports/:docId?rev=<n>', async () => {
+    const home = makeTempHome();
+    const store = new PharosStore(home);
+    const handle = createPharosHttpServer({ store });
+    try {
+      const { url } = await handle.listen(0, '127.0.0.1');
+      const project = store.createProject({
+        name: 'Consistency Checks',
+        category: 'Product',
+        summary: 'Consistency',
+        goal: 'Prevent unseen revision loss',
+      });
+
+      // Publish v1 -> v2 -> v3
+      store.publishDocument({
+        projectId: project.id,
+        id: 'doc_race',
+        topic: 'Specs',
+        title: 'Title A',
+        summary: 'v1',
+        takeaway: 'v1',
+        html: makeReportHtml({ lead: 'v1', kpiVal: '1', bodyPara: 'Version one.' }),
+      });
+      store.publishDocument({
+        projectId: project.id,
+        id: 'doc_race',
+        topic: 'Specs',
+        title: 'Title A',
+        summary: 'v2',
+        takeaway: 'v2',
+        html: makeReportHtml({ lead: 'v2', kpiVal: '2', bodyPara: 'Version two.' }),
+      });
+      // Agent publishes v3 while owner is still looking at v2
+      store.publishDocument({
+        projectId: project.id,
+        id: 'doc_race',
+        topic: 'Specs',
+        title: 'Title A',
+        summary: 'v3',
+        takeaway: 'v3',
+        html: makeReportHtml({ lead: 'v3', kpiVal: '3', bodyPara: 'Version three.' }),
+      });
+
+      // Owner leaves v2 and sends { revisionNumber: 2 } -> v3 remains unseen!
+      const seenV2 = await fetch(`${url}/api/documents/doc_race/seen`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revisionNumber: 2 }),
+      });
+      expect(seenV2.status).toBe(200);
+      const seenV2Json = (await seenV2.json()) as { lastViewedRevision: number };
+      expect(seenV2Json.lastViewedRevision).toBe(2);
+
+      // An older tab reporting revisionNumber: 1 NEVER regresses last_viewed_revision below 2
+      const staleSeen = await fetch(`${url}/api/documents/doc_race/seen`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revisionNumber: 1 }),
+      });
+      expect(staleSeen.status).toBe(200);
+      expect(((await staleSeen.json()) as { lastViewedRevision: number }).lastViewedRevision).toBe(2);
+
+      // Invalid /seen payload rejected
+      expect(
+        (
+          await fetch(`${url}/api/documents/doc_race/seen`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ revisionNumber: 0 }),
+          })
+        ).status,
+      ).toBe(400);
+
+      // Next visit diffs v2 -> v3 cleanly
+      const diffV2V3 = store.getDocumentRevisionDiff('doc_race');
+      expect(diffV2V3.diff.fromRevision).toBe(2);
+      expect(diffV2V3.diff.toRevision).toBe(3);
+
+      // Version-bound live iframe route `/reports/:docId?rev=2` serves exact v2 HTML even though v3 is latest
+      const rev2LiveRes = await fetch(`${url}/reports/doc_race?rev=2&h=any`);
+      expect(rev2LiveRes.status).toBe(200);
+      const rev2LiveHtml = await rev2LiveRes.text();
+      expect(rev2LiveHtml).toContain('Version two.');
+      expect(rev2LiveHtml).not.toContain('Version three.');
+
+      // Owner renames Title A -> Title B; agent republishing Title A produces accurate Title B -> Title A diff (P2 #8)
+      store.renameDocument('doc_race', { title: 'Title B' });
+      store.publishDocument({
+        projectId: project.id,
+        id: 'doc_race',
+        topic: 'Specs',
+        title: 'Title A',
+        summary: 'v4',
+        takeaway: 'v3',
+        html: makeReportHtml({ lead: 'v3', kpiVal: '3', bodyPara: 'Version three.' }),
+      });
+      const renameDiff = store.getDocumentRevisionDiff('doc_race', { fromRevision: 3, toRevision: 4 });
+      expect(renameDiff.diff.titleChanged).toBe(true);
+      expect(renameDiff.diff.previousTitle).toBe('Title B');
+      expect(renameDiff.diff.currentTitle).toBe('Title A');
+    } finally {
+      await handle.close();
       store.close();
     }
   });

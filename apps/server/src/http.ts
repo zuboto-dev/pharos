@@ -851,8 +851,50 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     // ── Sandboxed CSP Visual Report Route (/reports/:docId) ─────────────────
     const reportMatch = pathname.match(/^\/reports\/([^/]+)$/);
     if (reportMatch && method === 'GET') {
-      const docId = decodeURIComponent(reportMatch[1]!);
-      const { title, html } = await store.getDocumentHtml(docId);
+      let docId: string;
+      try {
+        docId = decodeURIComponent(reportMatch[1]!);
+      } catch {
+        throw new PharosStoreError('Invalid percent-encoding in document ID', 400);
+      }
+      // Bind live iframe loads to an exact revision when `?rev=<n>` is provided so a
+      // concurrent publish cannot apply an older revision diff onto newer HTML.
+      const rawRevParam = url.searchParams.get('rev');
+      let title: string;
+      let html: string;
+      if (rawRevParam !== null && rawRevParam.trim() !== '') {
+        if (!/^\d+$/.test(rawRevParam.trim())) {
+          throw new PharosStoreError('rev must be a positive integer', 400);
+        }
+        const revNum = Number.parseInt(rawRevParam.trim(), 10);
+        if (!Number.isSafeInteger(revNum) || revNum < 1) {
+          throw new PharosStoreError('rev must be a positive integer', 400);
+        }
+        if (store.getDocumentRevisionHtml) {
+          try {
+            const snap = await store.getDocumentRevisionHtml(docId, revNum);
+            title = snap.title;
+            html = snap.html;
+          } catch (err) {
+            // If an old tab requested a pruned revision, gracefully serve the latest document
+            if (err instanceof PharosStoreError && err.statusCode === 404) {
+              const latest = await store.getDocumentHtml(docId);
+              title = latest.title;
+              html = latest.html;
+            } else {
+              throw err;
+            }
+          }
+        } else {
+          const latest = await store.getDocumentHtml(docId);
+          title = latest.title;
+          html = latest.html;
+        }
+      } else {
+        const latest = await store.getDocumentHtml(docId);
+        title = latest.title;
+        html = latest.html;
+      }
       const normalizedHtml = normalizeVisualReportHtml(html, title);
       await sendBodyMaybeGzip(
         req,
@@ -1360,8 +1402,28 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     const docSeenMatch = pathname.match(/^\/api\/documents\/([^/]+)\/seen$/);
     if (docSeenMatch && method === 'POST') {
       assertEmptyOrJsonContentType(req);
+      const body = await readJsonBody(req, { requireJsonContentType: false });
+      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        throw new PharosStoreError('Invalid seen payload: expected JSON object', 400);
+      }
+      const record = body as Record<string, unknown>;
+      const keys = Object.keys(record);
+      if (keys.some((k) => k !== 'revisionNumber')) {
+        throw new PharosStoreError('Invalid seen payload: unexpected properties', 400);
+      }
+      let revisionNumber: number | undefined;
+      if ('revisionNumber' in record && record.revisionNumber !== undefined) {
+        if (
+          typeof record.revisionNumber !== 'number' ||
+          !Number.isInteger(record.revisionNumber) ||
+          record.revisionNumber < 1
+        ) {
+          throw new PharosStoreError('revisionNumber must be a positive integer', 400);
+        }
+        revisionNumber = record.revisionNumber;
+      }
       const docId = decodeURIComponent(docSeenMatch[1]!);
-      sendJson(res, 200, await store.markDocumentViewed(docId));
+      sendJson(res, 200, await store.markDocumentViewed(docId, revisionNumber));
       return;
     }
 

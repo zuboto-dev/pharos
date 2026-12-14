@@ -112,11 +112,11 @@ describe('computeReportRevisionDiff', () => {
     expect(diff.introChanged).toBe(true);
     expect(diff.introChangedBlockCount).toBe(2);
     expect(diff.introChangedBlockFingerprints).toContain(
-      hashNormalizedBlockText('All blockers cleared for release.'),
+      `${hashNormalizedBlockText('All blockers cleared for release.')}#0`,
     );
-    expect(diff.introChangedBlockFingerprints).toContain(hashNormalizedBlockText('0 Open blockers'));
+    expect(diff.introChangedBlockFingerprints).toContain(`${hashNormalizedBlockText('0 Open blockers')}#0`);
     expect(diff.introChangedBlockFingerprints).not.toContain(
-      hashNormalizedBlockText('82% Tests passing'),
+      `${hashNormalizedBlockText('82% Tests passing')}#0`,
     );
 
     // Sections: Summary modified (index 0), Rollout Plan added (index 1), Legacy Risks removed
@@ -127,18 +127,19 @@ describe('computeReportRevisionDiff', () => {
 
     const summary = diff.sections[0]!;
     expect(summary.sectionIndex).toBe(0);
+    expect(summary.titleKey).toBe('summary');
     expect(summary.title).toBe('Summary');
     expect(summary.kind).toBe('modified');
     expect(summary.changedBlockCount).toBe(2);
     expect(summary.changedBlockFingerprints).toContain(
-      hashNormalizedBlockText('Updated paragraph text with fresh data.'),
+      `${hashNormalizedBlockText('Updated paragraph text with fresh data.')}#0`,
     );
-    expect(summary.changedBlockFingerprints).toContain(hashNormalizedBlockText('API Latency 19ms'));
+    expect(summary.changedBlockFingerprints).toContain(`${hashNormalizedBlockText('API Latency 19ms')}#0`);
     expect(summary.changedBlockFingerprints).not.toContain(
-      hashNormalizedBlockText('Unchanged intro sentence.'),
+      `${hashNormalizedBlockText('Unchanged intro sentence.')}#0`,
     );
     expect(summary.changedBlockFingerprints).not.toContain(
-      hashNormalizedBlockText('Error Rate 0.8%'),
+      `${hashNormalizedBlockText('Error Rate 0.8%')}#0`,
     );
 
     const rollout = diff.sections[1]!;
@@ -209,9 +210,68 @@ describe('computeReportRevisionDiff', () => {
     expect(diff.sections[0]!.sectionIndex).toBe(1);
     expect(diff.sections[0]!.title).toBe('Findings');
     expect(diff.sections[0]!.kind).toBe('modified');
+    expect(diff.sections[0]!.titleKey).toBe('findings#2');
     expect(diff.sections[0]!.changedBlockFingerprints).toEqual([
-      hashNormalizedBlockText('Beta two updated.'),
+      `${hashNormalizedBlockText('Beta two updated.')}#0`,
     ]);
+  });
+
+  it('detects inter-section and trailing prose outside named containers (P1 #2)', () => {
+    const v1 = `<main class="page pharos-editorial">
+      <section data-section="Results"><p>Unchanged results.</p></section>
+      <p>Inter-section note.</p>
+      <section data-section="Appendix"><p>Unchanged appendix.</p></section>
+      <p>Deployment is scheduled for Friday.</p>
+    </main>`;
+    const v2 = `<main class="page pharos-editorial">
+      <section data-section="Results"><p>Unchanged results.</p></section>
+      <p>Inter-section note updated.</p>
+      <section data-section="Appendix"><p>Unchanged appendix.</p></section>
+      <p>Deployment is now postponed.</p>
+    </main>`;
+
+    const diff = computeReportRevisionDiff(v1, v2, { fromRevision: 1, toRevision: 2 });
+    expect(diff.hasChanges).toBe(true);
+    expect(diff.introChanged).toBe(true);
+    expect(diff.sections).toEqual([]);
+    expect(diff.introChangedBlockFingerprints).toContain(
+      `${hashNormalizedBlockText('Inter-section note updated.')}#0`,
+    );
+    expect(diff.introChangedBlockFingerprints).toContain(
+      `${hashNormalizedBlockText('Deployment is now postponed.')}#0`,
+    );
+  });
+
+  it('tracks nested same-tag data-section containers accurately without overrunning outer boundaries (P2 #3)', () => {
+    const v1 = `<main>
+      <div data-section="Outer">
+        <p>Outer body.</p>
+        <div data-section="Inner"><div>Inner detail.</div><p>Inner text.</p></div>
+      </div>
+      <div data-section="Sibling"><p>Old sibling text.</p></div>
+    </main>`;
+    const v2 = `<main>
+      <div data-section="Outer">
+        <p>Outer body.</p>
+        <div data-section="Inner"><div>Inner detail.</div><p>Inner text.</p></div>
+      </div>
+      <div data-section="Sibling"><p>New sibling text.</p></div>
+    </main>`;
+
+    const diff = computeReportRevisionDiff(v1, v2, { fromRevision: 1, toRevision: 2 });
+    expect(diff.hasChanges).toBe(true);
+    // ONLY Sibling is modified; Outer and Inner are untouched
+    expect(diff.sections.map((s) => s.title)).toEqual(['Sibling']);
+  });
+
+  it('preserves occurrence specificity when adding a duplicate paragraph (P2 #5)', () => {
+    const v1 = `<section data-section="Approvals"><p>Approved.</p><p>Pending.</p></section>`;
+    const v2 = `<section data-section="Approvals"><p>Approved.</p><p>Pending.</p><p>Approved.</p></section>`;
+
+    const diff = computeReportRevisionDiff(v1, v2, { fromRevision: 1, toRevision: 2 });
+    expect(diff.hasChanges).toBe(true);
+    const fp = hashNormalizedBlockText('Approved.');
+    expect(diff.sections[0]!.changedBlockFingerprints).toEqual([`${fp}#1`]);
   });
 
   it('marks removal-only edits inside a section as modified with removedBlockCount > 0', () => {

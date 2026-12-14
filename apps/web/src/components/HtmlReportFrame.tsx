@@ -117,6 +117,8 @@ interface HtmlReportFrameProps {
   title: string;
   projectId?: string;
   documentId?: string;
+  /** Optional exact live revision number so `/reports/:docId?rev=<n>` is version-bound to the workspace diff. */
+  liveRevisionNumber?: number;
   /** When set, loads the sandboxed historical snapshot at `/reports/:docId/revisions/:revisionNumber` in read-only mode. */
   revisionNumber?: number;
   /** Disables interactive form field loading/saving inside the frame (automatically enabled when `revisionNumber` is set). */
@@ -128,6 +130,10 @@ interface HtmlReportFrameProps {
   /** Answered and total fill-in fields across the report; `null` when it has none. */
   onFieldTotalsChange?: (totals: ReportFieldTotals | null) => void;
   onChangeTargetsChange?: (targets: ReportChangeTarget[]) => void;
+  /** Called once the live (non-historical) iframe finishes loading, with the displayed revision number. */
+  onLiveLoaded?: (revisionNumber: number) => void;
+  /** Registers an imperative flush hook to drain debounced bridge form edits before switching snapshots. */
+  onFlushHandle?: (flush: (() => Promise<void>) | null) => void;
   onFrameElement?: (el: HTMLIFrameElement | null) => void;
   onFieldSaveStatusChange?: (status: FieldSaveStatus) => void;
   /** Opens a task the report points at on this page; without it the task opens on its map. */
@@ -151,12 +157,15 @@ export function HtmlReportFrame({
   title,
   projectId,
   documentId,
+  liveRevisionNumber,
   revisionNumber,
   readOnly,
   changeHighlights,
   onSectionsChange,
   onFieldTotalsChange,
   onChangeTargetsChange,
+  onLiveLoaded,
+  onFlushHandle,
   onFrameElement,
   onFieldSaveStatusChange,
   onOpenTask,
@@ -184,12 +193,17 @@ export function HtmlReportFrame({
   onFieldTotalsChangeRef.current = onFieldTotalsChange;
   const onChangeTargetsChangeRef = useRef(onChangeTargetsChange);
   onChangeTargetsChangeRef.current = onChangeTargetsChange;
+  const onLiveLoadedRef = useRef(onLiveLoaded);
+  onLiveLoadedRef.current = onLiveLoaded;
   const onFieldSaveStatusChangeRef = useRef(onFieldSaveStatusChange);
   onFieldSaveStatusChangeRef.current = onFieldSaveStatusChange;
   const onOpenTaskRef = useRef(onOpenTask);
   onOpenTaskRef.current = onOpenTask;
   const unsavedFieldsRef = useRef<DocumentFieldValuesInput>({});
   const saveSeqRef = useRef(0);
+  const flushRequestedAtRef = useRef(-Infinity);
+  const flushWaitersRef = useRef<Map<number, () => void>>(new Map());
+  const flushSeqRef = useRef(0);
 
   const [height, setHeight] = useState(560);
   // Growth guard: a report whose content is sized to the frame (e.g. 100vh) would grow forever.
@@ -222,7 +236,9 @@ export function HtmlReportFrame({
   const reportSrc = useServerRoute
     ? revisionNumber !== undefined
       ? `/reports/${encodeURIComponent(documentId!)}/revisions/${revisionNumber}`
-      : `/reports/${encodeURIComponent(documentId!)}?h=${encodeURIComponent(htmlKey)}`
+      : liveRevisionNumber !== undefined && liveRevisionNumber > 1
+        ? `/reports/${encodeURIComponent(documentId!)}?rev=${liveRevisionNumber}&h=${encodeURIComponent(htmlKey)}`
+        : `/reports/${encodeURIComponent(documentId!)}?h=${encodeURIComponent(htmlKey)}`
     : undefined;
 
   // A different report starts at the base height before its frame is drawn. Set later, the frame
@@ -257,6 +273,7 @@ export function HtmlReportFrame({
         introChangedSvgIndices: diff.introChangedSvgIndices,
         sections: diff.sections.map((s) => ({
           sectionIndex: s.sectionIndex,
+          ...(s.titleKey ? { titleKey: s.titleKey } : {}),
           title: s.title,
           kind: s.kind,
           changedBlockFingerprints: s.changedBlockFingerprints,
@@ -343,6 +360,41 @@ export function HtmlReportFrame({
     };
   }, [connectionMode, demoSandbox, documentId, isReadOnly, sendPending]);
 
+  // Expose an imperative flush hook so switching to a historical snapshot drains debounced edits first
+  useEffect(() => {
+    if (!onFlushHandle) return;
+    const flush = (): Promise<void> => {
+      const win = iframeRef.current?.contentWindow;
+      if (isReadOnly || !win || !loaded) return Promise.resolve();
+      const seq = ++flushSeqRef.current;
+      flushRequestedAtRef.current = Date.now();
+      return new Promise<void>((resolve) => {
+        const timer = window.setTimeout(() => {
+          flushWaitersRef.current.delete(seq);
+          resolve();
+        }, 250);
+        flushWaitersRef.current.set(seq, () => {
+          window.clearTimeout(timer);
+          flushWaitersRef.current.delete(seq);
+          resolve();
+        });
+        try {
+          win.postMessage({ type: 'pharos:flush-fields', seq }, '*');
+        } catch {
+          window.clearTimeout(timer);
+          flushWaitersRef.current.delete(seq);
+          resolve();
+        }
+      });
+    };
+    onFlushHandle(flush);
+    return () => {
+      onFlushHandle(null);
+      for (const done of flushWaitersRef.current.values()) done();
+      flushWaitersRef.current.clear();
+    };
+  }, [isReadOnly, loaded, onFlushHandle]);
+
   // Show the working sign again and clear stale sections whenever the actual iframe target changes.
   // Depend on `srcDocHtml` (empty when using `/reports/:docId`) rather than raw `html` so on-demand
   // hydration of `doc.html` never resets `loaded` while the server iframe URL stays unchanged.
@@ -410,6 +462,7 @@ export function HtmlReportFrame({
         fields?: unknown;
         targets?: unknown;
         values?: unknown;
+        seq?: unknown;
         src?: unknown;
         alt?: unknown;
         index?: unknown;
@@ -468,13 +521,19 @@ export function HtmlReportFrame({
         if (targets) onChangeTargetsChangeRef.current?.(targets);
       } else if (msg.type === 'pharos:fields-request') {
         if (!isReadOnly) postSavedFields();
+      } else if (msg.type === 'pharos:fields-flushed') {
+        if (typeof msg.seq === 'number') {
+          flushWaitersRef.current.get(msg.seq)?.();
+        }
       } else if (msg.type === 'pharos:fields') {
         if (isReadOnly || !documentId) return;
-        // Answers count as the owner's only while the owner is in the frame (or left it under 2 s ago):
-        // a report's own script cannot save values the owner never typed.
+        // Answers count as the owner's while the owner is in the frame (or left it under 2 s ago),
+        // or during an explicit parent-requested flush before switching to a historical snapshot.
+        const now = Date.now();
         const ownerInFrame =
           document.activeElement === iframeRef.current ||
-          (lastFrameLeftAtRef.current > 0 && Date.now() - lastFrameLeftAtRef.current < 2000);
+          (lastFrameLeftAtRef.current > 0 && now - lastFrameLeftAtRef.current < 2000) ||
+          now - flushRequestedAtRef.current < 500;
         if (!ownerInFrame) return;
         const parsed = parseReportFieldsPayload(msg.values);
         if (!parsed) return;
@@ -542,6 +601,9 @@ export function HtmlReportFrame({
           setLoaded(true);
           postTheme();
           postChangeHighlights();
+          if (!isReadOnly) {
+            onLiveLoadedRef.current?.(liveRevisionNumber ?? 1);
+          }
         }}
         style={{ height: `${height}px`, opacity: loaded ? 1 : 0 }}
         className="block w-full border-0 bg-transparent transition-[height,opacity] duration-150"

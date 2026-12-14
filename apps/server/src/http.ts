@@ -871,20 +871,10 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           throw new PharosStoreError('rev must be a positive integer', 400);
         }
         if (store.getDocumentRevisionHtml) {
-          try {
-            const snap = await store.getDocumentRevisionHtml(docId, revNum);
-            title = snap.title;
-            html = snap.html;
-          } catch (err) {
-            // If an old tab requested a pruned revision, gracefully serve the latest document
-            if (err instanceof PharosStoreError && err.statusCode === 404) {
-              const latest = await store.getDocumentHtml(docId);
-              title = latest.title;
-              html = latest.html;
-            } else {
-              throw err;
-            }
-          }
+          // Never silently substitute latest HTML when an explicit revision is missing/pruned
+          const snap = await store.getDocumentRevisionHtml(docId, revNum);
+          title = snap.title;
+          html = snap.html;
         } else {
           const latest = await store.getDocumentHtml(docId);
           title = latest.title;

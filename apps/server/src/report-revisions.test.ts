@@ -298,15 +298,20 @@ describe('Report revision history, bounded pruning & structural diff', () => {
         html: makeReportHtml({ lead: 'v3', kpiVal: '3', bodyPara: 'Version three.' }),
       });
 
-      // Owner leaves v2 and sends { revisionNumber: 2 } -> v3 remains unseen!
+      // Owner leaves v2 and sends { revisionNumber: 2 } -> v3 remains unseen AND lastViewedAt stays < v3.updatedAt!
+      const v3Doc = store.getDocument('doc_race');
       const seenV2 = await fetch(`${url}/api/documents/doc_race/seen`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ revisionNumber: 2 }),
       });
       expect(seenV2.status).toBe(200);
-      const seenV2Json = (await seenV2.json()) as { lastViewedRevision: number };
+      const seenV2Json = (await seenV2.json()) as { lastViewedRevision: number; lastViewedAt: string };
       expect(seenV2Json.lastViewedRevision).toBe(2);
+      expect(seenV2Json.lastViewedAt < v3Doc.updatedAt).toBe(true);
+
+      // Explicit missing revision on /reports/:docId?rev=99 returns 404 (never silently substitutes latest)
+      expect((await fetch(`${url}/reports/doc_race?rev=99&h=any`)).status).toBe(404);
 
       // An older tab reporting revisionNumber: 1 NEVER regresses last_viewed_revision below 2
       const staleSeen = await fetch(`${url}/api/documents/doc_race/seen`, {
@@ -355,6 +360,53 @@ describe('Report revision history, bounded pruning & structural diff', () => {
       expect(renameDiff.diff.titleChanged).toBe(true);
       expect(renameDiff.diff.previousTitle).toBe('Title B');
       expect(renameDiff.diff.currentTitle).toBe('Title A');
+
+      // Pruned baseline fallback: if lastViewedRevision points to a pruned rev (e.g. rev 1 after 13 publishes),
+      // automatic diff resolves to the oldest retained snapshot (rev 4 -> rev 13) rather than 404.
+      for (let r = 1; r <= 13; r++) {
+        store.publishDocument({
+          projectId: project.id,
+          id: 'doc_pruned_ack',
+          topic: 'Specs',
+          title: 'Long Doc',
+          summary: `r${r}`,
+          takeaway: `t${r}`,
+          html: makeReportHtml({ lead: `l${r}`, kpiVal: `${r}`, bodyPara: `Body ${r}.` }),
+        });
+      }
+      store.markDocumentViewed('doc_pruned_ack', 1);
+      const prunedFallbackDiff = store.getDocumentRevisionDiff('doc_pruned_ack');
+      expect(prunedFallbackDiff.diff.fromRevision).toBe(4);
+      expect(prunedFallbackDiff.diff.toRevision).toBe(13);
+
+      // Board report revisions carry revision-specific boardJson & detect board-only edits
+      store.publishDocument({
+        projectId: project.id,
+        id: 'doc_board_rev',
+        topic: 'Maps',
+        kind: 'board',
+        title: 'Release Board',
+        summary: 'Board v1',
+        takeaway: 'Board takeaway',
+        html: `<main class="page pharos-editorial"><h1>Release Board</h1><script type="application/pharos-board+json">{"title":"Map","nodes":[{"id":"n1","label":"V1 Node"}],"edges":[]}</script></main>`,
+      });
+      store.publishDocument({
+        projectId: project.id,
+        id: 'doc_board_rev',
+        topic: 'Maps',
+        kind: 'board',
+        title: 'Release Board',
+        summary: 'Board v2',
+        takeaway: 'Board takeaway',
+        html: `<main class="page pharos-editorial"><h1>Release Board</h1><script type="application/pharos-board+json">{"title":"Map","nodes":[{"id":"n1","label":"V2 Node"}],"edges":[]}</script></main>`,
+      });
+      const boardRevs = store.listDocumentRevisions('doc_board_rev');
+      expect(boardRevs.revisions).toHaveLength(2);
+      expect(boardRevs.revisions.find((r) => r.revisionNumber === 1)?.boardJson).toContain('V1 Node');
+      expect(boardRevs.revisions.find((r) => r.revisionNumber === 2)?.boardJson).toContain('V2 Node');
+      const boardDiff = store.getDocumentRevisionDiff('doc_board_rev', { fromRevision: 1, toRevision: 2 });
+      expect(boardDiff.diff.hasChanges).toBe(true);
+      expect(boardDiff.diff.boardChanged).toBe(true);
     } finally {
       await handle.close();
       store.close();

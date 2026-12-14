@@ -2665,8 +2665,10 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
       var sd = secDiffs[i];
       if (!sd) continue;
       var domIdx = -1;
-      if (typeof sd.titleKey === 'string' && Object.prototype.hasOwnProperty.call(domByTitleKey, sd.titleKey)) {
-        domIdx = domByTitleKey[sd.titleKey];
+      if (typeof sd.titleKey === 'string' && sd.titleKey) {
+        domIdx = Object.prototype.hasOwnProperty.call(domByTitleKey, sd.titleKey)
+          ? domByTitleKey[sd.titleKey]
+          : -1;
       } else if (typeof sd.sectionIndex === 'number' && sec.list[sd.sectionIndex]) {
         domIdx = sd.sectionIndex;
       }

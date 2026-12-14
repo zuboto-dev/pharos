@@ -4613,7 +4613,7 @@ export class PharosStore implements PharosStorePort {
     return this.withTransaction(() => {
       const row = this.db
         .prepare(
-          'SELECT id, project_id, last_viewed_at, revision_number, last_viewed_revision FROM documents WHERE id = ?',
+          'SELECT id, project_id, last_viewed_at, revision_number, last_viewed_revision, updated_at FROM documents WHERE id = ?',
         )
         .get(docId) as
         | {
@@ -4622,6 +4622,7 @@ export class PharosStore implements PharosStorePort {
             last_viewed_at: string | null;
             revision_number: number | null;
             last_viewed_revision: number | null;
+            updated_at: string;
           }
         | undefined;
       if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
@@ -4634,18 +4635,44 @@ export class PharosStore implements PharosStorePort {
       // Never regress last_viewed_revision if an older tab reports an earlier revision
       const nextLastViewedRevision = Math.max(previousLastViewedRevision ?? 0, acknowledged);
       const now = nowIso();
+      let nextLastViewedAt = now;
+      if (nextLastViewedRevision < currentRevision) {
+        // Keep last_viewed_at anchored to the acknowledged revision so timestamp-based
+        // changed indicators do not falsely clear an unseen newer revision.
+        const ackRevRow = this.db
+          .prepare(
+            'SELECT created_at FROM document_revisions WHERE document_id = ? AND revision_number = ?',
+          )
+          .get(docId, nextLastViewedRevision) as { created_at: string } | undefined;
+        if (ackRevRow?.created_at && ackRevRow.created_at < row.updated_at) {
+          nextLastViewedAt =
+            previousLastViewedAt &&
+            previousLastViewedAt < row.updated_at &&
+            previousLastViewedAt > ackRevRow.created_at
+              ? previousLastViewedAt
+              : ackRevRow.created_at;
+        } else if (previousLastViewedAt && previousLastViewedAt < row.updated_at) {
+          nextLastViewedAt = previousLastViewedAt;
+        } else {
+          // Synthesize an instant strictly earlier than current updated_at
+          const updatedMs = Date.parse(row.updated_at);
+          nextLastViewedAt = Number.isFinite(updatedMs)
+            ? new Date(updatedMs - 1).toISOString()
+            : (previousLastViewedAt ?? now);
+        }
+      }
       this.db
         .prepare(
           'UPDATE documents SET last_viewed_at = ?, last_viewed_revision = ? WHERE id = ?',
         )
-        .run(now, nextLastViewedRevision, docId);
+        .run(nextLastViewedAt, nextLastViewedRevision, docId);
       // Prune against the actual acknowledged revision so an unseen newer baseline is never dropped
       this.pruneDocumentRevisionsTx(docId, nextLastViewedRevision);
       return {
         documentId: docId,
         projectId: row.project_id,
         previousLastViewedAt,
-        lastViewedAt: now,
+        lastViewedAt: nextLastViewedAt,
         previousLastViewedRevision,
         lastViewedRevision: nextLastViewedRevision,
       };
@@ -4772,13 +4799,14 @@ export class PharosStore implements PharosStorePort {
     return this.withReadTransaction(() => {
       const doc = this.db
         .prepare(
-          `SELECT id, title, summary, takeaway, html, revision_number, last_viewed_revision,
+          `SELECT id, kind, title, summary, takeaway, html, revision_number, last_viewed_revision,
                   last_content_updated_at, updated_at
            FROM documents WHERE id = ?`,
         )
         .get(docId) as
         | {
             id: string;
+            kind: string;
             title: string;
             summary: string;
             takeaway: string;
@@ -4796,34 +4824,48 @@ export class PharosStore implements PharosStorePort {
         doc.last_viewed_revision != null && Number(doc.last_viewed_revision) >= 1
           ? Number(doc.last_viewed_revision)
           : null;
+      const includeBoard = doc.kind === 'board' || extractBoardBlockFromHtml(doc.html) !== null;
 
       const revRows = this.db
         .prepare(
-          `SELECT revision_number, title, summary, takeaway, html_hash, created_at
-           FROM document_revisions
-           WHERE document_id = ?
-           ORDER BY revision_number DESC`,
+          includeBoard
+            ? `SELECT revision_number, title, summary, takeaway, html, html_hash, created_at
+               FROM document_revisions
+               WHERE document_id = ?
+               ORDER BY revision_number DESC`
+            : `SELECT revision_number, title, summary, takeaway, html_hash, created_at
+               FROM document_revisions
+               WHERE document_id = ?
+               ORDER BY revision_number DESC`,
         )
         .all(docId) as Array<{
         revision_number: number;
         title: string;
         summary: string;
         takeaway: string;
+        html?: string;
         html_hash: string;
         created_at: string;
       }>;
 
       const revisions: DocumentRevisionSummary[] =
         revRows.length > 0
-          ? revRows.map((r) => ({
-              revisionNumber: Number(r.revision_number),
-              title: r.title,
-              summary: r.summary,
-              takeaway: r.takeaway,
-              htmlHash: r.html_hash,
-              createdAt: r.created_at,
-              ...(Number(r.revision_number) === currentRevision ? { isCurrent: true } : {}),
-            }))
+          ? revRows.map((r) => {
+              const boardJson =
+                includeBoard && typeof r.html === 'string'
+                  ? (extractBoardBlockFromHtml(r.html) ?? undefined)
+                  : undefined;
+              return {
+                revisionNumber: Number(r.revision_number),
+                title: r.title,
+                summary: r.summary,
+                takeaway: r.takeaway,
+                htmlHash: r.html_hash,
+                createdAt: r.created_at,
+                ...(Number(r.revision_number) === currentRevision ? { isCurrent: true } : {}),
+                ...(boardJson !== undefined ? { boardJson } : {}),
+              };
+            })
           : [
               {
                 revisionNumber: currentRevision,
@@ -4833,6 +4875,12 @@ export class PharosStore implements PharosStorePort {
                 htmlHash: hashReportHtml(doc.html),
                 createdAt: doc.last_content_updated_at ?? doc.updated_at,
                 isCurrent: true,
+                ...(includeBoard
+                  ? (() => {
+                      const b = extractBoardBlockFromHtml(doc.html);
+                      return b ? { boardJson: b } : {};
+                    })()
+                  : {}),
               },
             ];
 
@@ -4953,12 +5001,15 @@ export class PharosStore implements PharosStorePort {
           throw new PharosStoreError('from revision must be a positive integer', 400);
         }
         fromRevision = opts.fromRevision;
-      } else if (
-        lastViewedRevision != null &&
-        lastViewedRevision < toRevision &&
-        availableRevNums.includes(lastViewedRevision)
-      ) {
-        fromRevision = lastViewedRevision;
+      } else if (lastViewedRevision != null && lastViewedRevision < toRevision) {
+        if (availableRevNums.includes(lastViewedRevision)) {
+          fromRevision = lastViewedRevision;
+        } else {
+          // If the last-viewed baseline was pruned, fall back to the oldest retained snapshot
+          // strictly before `toRevision` so automatic diffs never 404.
+          const priorAvailable = availableRevNums.filter((n) => n < toRevision);
+          fromRevision = priorAvailable[priorAvailable.length - 1] ?? toRevision;
+        }
       } else {
         const prior = availableRevNums.find((n) => n < toRevision);
         fromRevision = prior ?? toRevision;
@@ -5015,6 +5066,7 @@ export class PharosStore implements PharosStorePort {
           hasChanges: false,
           titleChanged: false,
           takeawayChanged: false,
+          boardChanged: false,
           introChanged: false,
           introChangedBlockCount: 0,
           introRemovedBlockCount: 0,

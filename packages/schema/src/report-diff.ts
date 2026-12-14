@@ -3,6 +3,7 @@ import {
   cleanSectionTitle,
   decodeHtmlEntities,
   detachString,
+  extractBoardBlockFromHtml,
   findRawTextClose,
   hashReportHtml,
   isTagNameChar,
@@ -47,7 +48,9 @@ export const ReportRevisionDiffSchema = z.object({
   takeawayChanged: z.boolean(),
   previousTakeaway: z.string().optional(),
   currentTakeaway: z.string().optional(),
-  /** True when content before the first section (e.g. headline, lead, KPI strip — or whole body if unsectioned) changed. */
+  /** True when the embedded `pharos-board` JSON definition changed between revisions. */
+  boardChanged: z.boolean().default(false),
+  /** True when content outside named sections (intro/KPIs, inter-section, trailing, or unsectioned body) changed. */
   introChanged: z.boolean(),
   introChangedBlockCount: z.number().int().nonnegative().default(0),
   introRemovedBlockCount: z.number().int().nonnegative().default(0),
@@ -70,6 +73,8 @@ export const DocumentRevisionSummarySchema = z.object({
   htmlHash: z.string().min(1),
   createdAt: z.string().min(1),
   isCurrent: z.boolean().optional(),
+  /** Present on board reports so historical snapshots render their own revision-specific board diagram. */
+  boardJson: z.string().optional(),
 });
 export type DocumentRevisionSummary = z.infer<typeof DocumentRevisionSummarySchema>;
 
@@ -275,6 +280,7 @@ function splitReportIntoSections(html: string): ParsedSectionSlices {
         navDepth--;
         continue;
       }
+      if (navDepth > 0) continue;
       if (hiddenDepth > 0 && closeName === hiddenTag) {
         hiddenDepth--;
         if (hiddenDepth === 0) hiddenTag = null;
@@ -580,6 +586,7 @@ function extractBlocksFromSlice(sliceHtml: string): ExtractedBlocks {
         continue;
       }
       if (navDepth > 0) continue;
+      if (navDepth > 0) continue;
 
       if (hiddenDepth > 0) {
         if (closeName === hiddenTag) {
@@ -823,11 +830,90 @@ interface SliceDiffResult {
   preview?: string;
 }
 
-function diffExtractedBlocks(prev: ExtractedBlocks, curr: ExtractedBlocks): SliceDiffResult {
-  const prevTextCounts = new Map<string, number>();
-  for (const b of prev.textBlocks) {
-    prevTextCounts.set(b.fingerprint, (prevTextCounts.get(b.fingerprint) ?? 0) + 1);
+/**
+ * Sequence-aware matching via Longest Common Subsequence (LCS) with common prefix/suffix
+ * trimming. Returns the set of 0-based indices in `currKeys` that align to `prevKeys`,
+ * so prepending/replacing a duplicate paragraph highlights the newly changed occurrence
+ * rather than an unchanged later copy.
+ */
+function lcsMatchedCurrIndices(prevKeys: readonly string[], currKeys: readonly string[]): Set<number> {
+  const matched = new Set<number>();
+  const m = prevKeys.length;
+  const n = currKeys.length;
+  if (m === 0 || n === 0) return matched;
+
+  let start = 0;
+  while (start < m && start < n && prevKeys[start] === currKeys[start]) {
+    matched.add(start);
+    start++;
   }
+  let pEnd = m;
+  let cEnd = n;
+  while (pEnd > start && cEnd > start && prevKeys[pEnd - 1] === currKeys[cEnd - 1]) {
+    matched.add(cEnd - 1);
+    pEnd--;
+    cEnd--;
+  }
+
+  const pLen = pEnd - start;
+  const cLen = cEnd - start;
+  if (pLen === 0 || cLen === 0) return matched;
+
+  // Guard memory/time on unusually massive flat slices (> 250 inner blocks)
+  if (pLen * cLen > 62_500) {
+    const counts = new Map<string, number>();
+    for (let i = start; i < pEnd; i++) {
+      const k = prevKeys[i]!;
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    for (let j = start; j < cEnd; j++) {
+      const k = currKeys[j]!;
+      const rem = counts.get(k) ?? 0;
+      if (rem > 0) {
+        counts.set(k, rem - 1);
+        matched.add(j);
+      }
+    }
+    return matched;
+  }
+
+  const stride = cLen + 1;
+  const dp = new Uint32Array((pLen + 1) * stride);
+  for (let i = pLen - 1; i >= 0; i--) {
+    const pKey = prevKeys[start + i]!;
+    const rowOff = i * stride;
+    const nextRowOff = (i + 1) * stride;
+    for (let j = cLen - 1; j >= 0; j--) {
+      if (pKey === currKeys[start + j]) {
+        dp[rowOff + j] = dp[nextRowOff + j + 1]! + 1;
+      } else {
+        const down = dp[nextRowOff + j]!;
+        const right = dp[rowOff + j + 1]!;
+        dp[rowOff + j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  let i = 0;
+  let j = 0;
+  while (i < pLen && j < cLen) {
+    if (prevKeys[start + i] === currKeys[start + j]) {
+      matched.add(start + j);
+      i++;
+      j++;
+    } else if (dp[(i + 1) * stride + j]! >= dp[i * stride + (j + 1)]!) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+  return matched;
+}
+
+function diffExtractedBlocks(prev: ExtractedBlocks, curr: ExtractedBlocks): SliceDiffResult {
+  const prevTextKeys = prev.textBlocks.map((b) => b.fingerprint);
+  const currTextKeys = curr.textBlocks.map((b) => b.fingerprint);
+  const matchedTextCurr = lcsMatchedCurrIndices(prevTextKeys, currTextKeys);
 
   const seenCurrOcc = new Map<string, number>();
   const changedFpSet = new Set<string>();
@@ -835,13 +921,11 @@ function diffExtractedBlocks(prev: ExtractedBlocks, curr: ExtractedBlocks): Slic
   let changedTextCount = 0;
   let preview: string | undefined;
 
-  for (const b of curr.textBlocks) {
+  for (let idx = 0; idx < curr.textBlocks.length; idx++) {
+    const b = curr.textBlocks[idx]!;
     const occ = seenCurrOcc.get(b.fingerprint) ?? 0;
     seenCurrOcc.set(b.fingerprint, occ + 1);
-    const remaining = prevTextCounts.get(b.fingerprint) ?? 0;
-    if (remaining > 0) {
-      prevTextCounts.set(b.fingerprint, remaining - 1);
-    } else {
+    if (!matchedTextCurr.has(idx)) {
       changedTextCount++;
       if (!preview) preview = truncatePreview(b.text);
       const occKey = `${b.fingerprint}#${occ}`;
@@ -855,47 +939,35 @@ function diffExtractedBlocks(prev: ExtractedBlocks, curr: ExtractedBlocks): Slic
     }
   }
 
-  let removedBlockCount = 0;
-  for (const count of prevTextCounts.values()) {
-    removedBlockCount += count;
-  }
+  let removedBlockCount = Math.max(0, prev.textBlocks.length - matchedTextCurr.size);
 
-  // Compare figures using multiset of normalized digests
-  const prevFigCounts = new Map<string, number>();
-  for (const f of prev.figureDigests) {
-    prevFigCounts.set(f.digest, (prevFigCounts.get(f.digest) ?? 0) + 1);
-  }
+  // Sequence-aware figure comparison
+  const matchedFigCurr = lcsMatchedCurrIndices(
+    prev.figureDigests.map((f) => f.digest),
+    curr.figureDigests.map((f) => f.digest),
+  );
   const changedFigureIndices: number[] = [];
-  for (const f of curr.figureDigests) {
-    const remaining = prevFigCounts.get(f.digest) ?? 0;
-    if (remaining > 0) {
-      prevFigCounts.set(f.digest, remaining - 1);
-    } else {
+  for (let idx = 0; idx < curr.figureDigests.length; idx++) {
+    if (!matchedFigCurr.has(idx)) {
+      const f = curr.figureDigests[idx]!;
       changedFigureIndices.push(f.index);
       if (!preview && f.label) preview = truncatePreview(f.label);
     }
   }
-  for (const count of prevFigCounts.values()) {
-    removedBlockCount += count;
-  }
+  removedBlockCount += Math.max(0, prev.figureDigests.length - matchedFigCurr.size);
 
-  // Compare standalone SVGs
-  const prevSvgCounts = new Map<string, number>();
-  for (const s of prev.svgDigests) {
-    prevSvgCounts.set(s.digest, (prevSvgCounts.get(s.digest) ?? 0) + 1);
-  }
+  // Sequence-aware standalone SVG comparison
+  const matchedSvgCurr = lcsMatchedCurrIndices(
+    prev.svgDigests.map((s) => s.digest),
+    curr.svgDigests.map((s) => s.digest),
+  );
   const changedSvgIndices: number[] = [];
-  for (const s of curr.svgDigests) {
-    const remaining = prevSvgCounts.get(s.digest) ?? 0;
-    if (remaining > 0) {
-      prevSvgCounts.set(s.digest, remaining - 1);
-    } else {
-      changedSvgIndices.push(s.index);
+  for (let idx = 0; idx < curr.svgDigests.length; idx++) {
+    if (!matchedSvgCurr.has(idx)) {
+      changedSvgIndices.push(curr.svgDigests[idx]!.index);
     }
   }
-  for (const count of prevSvgCounts.values()) {
-    removedBlockCount += count;
-  }
+  removedBlockCount += Math.max(0, prev.svgDigests.length - matchedSvgCurr.size);
 
   const changedBlockCount =
     changedTextCount + changedFigureIndices.length + changedSvgIndices.length;
@@ -950,6 +1022,18 @@ export function computeReportRevisionDiff(
   const prevTakeaway = opts.previousTakeaway?.trim();
   const currTakeaway = opts.currentTakeaway?.trim();
   const takeawayChanged = Boolean(prevTakeaway && currTakeaway && prevTakeaway !== currTakeaway);
+
+  const normalizeBoardBlock = (raw: string | null): string => {
+    if (!raw) return '';
+    try {
+      return JSON.stringify(JSON.parse(raw));
+    } catch {
+      return raw.replace(/\s+/g, ' ').trim();
+    }
+  };
+  const boardChanged =
+    normalizeBoardBlock(extractBoardBlockFromHtml(previousHtml)) !==
+    normalizeBoardBlock(extractBoardBlockFromHtml(currentHtml));
 
   const prevParsed = splitReportIntoSections(previousHtml);
   const currParsed = splitReportIntoSections(currentHtml);
@@ -1038,6 +1122,7 @@ export function computeReportRevisionDiff(
   const hasChanges =
     titleChanged ||
     takeawayChanged ||
+    boardChanged ||
     introDiff.changed ||
     sections.length > 0 ||
     removedSections.length > 0;
@@ -1054,6 +1139,7 @@ export function computeReportRevisionDiff(
     takeawayChanged,
     ...(takeawayChanged && prevTakeaway ? { previousTakeaway: prevTakeaway } : {}),
     ...(takeawayChanged && currTakeaway ? { currentTakeaway: currTakeaway } : {}),
+    boardChanged,
     introChanged: introDiff.changed,
     introChangedBlockCount: introDiff.changedBlockCount,
     introRemovedBlockCount: introDiff.removedBlockCount,

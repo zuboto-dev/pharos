@@ -132,8 +132,6 @@ interface HtmlReportFrameProps {
   onChangeTargetsChange?: (targets: ReportChangeTarget[]) => void;
   /** Called once the live (non-historical) iframe finishes loading, with the displayed revision number. */
   onLiveLoaded?: (revisionNumber: number) => void;
-  /** Registers an imperative flush hook to drain debounced bridge form edits before switching snapshots. */
-  onFlushHandle?: (flush: (() => Promise<void>) | null) => void;
   onFrameElement?: (el: HTMLIFrameElement | null) => void;
   onFieldSaveStatusChange?: (status: FieldSaveStatus) => void;
   /** Opens a task the report points at on this page; without it the task opens on its map. */
@@ -165,12 +163,11 @@ export function HtmlReportFrame({
   onFieldTotalsChange,
   onChangeTargetsChange,
   onLiveLoaded,
-  onFlushHandle,
   onFrameElement,
   onFieldSaveStatusChange,
   onOpenTask,
 }: HtmlReportFrameProps) {
-  const isReadOnly = Boolean(readOnly || revisionNumber !== undefined);
+  const desiredReadOnly = Boolean(readOnly || revisionNumber !== undefined);
   const {
     data,
     theme,
@@ -223,8 +220,8 @@ export function HtmlReportFrame({
     [onFrameElement],
   );
 
-  // Key the server route by HTML content hash so field saves (which bump updatedAt / SSE)
-  // do not reload the iframe while the owner is typing.
+  // Key the server route by revision + HTML content hash so every versioned live load
+  // is strictly bound to its revision (even rev=1) while field saves never reload the frame.
   const htmlKey = useMemo(() => htmlHash || hashHtml(html), [htmlHash, html]);
   const useServerRoute = connectionMode === 'server' && !demoSandbox && Boolean(documentId);
   // Offline (no server) the report is shown from memory: it gets the same bridge the server adds,
@@ -233,17 +230,95 @@ export function HtmlReportFrame({
     () => (useServerRoute ? '' : withPharosFrameStyle(normalizeVisualReportHtml(html, title))),
     [html, title, useServerRoute],
   );
-  const reportSrc = useServerRoute
+  const desiredServerSrc = useServerRoute
     ? revisionNumber !== undefined
       ? `/reports/${encodeURIComponent(documentId!)}/revisions/${revisionNumber}`
-      : liveRevisionNumber !== undefined && liveRevisionNumber > 1
+      : liveRevisionNumber !== undefined
         ? `/reports/${encodeURIComponent(documentId!)}?rev=${liveRevisionNumber}&h=${encodeURIComponent(htmlKey)}`
         : `/reports/${encodeURIComponent(documentId!)}?h=${encodeURIComponent(htmlKey)}`
     : undefined;
 
+  // Keep the outgoing editable live iframe mounted briefly while draining debounced `pharos:fields`
+  // edits before swapping `key`/`src` on ANY replacement (live revision updates, history view, or doc change).
+  type FrameTarget = {
+    src: string | undefined;
+    documentId: string | undefined;
+    readOnly: boolean;
+    liveRevisionNumber: number | undefined;
+    htmlKey: string;
+  };
+  const desiredTarget: FrameTarget = {
+    src: desiredServerSrc,
+    documentId,
+    readOnly: desiredReadOnly,
+    liveRevisionNumber,
+    htmlKey,
+  };
+  const [activeTarget, setActiveTarget] = useState<FrameTarget>(desiredTarget);
+  const activeTargetRef = useRef<FrameTarget>(activeTarget);
+  activeTargetRef.current = activeTarget;
+  const loadedRef = useRef(loaded);
+  loadedRef.current = loaded;
+
+  const isReadOnly = activeTarget.readOnly;
+  const activeDocumentId = activeTarget.documentId;
+  const reportSrc = activeTarget.src;
+  const activeHtmlKey = activeTarget.htmlKey;
+
+  useEffect(() => {
+    const cur = activeTargetRef.current;
+    const srcChanged = cur.src !== desiredServerSrc;
+    const metaChanged =
+      cur.documentId !== documentId ||
+      cur.readOnly !== desiredReadOnly ||
+      cur.liveRevisionNumber !== liveRevisionNumber ||
+      cur.htmlKey !== htmlKey;
+    if (!srcChanged && !metaChanged) return;
+
+    const nextTarget: FrameTarget = {
+      src: desiredServerSrc,
+      documentId,
+      readOnly: desiredReadOnly,
+      liveRevisionNumber,
+      htmlKey,
+    };
+
+    const win = iframeRef.current?.contentWindow;
+    const mustFlushOutgoing = Boolean(srcChanged && !cur.readOnly && loadedRef.current && win);
+    if (!mustFlushOutgoing) {
+      setActiveTarget(nextTarget);
+      return;
+    }
+
+    let cancelled = false;
+    const seq = ++flushSeqRef.current;
+    flushRequestedAtRef.current = Date.now();
+    const finish = () => {
+      flushWaitersRef.current.delete(seq);
+      if (!cancelled) setActiveTarget(nextTarget);
+    };
+    const timer = window.setTimeout(finish, 250);
+    flushWaitersRef.current.set(seq, () => {
+      window.clearTimeout(timer);
+      finish();
+    });
+    try {
+      win!.postMessage({ type: 'pharos:flush-fields', seq }, '*');
+    } catch {
+      window.clearTimeout(timer);
+      finish();
+    }
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      flushWaitersRef.current.delete(seq);
+    };
+  }, [desiredReadOnly, desiredServerSrc, documentId, htmlKey, liveRevisionNumber]);
+
   // A different report starts at the base height before its frame is drawn. Set later, the frame
   // would shrink with its transition while the new report measures itself, and keep that height.
-  const frameKey = `${reportSrc ?? ''}|${htmlKey}`;
+  const frameKey = `${reportSrc ?? ''}|${activeHtmlKey}`;
   const [heightKey, setHeightKey] = useState(frameKey);
   if (heightKey !== frameKey) {
     setHeightKey(frameKey);
@@ -258,7 +333,11 @@ export function HtmlReportFrame({
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
     const diff = changeHighlights?.diff ?? null;
-    const enabled = Boolean(changeHighlights?.enabled && diff && !isReadOnly);
+    const revisionMatches =
+      activeTarget.liveRevisionNumber === undefined ||
+      !diff ||
+      diff.toRevision === activeTarget.liveRevisionNumber;
+    const enabled = Boolean(changeHighlights?.enabled && diff && !isReadOnly && revisionMatches);
     if (!enabled || !diff) {
       win.postMessage({ type: 'pharos:highlight-changes', enabled: false }, '*');
       return;
@@ -283,20 +362,20 @@ export function HtmlReportFrame({
       },
       '*',
     );
-  }, [changeHighlights, isReadOnly]);
+  }, [activeTarget.liveRevisionNumber, changeHighlights, isReadOnly]);
 
   const postSavedFields = useCallback(() => {
-    if (isReadOnly || !documentId || !iframeRef.current?.contentWindow) return;
-    const doc = getDocument(documentId);
+    if (isReadOnly || !activeDocumentId || !iframeRef.current?.contentWindow) return;
+    const doc = getDocument(activeDocumentId);
     const values: DocumentFieldValuesInput = {
       ...toPlainFieldValues(doc?.fieldValues),
       ...unsavedFieldsRef.current,
     };
     iframeRef.current.contentWindow.postMessage({ type: 'pharos:fields-values', values }, '*');
-  }, [documentId, getDocument, isReadOnly]);
+  }, [activeDocumentId, getDocument, isReadOnly]);
 
-  const docIdRef = useRef(documentId);
-  docIdRef.current = documentId;
+  const docIdRef = useRef(activeDocumentId);
+  docIdRef.current = activeDocumentId;
 
   // Answers not saved yet are kept in this browser per report until the server has them
   const keepPending = useCallback(
@@ -341,15 +420,16 @@ export function HtmlReportFrame({
 
   // Switching reports: start from the answers this browser still holds for the new one
   useEffect(() => {
-    unsavedFieldsRef.current = documentId && !demoSandbox ? loadPendingFields(documentId) : {};
+    unsavedFieldsRef.current =
+      activeDocumentId && !demoSandbox ? loadPendingFields(activeDocumentId) : {};
     saveSeqRef.current += 1;
-  }, [demoSandbox, documentId]);
+  }, [activeDocumentId, demoSandbox]);
 
   // Retry unsaved answers every 10 s and when the connection comes back
   useEffect(() => {
-    if (isReadOnly || !documentId || connectionMode !== 'server' || demoSandbox) return;
+    if (isReadOnly || !activeDocumentId || connectionMode !== 'server' || demoSandbox) return;
     const retry = () => {
-      if (Object.keys(unsavedFieldsRef.current).length > 0) sendPending(documentId, false);
+      if (Object.keys(unsavedFieldsRef.current).length > 0) sendPending(activeDocumentId, false);
     };
     retry();
     const timer = window.setInterval(retry, FIELD_RETRY_MS);
@@ -358,42 +438,7 @@ export function HtmlReportFrame({
       window.clearInterval(timer);
       window.removeEventListener('online', retry);
     };
-  }, [connectionMode, demoSandbox, documentId, isReadOnly, sendPending]);
-
-  // Expose an imperative flush hook so switching to a historical snapshot drains debounced edits first
-  useEffect(() => {
-    if (!onFlushHandle) return;
-    const flush = (): Promise<void> => {
-      const win = iframeRef.current?.contentWindow;
-      if (isReadOnly || !win || !loaded) return Promise.resolve();
-      const seq = ++flushSeqRef.current;
-      flushRequestedAtRef.current = Date.now();
-      return new Promise<void>((resolve) => {
-        const timer = window.setTimeout(() => {
-          flushWaitersRef.current.delete(seq);
-          resolve();
-        }, 250);
-        flushWaitersRef.current.set(seq, () => {
-          window.clearTimeout(timer);
-          flushWaitersRef.current.delete(seq);
-          resolve();
-        });
-        try {
-          win.postMessage({ type: 'pharos:flush-fields', seq }, '*');
-        } catch {
-          window.clearTimeout(timer);
-          flushWaitersRef.current.delete(seq);
-          resolve();
-        }
-      });
-    };
-    onFlushHandle(flush);
-    return () => {
-      onFlushHandle(null);
-      for (const done of flushWaitersRef.current.values()) done();
-      flushWaitersRef.current.clear();
-    };
-  }, [isReadOnly, loaded, onFlushHandle]);
+  }, [activeDocumentId, connectionMode, demoSandbox, isReadOnly, sendPending]);
 
   // Show the working sign again and clear stale sections whenever the actual iframe target changes.
   // Depend on `srcDocHtml` (empty when using `/reports/:docId`) rather than raw `html` so on-demand
@@ -512,8 +557,8 @@ export function HtmlReportFrame({
           onSectionsChangeRef.current?.(parsed);
           const totals = isReadOnly ? null : parseReportFieldTotals(msg.fields);
           onFieldTotalsChangeRef.current?.(totals);
-          if (!isReadOnly && documentId && !demoSandbox) {
-            saveCountedFields(documentId, htmlKey, totals?.keys ?? []);
+          if (!isReadOnly && activeDocumentId && !demoSandbox) {
+            saveCountedFields(activeDocumentId, activeHtmlKey, totals?.keys ?? []);
           }
         }
       } else if (msg.type === 'pharos:change-targets') {
@@ -526,9 +571,9 @@ export function HtmlReportFrame({
           flushWaitersRef.current.get(msg.seq)?.();
         }
       } else if (msg.type === 'pharos:fields') {
-        if (isReadOnly || !documentId) return;
+        if (isReadOnly || !activeDocumentId) return;
         // Answers count as the owner's while the owner is in the frame (or left it under 2 s ago),
-        // or during an explicit parent-requested flush before switching to a historical snapshot.
+        // or during an explicit parent-requested flush before swapping the live iframe.
         const now = Date.now();
         const ownerInFrame =
           document.activeElement === iframeRef.current ||
@@ -538,7 +583,7 @@ export function HtmlReportFrame({
         const parsed = parseReportFieldsPayload(msg.values);
         if (!parsed) return;
         unsavedFieldsRef.current = { ...unsavedFieldsRef.current, ...parsed };
-        sendPending(documentId, true);
+        sendPending(activeDocumentId, true);
       } else if (msg.type === 'pharos:open-image') {
         // Only right after the owner clicked in this frame (the same check as explain-term),
         // or while the owner is still in the frame, and only pictures carried in the report.
@@ -575,10 +620,10 @@ export function HtmlReportFrame({
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, [
+    activeDocumentId,
+    activeHtmlKey,
     demoSandbox,
-    documentId,
     getDocument,
-    htmlKey,
     isReadOnly,
     navigate,
     openFilePreview,
@@ -601,8 +646,8 @@ export function HtmlReportFrame({
           setLoaded(true);
           postTheme();
           postChangeHighlights();
-          if (!isReadOnly) {
-            onLiveLoadedRef.current?.(liveRevisionNumber ?? 1);
+          if (!activeTargetRef.current.readOnly) {
+            onLiveLoadedRef.current?.(activeTargetRef.current.liveRevisionNumber ?? 1);
           }
         }}
         style={{ height: `${height}px`, opacity: loaded ? 1 : 0 }}

@@ -273,7 +273,11 @@ export function computeChangesSince(params: {
       totalChanges: 0,
     };
   }
-  const updatedDocuments = documents.filter((d) => isUpdatedAfter(d.updatedAt, lastViewedAt));
+  const updatedDocuments = documents.filter(
+    (d) =>
+      isUpdatedAfter(d.updatedAt, lastViewedAt) ||
+      (d.lastViewedRevision != null && (d.revisionNumber ?? 1) > d.lastViewedRevision),
+  );
   const updatedItems = items.filter((i) => isUpdatedAfter(i.updatedAt, lastViewedAt));
   const updatedDecisions = decisions.filter((d) => isUpdatedAfter(d.updatedAt, lastViewedAt));
   const totalChanges = updatedDocuments.length + updatedItems.length + updatedDecisions.length;

@@ -5,6 +5,7 @@ import { formatShortDate } from '../lib/theme';
 export interface ReportChangesBarProps {
   currentRevision: number;
   initialLastViewedRevision: number | null;
+  selectedCompareFrom: number;
   revisions: readonly DocumentRevisionSummary[];
   diff: ReportRevisionDiff | null;
   diffError?: string | null;
@@ -19,6 +20,7 @@ export interface ReportChangesBarProps {
   onToggleHighlights: () => void;
   onJumpToNextChange: () => void;
   onSelectCompareFrom: (revNum: number) => void;
+  onRetryDiff?: () => void;
   onSelectViewRevision: (revNum: number | null) => void;
   onDismiss: () => void;
 }
@@ -32,6 +34,9 @@ function buildChangeSummaryParts(diff: ReportRevisionDiff): string[] {
     parts.push(
       `${diff.modifiedSections} updated ${diff.modifiedSections === 1 ? 'section' : 'sections'}`,
     );
+  }
+  if (diff.boardChanged) {
+    parts.push('Board updated');
   }
   if (diff.introChanged) {
     parts.push(diff.sections.length > 0 ? 'Summary & notes' : 'Content updated');
@@ -53,6 +58,7 @@ function buildChangeSummaryParts(diff: ReportRevisionDiff): string[] {
 export function ReportChangesBar({
   currentRevision,
   initialLastViewedRevision,
+  selectedCompareFrom,
   revisions,
   diff,
   diffError,
@@ -67,6 +73,7 @@ export function ReportChangesBar({
   onToggleHighlights,
   onJumpToNextChange,
   onSelectCompareFrom,
+  onRetryDiff,
   onSelectViewRevision,
   onDismiss,
 }: ReportChangesBarProps) {
@@ -154,8 +161,8 @@ export function ReportChangesBar({
   }
 
   const summaryParts = diff ? buildChangeSummaryParts(diff) : [];
-  const compareFrom = diff?.fromRevision ?? priorRevisions[0]?.revisionNumber ?? currentRevision;
-  const selectValue = `compare:${compareFrom}`;
+  const compareFrom = diff?.fromRevision ?? selectedCompareFrom;
+  const selectValue = `compare:${selectedCompareFrom}`;
   const showSubDetails = Boolean(
     diff && (diff.takeawayChanged || diff.removedSections.length > 0),
   );
@@ -193,8 +200,18 @@ export function ReportChangesBar({
               · Comparing revisions…
             </span>
           ) : diffError ? (
-            <span className="text-small" style={{ color: 'var(--danger)' }}>
-              · {diffError}
+            <span className="inline-flex items-center gap-2 text-small" style={{ color: 'var(--danger)' }}>
+              <span>· {diffError}</span>
+              {onRetryDiff && (
+                <button
+                  type="button"
+                  onClick={onRetryDiff}
+                  className="cursor-pointer underline font-semibold"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  Retry
+                </button>
+              )}
             </span>
           ) : diff && summaryParts.length > 0 ? (
             <span className="text-small" style={{ color: 'var(--mute)' }}>

@@ -10,6 +10,7 @@ import {
   type WorkspaceData,
 } from '@pharos/schema';
 import { ReportReaderPage } from './pages/ReportReaderPage';
+import { isReportChanged, libraryReportMark } from './lib/changes';
 import { WorkspaceProvider } from './state/workspace';
 
 afterEach(() => {
@@ -235,7 +236,8 @@ describe('Report bridge visual revision highlights (pharos:highlight-changes)', 
 
     const { win, diff, posted, fakeParent, dispatchFrom } = runBridgeHighlightScenario(v1, v2);
     try {
-      // Simulate CSS-hidden first section in computed style
+      // Simulate CSS-hidden first section in computed style AND change that hidden section in diff
+      // to verify strict titleKey matching never leaks a hidden section's change onto visible Metrics
       const hiddenSec = win.document.querySelector('.hide-me')!;
       const origGetComputedStyle = win.getComputedStyle.bind(win);
       win.getComputedStyle = ((el: Parameters<typeof origGetComputedStyle>[0]) => {
@@ -252,10 +254,22 @@ describe('Report bridge visual revision highlights (pharos:highlight-changes)', 
         introChangedBlockFingerprints: diff.introChangedBlockFingerprints,
         introChangedFigureIndices: diff.introChangedFigureIndices,
         introChangedSvgIndices: diff.introChangedSvgIndices,
-        sections: diff.sections,
+        sections: [
+          {
+            sectionIndex: 0,
+            titleKey: 'hidden draft',
+            title: 'Hidden Draft',
+            kind: 'added',
+            changedBlockFingerprints: [],
+            changedFigureIndices: [],
+            changedSvgIndices: [],
+          },
+          ...diff.sections,
+        ],
       });
 
-      // Metrics matched via titleKey despite CSS-hidden preceding section!
+      // Metrics matched via titleKey despite CSS-hidden preceding section, AND Hidden Draft's 'added'
+      // status did NOT leak onto visible index 0 (Metrics stays 'modified', not overwritten to 'added')!
       const metricsSec = win.document.querySelector('[data-section="Metrics"]')!;
       expect(metricsSec.getAttribute('data-pharos-change')).toBe('modified');
       // Only the newly added 2nd duplicate paragraph is highlighted (NOT the unchanged 1st copy)
@@ -368,6 +382,7 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
         hasChanges: true,
         titleChanged: false,
         takeawayChanged: true,
+        boardChanged: false,
         previousTakeaway: 'Initial architecture draft.',
         currentTakeaway: 'Latency cut in half; rollout section added.',
         introChanged: false,
@@ -583,8 +598,8 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
   });
 
   it('stays closed when owner already read latest revision and reopens via TopBar v2 button', async () => {
-    const { ws } = mockServerFetch({ revisionNumber: 2, lastViewedRevision: 2 });
-    renderReader(ws);
+    const { ws, seenPayloads } = mockServerFetch({ revisionNumber: 2, lastViewedRevision: 2 });
+    const view = renderReader(ws);
 
     const versionBtn = await screen.findByRole('button', { name: /v2/i });
     expect(screen.queryByLabelText('What changed in this report')).toBeNull();
@@ -593,5 +608,21 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
     fireEvent.click(versionBtn);
     const bar = await screen.findByLabelText('What changed in this report');
     expect(bar.textContent).toContain('Changes from v1 to v2');
+
+    // Leaving before the versioned iframe ever finished loading does NOT send /seen (P1 #1)
+    view.unmount();
+    expect(seenPayloads).toHaveLength(0);
+  });
+
+  it('keeps revision-aware Library and project changed markers active when an unseen revision exists', () => {
+    const ws = makeWorkspace({ revisionNumber: 3, lastViewedRevision: 2 });
+    const doc = {
+      ...ws.documents[0]!,
+      // Even if a timestamp were equal or newer, lastViewedRevision < revisionNumber MUST keep it marked changed
+      lastViewedAt: '2026-12-14T10:05:00.000Z',
+      updatedAt: '2026-12-14T10:00:00.000Z',
+    };
+    expect(isReportChanged(doc, ws.projects[0])).toBe(true);
+    expect(libraryReportMark(doc)).toBe('changed');
   });
 });

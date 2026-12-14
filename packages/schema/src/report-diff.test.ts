@@ -264,14 +264,57 @@ describe('computeReportRevisionDiff', () => {
     expect(diff.sections.map((s) => s.title)).toEqual(['Sibling']);
   });
 
-  it('preserves occurrence specificity when adding a duplicate paragraph (P2 #5)', () => {
-    const v1 = `<section data-section="Approvals"><p>Approved.</p><p>Pending.</p></section>`;
-    const v2 = `<section data-section="Approvals"><p>Approved.</p><p>Pending.</p><p>Approved.</p></section>`;
+  it('preserves occurrence specificity via sequence-aware LCS matching (P2 #5)', () => {
+    const v1 = `<section data-section="Approvals"><p>Pending.</p><p>Stable.</p><p>Approved.</p></section>`;
+    const v2 = `<section data-section="Approvals"><p>Approved.</p><p>Stable.</p><p>Approved.</p></section>`;
 
     const diff = computeReportRevisionDiff(v1, v2, { fromRevision: 1, toRevision: 2 });
     expect(diff.hasChanges).toBe(true);
     const fp = hashNormalizedBlockText('Approved.');
-    expect(diff.sections[0]!.changedBlockFingerprints).toEqual([`${fp}#1`]);
+    // First paragraph changed (occ #0); unchanged final paragraph (occ #1) stays clean
+    expect(diff.sections[0]!.changedBlockFingerprints).toEqual([`${fp}#0`]);
+
+    const v3 = `<section data-section="Approvals"><p>Approved.</p><p>Pending.</p></section>`;
+    const v4 = `<section data-section="Approvals"><p>Approved.</p><p>Pending.</p><p>Approved.</p></section>`;
+    const diffAppend = computeReportRevisionDiff(v3, v4, { fromRevision: 1, toRevision: 2 });
+    expect(diffAppend.sections[0]!.changedBlockFingerprints).toEqual([`${fp}#1`]);
+  });
+
+  it('ignores closing tags inside <nav> so nested nav divs never prematurely close outer data-section divs (P2 #3)', () => {
+    const v1 = `<div data-section="Wrapper">
+      <nav><div>Jump link</div></nav>
+      <p>Keep A.</p>
+      <p>Old B.</p>
+    </div>`;
+    const v2 = `<div data-section="Wrapper">
+      <nav><div>Jump link</div></nav>
+      <p>Keep A.</p>
+      <p>Updated B.</p>
+    </div>`;
+
+    const diff = computeReportRevisionDiff(v1, v2, { fromRevision: 1, toRevision: 2 });
+    expect(diff.hasChanges).toBe(true);
+    expect(diff.introChanged).toBe(false);
+    expect(diff.sections).toHaveLength(1);
+    expect(diff.sections[0]!.title).toBe('Wrapper');
+    expect(diff.sections[0]!.changedBlockFingerprints).toEqual([
+      `${hashNormalizedBlockText('Updated B.')}#0`,
+    ]);
+  });
+
+  it('detects board-only JSON updates in pharos-board script blocks', () => {
+    const v1 = `<main class="page pharos-editorial">
+      <h1>Roadmap Board</h1>
+      <script type="application/pharos-board+json">{"title":"Map","nodes":[{"id":"a","label":"Draft"}],"edges":[]}</script>
+    </main>`;
+    const v2 = `<main class="page pharos-editorial">
+      <h1>Roadmap Board</h1>
+      <script type="application/pharos-board+json">{"title":"Map","nodes":[{"id":"a","label":"Shipped"}],"edges":[]}</script>
+    </main>`;
+
+    const diff = computeReportRevisionDiff(v1, v2, { fromRevision: 1, toRevision: 2 });
+    expect(diff.hasChanges).toBe(true);
+    expect(diff.boardChanged).toBe(true);
   });
 
   it('marks removal-only edits inside a section as modified with removedBlockCount > 0', () => {

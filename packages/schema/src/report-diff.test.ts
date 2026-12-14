@@ -278,6 +278,14 @@ describe('computeReportRevisionDiff', () => {
     const v4 = `<section data-section="Approvals"><p>Approved.</p><p>Pending.</p><p>Approved.</p></section>`;
     const diffAppend = computeReportRevisionDiff(v3, v4, { fromRevision: 1, toRevision: 2 });
     expect(diffAppend.sections[0]!.changedBlockFingerprints).toEqual([`${fp}#1`]);
+
+    // Nested <li> items emit in opening-tag document order (parent #0 before child #1)
+    const n1 = `<section data-section="Tree"><ul><li>Item<ul><li>Other</li></ul></li></ul></section>`;
+    const n2 = `<section data-section="Tree"><ul><li>Item<ul><li>Item</li></ul></li></ul></section>`;
+    const diffNested = computeReportRevisionDiff(n1, n2, { fromRevision: 1, toRevision: 2 });
+    expect(diffNested.sections[0]!.changedBlockFingerprints).toEqual([
+      `${hashNormalizedBlockText('Item')}#1`,
+    ]);
   });
 
   it('ignores closing tags inside <nav> so nested nav divs never prematurely close outer data-section divs (P2 #3)', () => {

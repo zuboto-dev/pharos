@@ -274,6 +274,8 @@ export interface DocumentRevisionHtmlResult {
 export interface GetDocumentRevisionDiffOptions {
   fromRevision?: number;
   toRevision?: number;
+  /** When true, if `fromRevision` was pruned, gracefully fall back to the oldest retained snapshot < `toRevision`. */
+  allowFallback?: boolean;
 }
 
 export interface UpdateDocumentFieldsResult {

@@ -407,6 +407,28 @@ describe('Report revision history, bounded pruning & structural diff', () => {
       const boardDiff = store.getDocumentRevisionDiff('doc_board_rev', { fromRevision: 1, toRevision: 2 });
       expect(boardDiff.diff.hasChanges).toBe(true);
       expect(boardDiff.diff.boardChanged).toBe(true);
+
+      // Removing the board in v3 still preserves v1/v2 historical boardJson in listDocumentRevisions
+      store.publishDocument({
+        projectId: project.id,
+        id: 'doc_board_rev',
+        topic: 'Maps',
+        kind: 'report',
+        title: 'Release Board',
+        summary: 'Plain v3',
+        takeaway: 'Board removed',
+        html: `<main class="page pharos-editorial"><h1>Release Board</h1><p>Board removed.</p></main>`,
+      });
+      const afterBoardRemoved = store.listDocumentRevisions('doc_board_rev');
+      expect(afterBoardRemoved.revisions.find((r) => r.revisionNumber === 1)?.boardJson).toContain('V1 Node');
+      expect(afterBoardRemoved.revisions.find((r) => r.revisionNumber === 3)?.boardJson).toBeUndefined();
+
+      // fallback=1 allows pruned explicit fromRevision to resolve to oldest retained snapshot
+      const fbRes = await fetch(`${url}/api/documents/doc_pruned_ack/diff?from=1&to=13&fallback=1`);
+      expect(fbRes.status).toBe(200);
+      const fbJson = (await fbRes.json()) as DocumentDiffResponse;
+      expect(fbJson.diff.fromRevision).toBe(4);
+      expect(fbJson.diff.toRevision).toBe(13);
     } finally {
       await handle.close();
       store.close();

@@ -322,6 +322,11 @@ export function ReportReaderPage() {
       .then((json) => {
         if (ctrl.signal.aborted || !json) return;
         setRevisions(json.revisions);
+        // If a live publish pruned an explicitly selected baseline, fall back cleanly
+        setCompareFromRevision((cur) => {
+          if (cur === null) return null;
+          return json.revisions.some((r) => r.revisionNumber === cur) ? cur : null;
+        });
       })
       .catch(() => {});
     return () => ctrl.abort();
@@ -335,10 +340,15 @@ export function ReportReaderPage() {
     }
     const ctrl = new AbortController();
     const params = new URLSearchParams();
-    // Only send an explicit `from` when the reader explicitly selected a baseline;
-    // for automatic diffs, omit `from` so the server resolves retained history without 404ing
-    // if an older baseline was pruned.
-    if (compareFromRevision !== null) params.set('from', String(compareFromRevision));
+    // Explicit baseline is strict; automatic baseline passes the locally observed baseline
+    // with `fallback=1` so first-visit live jumps (v1 -> v3) keep v1 while pruned baselines
+    // gracefully fall back to the oldest retained snapshot instead of 404ing.
+    if (compareFromRevision !== null) {
+      params.set('from', String(compareFromRevision));
+    } else if (initialLastViewedRevision !== null && initialLastViewedRevision < currentRevision) {
+      params.set('from', String(initialLastViewedRevision));
+      params.set('fallback', '1');
+    }
     params.set('to', String(currentRevision));
     const qs = params.toString();
     // Clear prior diff immediately so a failed replacement request can never retain stale highlights
@@ -373,6 +383,7 @@ export function ReportReaderPage() {
     compareFromRevision,
     currentRevision,
     diffRetryNonce,
+    initialLastViewedRevision,
     showChangesBar,
     viewingRevision,
   ]);

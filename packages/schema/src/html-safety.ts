@@ -2086,6 +2086,9 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
     if (isImmediate) {
       flushFields();
     } else {
+      try {
+        window.parent.postMessage({ type: 'pharos:fields-dirty', dirty: true }, '*');
+      } catch (e) {}
       if (fieldsTimer) clearTimeout(fieldsTimer);
       fieldsTimer = setTimeout(flushFields, 600);
     }
@@ -2618,12 +2621,44 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
       return;
     }
     var sec = collectSectionNodes();
-    // Build normalized titleKey -> DOM section index lookup so CSS-hidden sections never shift highlights
-    var domSeenTitles = {};
+    // Assign static titleKeys across all non-statically-hidden section nodes (matching server
+    // extraction 1:1) so a CSS-hidden earlier duplicate title never shifts a later visible one.
     var domByTitleKey = {};
-    for (var d = 0; d < sec.list.length; d++) {
-      var tk = buildDomSectionKey(sec.list[d].title, domSeenTitles);
-      domByTitleKey[tk] = d;
+    var visibleIndexByNode = [];
+    for (var vi = 0; vi < sec.list.length; vi++) {
+      visibleIndexByNode.push({ node: sec.list[vi].node, idx: vi });
+    }
+    var staticRawNodes = document.querySelectorAll
+      ? (sec.contain ? document.querySelectorAll('[data-section]') : document.querySelectorAll('h2'))
+      : [];
+    var staticSeenTitles = {};
+    var staticCount = 0;
+    for (var sn = 0; sn < staticRawNodes.length && staticCount < 50; sn++) {
+      var sNode = staticRawNodes[sn];
+      if (!sNode || (sNode.closest && sNode.closest('nav')) || isStaticHiddenEl(sNode)) continue;
+      var sRawTitle;
+      if (sec.contain) {
+        sRawTitle = sNode.getAttribute('data-section');
+      } else if (sNode.querySelector && sNode.querySelector('[data-pharos-change-badge]')) {
+        var sClone = sNode.cloneNode(true);
+        var sBadges = sClone.querySelectorAll('[data-pharos-change-badge]');
+        for (var sb = 0; sb < sBadges.length; sb++) {
+          if (sBadges[sb].parentNode) sBadges[sb].parentNode.removeChild(sBadges[sb]);
+        }
+        sRawTitle = sClone.textContent;
+      } else {
+        sRawTitle = sNode.textContent;
+      }
+      var sTitle = String(sRawTitle || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+      if (!sTitle) continue;
+      staticCount++;
+      var staticKey = buildDomSectionKey(sTitle, staticSeenTitles);
+      for (var vk = 0; vk < visibleIndexByNode.length; vk++) {
+        if (visibleIndexByNode[vk].node === sNode) {
+          domByTitleKey[staticKey] = visibleIndexByNode[vk].idx;
+          break;
+        }
+      }
     }
     // 1. Content outside named sections (leading intro/KPIs, inter-section prose, trailing notes, or whole body)
     var outsideMatchedAfterIntro = [];

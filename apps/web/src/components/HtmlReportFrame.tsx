@@ -198,6 +198,8 @@ export function HtmlReportFrame({
   onOpenTaskRef.current = onOpenTask;
   const unsavedFieldsRef = useRef<DocumentFieldValuesInput>({});
   const saveSeqRef = useRef(0);
+  const bridgeDirtyRef = useRef(false);
+  const liveAckSrcRef = useRef<string | null>(null);
   const flushRequestedAtRef = useRef(-Infinity);
   const flushWaitersRef = useRef<Map<number, () => void>>(new Map());
   const flushSeqRef = useRef(0);
@@ -284,7 +286,9 @@ export function HtmlReportFrame({
     };
 
     const win = iframeRef.current?.contentWindow;
-    const mustFlushOutgoing = Boolean(srcChanged && !cur.readOnly && loadedRef.current && win);
+    const mustFlushOutgoing = Boolean(
+      srcChanged && !cur.readOnly && loadedRef.current && win && bridgeDirtyRef.current,
+    );
     if (!mustFlushOutgoing) {
       setActiveTarget(nextTarget);
       return;
@@ -295,9 +299,11 @@ export function HtmlReportFrame({
     flushRequestedAtRef.current = Date.now();
     const finish = () => {
       flushWaitersRef.current.delete(seq);
+      bridgeDirtyRef.current = false;
       if (!cancelled) setActiveTarget(nextTarget);
     };
-    const timer = window.setTimeout(finish, 250);
+    // Generous safety cap so delayed bridge flushes never drop pending edits; normal iframes ack in <5 ms
+    const timer = window.setTimeout(finish, 3000);
     flushWaitersRef.current.set(seq, () => {
       window.clearTimeout(timer);
       finish();
@@ -445,6 +451,8 @@ export function HtmlReportFrame({
   // hydration of `doc.html` never resets `loaded` while the server iframe URL stays unchanged.
   useEffect(() => {
     setLoaded(false);
+    bridgeDirtyRef.current = false;
+    liveAckSrcRef.current = null;
     lastFrameFocusAtRef.current = -Infinity;
     // Each report measures itself from the start: a growth stop left by the previous report
     // would keep a long report shorter than its content (then it scrolls inside the frame).
@@ -507,6 +515,7 @@ export function HtmlReportFrame({
         fields?: unknown;
         targets?: unknown;
         values?: unknown;
+        dirty?: unknown;
         seq?: unknown;
         src?: unknown;
         alt?: unknown;
@@ -514,6 +523,20 @@ export function HtmlReportFrame({
         images?: unknown;
       } | null;
       if (!msg || typeof msg !== 'object') return;
+      // Acknowledge a live revision ONLY once the report's own Pharos bridge signals readiness
+      // (HTTP 404/500 error pages fire iframe `load` without ever running the bridge).
+      if (
+        !activeTargetRef.current.readOnly &&
+        (msg.type === 'pharos:height' ||
+          msg.type === 'pharos:sections' ||
+          msg.type === 'pharos:fields-request')
+      ) {
+        const ackKey = `${activeTargetRef.current.src ?? 'srcdoc'}|${activeTargetRef.current.liveRevisionNumber ?? 1}`;
+        if (liveAckSrcRef.current !== ackKey) {
+          liveAckSrcRef.current = ackKey;
+          onLiveLoadedRef.current?.(activeTargetRef.current.liveRevisionNumber ?? 1);
+        }
+      }
       if (msg.type === 'pharos:wheel') {
         // The report could not scroll this wheel itself: the page scrolls instead
         scrollPageByWheel(iframeRef.current, msg);
@@ -566,12 +589,18 @@ export function HtmlReportFrame({
         if (targets) onChangeTargetsChangeRef.current?.(targets);
       } else if (msg.type === 'pharos:fields-request') {
         if (!isReadOnly) postSavedFields();
+      } else if (msg.type === 'pharos:fields-dirty') {
+        if (!isReadOnly && msg.dirty === true) {
+          bridgeDirtyRef.current = true;
+        }
       } else if (msg.type === 'pharos:fields-flushed') {
+        bridgeDirtyRef.current = false;
         if (typeof msg.seq === 'number') {
           flushWaitersRef.current.get(msg.seq)?.();
         }
       } else if (msg.type === 'pharos:fields') {
         if (isReadOnly || !activeDocumentId) return;
+        bridgeDirtyRef.current = false;
         // Answers count as the owner's while the owner is in the frame (or left it under 2 s ago),
         // or during an explicit parent-requested flush before swapping the live iframe.
         const now = Date.now();
@@ -646,9 +675,6 @@ export function HtmlReportFrame({
           setLoaded(true);
           postTheme();
           postChangeHighlights();
-          if (!activeTargetRef.current.readOnly) {
-            onLiveLoadedRef.current?.(activeTargetRef.current.liveRevisionNumber ?? 1);
-          }
         }}
         style={{ height: `${height}px`, opacity: loaded ? 1 : 0 }}
         className="block w-full border-0 bg-transparent transition-[height,opacity] duration-150"

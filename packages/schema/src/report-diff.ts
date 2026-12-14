@@ -493,7 +493,7 @@ interface ExtractedBlocks {
  * without requiring a DOM. Matches the iframe bridge's block matching algorithm 1:1.
  */
 function extractBlocksFromSlice(sliceHtml: string): ExtractedBlocks {
-  const textBlocks: Array<{ fingerprint: string; text: string }> = [];
+  const textSlots: Array<{ fingerprint: string; text: string } | null> = [];
   const figureDigests: Array<{ index: number; digest: string; label?: string }> = [];
   const svgDigests: Array<{ index: number; digest: string }> = [];
   const digestParts: string[] = [];
@@ -504,16 +504,30 @@ function extractBlocksFromSlice(sliceHtml: string): ExtractedBlocks {
   let hiddenTag: string | null = null;
   let hiddenDepth = 0;
 
-  // Active atomic capture states
+  // Active atomic capture states (slotIndex reserves opening-tag document order!)
   interface ActiveTextCapture {
     kind: 'atomic' | 'li' | 'leaf';
     tagName: string;
     depth: number;
+    slotIndex: number;
     chunks: string[];
     /** For `li`: depth inside nested `ul`/`ol` whose text is excluded from this `li`'s own fingerprint. */
     nestedListDepth: number;
   }
   const textStack: ActiveTextCapture[] = [];
+
+  function pushTextCapture(kind: ActiveTextCapture['kind'], tagName: string): void {
+    const slotIndex = textSlots.length;
+    textSlots.push(null);
+    textStack.push({
+      kind,
+      tagName,
+      depth: 1,
+      slotIndex,
+      chunks: [],
+      nestedListDepth: 0,
+    });
+  }
 
   let figureDepth = 0;
   let figureStart = -1;
@@ -547,10 +561,10 @@ function extractBlocksFromSlice(sliceHtml: string): ExtractedBlocks {
   function finishTextCapture(cap: ActiveTextCapture): void {
     const norm = normalizePlainText(cap.chunks.join(''));
     if (!norm) return;
-    textBlocks.push({
+    textSlots[cap.slotIndex] = {
       fingerprint: hashNormalizedBlockText(norm),
       text: detachString(norm),
-    });
+    };
   }
 
   while (i < len) {
@@ -774,35 +788,17 @@ function extractBlocksFromSlice(sliceHtml: string): ExtractedBlocks {
       openTag.tagName === 'blockquote' ||
       (openTag.tagName === 'div' && hasClassToken(openTag.attrs, 'kpi'))
     ) {
-      textStack.push({
-        kind: 'atomic',
-        tagName: openTag.tagName,
-        depth: 1,
-        chunks: [],
-        nestedListDepth: 0,
-      });
+      pushTextCapture('atomic', openTag.tagName);
       continue;
     }
 
     if (openTag.tagName === 'li') {
-      textStack.push({
-        kind: 'li',
-        tagName: 'li',
-        depth: 1,
-        chunks: [],
-        nestedListDepth: 0,
-      });
+      pushTextCapture('li', 'li');
       continue;
     }
 
     if (!inLiOwn && LEAF_TEXT_BLOCK_TAGS.has(openTag.tagName)) {
-      textStack.push({
-        kind: 'leaf',
-        tagName: openTag.tagName,
-        depth: 1,
-        chunks: [],
-        nestedListDepth: 0,
-      });
+      pushTextCapture('leaf', openTag.tagName);
     }
   }
 
@@ -811,6 +807,9 @@ function extractBlocksFromSlice(sliceHtml: string): ExtractedBlocks {
     finishTextCapture(textStack.pop()!);
   }
 
+  const textBlocks = textSlots.filter(
+    (entry): entry is { fingerprint: string; text: string } => entry !== null,
+  );
   const normalizedAll = normalizePlainText(digestParts.join(''));
   return {
     textBlocks,

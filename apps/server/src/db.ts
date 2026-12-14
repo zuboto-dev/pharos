@@ -4637,28 +4637,17 @@ export class PharosStore implements PharosStorePort {
       const now = nowIso();
       let nextLastViewedAt = now;
       if (nextLastViewedRevision < currentRevision) {
-        // Keep last_viewed_at anchored to the acknowledged revision so timestamp-based
-        // changed indicators do not falsely clear an unseen newer revision.
-        const ackRevRow = this.db
-          .prepare(
-            'SELECT created_at FROM document_revisions WHERE document_id = ? AND revision_number = ?',
-          )
-          .get(docId, nextLastViewedRevision) as { created_at: string } | undefined;
-        if (ackRevRow?.created_at && ackRevRow.created_at < row.updated_at) {
-          nextLastViewedAt =
-            previousLastViewedAt &&
-            previousLastViewedAt < row.updated_at &&
-            previousLastViewedAt > ackRevRow.created_at
-              ? previousLastViewedAt
-              : ackRevRow.created_at;
-        } else if (previousLastViewedAt && previousLastViewedAt < row.updated_at) {
+        // Keep last_viewed_at monotonic and anchored strictly before the unseen newer revision;
+        // revision-aware changed markers keep the report flagged without ever regressing lastViewedAt.
+        if (previousLastViewedAt) {
           nextLastViewedAt = previousLastViewedAt;
         } else {
-          // Synthesize an instant strictly earlier than current updated_at
-          const updatedMs = Date.parse(row.updated_at);
-          nextLastViewedAt = Number.isFinite(updatedMs)
-            ? new Date(updatedMs - 1).toISOString()
-            : (previousLastViewedAt ?? now);
+          const ackRevRow = this.db
+            .prepare(
+              'SELECT created_at FROM document_revisions WHERE document_id = ? AND revision_number = ?',
+            )
+            .get(docId, nextLastViewedRevision) as { created_at: string } | undefined;
+          nextLastViewedAt = ackRevRow?.created_at ?? now;
         }
       }
       this.db
@@ -4824,7 +4813,19 @@ export class PharosStore implements PharosStorePort {
         doc.last_viewed_revision != null && Number(doc.last_viewed_revision) >= 1
           ? Number(doc.last_viewed_revision)
           : null;
-      const includeBoard = doc.kind === 'board' || extractBoardBlockFromHtml(doc.html) !== null;
+      const hasHistoricalBoard = Boolean(
+        (
+          this.db
+            .prepare(
+              "SELECT 1 AS hit FROM document_revisions WHERE document_id = ? AND html LIKE '%pharos-board%' LIMIT 1",
+            )
+            .get(docId) as { hit: number } | undefined
+        )?.hit,
+      );
+      const includeBoard =
+        doc.kind === 'board' ||
+        hasHistoricalBoard ||
+        extractBoardBlockFromHtml(doc.html) !== null;
 
       const revRows = this.db
         .prepare(
@@ -5000,7 +5001,16 @@ export class PharosStore implements PharosStorePort {
         if (!Number.isInteger(opts.fromRevision) || opts.fromRevision < 1) {
           throw new PharosStoreError('from revision must be a positive integer', 400);
         }
-        fromRevision = opts.fromRevision;
+        if (
+          opts.allowFallback &&
+          opts.fromRevision < toRevision &&
+          !availableRevNums.includes(opts.fromRevision)
+        ) {
+          const priorAvailable = availableRevNums.filter((n) => n < toRevision);
+          fromRevision = priorAvailable[priorAvailable.length - 1] ?? toRevision;
+        } else {
+          fromRevision = opts.fromRevision;
+        }
       } else if (lastViewedRevision != null && lastViewedRevision < toRevision) {
         if (availableRevNums.includes(lastViewedRevision)) {
           fromRevision = lastViewedRevision;

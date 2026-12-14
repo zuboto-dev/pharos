@@ -1087,18 +1087,9 @@ export function WorkspaceProvider({
           revisionNumber !== undefined ? Math.min(currentRev, revisionNumber) : currentRev;
         const nextViewedRev = Math.max(d.lastViewedRevision ?? 0, target);
         // Only advance lastViewedAt to `now` when the owner has caught up to the latest revision;
-        // if a newer unseen revision exists, keep lastViewedAt strictly earlier than `updatedAt`.
-        let nextViewedAt = now;
-        if (nextViewedRev < currentRev) {
-          if (d.lastViewedAt && d.lastViewedAt < d.updatedAt) {
-            nextViewedAt = d.lastViewedAt;
-          } else {
-            const updatedMs = Date.parse(d.updatedAt);
-            nextViewedAt = Number.isFinite(updatedMs)
-              ? new Date(updatedMs - 1).toISOString()
-              : (d.lastViewedAt ?? now);
-          }
-        }
+        // if an unseen newer revision exists, keep existing lastViewedAt unchanged (never regressing).
+        const nextViewedAt =
+          nextViewedRev < currentRev ? (d.lastViewedAt ?? d.lastContentUpdatedAt ?? now) : now;
         return {
           ...d,
           lastViewedAt: nextViewedAt,

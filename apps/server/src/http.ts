@@ -870,16 +870,16 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         if (!Number.isSafeInteger(revNum) || revNum < 1) {
           throw new PharosStoreError('rev must be a positive integer', 400);
         }
-        if (store.getDocumentRevisionHtml) {
-          // Never silently substitute latest HTML when an explicit revision is missing/pruned
-          const snap = await store.getDocumentRevisionHtml(docId, revNum);
-          title = snap.title;
-          html = snap.html;
-        } else {
-          const latest = await store.getDocumentHtml(docId);
-          title = latest.title;
-          html = latest.html;
+        if (!store.getDocumentRevisionHtml) {
+          sendJson(res, 501, {
+            error: 'Report revision history is not supported by this storage adapter',
+          });
+          return;
         }
+        // Never silently substitute latest HTML when an explicit revision is missing/pruned
+        const snap = await store.getDocumentRevisionHtml(docId, revNum);
+        title = snap.title;
+        html = snap.html;
       } else {
         const latest = await store.getDocumentHtml(docId);
         title = latest.title;
@@ -1133,12 +1133,14 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       };
       const fromRevision = parseRevParam('from');
       const toRevision = parseRevParam('to');
+      const allowFallback = url.searchParams.get('fallback') === '1';
       await sendJson(
         res,
         200,
         await store.getDocumentRevisionDiff(docId, {
           ...(fromRevision !== undefined ? { fromRevision } : {}),
           ...(toRevision !== undefined ? { toRevision } : {}),
+          ...(allowFallback ? { allowFallback: true } : {}),
         }),
         req,
       );

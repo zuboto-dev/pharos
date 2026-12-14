@@ -2,6 +2,9 @@ import { useEffect, useState, type ReactNode } from 'react';
 import {
   Archive,
   ArrowRight,
+  Bell,
+  BellOff,
+  BellRing,
   Database,
   Download,
   Eye,
@@ -18,6 +21,13 @@ import { Link } from 'react-router';
 import { ConnectAgent, useMcpAddress } from '../components/FirstRunPanel';
 import { CONNECTION_WORD, ConnectionDot } from '../components/Marks';
 import { CopyValueButton, LoadSign, MorePage, MoreRow, MoreSection } from '../components/MorePage';
+import {
+  browserNotificationSupport,
+  requestBrowserNotificationPermission,
+  setBrowserNotificationsEnabled,
+  setScreenAlertsEnabled,
+  useAlertPrefs,
+} from '../lib/liveAlerts';
 import { formatClaimTime } from '../lib/theme';
 import { useServerHealth } from '../lib/serverInfo';
 import { useWorkspace } from '../state/workspace';
@@ -40,6 +50,52 @@ export function SettingsPage() {
   const address = useMcpAddress();
   const h = health.state === 'ready' ? health.value : null;
   const [connectingLocal, setConnectingLocal] = useState(false);
+  const alertPrefs = useAlertPrefs();
+  const [browserPermission, setBrowserPermission] = useState<'unsupported' | NotificationPermission>(
+    () => browserNotificationSupport(),
+  );
+
+  useEffect(() => {
+    const syncPermission = () => setBrowserPermission(browserNotificationSupport());
+    window.addEventListener('focus', syncPermission);
+    document.addEventListener('visibilitychange', syncPermission);
+
+    let permStatus: PermissionStatus | null = null;
+    let active = true;
+    const queryPermissions = navigator.permissions?.query?.bind(navigator.permissions);
+    if (queryPermissions) {
+      void queryPermissions({ name: 'notifications' as PermissionName })
+        .then((status) => {
+          if (!active) return;
+          permStatus = status;
+          syncPermission();
+          status.addEventListener('change', syncPermission);
+        })
+        .catch(() => undefined);
+    }
+
+    return () => {
+      active = false;
+      window.removeEventListener('focus', syncPermission);
+      document.removeEventListener('visibilitychange', syncPermission);
+      permStatus?.removeEventListener('change', syncPermission);
+    };
+  }, []);
+
+  const handleToggleBrowserNotifications = async () => {
+    const livePermission = browserNotificationSupport();
+    setBrowserPermission(livePermission);
+    if (livePermission === 'denied' || livePermission === 'unsupported') return;
+    if (alertPrefs.browserEnabled && livePermission === 'granted') {
+      setBrowserNotificationsEnabled(false);
+      return;
+    }
+    const perm = await requestBrowserNotificationPermission();
+    setBrowserPermission(perm);
+    if (perm === 'granted') {
+      setBrowserNotificationsEnabled(true);
+    }
+  };
 
   useEffect(() => {
     refreshLocalAgents();
@@ -127,6 +183,94 @@ export function SettingsPage() {
                 className="ph-icon-btn"
               >
                 {samplesHidden ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+              </button>
+            }
+          />
+        )}
+      </MoreSection>
+
+      <MoreSection title="Notifications">
+        <MoreRow
+          icon={alertPrefs.screenEnabled ? <Bell className="h-4 w-4" /> : <BellOff className="h-4 w-4" />}
+          label="On-screen alerts"
+          value={
+            alertPrefs.screenEnabled
+              ? 'On · Decisions, reports, milestones, and notes'
+              : 'Muted'
+          }
+          dataAttrs={{ 'data-setting': 'screen-alerts' }}
+          actions={
+            <button
+              type="button"
+              onClick={() => setScreenAlertsEnabled(!alertPrefs.screenEnabled)}
+              title={alertPrefs.screenEnabled ? 'Mute on-screen alerts' : 'Turn on on-screen alerts'}
+              aria-label={alertPrefs.screenEnabled ? 'Mute on-screen alerts' : 'Turn on on-screen alerts'}
+              aria-pressed={alertPrefs.screenEnabled}
+              className="ph-icon-btn"
+              style={
+                alertPrefs.screenEnabled
+                  ? { borderColor: 'var(--line-strong)', color: 'var(--ink)', background: 'var(--surface-2)' }
+                  : undefined
+              }
+            >
+              {alertPrefs.screenEnabled ? (
+                <Bell className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <BellOff className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+          }
+        />
+        {browserPermission !== 'unsupported' && (
+          <MoreRow
+            icon={
+              alertPrefs.browserEnabled && browserPermission === 'granted' ? (
+                <BellRing className="h-4 w-4" />
+              ) : (
+                <BellOff className="h-4 w-4" />
+              )
+            }
+            label="Browser alerts"
+            value={
+              browserPermission === 'denied'
+                ? 'Blocked in browser settings'
+                : alertPrefs.browserEnabled && browserPermission === 'granted'
+                  ? 'On · When this tab is in the background'
+                  : 'Off'
+            }
+            dataAttrs={{ 'data-setting': 'browser-alerts' }}
+            actions={
+              <button
+                type="button"
+                disabled={browserPermission === 'denied'}
+                onClick={() => void handleToggleBrowserNotifications()}
+                title={
+                  browserPermission === 'denied'
+                    ? 'Notifications are blocked in your browser settings'
+                    : alertPrefs.browserEnabled && browserPermission === 'granted'
+                      ? 'Turn off browser alerts'
+                      : 'Turn on browser alerts'
+                }
+                aria-label={
+                  browserPermission === 'denied'
+                    ? 'Notifications are blocked in your browser settings'
+                    : alertPrefs.browserEnabled && browserPermission === 'granted'
+                      ? 'Turn off browser alerts'
+                      : 'Turn on browser alerts'
+                }
+                aria-pressed={alertPrefs.browserEnabled && browserPermission === 'granted'}
+                className="ph-icon-btn"
+                style={
+                  alertPrefs.browserEnabled && browserPermission === 'granted'
+                    ? { borderColor: 'var(--line-strong)', color: 'var(--ink)', background: 'var(--surface-2)' }
+                    : undefined
+                }
+              >
+                {alertPrefs.browserEnabled && browserPermission === 'granted' ? (
+                  <BellRing className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <BellOff className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
               </button>
             }
           />

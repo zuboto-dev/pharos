@@ -22,6 +22,15 @@ import type {
 } from '@pharos/schema';
 import { DocumentSchema, WorkspaceDataSchema } from '@pharos/schema';
 import { INITIAL_WORKSPACE, REFERENCE_TODAY } from '../data/fixtures';
+import {
+  MAX_VISIBLE_LIVE_ALERTS,
+  clearOwnerReopenedDecision,
+  detectWorkspaceAlerts,
+  getAlertPrefs,
+  readOwnerReopenedDecisionIds,
+  recordOwnerReopenedDecision,
+  type LiveAlert,
+} from '../lib/liveAlerts';
 
 export type ThemeMode = 'light' | 'dark';
 export type ConnectionMode = 'server' | 'offline';
@@ -192,9 +201,12 @@ interface WorkspaceContextValue {
   setSimulatedAgentConnection: (at: string | null, client: string | null) => void;
   setSimulatedLocalAgents: (info: LocalAgentSetupInfo) => void;
 
-  // Toasts
+  // Toasts & live agent notification alerts
   toasts: ToastMessage[];
   pushToast: (text: string, tone?: 'ok' | 'info') => void;
+  liveAlerts: readonly LiveAlert[];
+  dismissLiveAlert: (id: string) => void;
+  clearLiveAlerts: () => void;
 }
 
 const LEGACY_STORAGE_KEYS = ['pharos-v2-m1-workspace-v1'];
@@ -320,6 +332,42 @@ export function WorkspaceProvider({
   );
   // With no project of their own, samples stay out of the way unless asked for.
   const samplesHidden = samplesChoice === '1' || (samplesChoice === null && ownProjectCount === 0);
+  const samplesHiddenRef = useRef(samplesHidden);
+  samplesHiddenRef.current = samplesHidden;
+
+  const [liveAlerts, setLiveAlerts] = useState<LiveAlert[]>([]);
+  const prevLiveDataRef = useRef<WorkspaceData | null>(null);
+  const seenAlertKeysRef = useRef<Set<string>>(new Set());
+  const pendingReopenDecisionIdsRef = useRef<Set<string>>(new Set());
+  const toastTimersRef = useRef<Set<number>>(new Set());
+
+  const markLocalReopenDecision = useCallback((decisionId: string) => {
+    pendingReopenDecisionIdsRef.current.add(decisionId);
+    recordOwnerReopenedDecision(decisionId);
+  }, []);
+
+  const clearLocalReopenDecision = useCallback((decisionId: string) => {
+    pendingReopenDecisionIdsRef.current.delete(decisionId);
+    clearOwnerReopenedDecision(decisionId);
+  }, []);
+
+  const dismissLiveAlert = useCallback((id: string) => {
+    setLiveAlerts((prev) => prev.filter((a) => a.id !== id));
+  }, []);
+
+  const clearLiveAlerts = useCallback(() => {
+    setLiveAlerts([]);
+  }, []);
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timer of timers) {
+        if (typeof window !== 'undefined') window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
 
   const setDemoSandbox = useCallback((active: boolean) => {
     if (active) {
@@ -334,6 +382,7 @@ export function WorkspaceProvider({
       }
       demoSandboxRef.current = true;
       setDemoSandboxState(true);
+      setLiveAlerts([]);
       return;
     }
     const snap = preDemoSnapshotRef.current;
@@ -347,6 +396,7 @@ export function WorkspaceProvider({
     }
     demoSandboxRef.current = false;
     setDemoSandboxState(false);
+    setLiveAlerts([]);
   }, []);
   const setSimulatedAgentConnection = useCallback((at: string | null, client: string | null) => {
     setAgentConnectedAt(at);
@@ -448,9 +498,11 @@ export function WorkspaceProvider({
   const pushToast = useCallback((text: string, tone: 'ok' | 'info' = 'ok') => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
     setToasts((prev) => [...prev.slice(-2), { id, text, tone }]);
-    window.setTimeout(() => {
+    const timer = window.setTimeout(() => {
+      toastTimersRef.current.delete(timer);
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3200);
+    toastTimersRef.current.add(timer);
   }, []);
 
   const refreshFromServer = useCallback(
@@ -529,10 +581,57 @@ export function WorkspaceProvider({
           setConnectionMode('server');
           return true;
         }
+        const nextSnapshot: WorkspaceData = { ...parsed.data, documents: hydratedDocs };
+        const prevSnapshot = prevLiveDataRef.current;
+        prevLiveDataRef.current = nextSnapshot;
+
+        // Surface calm on-screen (or background browser) alerts only for live updates after
+        // initial hydration, never on first load or when both channels are disabled.
+        if (prevSnapshot) {
+          const ignoredReopens = readOwnerReopenedDecisionIds();
+          for (const id of pendingReopenDecisionIdsRef.current) ignoredReopens.add(id);
+          // Clear pending in-tab reopen suppression only once the server snapshot confirms `open`
+          for (const id of [...pendingReopenDecisionIdsRef.current]) {
+            const dec = nextSnapshot.decisions.find((d) => d.id === id);
+            if (dec?.status === 'open') {
+              pendingReopenDecisionIdsRef.current.delete(id);
+            }
+          }
+
+          const prefs = getAlertPrefs();
+          if (prefs.screenEnabled || prefs.browserEnabled) {
+            const incoming = detectWorkspaceAlerts(prevSnapshot, nextSnapshot, {
+              samplesHidden: samplesHiddenRef.current,
+              ignoreReopenDecisionIds: ignoredReopens,
+              seenDedupeKeys: seenAlertKeysRef.current,
+            });
+            if (incoming.length > 0) {
+              let batchKeysAdded = 0;
+              for (const alert of incoming) {
+                seenAlertKeysRef.current.add(alert.dedupeKey);
+                batchKeysAdded += 1;
+                if (alert.absorbedDedupeKeys) {
+                  for (const key of alert.absorbedDedupeKeys) {
+                    seenAlertKeysRef.current.add(key);
+                    batchKeysAdded += 1;
+                  }
+                }
+              }
+              const maxSeenKeys = Math.max(500, batchKeysAdded);
+              while (seenAlertKeysRef.current.size > maxSeenKeys) {
+                const oldest = seenAlertKeysRef.current.values().next().value;
+                if (!oldest) break;
+                seenAlertKeysRef.current.delete(oldest);
+              }
+              setLiveAlerts((prev) => [...prev, ...incoming].slice(-MAX_VISIBLE_LIVE_ALERTS));
+            }
+          }
+        }
+
         // Update synchronous ref BEFORE queuing React setData so same-batch
         // loadDocumentHtml responses immediately see the newer version.
         syncLatestDocs(hydratedDocs);
-        setData({ ...parsed.data, documents: hydratedDocs });
+        setData(nextSnapshot);
         setConnectionMode('server');
         setRevision((r) => r + 1);
         return true;
@@ -1033,6 +1132,7 @@ export function WorkspaceProvider({
   const reopenDecision = useCallback(
     (decisionId: string) => {
       const now = new Date().toISOString();
+      markLocalReopenDecision(decisionId);
       setData((prev) => ({
         ...prev,
         decisions: prev.decisions.map((d): Decision =>
@@ -1055,11 +1155,23 @@ export function WorkspaceProvider({
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: '{}',
-          }).then(() => refreshFromServer()),
+          })
+            .then((res) => {
+              if (!res.ok) {
+                clearLocalReopenDecision(decisionId);
+              } else {
+                markLocalReopenDecision(decisionId);
+              }
+              return refreshFromServer();
+            })
+            .catch(() => {
+              clearLocalReopenDecision(decisionId);
+              return refreshFromServer();
+            }),
         );
       }
     },
-    [pushToast, refreshFromServer, track],
+    [clearLocalReopenDecision, markLocalReopenDecision, pushToast, refreshFromServer, track],
   );
 
   const markProjectViewed = useCallback((projectId: string) => {
@@ -1433,6 +1545,9 @@ export function WorkspaceProvider({
       setSimulatedLocalAgents,
       toasts,
       pushToast,
+      liveAlerts,
+      dismissLiveAlert,
+      clearLiveAlerts,
     }),
     [
       shownData,
@@ -1482,6 +1597,9 @@ export function WorkspaceProvider({
       setSimulatedLocalAgents,
       toasts,
       pushToast,
+      liveAlerts,
+      dismissLiveAlert,
+      clearLiveAlerts,
     ],
   );
 

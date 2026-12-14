@@ -786,5 +786,106 @@ describe('Inbox & TaskList long-list management', () => {
       </WorkspaceProvider>,
     );
     expect(scrollSpy).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    // 5. H3 collision-free confirmation: IDs with commas (["a,b","c"] vs ["a","b,c"]) invalidate confirmation cleanly
+    const colData = structuredClone(INITIAL_WORKSPACE);
+    const colProj = { ...colData.projects[0]!, id: 'prj_col', isSample: false };
+    const colTpl = colData.documents[0]!;
+    colData.projects = [colProj];
+    colData.documents = [
+      { ...colTpl, id: 'a,b', projectId: colProj.id, folder: 'Topic A', topic: 'Topic A', title: 'Doc AB', pinned: true },
+      { ...colTpl, id: 'c', projectId: colProj.id, folder: 'Topic A', topic: 'Topic A', title: 'Doc C', pinned: true },
+      { ...colTpl, id: 'a', projectId: colProj.id, folder: 'Topic B', topic: 'Topic B', title: 'Doc A', pinned: true },
+      { ...colTpl, id: 'b,c', projectId: colProj.id, folder: 'Topic B', topic: 'Topic B', title: 'Doc BC', pinned: true },
+    ];
+    colData.files = [];
+    const colView = render(
+      <WorkspaceProvider initialData={colData} initialConnectionMode="offline">
+        <MemoryRouter initialEntries={['/projects/prj_col/docs']}>
+          <Routes>
+            <Route path="/projects/:projectId/docs" element={<ReportsLibraryPage />} />
+          </Routes>
+        </MemoryRouter>
+      </WorkspaceProvider>,
+    );
+    fireEvent.click(within(colView.container.querySelector('[data-library-topic="Topic A"]')!).getByRole('button', { name: /Topic A/ }));
+    fireEvent.click(colView.container.querySelector<HTMLElement>('[data-pinned-manage-toggle]')!);
+    fireEvent.click(colView.container.querySelector<HTMLElement>('[data-pin-clear-all]')!);
+    expect(colView.container.querySelector('[data-pin-clear-confirm]')).toBeTruthy();
+    // Switch to Topic B (whose join(',') collides with Topic A's!): confirmation MUST disappear
+    fireEvent.click(within(colView.container.querySelector('[data-library-topic="Topic B"]')!).getByRole('button', { name: /Topic B/ }));
+    expect(colView.container.querySelector('[data-pin-clear-confirm]')).toBeNull();
+    cleanup();
+
+    // 6. M8 TaskList manual phase expansion stays open across selecting tasks in another phase or closing details
+    const tlData = makeLargePlanWorkspace(4);
+    const tlTpl = tlData.items[0]!;
+    for (let i = 3; i < 55; i++) {
+      tlData.items.push({
+        ...tlTpl,
+        id: `itm_long_0_${i}`,
+        projectId: 'prj_long',
+        stageId: 'stg_long_0',
+        title: `Completed task 1.${i + 1}`,
+        status: 'done',
+      });
+    }
+    const { container: tlC, rerender: tlRerender } = render(
+      <WorkspaceProvider initialData={tlData} initialConnectionMode="offline">
+        <TaskList
+          stages={tlData.stages}
+          items={tlData.items}
+          filters={{ ...DEFAULT_TASK_FILTERS, status: 'all' }}
+          onlyChanged={false}
+          selectedId={null}
+          onOpen={() => undefined}
+        />
+      </WorkspaceProvider>,
+    );
+    fireEvent.click(tlC.querySelector<HTMLElement>('[data-phase-toggle="stg_long_0"]')!);
+    fireEvent.click(tlC.querySelector<HTMLElement>('[data-list-more-btn="phase-tasks-stg_long_0"]')!);
+    expect(tlC.querySelectorAll('[data-phase-group="stg_long_0"] [data-task-row]')).toHaveLength(50);
+    // Select task in another phase -> Phase 0 MUST stay expanded with all 50 rows
+    tlRerender(
+      <WorkspaceProvider initialData={tlData} initialConnectionMode="offline">
+        <TaskList
+          stages={tlData.stages}
+          items={tlData.items}
+          filters={{ ...DEFAULT_TASK_FILTERS, status: 'all' }}
+          onlyChanged={false}
+          selectedId="itm_long_active_1"
+          onOpen={() => undefined}
+        />
+      </WorkspaceProvider>,
+    );
+    expect(tlC.querySelectorAll('[data-phase-group="stg_long_0"] [data-task-row]')).toHaveLength(50);
+    // Select task inside Phase 0 then clear selection -> MUST stay expanded with all 50 rows
+    tlRerender(
+      <WorkspaceProvider initialData={tlData} initialConnectionMode="offline">
+        <TaskList
+          stages={tlData.stages}
+          items={tlData.items}
+          filters={{ ...DEFAULT_TASK_FILTERS, status: 'all' }}
+          onlyChanged={false}
+          selectedId="itm_long_0_29"
+          onOpen={() => undefined}
+        />
+      </WorkspaceProvider>,
+    );
+    expect(tlC.querySelectorAll('[data-phase-group="stg_long_0"] [data-task-row]')).toHaveLength(50);
+    tlRerender(
+      <WorkspaceProvider initialData={tlData} initialConnectionMode="offline">
+        <TaskList
+          stages={tlData.stages}
+          items={tlData.items}
+          filters={{ ...DEFAULT_TASK_FILTERS, status: 'all' }}
+          onlyChanged={false}
+          selectedId={null}
+          onOpen={() => undefined}
+        />
+      </WorkspaceProvider>,
+    );
+    expect(tlC.querySelectorAll('[data-phase-group="stg_long_0"] [data-task-row]')).toHaveLength(50);
   });
 });

@@ -295,18 +295,21 @@ function TaskPhaseSection({
 }) {
   const [override, setOverride] = useState<{
     resetKey: string;
-    selectedId: string | null | undefined;
     collapsed: boolean;
+    dismissedSelectedId?: string | null;
   } | null>(null);
   const selectedIdx = selectedId ? phase.items.findIndex((i) => i.id === selectedId) : -1;
 
   // Derive selected phase expansion synchronously during render so parent mount effects
   // (e.g. ListView scrollIntoView) immediately find the selected row on render #1, while
-  // still honoring explicit user toggle clicks afterwards.
-  const hasActiveOverride =
-    override !== null && override.resetKey === resetKey && override.selectedId === selectedId;
-  const collapsed = hasActiveOverride
-    ? override.collapsed
+  // preserving manual expansion independently across unrelated selection changes.
+  const activeOverride = override !== null && override.resetKey === resetKey ? override : null;
+  const collapsed = activeOverride
+    ? activeOverride.collapsed
+      ? selectedIdx >= 0 && selectedId !== activeOverride.dismissedSelectedId
+        ? false
+        : true
+      : false
     : selectedIdx >= 0
       ? false
       : defaultCollapsed;
@@ -326,7 +329,13 @@ function TaskPhaseSection({
           type="button"
           data-phase-toggle={phase.key}
           aria-expanded={!collapsed}
-          onClick={() => setOverride({ resetKey, selectedId, collapsed: !collapsed })}
+          onClick={() =>
+            setOverride({
+              resetKey,
+              collapsed: !collapsed,
+              ...( !collapsed && selectedIdx >= 0 ? { dismissedSelectedId: selectedId } : {} ),
+            })
+          }
           className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-ctl text-small font-semibold transition hover:text-[var(--ink)]"
           style={{ color: 'var(--faint)' }}
         >

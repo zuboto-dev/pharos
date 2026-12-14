@@ -697,7 +697,7 @@ export function PinnedManagerPanel({
 }) {
   const [confirmIds, setConfirmIds] = useState<string[] | null>(null);
   const ids = useMemo(() => pinned.map((d) => d.id), [pinned]);
-  const idsKey = ids.join(',');
+  const idsKey = useMemo(() => JSON.stringify(ids), [ids]);
 
   // Invalidate pending bulk-unpin confirmation whenever the visible target set changes
   useEffect(() => {
@@ -710,6 +710,8 @@ export function PinnedManagerPanel({
 
   if (pinned.length === 0) return null;
 
+  const confirmMatchesCurrent = confirmIds !== null && JSON.stringify(confirmIds) === idsKey;
+
   return (
     <div
       data-pinned-manager=""
@@ -721,7 +723,7 @@ export function PinnedManagerPanel({
           Manage pinned order ({pinned.length})
         </div>
         <div className="flex items-center gap-2">
-          {!confirmIds ? (
+          {!confirmMatchesCurrent ? (
             <button
               type="button"
               data-pin-clear-all=""
@@ -741,6 +743,7 @@ export function PinnedManagerPanel({
                 onClick={() => {
                   const targets = confirmIds;
                   setConfirmIds(null);
+                  if (JSON.stringify(targets) !== idsKey) return;
                   onUnpinAll(targets);
                   onClose();
                 }}

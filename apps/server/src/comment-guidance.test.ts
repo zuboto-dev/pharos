@@ -149,19 +149,23 @@ describe('Concise comment guidance & non-blocking length warnings', () => {
   });
 
   it('documents proactive orientation, delivery, trivial-work exemption, concise comments, and human-readable titles across MCP instructions and agent rules', () => {
-    for (const guidance of [PHAROS_MCP_INSTRUCTIONS, PHAROS_AGENT_RULES]) {
-      // Substantive multi-step work trigger
+    // Strip the introductory tool-list sentence from PHAROS_AGENT_RULES so assertions verify
+    // actual behavioral clauses rather than the opening tool inventory.
+    const rulesBehaviorOnly = PHAROS_AGENT_RULES.slice(
+      PHAROS_AGENT_RULES.indexOf('## Use Pharos Proactively'),
+    );
+    for (const guidance of [PHAROS_MCP_INSTRUCTIONS, rulesBehaviorOnly]) {
+      // Substantive multi-step work + session-start orientation tools (same bullet/sentence)
       expect(guidance).toMatch(/substantive multi-step work/i);
-      // Session-start orientation tools
-      expect(guidance).toContain('list_projects');
-      expect(guidance).toContain('list_inbox');
-      expect(guidance).toContain('project_snapshot');
-      // Progress, visual report, and decision tools
-      expect(guidance).toContain('upsert_progress');
-      expect(guidance).toContain('publish_document');
-      expect(guidance).toContain('ask_decision');
-      // Trivial one-off Q&A write exemption (avoid spam)
-      expect(guidance).toMatch(/trivial one-off Q&A/i);
+      expect(guidance).toMatch(/session start[^\n]*list_projects[^\n]*list_inbox/i);
+      expect(guidance).toMatch(/project_snapshot/i);
+      // Active milestone tracking & outcome/decision delivery tools
+      expect(guidance).toMatch(/upsert_progress/i);
+      expect(guidance).toMatch(/publish_document/i);
+      expect(guidance).toMatch(/attach_file/i);
+      expect(guidance).toMatch(/ask_decision/i);
+      // Explicit write exemption (must direct agents to SKIP writes for trivial Q&A, never invert)
+      expect(guidance).toMatch(/\bskip Pharos writes for trivial one-off Q&A\b/i);
       // Concise comment guidance & human-readable title policy (never raw IDs)
       expect(guidance).toMatch(/1[-–]3 sentences/);
       expect(guidance).toMatch(/human-readable/i);

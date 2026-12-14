@@ -806,9 +806,79 @@ describe('runSetupCommand', () => {
     );
     expect(symlinkOut.injectSteps[0].systemMessage.systemMessage).not.toContain('prj_real_workspace');
     expect(symlinkOut.injectSteps[0].systemMessage.systemMessage).toContain('pharos:list_projects');
+
+    // Orphan closing marker preceding a valid block falls back to discovery
+    const orphanEndWs = makeTempDir('pharos-orphan-end-ws-');
+    writeFileSync(
+      join(orphanEndWs, 'AGENTS.md'),
+      '<!-- pharos:project:end -->\n<!-- pharos:project:begin -->\n- **Pharos Project ID:** `prj_orphan`\n<!-- pharos:project:end -->\n',
+    );
+    const orphanOut = JSON.parse(
+      execFileSync(process.execPath, [agyOrientScript], {
+        input: JSON.stringify({ cwd: orphanEndWs }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(orphanOut.injectSteps[0].systemMessage.systemMessage).not.toContain('prj_orphan');
+    expect(orphanOut.injectSteps[0].systemMessage.systemMessage).toContain('pharos:list_projects');
+
+    // Oversized AGENTS.md (>32 KiB) with a second block beyond 32 KiB fails closed to discovery
+    const hugeWs = makeTempDir('pharos-huge-agents-ws-');
+    writeFileSync(
+      join(hugeWs, 'AGENTS.md'),
+      [
+        '<!-- pharos:project:begin -->',
+        '- **Pharos Project ID:** `prj_first_block`',
+        '<!-- pharos:project:end -->',
+        'x'.repeat(35000),
+        '<!-- pharos:project:begin -->',
+        '- **Pharos Project ID:** `prj_second_block`',
+        '<!-- pharos:project:end -->',
+      ].join('\n'),
+    );
+    const hugeOut = JSON.parse(
+      execFileSync(process.execPath, [agyOrientScript], {
+        input: JSON.stringify({ cwd: hugeWs }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(hugeOut.injectSteps[0].systemMessage.systemMessage).not.toContain('prj_first_block');
+    expect(hugeOut.injectSteps[0].systemMessage.systemMessage).toContain('pharos:list_projects');
+
+    // Duplicate balanced blocks are rejected by both setup and uninstall
+    const dupWs = makeTempDir('pharos-dup-block-ws-');
+    writeFileSync(
+      join(dupWs, 'AGENTS.md'),
+      [
+        '<!-- pharos:project:begin -->',
+        '- **Pharos Project ID:** `prj_one`',
+        '<!-- pharos:project:end -->',
+        '<!-- pharos:project:begin -->',
+        '- **Pharos Project ID:** `prj_two`',
+        '<!-- pharos:project:end -->',
+      ].join('\n'),
+    );
+    expect(() =>
+      runSetupCommand({
+        userHome: fakeHome,
+        agents: [],
+        skillSourceDir: skillDir,
+        projectId: 'prj_one',
+        projectDir: dupWs,
+      }),
+    ).toThrow(/Duplicate Pharos managed markers/);
+    expect(() =>
+      runSetupCommand({
+        userHome: fakeHome,
+        agents: [],
+        projectId: 'prj_one',
+        projectDir: dupWs,
+        uninstall: true,
+      }),
+    ).toThrow(/Duplicate Pharos managed markers/);
   });
 
-  it('preserves user-owned Antigravity plugins, custom hooks.json entries, and unrelated hook scripts across install, --no-hook, and --uninstall', () => {
+  it('preserves user-owned Antigravity plugins, shared handlers under Pharos keys, custom hooks.json entries, and unrelated scripts across install, --no-hook, and --uninstall', () => {
     // 1. Unmanaged existing Antigravity plugin (no .pharos-managed marker) is completely untouched
     const customHome = makeTempDir('pharos-agy-unmanaged-');
     const customPluginDir = join(customHome, '.gemini', 'config', 'plugins', 'pharos');
@@ -836,7 +906,10 @@ describe('runSetupCommand', () => {
     });
     expect(existsSync(join(customPluginDir, 'hooks', 'user.mjs'))).toBe(true);
 
-    // 2. Managed plugin with extra user hook key in hooks.json & extra script in hooks/
+    // 2. Managed plugin with:
+    //    - custom handler INSIDE pharos-session-orient.SessionStart
+    //    - custom sibling handler INSIDE pharos-report-nudge.PostToolUse
+    //    - extra user hook key in hooks.json & extra script in hooks/
     const managedHome = makeTempDir('pharos-agy-managed-custom-');
     mkdirSync(join(managedHome, '.gemini', 'config'), { recursive: true });
     runSetupCommand({
@@ -846,23 +919,37 @@ describe('runSetupCommand', () => {
     });
     const managedPluginDir = join(managedHome, '.gemini', 'config', 'plugins', 'pharos');
     const hooksJsonPath = join(managedPluginDir, 'hooks.json');
+    const customSessionHandler = { type: 'command', command: 'node ./hooks/custom-orient.mjs' };
+    const customNudgeHandler = { type: 'command', command: 'node ./hooks/custom-nudge.mjs' };
+    const customTopLevelHook = { SessionStart: [{ type: 'command', command: 'node ./hooks/custom.mjs' }] };
     const hooksDoc = JSON.parse(readFileSync(hooksJsonPath, 'utf8'));
-    hooksDoc['my-custom-hook'] = { SessionStart: [{ type: 'command', command: 'node ./hooks/custom.mjs' }] };
+    hooksDoc['pharos-session-orient'].SessionStart.unshift(customSessionHandler);
+    hooksDoc['pharos-report-nudge'].PostToolUse[0].hooks.unshift(customNudgeHandler);
+    hooksDoc['my-custom-hook'] = customTopLevelHook;
     writeFileSync(hooksJsonPath, `${JSON.stringify(hooksDoc, null, 2)}\n`);
     writeFileSync(join(managedPluginDir, 'hooks', 'custom.mjs'), '// keep me\n');
 
-    // Re-running setup merges managed keys and preserves my-custom-hook + backup
+    // Re-running setup merges managed handlers WITHOUT overwriting custom handlers under Pharos keys
     runSetupCommand({
       userHome: managedHome,
       agents: ['antigravity'],
       skillSourceDir: skillDir,
     });
     const afterReinstall = JSON.parse(readFileSync(hooksJsonPath, 'utf8'));
-    expect(afterReinstall['my-custom-hook']).toEqual(hooksDoc['my-custom-hook']);
-    expect(afterReinstall['pharos-session-orient']).toBeDefined();
+    expect(afterReinstall['pharos-session-orient'].SessionStart).toContainEqual(customSessionHandler);
+    expect(afterReinstall['pharos-session-orient'].SessionStart).toContainEqual({
+      type: 'command',
+      command: 'node ./hooks/session-orient.mjs',
+      timeout: 5,
+    });
+    expect(afterReinstall['pharos-report-nudge'].PostToolUse).toContainEqual({
+      matcher: 'write_file',
+      hooks: [customNudgeHandler],
+    });
+    expect(afterReinstall['my-custom-hook']).toEqual(customTopLevelHook);
     expect(existsSync(join(managedPluginDir, 'hooks', 'custom.mjs'))).toBe(true);
 
-    // --no-hook removes ONLY Pharos keys and managed scripts, keeping my-custom-hook and custom.mjs
+    // --no-hook strips ONLY Pharos handlers and managed scripts, preserving sibling handlers, custom key, and custom.mjs
     runSetupCommand({
       userHome: managedHome,
       agents: ['antigravity'],
@@ -871,24 +958,52 @@ describe('runSetupCommand', () => {
     });
     const afterNoHook = JSON.parse(readFileSync(hooksJsonPath, 'utf8'));
     expect(afterNoHook).toEqual({
-      'my-custom-hook': hooksDoc['my-custom-hook'],
+      'pharos-session-orient': { SessionStart: [customSessionHandler] },
+      'pharos-report-nudge': { PostToolUse: [{ matcher: 'write_file', hooks: [customNudgeHandler] }] },
+      'my-custom-hook': customTopLevelHook,
     });
     expect(existsSync(join(managedPluginDir, 'hooks', 'session-orient.mjs'))).toBe(false);
     expect(existsSync(join(managedPluginDir, 'hooks', 'report-nudge.mjs'))).toBe(false);
     expect(existsSync(join(managedPluginDir, 'hooks', 'custom.mjs'))).toBe(true);
     expect(existsSync(`${hooksJsonPath}.pre-pharos.bak`)).toBe(true);
 
-    // Real --uninstall removes the managed plugin cleanly
-    runSetupCommand({
+    // Real --uninstall removes Pharos-managed files WITHOUT deleting user-added custom.mjs, custom hooks.json entries, or backups
+    const customUninstallRes = runSetupCommand({
       userHome: managedHome,
       agents: ['antigravity'],
       uninstall: true,
     });
-    expect(existsSync(managedPluginDir)).toBe(false);
+    expect(customUninstallRes.actions.find((a) => a.path === managedPluginDir)?.action).toBe('preserve');
+    expect(existsSync(join(managedPluginDir, 'plugin.json'))).toBe(false);
+    expect(existsSync(join(managedPluginDir, 'rules', 'AGENTS.md'))).toBe(false);
+    expect(existsSync(join(managedPluginDir, 'skills', 'pharos-reporter'))).toBe(false);
+    expect(existsSync(join(managedPluginDir, '.pharos-managed'))).toBe(false);
+    expect(existsSync(join(managedPluginDir, 'hooks', 'custom.mjs'))).toBe(true);
+    expect(existsSync(`${hooksJsonPath}.pre-pharos.bak`)).toBe(true);
+    expect(JSON.parse(readFileSync(hooksJsonPath, 'utf8'))).toEqual(afterNoHook);
+
+    // 3. Clean managed plugin (no user-added files) uninstalls cleanly removing the whole folder
+    const cleanHome = makeTempDir('pharos-agy-clean-uninstall-');
+    mkdirSync(join(cleanHome, '.gemini', 'config'), { recursive: true });
+    runSetupCommand({
+      userHome: cleanHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    const cleanPluginDir = join(cleanHome, '.gemini', 'config', 'plugins', 'pharos');
+    expect(existsSync(cleanPluginDir)).toBe(true);
+    runSetupCommand({
+      userHome: cleanHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(existsSync(cleanPluginDir)).toBe(false);
   });
 
-  it('manages Claude Code SessionStart hook safely across shared groups, duplicates, unmanaged scripts, dry-run, --no-hook, and --uninstall', () => {
+  it('manages Claude Code SessionStart hook safely across shared groups, duplicates, unmanaged scripts, successful output, rollback, dry-run, --no-hook, and --uninstall', () => {
     const fakeHome = makeTempDir('pharos-claude-lifecycle-');
+    const anchoredWs = makeTempDir('pharos-claude-anchored-');
+    const plainWs = makeTempDir('pharos-claude-plain-');
     const claudeDir = join(fakeHome, '.claude');
     const hooksDir = join(claudeDir, 'hooks');
     mkdirSync(hooksDir, { recursive: true });
@@ -896,18 +1011,45 @@ describe('runSetupCommand', () => {
     const settingsPath = join(claudeDir, 'settings.json');
     const canonicalCommand = formatShellNodeCommand(hookScriptPath);
 
-    // 1. Unmanaged user script at the exact target path: preserved AND settings.json untouched
+    // 1. Unmanaged user script at the exact target path: preserved AND settings.json untouched on install, --no-hook, AND --uninstall
     writeFileSync(hookScriptPath, '#!/usr/bin/env node\nconsole.log("user-owned");\n');
     const untouchedSettings = {
       permissions: { allow: ['Bash(git status)'] },
+      hooks: {
+        SessionStart: [
+          {
+            matcher: 'startup',
+            hooks: [{ type: 'command', command: canonicalCommand }],
+          },
+        ],
+      },
     };
     writeFileSync(settingsPath, `${JSON.stringify(untouchedSettings, null, 2)}\n`);
-    const unmanagedRes = runSetupCommand({
+    const unmanagedInstall = runSetupCommand({
       userHome: fakeHome,
       agents: ['claude'],
       skillSourceDir: skillDir,
     });
-    expect(unmanagedRes.actions.find((a) => a.path === hookScriptPath)?.action).toBe('preserve');
+    expect(unmanagedInstall.actions.find((a) => a.path === hookScriptPath)?.action).toBe('preserve');
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual(untouchedSettings);
+
+    const unmanagedNoHook = runSetupCommand({
+      userHome: fakeHome,
+      agents: ['claude'],
+      skillSourceDir: skillDir,
+      includeHook: false,
+    });
+    expect(unmanagedNoHook.actions.find((a) => a.path === hookScriptPath)?.action).toBe('preserve');
+    expect(existsSync(hookScriptPath)).toBe(true);
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual(untouchedSettings);
+
+    const unmanagedUninstall = runSetupCommand({
+      userHome: fakeHome,
+      agents: ['claude'],
+      uninstall: true,
+    });
+    expect(unmanagedUninstall.actions.find((a) => a.path === hookScriptPath)?.action).toBe('preserve');
+    expect(existsSync(hookScriptPath)).toBe(true);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual(untouchedSettings);
 
     // Remove unmanaged script so we can exercise full managed lifecycle
@@ -967,6 +1109,8 @@ describe('runSetupCommand', () => {
       userHome: fakeHome,
       agents: ['claude'],
       skillSourceDir: skillDir,
+      projectId: 'prj_claude_demo',
+      projectDir: anchoredWs,
     });
     expect(existsSync(hookScriptPath)).toBe(true);
     expect(existsSync(`${settingsPath}.pre-pharos.bak`)).toBe(true);
@@ -991,6 +1135,22 @@ describe('runSetupCommand', () => {
       },
     });
 
+    // Execute managed Claude SessionStart hook against anchored and plain workspaces
+    const anchoredOut = execFileSync(process.execPath, [hookScriptPath], {
+      input: JSON.stringify({ cwd: anchoredWs }),
+      encoding: 'utf8',
+    });
+    expect(anchoredOut).toContain('"prj_claude_demo"');
+    expect(anchoredOut).toContain('pharos:project_snapshot');
+    expect(anchoredOut).toContain('pharos:upsert_progress');
+
+    const plainOut = execFileSync(process.execPath, [hookScriptPath], {
+      input: JSON.stringify({ cwd: plainWs }),
+      encoding: 'utf8',
+    });
+    expect(plainOut).toContain('pharos:list_projects');
+    expect(plainOut).not.toContain('prj_claude_demo');
+
     // Repeat setup is idempotent
     const repeatRes = runSetupCommand({
       userHome: fakeHome,
@@ -999,6 +1159,28 @@ describe('runSetupCommand', () => {
     });
     expect(repeatRes.actions.find((a) => a.path === settingsPath)?.action).toBe('preserve');
     expect(repeatRes.actions.find((a) => a.path === hookScriptPath)?.action).toBe('preserve');
+
+    // Cleanup rollback preserves original settings.json content AND POSIX 0600 permissions if script deletion fails
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      chmodSync(settingsPath, 0o600);
+      const beforeRollbackRaw = readFileSync(settingsPath, 'utf8');
+      chmodSync(hooksDir, 0o500);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: fakeHome,
+            agents: ['claude'],
+            skillSourceDir: skillDir,
+            includeHook: false,
+          }),
+        ).toThrow();
+      } finally {
+        chmodSync(hooksDir, 0o700);
+      }
+      expect(readFileSync(settingsPath, 'utf8')).toBe(beforeRollbackRaw);
+      expect(statSync(settingsPath).mode & 0o777).toBe(0o600);
+      expect(existsSync(hookScriptPath)).toBe(true);
+    }
 
     // --no-hook removes ONLY the exact managed Pharos hook and script, preserving wrapperHook & siblingUserHook
     runSetupCommand({
@@ -1085,15 +1267,14 @@ describe('runSetupCommand', () => {
     }
   });
 
-  it('prevalidation rejects malformed nested Claude SessionStart groups, symlinked backups (even on dry-run), and broken Antigravity hooks.json atomically', () => {
-    // 1. Malformed nested SessionStart group aborts before mutating Antigravity
+  it('prevalidation and hook inspection reject malformed nested groups, non-regular script destinations, symlinked Cursor/Claude backups, and broken Antigravity hooks.json atomically', () => {
+    // 1. Claude group missing hooks array or command object missing command aborts upfront & reports invalid_config
     const badGroupHome = makeTempDir('pharos-bad-group-');
     mkdirSync(join(badGroupHome, '.gemini'), { recursive: true });
     mkdirSync(join(badGroupHome, '.claude'), { recursive: true });
-    writeFileSync(
-      join(badGroupHome, '.claude', 'settings.json'),
-      JSON.stringify({ hooks: { SessionStart: [{ matcher: 'startup', hooks: 'not-an-array' }] } }),
-    );
+    const badSettingsPath = join(badGroupHome, '.claude', 'settings.json');
+    writeFileSync(badSettingsPath, JSON.stringify({ hooks: { SessionStart: [{ matcher: 'startup' }] } }));
+    expect(inspectLocalAgentSetup(badGroupHome).hooks.claude?.status).toBe('invalid_config');
     expect(() =>
       runSetupCommand({
         userHome: badGroupHome,
@@ -1103,7 +1284,66 @@ describe('runSetupCommand', () => {
     ).toThrow(/hooks\.SessionStart\[0\]\.hooks/);
     expect(existsSync(join(badGroupHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
 
-    // 2. Symlinked backup destination fails even on --dry-run
+    writeFileSync(
+      badSettingsPath,
+      JSON.stringify({ hooks: { SessionStart: [{ matcher: 'startup', hooks: [{ type: 'command' }] }] } }),
+    );
+    expect(inspectLocalAgentSetup(badGroupHome).hooks.claude?.status).toBe('invalid_config');
+    expect(() =>
+      runSetupCommand({
+        userHome: badGroupHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/hooks\.SessionStart\[0\]\.hooks\[0\]\.command/);
+
+    // 2. Directory occupying Claude script path aborts upfront before mutating Antigravity
+    const dirCollisionHome = makeTempDir('pharos-dir-collision-');
+    mkdirSync(join(dirCollisionHome, '.gemini'), { recursive: true });
+    mkdirSync(join(dirCollisionHome, '.claude', 'hooks', 'pharos-session-orient.mjs'), { recursive: true });
+    expect(inspectLocalAgentSetup(dirCollisionHome).hooks.claude?.status).toBe('invalid_config');
+    expect(() =>
+      runSetupCommand({
+        userHome: dirCollisionHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/non-regular file/i);
+    expect(existsSync(join(dirCollisionHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+
+    // 3. Directory occupying Antigravity script path aborts upfront (never silently treated as custom)
+    const agyDirCollisionHome = makeTempDir('pharos-agy-dir-collision-');
+    const agyPluginDir = join(agyDirCollisionHome, '.gemini', 'config', 'plugins', 'pharos');
+    mkdirSync(join(agyPluginDir, 'hooks', 'session-orient.mjs'), { recursive: true });
+    writeFileSync(join(agyPluginDir, '.pharos-managed'), 'managed\n');
+    expect(inspectLocalAgentSetup(agyDirCollisionHome).hooks.antigravity?.status).toBe('invalid_config');
+    expect(() =>
+      runSetupCommand({
+        userHome: agyDirCollisionHome,
+        agents: ['antigravity'],
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/non-regular file/i);
+
+    // 4. Malformed Antigravity pharos-session-orient.SessionStart aborts upfront & reports invalid_config
+    const badAgyShapeHome = makeTempDir('pharos-bad-agy-shape-');
+    const badAgyPlugin = join(badAgyShapeHome, '.gemini', 'config', 'plugins', 'pharos');
+    mkdirSync(badAgyPlugin, { recursive: true });
+    writeFileSync(join(badAgyPlugin, '.pharos-managed'), 'managed\n');
+    writeFileSync(
+      join(badAgyPlugin, 'hooks.json'),
+      JSON.stringify({ 'pharos-session-orient': { SessionStart: [{ type: 'command' }] } }),
+    );
+    expect(inspectLocalAgentSetup(badAgyShapeHome).hooks.antigravity?.status).toBe('invalid_config');
+    expect(() =>
+      runSetupCommand({
+        userHome: badAgyShapeHome,
+        agents: ['antigravity'],
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/pharos-session-orient\.SessionStart\[0\]\.command/);
+
+    // 5. Symlinked backup destinations (Claude settings & Cursor rule) fail even on --dry-run
     const badBakHome = makeTempDir('pharos-bad-bak-');
     const outsideTarget = makeTempDir('pharos-outside-bak-');
     const secretFile = join(outsideTarget, 'secret.txt');
@@ -1120,7 +1360,19 @@ describe('runSetupCommand', () => {
       }),
     ).toThrow(/symlink/i);
 
-    // 3. Invalid --project ID aborts upfront before mutating any client
+    const badCursorBakHome = makeTempDir('pharos-bad-cursor-bak-');
+    mkdirSync(join(badCursorBakHome, '.cursor', 'rules'), { recursive: true });
+    symlinkSync(secretFile, join(badCursorBakHome, '.cursor', 'rules', 'pharos.mdc.pre-pharos.bak'));
+    expect(() =>
+      runSetupCommand({
+        userHome: badCursorBakHome,
+        agents: ['cursor'],
+        skillSourceDir: skillDir,
+        dryRun: true,
+      }),
+    ).toThrow(/symlink/i);
+
+    // 6. Invalid --project ID aborts upfront before mutating any client
     const badProjectHome = makeTempDir('pharos-bad-project-');
     mkdirSync(join(badProjectHome, '.gemini'), { recursive: true });
     expect(() =>
@@ -1132,19 +1384,5 @@ describe('runSetupCommand', () => {
       }),
     ).toThrow(/Invalid Pharos project ID/);
     expect(existsSync(join(badProjectHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
-
-    // 4. Broken hooks.json inside a managed Antigravity plugin aborts upfront
-    const badAgyHooksHome = makeTempDir('pharos-bad-agy-hooks-');
-    const pluginDir = join(badAgyHooksHome, '.gemini', 'config', 'plugins', 'pharos');
-    mkdirSync(pluginDir, { recursive: true });
-    writeFileSync(join(pluginDir, '.pharos-managed'), 'managed\n');
-    writeFileSync(join(pluginDir, 'hooks.json'), '{corrupt-json');
-    expect(() =>
-      runSetupCommand({
-        userHome: badAgyHooksHome,
-        agents: ['antigravity'],
-        skillSourceDir: skillDir,
-      }),
-    ).toThrow(/Invalid JSON/);
   });
 });

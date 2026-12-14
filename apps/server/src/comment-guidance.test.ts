@@ -149,46 +149,148 @@ describe('Concise comment guidance & non-blocking length warnings', () => {
   });
 
   it('documents affirmative proactive orientation, tracking, delivery, non-negated trivial-work exemption, concise comments, and human-readable titles across MCP instructions and agent rules', () => {
+    const NEGATION_RE = /\b(?:do not|don't|never|must not|should not)\b/i;
+    const NEGATED_TOOL_RE =
+      /\b(?:do not|don't|never|must not|should not)\b[^.\n;]*\b(?:list_projects|list_inbox|project_snapshot|upsert_progress|publish_document|attach_file|ask_decision)\b/i;
+    const NEGATED_EXEMPTION_RE =
+      /\b(?:do not|don't|never|must not|should not)\b[^.\n;]*\bskip Pharos writes\b/i;
+
+    function findProactivePolicyViolations(text: string): string[] {
+      const clauses = text
+        .split(/(?:\r?\n|(?<=[.;])\s+)/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const affirmativeClauses = clauses.filter((c) => !NEGATION_RE.test(c));
+      const errors: string[] = [];
+
+      if (!/substantive multi-step work/i.test(text)) {
+        errors.push('missing substantive multi-step work trigger');
+      }
+      if (
+        !affirmativeClauses.some((c) =>
+          /\bcall(?:ing)?\b[^\n]*\blist_projects\b[^\n]*\blist_inbox\b/i.test(c),
+        )
+      ) {
+        errors.push('missing affirmative session-start orientation clause calling list_projects and list_inbox');
+      }
+      if (
+        !affirmativeClauses.some((c) =>
+          /\bcall(?:ing)?\b[^\n]*\bproject_snapshot\b[^\n]*(?:stages|topics|IDs|anchored)/i.test(c),
+        )
+      ) {
+        errors.push('missing affirmative project_snapshot orientation clause');
+      }
+      if (
+        !affirmativeClauses.some((c) =>
+          /\bclaim(?:ing)?\b[^\n]*\bupsert_progress\b/i.test(c),
+        )
+      ) {
+        errors.push('missing affirmative task claiming/tracking clause for upsert_progress');
+      }
+      if (
+        !affirmativeClauses.some((c) =>
+          /\bpublish\b[^\n]*visual (?:reports?|briefs?)[^\n]*\bpublish_document\b/i.test(c),
+        )
+      ) {
+        errors.push('missing affirmative visual report delivery clause for publish_document');
+      }
+      if (
+        !affirmativeClauses.some((c) =>
+          /\b(?:attach|register)\b[^\n]*\battach_file\b/i.test(c),
+        )
+      ) {
+        errors.push('missing affirmative file attachment clause for attach_file');
+      }
+      if (
+        !affirmativeClauses.some((c) =>
+          /(?:surface|post)[^\n]*(?:owner choice|decision card|trade-off)[^\n]*\bask_decision\b|(?:owner choice|trade-off)[^\n]*(?:post|via)[^\n]*\bask_decision\b/i.test(
+            c,
+          ),
+        )
+      ) {
+        errors.push('missing affirmative owner decision clause for ask_decision');
+      }
+      if (
+        !affirmativeClauses.some((c) =>
+          /\bskip Pharos writes for trivial one-off Q&A or single-line edits\b/i.test(c),
+        )
+      ) {
+        errors.push('missing affirmative trivial one-off Q&A and single-line edits write exemption');
+      }
+      if (clauses.some((c) => NEGATED_TOOL_RE.test(c))) {
+        errors.push('found negated policy prohibiting a required proactive Pharos tool');
+      }
+      if (clauses.some((c) => NEGATED_EXEMPTION_RE.test(c))) {
+        errors.push('found negated trivial-work write exemption');
+      }
+      if (!/1[-–]3 sentences/.test(text)) {
+        errors.push('missing concise 1-3 sentence comment guidance');
+      }
+      if (!/human-readable/i.test(text) || !/never (?:bare )?(?:raw )?internal Pharos IDs|never raw IDs/i.test(text)) {
+        errors.push('missing human-readable titles / never raw IDs policy');
+      }
+      return errors;
+    }
+
     // Strip the introductory tool-list sentence from PHAROS_AGENT_RULES so assertions verify
     // actual behavioral clauses rather than the opening tool inventory.
     const rulesBehaviorOnly = PHAROS_AGENT_RULES.slice(
       PHAROS_AGENT_RULES.indexOf('## Use Pharos Proactively'),
     );
-    const NEGATION = '(?:do not|don\'t|never|must not|should not)';
-    for (const guidance of [PHAROS_MCP_INSTRUCTIONS, rulesBehaviorOnly]) {
-      // Substantive multi-step work + affirmative session-start orientation tools in the same clause
-      expect(guidance).toMatch(/substantive multi-step work/i);
-      expect(guidance).toMatch(/session start[^\n]*\bcall(?:ing)?\b[^\n]*list_projects[^\n]*list_inbox/i);
-      expect(guidance).toMatch(
-        /(?:call|calling)[^\n.;]*project_snapshot[^\n.;]*(?:stages|topics|IDs|anchored)/i,
-      );
-      expect(guidance).not.toMatch(
-        new RegExp(`\\b${NEGATION}\\s+(?:use Pharos proactively|orient|call(?:ing)?\\s+\`?(?:list_projects|list_inbox|project_snapshot))`, 'i'),
-      );
+    expect(findProactivePolicyViolations(PHAROS_MCP_INSTRUCTIONS)).toEqual([]);
+    expect(findProactivePolicyViolations(rulesBehaviorOnly)).toEqual([]);
 
-      // Affirmative active milestone tracking & outcome/decision delivery clauses
-      expect(guidance).toMatch(
-        /(?:claim(?:ing)? active tasks|claim it first)[^\n.;]*upsert_progress/i,
-      );
-      expect(guidance).toMatch(
-        /(?:publish(?: a)?[^\n.;]*visual (?:reports?|briefs?)|visual (?:reports?|briefs?))[^\n.;]*publish_document/i,
-      );
-      expect(guidance).toMatch(/(?:attach|register)[^\n.;]*attach_file/i);
-      expect(guidance).toMatch(
-        /(?:surface|post)[^\n.;]*(?:owner choice|decision card|trade-off)[^\n.;]*ask_decision|(?:owner choice|trade-off)[^\n.;]*(?:post|via)[^\n.;]*ask_decision/i,
-      );
-      expect(guidance).not.toMatch(
-        new RegExp(`\\b${NEGATION}\\s+(?:claim|update|publish|attach|post|surface|call)\\b[^\\n.;]*\\b(?:upsert_progress|publish_document|attach_file|ask_decision)\\b`, 'i'),
-      );
+    // Negative regression fixtures: contradictory or incomplete policies MUST fail validation
+    const validBaseline = [
+      'When starting substantive multi-step work, call list_projects and list_inbox at session start.',
+      'Call project_snapshot to reuse existing stages, topics, and IDs.',
+      'Claim active tasks with upsert_progress.',
+      'Publish calm visual briefs via publish_document and attach key files with attach_file.',
+      'Post owner choices via ask_decision.',
+      'Skip Pharos writes for trivial one-off Q&A or single-line edits.',
+      'Keep comments 1-3 sentences and use human-readable titles, never raw IDs.',
+    ].join('\n');
+    expect(findProactivePolicyViolations(validBaseline)).toEqual([]);
 
-      // Explicit affirmative write exemption (rejects negated forms like "Do not skip Pharos writes")
-      expect(guidance).toMatch(/(?:^|[:.\n]\s*\*{0,2}\s*)skip Pharos writes for trivial one-off Q&A\b/im);
-      expect(guidance).not.toMatch(new RegExp(`\\b${NEGATION}\\s+skip Pharos writes\\b`, 'i'));
-
-      // Concise comment guidance & human-readable title policy (never raw IDs)
-      expect(guidance).toMatch(/1[-–]3 sentences/);
-      expect(guidance).toMatch(/human-readable/i);
-      expect(guidance).toMatch(/never (?:bare )?(?:raw )?internal Pharos IDs|never raw IDs/i);
-    }
+    expect(
+      findProactivePolicyViolations(
+        validBaseline.replace(
+          'Claim active tasks with upsert_progress.',
+          'Never keep progress live by claiming active tasks with upsert_progress.',
+        ),
+      ).length,
+    ).toBeGreaterThan(0);
+    expect(
+      findProactivePolicyViolations(
+        validBaseline.replace(
+          'Publish calm visual briefs via publish_document and attach key files with attach_file.',
+          'Publish calm visual briefs via publish_document. Do not register deliverable files via attach_file.',
+        ),
+      ).length,
+    ).toBeGreaterThan(0);
+    expect(
+      findProactivePolicyViolations(
+        validBaseline.replace(
+          'When starting substantive multi-step work, call list_projects and list_inbox at session start.',
+          'When starting substantive multi-step work, call list_projects but never use list_inbox.',
+        ),
+      ).length,
+    ).toBeGreaterThan(0);
+    expect(
+      findProactivePolicyViolations(
+        validBaseline.replace(
+          'Skip Pharos writes for trivial one-off Q&A or single-line edits.',
+          'Do not skip Pharos writes for trivial one-off Q&A or single-line edits.',
+        ),
+      ).length,
+    ).toBeGreaterThan(0);
+    expect(
+      findProactivePolicyViolations(
+        validBaseline.replace(
+          'Skip Pharos writes for trivial one-off Q&A or single-line edits.',
+          'Skip Pharos writes for trivial one-off Q&A.',
+        ),
+      ).length,
+    ).toBeGreaterThan(0);
   });
 });

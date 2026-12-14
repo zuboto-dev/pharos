@@ -75,6 +75,45 @@ const CLAUDE_HOOK_FILENAME = 'pharos-session-orient.mjs';
 /** Exact SHA-256 (LF-normalized) of the unmodified legacy Antigravity report-nudge.mjs from main. */
 const LEGACY_ANTIGRAVITY_NUDGE_SHA256 =
   '37d064309daabfe2fbe5ae2d0357f1e6f2dbe3afe1c0d29dccf01bf77efe57dc';
+/**
+ * Exact SHA-256 digests (LF-normalized) of historical bundled pharos-reporter skill files
+ * installed by earlier releases that used a 1-line `.pharos-managed` marker without a file manifest.
+ */
+const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> = {
+  'SKILL.md': [
+    '3ad66032215a836b8e317ece44bca6de1d31738202e426ea088057e8518d0d21',
+    '118c280d1aa08c513dd34cd1bf06c072a30a3d18ca34817bca0c4755e5f63dfd',
+    '3fea6b43d3beafe5db8d98c48d9c3317a8dc367a902c6c1c8ef15dbde347bc61',
+    'a49582674cb9e20a48c61227b5877d3b54f80ee0be63a15f8d16db56ce894dd6',
+    '8c5b466491ac2b707c649cf3da8741e96a14d02814df1ed8b493cfbd689a3c83',
+  ],
+  'examples/01-capital-readiness-report.html': [
+    'f8592e110f9cd03d83297d53c84d26202f1dc813a2a8ef59c279ee74c902daa1',
+  ],
+  'examples/02-compliance-audit-matrix.html': [
+    '361ef44df524c3f21d63b40e0c2ca407516e766cb9dcd73d6db9208da706429f',
+  ],
+  'examples/03-project-check-report.html': [
+    '280f9bfaa2f527497c9df4f2b5bf0eabde376bb16c687157689583d501be9dd2',
+  ],
+  'examples/04-domain-primer-report.html': [
+    'd584f10ce462333ec7bd9f9d69cd62bcde63a43fdba7586fd60602668339c6b0',
+  ],
+  'examples/05-fill-in-checklist.html': [
+    'ef4e9678100eda9518e5d49b986b9541f193df7bdd60bcf17797960370790fb8',
+  ],
+  'examples/06-interactive-diagram.html': [
+    '6df96a925f95856fabdeaff956be554e47f8a4b8cad7875fe5d238c0fb412867',
+  ],
+  'examples/07-swiss-base-kit-report.html': [
+    '6a74a8d5a78eeb21992ddf15b11e08c1ff41670a807bbe50b92df5af06b3d0af',
+  ],
+  'references/VISUAL-REPORT-STYLE-GUIDE.md': [
+    'e1cbe7baa3a8b5ff9f38ed8fe2333377185b0a84e5ae0cdac69f670c71119e8e',
+    'caf463d5e19f28492f2b75d62c963ef9a1e227da4407f308d2d55c818308b1c5',
+    '80e8797aab3fcd57eaeca29644f1c351da75d23fbabcabc2743fab3de83701dd',
+  ],
+};
 const PHAROS_BACKUP_FILENAME_RE = /\.pre-pharos(?:-[A-Za-z0-9_-]+)?\.bak$/;
 
 /**
@@ -349,11 +388,20 @@ process.stdin.on('end', () => {
 });
 `;
 
+function hasRegularSkillEntrypoint(dir: string): boolean {
+  try {
+    const skillMd = join(dir, 'SKILL.md');
+    return existsSync(skillMd) && statSync(skillMd).isFile();
+  } catch {
+    return false;
+  }
+}
+
 export function resolveBundledSkillDir(override?: string): string {
   if (override) {
     const resolved = resolve(override);
-    if (!existsSync(join(resolved, 'SKILL.md'))) {
-      throw new Error(`Bundled pharos-reporter skill not found at ${resolved}`);
+    if (!hasRegularSkillEntrypoint(resolved)) {
+      throw new Error(`Bundled pharos-reporter skill (regular SKILL.md) not found at ${resolved}`);
     }
     return resolved;
   }
@@ -364,7 +412,7 @@ export function resolveBundledSkillDir(override?: string): string {
     resolve(here, '../skills/pharos-reporter'),
   ];
   for (const dir of candidates) {
-    if (existsSync(join(dir, 'SKILL.md'))) return dir;
+    if (hasRegularSkillEntrypoint(dir)) return dir;
   }
   throw new Error(
     `Could not locate bundled skills/pharos-reporter directory (checked: ${candidates.join(', ')}).`,
@@ -527,6 +575,30 @@ function inspectAntigravityHookHealth(userHome: string): LocalAgentHookHealth {
   }
 }
 
+function isStartupClaudeMatcher(matcher: unknown): boolean {
+  if (matcher === undefined || matcher === '' || matcher === '*') return true;
+  if (typeof matcher !== 'string') return false;
+  return matcher
+    .split('|')
+    .map((part) => part.trim())
+    .includes('startup');
+}
+
+function hasStartupPharosClaudeHook(
+  entries: readonly unknown[],
+  hookScriptPath: string,
+): boolean {
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as { matcher?: unknown; hooks?: unknown };
+    if (!isStartupClaudeMatcher(rec.matcher) || !Array.isArray(rec.hooks)) continue;
+    if (rec.hooks.some((h) => isPharosClaudeHookItem(h, hookScriptPath))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function inspectClaudeHookHealth(userHome: string): LocalAgentHookHealth {
   try {
     const hooksDir = join(userHome, '.claude', 'hooks');
@@ -536,13 +608,13 @@ function inspectClaudeHookHealth(userHome: string): LocalAgentHookHealth {
     assertNotSymlink(hookScriptPath, userHome);
     assertNotSymlink(settingsPath, userHome);
 
-    let registeredCount = 0;
+    let startupRegistered = false;
     if (pathExistsNoFollow(settingsPath)) {
       const settingsDoc = safeParseJsonConfig(settingsPath, userHome);
       validateClaudeSettingsHooks(settingsDoc, settingsPath);
       const sessionStart = (settingsDoc.hooks as Record<string, unknown> | undefined)?.SessionStart;
       if (Array.isArray(sessionStart)) {
-        registeredCount = stripPharosClaudeSessionHooks(sessionStart, hookScriptPath).removedCount;
+        startupRegistered = hasStartupPharosClaudeHook(sessionStart, hookScriptPath);
       }
     }
 
@@ -563,19 +635,19 @@ function inspectClaudeHookHealth(userHome: string): LocalAgentHookHealth {
         detail: 'User-customized Claude SessionStart hook (no managed marker)',
       };
     }
-    if (registeredCount > 0 && hasScript && scriptManaged) {
+    if (startupRegistered && hasScript && scriptManaged) {
       return { status: 'installed', detail: 'SessionStart orientation hook active' };
     }
-    if (registeredCount > 0 && !hasScript) {
+    if (startupRegistered && !hasScript) {
       return {
         status: 'missing_script',
         detail: 'SessionStart hook registered in settings.json, but script is missing',
       };
     }
-    if (registeredCount === 0 && hasScript && scriptManaged) {
+    if (!startupRegistered && hasScript && scriptManaged) {
       return {
         status: 'unregistered',
-        detail: 'SessionStart hook script exists without settings.json registration',
+        detail: 'SessionStart hook script exists without startup settings.json registration',
       };
     }
     return { status: 'disabled', detail: 'Proactive hook not registered (--no-hook)' };
@@ -869,46 +941,59 @@ function createBackupOnce(filePath: string, boundaryDir?: string): void {
   }
 }
 
-function createPreservingBackup(filePath: string, boundaryDir?: string): string | null {
+function resolvePreservingBackupTarget(
+  filePath: string,
+  boundaryDir?: string,
+): { path: string; needsWrite: boolean; existing: Buffer } | null {
   const targetPath = resolve(filePath);
+  assertRegularFileOrAbsent(targetPath, boundaryDir);
   if (!pathExistsNoFollow(targetPath)) return null;
   const existing = readFileSync(targetPath);
   const primaryBak = `${targetPath}.pre-pharos.bak`;
   assertNotSymlink(primaryBak, boundaryDir);
   if (!pathExistsNoFollow(primaryBak)) {
-    writeFileSync(primaryBak, existing, { flag: 'wx', mode: 0o600 });
-    enforceFileMode(primaryBak, 0o600);
-    return primaryBak;
+    return { path: primaryBak, needsWrite: true, existing };
   }
   const primaryStat = lstatSync(primaryBak);
   if (!primaryStat.isFile()) {
     throw new Error(`Refusing to use non-regular backup file: ${primaryBak}`);
   }
-  enforceFileMode(primaryBak, 0o600);
   if (readFileSync(primaryBak).equals(existing)) {
-    return primaryBak;
+    return { path: primaryBak, needsWrite: false, existing };
   }
-  // Primary backup holds an earlier version; preserve current contents under a distinct backup.
+  // Primary backup holds an earlier version; select a distinct non-clobbering backup slot.
   const digest = createHash('sha256').update(existing).digest('hex').slice(0, 8);
   for (let seq = 0; seq < 100; seq += 1) {
     const suffix = seq === 0 ? digest : `${digest}-${seq}`;
     const distinctBak = `${targetPath}.pre-pharos-removed-${suffix}.bak`;
     assertNotSymlink(distinctBak, boundaryDir);
     if (!pathExistsNoFollow(distinctBak)) {
-      writeFileSync(distinctBak, existing, { flag: 'wx', mode: 0o600 });
-      enforceFileMode(distinctBak, 0o600);
-      return distinctBak;
+      return { path: distinctBak, needsWrite: true, existing };
     }
     const distinctStat = lstatSync(distinctBak);
     if (!distinctStat.isFile()) {
       throw new Error(`Refusing to use non-regular backup file: ${distinctBak}`);
     }
-    enforceFileMode(distinctBak, 0o600);
     if (readFileSync(distinctBak).equals(existing)) {
-      return distinctBak;
+      return { path: distinctBak, needsWrite: false, existing };
     }
   }
   throw new Error(`Unable to allocate distinct backup file for ${targetPath}.`);
+}
+
+function assertValidPreservingBackupTarget(filePath: string, boundaryDir?: string): void {
+  assertValidBackupTarget(filePath, boundaryDir);
+  resolvePreservingBackupTarget(filePath, boundaryDir);
+}
+
+function createPreservingBackup(filePath: string, boundaryDir?: string): string | null {
+  const resolved = resolvePreservingBackupTarget(filePath, boundaryDir);
+  if (!resolved) return null;
+  if (resolved.needsWrite) {
+    writeFileSync(resolved.path, resolved.existing, { flag: 'wx', mode: 0o600 });
+  }
+  enforceFileMode(resolved.path, 0o600);
+  return resolved.path;
 }
 
 function containsOnlyPharosBackups(dirPath: string, boundaryDir?: string): boolean {
@@ -990,7 +1075,9 @@ function writeAtomicTextFile(
   // Always reject symlinked destinations (and symlinked ancestor dirs within boundaryDir),
   // and validate backup targets before dry-run returns so dry-run surfaces safety errors too.
   assertNotSymlink(path, options?.boundaryDir);
-  if (options?.backupOnce || options?.preserveDistinctBackup) {
+  if (options?.preserveDistinctBackup) {
+    assertValidPreservingBackupTarget(path, options?.boundaryDir);
+  } else if (options?.backupOnce) {
     assertValidBackupTarget(path, options?.boundaryDir);
   }
   if (dryRun) return;
@@ -1075,9 +1162,27 @@ function listRelativeSkillFiles(rootDir: string, currentDir = rootDir): string[]
       out.push(...listRelativeSkillFiles(rootDir, full));
     } else if (st.isFile()) {
       out.push(relative(rootDir, full).split(sep).join('/'));
+    } else {
+      throw new Error(`Unsupported entry in bundled skill directory: ${full}`);
     }
   }
   return out.sort();
+}
+
+function matchesBundledOrLegacySkillFile(
+  rel: string,
+  destFile: string,
+  currentBundleFile?: string,
+): boolean {
+  const destBuf = readFileSync(destFile);
+  if (currentBundleFile && existsSync(currentBundleFile) && statSync(currentBundleFile).isFile()) {
+    if (destBuf.equals(readFileSync(currentBundleFile))) return true;
+  }
+  const legacyDigests = LEGACY_BUNDLED_SKILL_SHA256[rel];
+  if (!legacyDigests || legacyDigests.length === 0) return false;
+  const normalized = destBuf.toString('utf8').replace(/\r\n/g, '\n');
+  const digest = createHash('sha256').update(normalized, 'utf8').digest('hex');
+  return legacyDigests.includes(digest);
 }
 
 function isSafeRelativePosixPath(rel: string): boolean {
@@ -1136,6 +1241,8 @@ function assertSkillDirPrevalidated(
   boundaryDir?: string,
   sourceDir?: string,
 ): void {
+  // Always validate the complete source bundle inventory upfront even when target skillDir does not exist yet.
+  const sourceFiles = sourceDir !== undefined ? listRelativeSkillFiles(sourceDir) : [];
   assertDirectoryOrAbsent(skillDir, boundaryDir);
   if (!pathExistsNoFollow(skillDir)) return;
   const markerPath = join(skillDir, MANAGED_SKILL_MARKER);
@@ -1150,7 +1257,7 @@ function assertSkillDirPrevalidated(
   const pathsToCheck = new Set<string>();
   const manifest = parseManagedSkillManifest(markerPath, boundaryDir);
   if (sourceDir !== undefined) {
-    for (const rel of listRelativeSkillFiles(sourceDir)) pathsToCheck.add(rel);
+    for (const rel of sourceFiles) pathsToCheck.add(rel);
     if (manifest) {
       for (const rel of manifest) pathsToCheck.add(rel);
     }
@@ -1209,7 +1316,7 @@ function syncManagedSkillCopy(
       const isTrackedCollision =
         trackedPrevSet !== null
           ? trackedPrevSet.has(rel)
-          : readFileSync(destFile).equals(readFileSync(srcFile));
+          : matchesBundledOrLegacySkillFile(rel, destFile, srcFile);
       if (!isTrackedCollision) {
         actions.push({
           client,
@@ -1308,11 +1415,11 @@ function removeManagedSkillDir(
       if (!filePath.startsWith(`${resolvedTarget}${sep}`)) continue;
       assertNotSymlink(filePath, boundaryDir);
       if (pathExistsNoFollow(filePath) && lstatSync(filePath).isFile()) {
-        // Without a manifest (legacy 1-line marker), only remove files still matching bundled bytes
-        // so user-edited or user-added files are never deleted.
+        // Without a manifest (legacy 1-line marker), only remove files matching current bundled
+        // bytes or an exact previous-release bundled digest so user-edited files are never deleted.
         if (fallbackBundledDir !== null) {
           const bundledFile = join(fallbackBundledDir, ...rel.split('/'));
-          if (!existsSync(bundledFile) || !readFileSync(filePath).equals(readFileSync(bundledFile))) {
+          if (!matchesBundledOrLegacySkillFile(rel, filePath, bundledFile)) {
             continue;
           }
         }
@@ -1801,7 +1908,7 @@ function prevalidateTargets(
           assertRegularFileOrAbsent(hooksJsonPath, userHome);
           const hooksDoc = safeParseJsonConfig(hooksJsonPath, userHome);
           validateAntigravityHooksDoc(hooksDoc, hooksJsonPath);
-          assertValidBackupTarget(hooksJsonPath, userHome);
+          assertValidPreservingBackupTarget(hooksJsonPath, userHome);
         }
         const mcpPath = join(userHome, '.gemini', 'config', 'mcp_config.json');
         assertRegularFileOrAbsent(mcpPath, userHome);
@@ -1824,7 +1931,7 @@ function prevalidateTargets(
         const claudeSettingsPath = join(userHome, '.claude', 'settings.json');
         assertRegularFileOrAbsent(claudeSettingsPath, userHome);
         const claudeSettings = safeParseJsonConfig(claudeSettingsPath, userHome);
-        assertValidBackupTarget(claudeSettingsPath, userHome);
+        assertValidPreservingBackupTarget(claudeSettingsPath, userHome);
         validateClaudeSettingsHooks(claudeSettings, claudeSettingsPath);
         const claudeMd = join(userHome, '.claude', 'CLAUDE.md');
         assertRegularFileOrAbsent(claudeMd, userHome);
@@ -1917,7 +2024,7 @@ function prevalidateTargets(
           assertRegularFileOrAbsent(hooksJsonPath, userHome);
           const hooksDoc = safeParseJsonConfig(hooksJsonPath, userHome);
           validateAntigravityHooksDoc(hooksDoc, hooksJsonPath);
-          assertValidBackupTarget(hooksJsonPath, userHome);
+          assertValidPreservingBackupTarget(hooksJsonPath, userHome);
         }
       } else if (client === 'claude') {
         assertSkillDirPrevalidated(join(userHome, '.claude', 'skills', 'pharos-reporter'), userHome);
@@ -1926,7 +2033,7 @@ function prevalidateTargets(
         const claudeSettingsPath = join(userHome, '.claude', 'settings.json');
         assertRegularFileOrAbsent(claudeSettingsPath, userHome);
         const claudeSettings = safeParseJsonConfig(claudeSettingsPath, userHome);
-        assertValidBackupTarget(claudeSettingsPath, userHome);
+        assertValidPreservingBackupTarget(claudeSettingsPath, userHome);
         validateClaudeSettingsHooks(claudeSettings, claudeSettingsPath);
         const claudeMd = join(userHome, '.claude', 'CLAUDE.md');
         assertRegularFileOrAbsent(claudeMd, userHome);
@@ -2263,7 +2370,7 @@ function syncAntigravityHooks(
       } else {
         // Backup customized hooks.json before removing when content differs from unmodified stock Pharos output.
         if (hooksJsonSnapshot.content !== STOCK_ANTIGRAVITY_HOOKS_JSON) {
-          assertValidBackupTarget(hooksJsonPath, userHome);
+          assertValidPreservingBackupTarget(hooksJsonPath, userHome);
           if (!opts.dryRun) createPreservingBackup(hooksJsonPath, userHome);
         }
         if (!opts.dryRun) rmSync(hooksJsonPath, { force: true });
@@ -3157,6 +3264,10 @@ export function runSetupCommand(options: SetupCommandOptions = {}): SetupResult 
     : detectedClients;
 
   const skillSourceDir = uninstall ? '' : resolveBundledSkillDir(options.skillSourceDir);
+  if (!uninstall) {
+    // Validate the complete source bundle inventory upfront before mutating any client.
+    listRelativeSkillFiles(skillSourceDir);
+  }
 
   // Pre-validate all JSON configs, symlinks, skill file targets, credential transport & markers before mutating any file.
   prevalidateTargets(userHome, targetClients, {

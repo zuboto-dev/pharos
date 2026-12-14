@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -20,6 +21,7 @@ import {
   formatShellNodeCommand,
   hasUnmanagedCodexPharosEntry,
   inspectLocalAgentSetup,
+  resolveBundledSkillDir,
   runSetupCommand,
   validateWorkspaceProjectId,
 } from './setup.js';
@@ -1696,5 +1698,143 @@ describe('runSetupCommand', () => {
       expect(readFileSync(scriptPath, 'utf8')).toBe(oldManagedScript);
       expect(statSync(scriptPath).mode & 0o777).toBe(0o775);
     }
+  });
+
+  it('upgrades untouched main legacy skill installations cleanly, validates source bundles & distinct backup slots upfront, and checks Claude startup matcher applicability', () => {
+    // 1. Untouched `main` installation (1-line .pharos-managed + exact main SKILL.md) upgrades, uninstalls, and reinstalls cleanly
+    const mainHome = makeTempDir('pharos-main-upgrade-');
+    const mainPluginDir = join(mainHome, '.gemini', 'config', 'plugins', 'pharos');
+    const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
+    mkdirSync(mainSkillDir, { recursive: true });
+    const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
+    const mainSkillMd = currentSkillMd
+      .replace(
+        'description: Proactively orient sessions, track project milestones and blockers, publish calm visual HTML/SVG reports, attach reference files, and surface owner decisions in Pharos via its 7-tool MCP server. Use automatically once Pharos is connected whenever doing substantive multi-step work, completing research/audits/plans/milestones, or facing a choice that needs owner input.',
+        'description: Publish visual progress updates, bespoke self-contained HTML/SVG reports, attached local reference files, and structured decision cards to a local Pharos v2 workspace via its 7-tool MCP server. Use when checking Pharos report requests, updating project milestones/blockers, publishing visual briefs, or posting owner decisions.',
+      )
+      .replace(/## 0\. Proactive Session Rhythm \(Once Connected\)[\s\S]*?(?=## 1\. Connecting to Pharos v2 MCP)/, '');
+    expect(createHash('sha256').update(mainSkillMd, 'utf8').digest('hex')).toBe(
+      '3ad66032215a836b8e317ece44bca6de1d31738202e426ea088057e8518d0d21',
+    );
+    writeFileSync(join(mainPluginDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(mainSkillDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(mainSkillDir, 'SKILL.md'), mainSkillMd);
+
+    // Upgrade replaces legacy main SKILL.md with the new proactive SKILL.md and records manifest
+    runSetupCommand({
+      userHome: mainHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(readFileSync(join(mainSkillDir, 'SKILL.md'), 'utf8')).toContain(
+      '## 0. Proactive Session Rhythm',
+    );
+    expect(readFileSync(join(mainSkillDir, '.pharos-managed'), 'utf8')).toContain(
+      'managed-file: SKILL.md',
+    );
+
+    // Uninstall removes upgraded skill and clean plugin dir completely; reinstall succeeds cleanly
+    runSetupCommand({
+      userHome: mainHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(existsSync(mainPluginDir)).toBe(false);
+    runSetupCommand({
+      userHome: mainHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(readFileSync(join(mainSkillDir, 'SKILL.md'), 'utf8')).toContain(
+      '## 0. Proactive Session Rhythm',
+    );
+
+    // 2. Source bundle validation rejects a directory named SKILL.md and broken nested bundle entries BEFORE any client mutation
+    const dirSkillMdBundle = makeTempDir('pharos-dir-skillmd-');
+    mkdirSync(join(dirSkillMdBundle, 'SKILL.md'), { recursive: true });
+    expect(() => resolveBundledSkillDir(dirSkillMdBundle)).toThrow(/regular SKILL\.md/i);
+
+    const brokenBundle = makeTempDir('pharos-broken-bundle-');
+    writeFileSync(join(brokenBundle, 'SKILL.md'), '# Skill\n');
+    symlinkSync(join(brokenBundle, 'does-not-exist.md'), join(brokenBundle, 'dangling.md'));
+    const untouchedHome = makeTempDir('pharos-untouched-bundle-fail-');
+    mkdirSync(join(untouchedHome, '.gemini', 'config'), { recursive: true });
+    expect(() =>
+      runSetupCommand({
+        userHome: untouchedHome,
+        agents: ['antigravity'],
+        skillSourceDir: brokenBundle,
+      }),
+    ).toThrow();
+    expect(existsSync(join(untouchedHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+
+    // 3. Distinct backup destination validation catches non-regular target slots on BOTH --dry-run and live runs before mutating earlier clients
+    const badDistinctHome = makeTempDir('pharos-bad-distinct-bak-');
+    mkdirSync(join(badDistinctHome, '.gemini', 'config'), { recursive: true });
+    mkdirSync(join(badDistinctHome, '.claude'), { recursive: true });
+    const claudeSettingsPath = join(badDistinctHome, '.claude', 'settings.json');
+    const currentSettingsRaw = '{"permissions":{"allow":["Bash(git status)"]}}\n';
+    writeFileSync(claudeSettingsPath, currentSettingsRaw);
+    writeFileSync(`${claudeSettingsPath}.pre-pharos.bak`, '{"permissions":{}}\n');
+    const expectedDigest = createHash('sha256')
+      .update(Buffer.from(currentSettingsRaw, 'utf8'))
+      .digest('hex')
+      .slice(0, 8);
+    // Occupy the exact distinct backup slot with a directory
+    mkdirSync(`${claudeSettingsPath}.pre-pharos-removed-${expectedDigest}.bak`, { recursive: true });
+    expect(() =>
+      runSetupCommand({
+        userHome: badDistinctHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: skillDir,
+        dryRun: true,
+      }),
+    ).toThrow(/non-regular backup file/i);
+    expect(() =>
+      runSetupCommand({
+        userHome: badDistinctHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/non-regular backup file/i);
+    expect(existsSync(join(badDistinctHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+
+    // 4. Claude hook health distinguishes startup applicability from non-startup matchers (e.g. "resume")
+    const matcherHome = makeTempDir('pharos-claude-matcher-health-');
+    const hooksDir = join(matcherHome, '.claude', 'hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    const scriptPath = join(hooksDir, 'pharos-session-orient.mjs');
+    const settingsPath = join(matcherHome, '.claude', 'settings.json');
+    writeFileSync(scriptPath, '#!/usr/bin/env node\n// pharos-managed-hook\n');
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        hooks: {
+          SessionStart: [
+            {
+              matcher: 'resume',
+              hooks: [{ type: 'command', command: formatShellNodeCommand(scriptPath), timeout: 5 }],
+            },
+          ],
+        },
+      }),
+    );
+    expect(inspectLocalAgentSetup(matcherHome).hooks.claude?.status).toBe('unregistered');
+
+    // Alternating matcher including startup reports installed
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        hooks: {
+          SessionStart: [
+            {
+              matcher: 'startup|resume',
+              hooks: [{ type: 'command', command: formatShellNodeCommand(scriptPath), timeout: 5 }],
+            },
+          ],
+        },
+      }),
+    );
+    expect(inspectLocalAgentSetup(matcherHome).hooks.claude?.status).toBe('installed');
   });
 });

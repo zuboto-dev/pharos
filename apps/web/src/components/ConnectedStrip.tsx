@@ -55,7 +55,7 @@ function TaskStatusWord({ task, strip }: { task: Item; strip: boolean }) {
     <span
       className={
         strip
-          ? 'hidden shrink-0 whitespace-nowrap text-small sm:inline'
+          ? 'hidden shrink-0 whitespace-nowrap text-small md:inline'
           : 'shrink-0 whitespace-nowrap text-small'
       }
       data-connected-status={task.status}
@@ -164,14 +164,15 @@ export function ConnectedStrip({
 
   const strip = layout === 'strip';
   const row = strip
-    ? 'inline-flex min-h-6 min-w-0 shrink max-w-full cursor-pointer items-center gap-1.5 whitespace-nowrap py-0.5 text-body font-normal text-inherit no-underline transition hover:text-[var(--accent)]'
+    ? 'inline-flex min-h-6 min-w-10 shrink max-w-full cursor-pointer items-center gap-1.5 overflow-hidden whitespace-nowrap rounded-ctl py-0.5 text-body font-normal text-inherit no-underline transition hover:text-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]'
     : 'flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 border-b py-2 text-left text-body font-normal text-inherit no-underline transition hover:text-[var(--accent)]';
+  const taskRowClass = strip ? `${row} md:min-w-28` : row;
   const rowStyle = strip ? undefined : { borderColor: 'var(--line)' };
   const titleClassFor = (count: number) =>
     strip ? (count === 1 ? 'min-w-0 truncate' : 'min-w-0 max-w-64 truncate') : 'min-w-0 truncate';
 
   const lead = (icon: ReactNode, text: string, count: number) => (
-    <span className="flex min-w-0 items-center gap-1.5">
+    <span className="flex min-w-0 flex-1 items-center gap-1.5">
       {icon}
       <span className={titleClassFor(count)}>{text}</span>
     </span>
@@ -274,7 +275,7 @@ export function ConnectedStrip({
         title={`Open task: ${task.title} · ${STATUS_WORD[task.status]}`}
         aria-label={`Open task: ${task.title}, ${STATUS_WORD[task.status]}`}
         data-connected-task={task.id}
-        className={row}
+        className={taskRowClass}
         style={rowStyle}
       >
         {lead(<TaskKindIcon task={task} />, task.title, tasks.length)}
@@ -288,7 +289,7 @@ export function ConnectedStrip({
         title={`Open task: ${task.title} · ${STATUS_WORD[task.status]}`}
         aria-label={`Open task: ${task.title}, ${STATUS_WORD[task.status]}`}
         data-connected-task={task.id}
-        className={row}
+        className={taskRowClass}
         style={rowStyle}
       >
         {lead(<TaskKindIcon task={task} />, task.title, tasks.length)}

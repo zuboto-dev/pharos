@@ -122,7 +122,7 @@ export function TopBar({
             })}
           </ol>
         </nav>
-        <div data-top-bar-actions="" className="ml-auto flex shrink-0 flex-nowrap items-center gap-1.5">
+        <div data-top-bar-actions="" className="ml-auto flex shrink-0 flex-nowrap items-center gap-1 sm:gap-1.5">
           {actions}
         </div>
       </div>

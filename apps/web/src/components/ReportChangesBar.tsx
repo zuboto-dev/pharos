@@ -101,7 +101,11 @@ export function ReportChangesBar({
               style={{ color: 'var(--ink)' }}
               aria-hidden="true"
             />
-            <span className="shrink-0 font-semibold" style={{ color: 'var(--ink)' }}>
+            <span
+              className="min-w-0 truncate font-semibold"
+              style={{ color: 'var(--ink)' }}
+              title={`Viewing v${viewingRevision}`}
+            >
               Viewing v{viewingRevision}
             </span>
             {revMeta && (
@@ -110,7 +114,7 @@ export function ReportChangesBar({
               </span>
             )}
             <span
-              className="hidden min-w-0 truncate text-small md:inline"
+              className="sr-only md:not-sr-only md:inline md:min-w-0 md:truncate text-small"
               style={{ color: 'var(--faint)' }}
               title="Read-only snapshot"
             >
@@ -118,7 +122,7 @@ export function ReportChangesBar({
             </span>
           </div>
 
-          <div className="flex shrink-0 flex-nowrap items-center gap-1.5 whitespace-nowrap">
+          <div className="flex shrink-0 flex-nowrap items-center gap-1 whitespace-nowrap sm:gap-1.5">
             {revisions.length > 1 && (
               <select
                 aria-label="Choose report revision"
@@ -132,7 +136,7 @@ export function ReportChangesBar({
                     if (Number.isInteger(num) && num >= 1) onSelectViewRevision(num);
                   }
                 }}
-                className="h-ctl-sm max-w-32 cursor-pointer truncate rounded-ctl border px-2 text-small sm:max-w-44"
+                className="h-ctl-sm max-w-24 cursor-pointer truncate rounded-ctl border px-1.5 text-small sm:max-w-44 sm:px-2"
                 style={{
                   borderColor: 'var(--line-control)',
                   background: 'var(--card)',
@@ -151,7 +155,9 @@ export function ReportChangesBar({
             <button
               type="button"
               onClick={() => onSelectViewRevision(null)}
-              className="inline-flex h-ctl-sm shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-ctl border px-2.5 text-small font-semibold transition"
+              aria-label={`Back to latest (v${currentRevision})`}
+              title={`Back to latest (v${currentRevision})`}
+              className="inline-flex h-ctl-sm shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-ctl border px-2 text-small font-semibold transition sm:gap-1.5 sm:px-2.5"
               style={{
                 borderColor: 'var(--accent)',
                 background: 'var(--card)',
@@ -159,7 +165,8 @@ export function ReportChangesBar({
               }}
             >
               <ArrowLeft className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              Back to latest (v{currentRevision})
+              <span className="hidden sm:inline">Back to latest (v{currentRevision})</span>
+              <span className="sm:hidden">Latest</span>
             </button>
           </div>
         </div>
@@ -214,7 +221,10 @@ export function ReportChangesBar({
             </span>
           )}
           {loadingDiff ? (
-            <span className="hidden min-w-0 truncate text-small md:inline" style={{ color: 'var(--mute)' }}>
+            <span
+              className="sr-only md:not-sr-only md:inline md:min-w-0 md:truncate text-small"
+              style={{ color: 'var(--mute)' }}
+            >
               · Comparing revisions…
             </span>
           ) : diffError ? (
@@ -238,7 +248,7 @@ export function ReportChangesBar({
             </span>
           ) : diff && summaryParts.length > 0 ? (
             <span
-              className="hidden min-w-0 truncate text-small lg:inline"
+              className="sr-only lg:not-sr-only lg:inline lg:min-w-0 lg:truncate text-small"
               style={{ color: 'var(--mute)' }}
               title={summaryParts.join(' · ')}
             >
@@ -246,7 +256,7 @@ export function ReportChangesBar({
             </span>
           ) : diff && !diff.hasChanges ? (
             <span
-              className="hidden min-w-0 truncate text-small lg:inline"
+              className="sr-only lg:not-sr-only lg:inline lg:min-w-0 lg:truncate text-small"
               style={{ color: 'var(--mute)' }}
               title={`No visible content changes between v${diff.fromRevision} and v${diff.toRevision}`}
             >
@@ -255,7 +265,7 @@ export function ReportChangesBar({
           ) : null}
         </div>
 
-        <div className="flex shrink-0 flex-nowrap items-center gap-1.5 whitespace-nowrap">
+        <div className="flex shrink-0 flex-nowrap items-center gap-1 whitespace-nowrap sm:gap-1.5">
           {diff?.hasChanges && jumpCount > 0 && (
             <button
               type="button"
@@ -271,7 +281,7 @@ export function ReportChangesBar({
                   ? `Currently on ${activeJumpLabel} — click for next change`
                   : 'Jump to the first updated section or block'
               }
-              className="inline-flex h-ctl-sm shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-ctl border px-2 text-small font-semibold transition"
+              className="inline-flex h-ctl-sm shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-ctl border px-1.5 text-small font-semibold transition sm:gap-1.5 sm:px-2"
               style={{
                 borderColor: 'var(--accent)',
                 background: 'var(--card)',
@@ -299,7 +309,7 @@ export function ReportChangesBar({
               aria-label="Highlight updates"
               title={highlightsEnabled ? 'Hide update highlights' : 'Highlight updates'}
               data-toggle-change-highlights=""
-              className="inline-flex h-ctl-sm shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-ctl border px-2 text-small font-semibold transition"
+              className="inline-flex h-ctl-sm shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-ctl border px-1.5 text-small font-semibold transition sm:px-2"
               style={{
                 borderColor: highlightsEnabled ? 'var(--accent)' : 'var(--line-strong)',
                 background: highlightsEnabled ? 'var(--accent)' : 'var(--card)',
@@ -330,7 +340,7 @@ export function ReportChangesBar({
                   if (Number.isInteger(num) && num >= 1) onSelectViewRevision(num);
                 }
               }}
-              className="h-ctl-sm max-w-32 cursor-pointer truncate rounded-ctl border px-2 text-small sm:max-w-36"
+              className="h-ctl-sm max-w-20 cursor-pointer truncate rounded-ctl border px-1.5 text-small sm:max-w-36 sm:px-2"
               style={{
                 borderColor: 'var(--line-control)',
                 background: 'var(--card)',

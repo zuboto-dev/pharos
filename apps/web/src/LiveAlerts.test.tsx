@@ -11,7 +11,9 @@ import { AppShell } from './components/AppShell';
 import {
   ALERT_PREFS_KEY,
   detectWorkspaceAlerts,
+  recordOwnerReopenedDecision,
   resetAlertPrefsCache,
+  sanitizeAlertText,
   setBrowserNotificationsEnabled,
   setScreenAlertsEnabled,
 } from './lib/liveAlerts';
@@ -118,7 +120,6 @@ function baseWorkspace(): WorkspaceData {
         projectId: 'prj_alpha',
         title: 'Choose primary region',
         context: 'Hosting decision.',
-        question: 'Which region first?',
         options: [
           { id: 'opt_1', label: 'US Central', summary: 'Lowest latency' },
           { id: 'opt_2', label: 'EU West', summary: 'GDPR residency' },
@@ -139,7 +140,6 @@ describe('detectWorkspaceAlerts (pure diff engine)', () => {
     const prev = baseWorkspace();
     const next = structuredClone(prev);
 
-    // 1. New open decision
     next.decisions.push(
       DecisionSchema.parse({
         id: 'dec_new',
@@ -157,12 +157,10 @@ describe('detectWorkspaceAlerts (pure diff engine)', () => {
       }),
     );
 
-    // 2. Updated report (revisionNumber 1 -> 2)
     next.documents[0]!.revisionNumber = 2;
     next.documents[0]!.htmlHash = 'h_v2';
     next.documents[0]!.lastContentUpdatedAt = '2026-12-14T11:05:00Z';
 
-    // 3. Completed milestone (action task completion stays quiet)
     next.items[0]!.status = 'done';
     next.items[0]!.doneAt = '2026-12-14T11:06:00Z';
     next.items[1]!.status = 'done';
@@ -179,13 +177,11 @@ describe('detectWorkspaceAlerts (pure diff engine)', () => {
     const prev = baseWorkspace();
     const next = structuredClone(prev);
 
-    // Non-content report metadata updates (pin, rename, lastViewedAt) must stay quiet
     next.documents[0]!.pinned = true;
     next.documents[0]!.title = 'Launch Brief (Renamed)';
     next.documents[0]!.lastViewedAt = '2026-12-14T11:10:00Z';
     next.documents[0]!.updatedAt = '2026-12-14T11:10:00Z';
 
-    // Non-owner-alerting comments
     next.items[1]!.comments = [
       { id: 'cmt_owner', itemId: 'itm_act_1', author: 'owner', to: 'claude', body: 'Please check', createdAt: '2026-12-14T11:01:00Z' },
       { id: 'cmt_peer', itemId: 'itm_act_1', author: 'gemini', to: 'codex', body: 'Ready for review', createdAt: '2026-12-14T11:02:00Z' },
@@ -201,7 +197,6 @@ describe('detectWorkspaceAlerts (pure diff engine)', () => {
       },
     ];
 
-    // Hidden sample project report
     next.documents.push(
       DocumentSchema.parse({
         id: 'doc_sample_new',
@@ -224,7 +219,76 @@ describe('detectWorkspaceAlerts (pure diff engine)', () => {
     expect(alerts).toEqual([]);
   });
 
-  it('strips raw Pharos IDs from comment link previews and coalesces large bursts to 3 cards', () => {
+  it('suppresses only the owner reopen transition while still delivering genuine agent replies on that same decision', () => {
+    const prev = baseWorkspace();
+    const next = structuredClone(prev);
+
+    next.decisions[0]!.status = 'open';
+    next.decisions[0]!.updatedAt = '2026-12-14T11:30:00Z';
+    next.decisions[0]!.comments = [
+      {
+        id: 'cmt_agent_reply',
+        decisionId: 'dec_closed',
+        author: 'Claude',
+        to: 'owner',
+        body: 'Added latency comparison for EU West.',
+        createdAt: '2026-12-14T11:31:00Z',
+      },
+    ];
+
+    const alerts = detectWorkspaceAlerts(prev, next, {
+      ignoreReopenDecisionIds: new Set(['dec_closed']),
+      now: 2500,
+    });
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]!.kind).toBe('comment');
+    expect(alerts[0]!.eyebrow).toBe('Note from Claude');
+    expect(alerts[0]!.detail).toBe('Added latency comparison for EU West.');
+  });
+
+  it('scrubs raw Pharos IDs from bare references, typed refs, internal URLs, and unsanitized titles', () => {
+    const ws = baseWorkspace();
+    const lookup = new Map<string, string>([
+      ['prj_alpha', 'Alpha Launch'],
+      ['doc_1', 'Launch Brief'],
+      ['itm_ms_1', 'Beta release ready'],
+    ]);
+
+    expect(
+      sanitizeAlertText(
+        'Check report:doc_1, task:itm_ms_1, bare `doc_unknown_9`, and https://pharos.int.zuboto.com/projects/prj_alpha/docs/doc_1?rev=2',
+        lookup,
+        200,
+      ),
+    ).toBe('Check Launch Brief, Beta release ready, bare, and Launch Brief');
+
+    const prev = ws;
+    const next = structuredClone(prev);
+    next.documents.push(
+      DocumentSchema.parse({
+        id: 'doc_raw_title',
+        projectId: 'prj_alpha',
+        title: 'Audit for doc_1 (itm_ghost_77)',
+        kind: 'report',
+        folder: 'Strategy',
+        summary: 'Audit',
+        takeaway: 'Clean',
+        certainty: 'sourced',
+        html: '<main><p>ok</p></main>',
+        sourceFileIds: [],
+        updatedAt: '2026-12-14T11:15:00Z',
+        pinned: false,
+        comments: [],
+      }),
+    );
+
+    const alerts = detectWorkspaceAlerts(prev, next, { now: 2600 });
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]!.title).toBe('Audit for Launch Brief');
+    expect(alerts[0]!.title).not.toMatch(/\b(?:prj|stg|itm|doc|file|dec|cmt)_/);
+  });
+
+  it('coalesces large bursts with preserved absorbed dedupe keys and accurate destination routing', () => {
     const prev = baseWorkspace();
     const next = structuredClone(prev);
 
@@ -264,9 +328,21 @@ describe('detectWorkspaceAlerts (pure diff engine)', () => {
     expect(alerts[0]!.detail).toBe('Published Launch Brief — ready for sign-off.');
     expect(alerts[0]!.detail).not.toContain('doc_1');
     expect(alerts[0]!.href).toBe('/projects/prj_alpha/docs/doc_1#comments');
-    expect(alerts[2]!.kind).toBe('summary');
-    expect(alerts[2]!.title).toBe('+3 more updates in your Inbox');
-    expect(alerts[2]!.href).toBe('/inbox');
+
+    // Coalesced reports route to the project page (not /inbox) and preserve individual dedupe keys
+    const summary = alerts[2]!;
+    expect(summary.kind).toBe('summary');
+    expect(summary.title).toBe('+3 more updates in Alpha Launch');
+    expect(summary.href).toBe('/projects/prj_alpha');
+    expect(summary.absorbedDedupeKeys).toHaveLength(3);
+
+    // Re-running with seen keys populated from emitted + absorbed keys suppresses all duplicates
+    const seen = new Set<string>();
+    for (const a of alerts) {
+      seen.add(a.dedupeKey);
+      for (const k of a.absorbedDedupeKeys ?? []) seen.add(k);
+    }
+    expect(detectWorkspaceAlerts(prev, next, { seenDedupeKeys: seen, now: 3001 })).toEqual([]);
   });
 });
 
@@ -307,7 +383,7 @@ describe('LiveAlertStack & Settings notification controls', () => {
     );
   }
 
-  it('shows live alert only after initial hydration, navigates on click, and respects Settings mute toggle', async () => {
+  it('keeps live region permanently mounted, suppresses cross-tab owner reopens, navigates on click, and syncs mute across tabs', async () => {
     const snap1 = baseWorkspace();
     const snap2 = structuredClone(snap1);
     snap2.decisions.push(
@@ -336,14 +412,10 @@ describe('LiveAlertStack & Settings notification controls', () => {
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      if (url.includes('/api/decisions/dec_closed/reopen')) {
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      }
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }) as typeof fetch;
 
     let triggerRefresh: (() => Promise<boolean>) | undefined;
-    let triggerReopen: ((id: string) => void) | undefined;
 
     render(
       <WorkspaceProvider initialData={snap1} initialConnectionMode="server">
@@ -359,9 +431,6 @@ describe('LiveAlertStack & Settings notification controls', () => {
                       onRegisterRefresh={(fn) => {
                         triggerRefresh = fn;
                       }}
-                      onRegisterReopen={(fn) => {
-                        triggerReopen = fn;
-                      }}
                     />
                   </>
                 }
@@ -374,24 +443,29 @@ describe('LiveAlertStack & Settings notification controls', () => {
       </WorkspaceProvider>,
     );
 
-    // 1. Initial hydration establishes baseline with zero alerts
+    // 1. Live region is permanently mounted (empty) before first alert arrives
+    const liveRegion = document.querySelector('[data-live-alert-stack]');
+    expect(liveRegion).toBeTruthy();
+    expect(liveRegion?.getAttribute('aria-live')).toBe('polite');
+    expect(liveRegion?.getAttribute('data-live-alert-stack')).toBe('empty');
+
     await act(async () => {
       await triggerRefresh!();
     });
-    expect(document.querySelector('[data-live-alert-stack]')).toBeNull();
+    expect(document.querySelectorAll('[data-live-alert]')).toHaveLength(0);
 
-    // 2. Owner reopening a decision locally suppresses self-echo alert
+    // 2. Sibling tab recorded an owner reopen in localStorage -> suppresses reopen alert cleanly
     const snapReopen = structuredClone(snap1);
     snapReopen.decisions[0]!.status = 'open';
     snapReopen.decisions[0]!.updatedAt = '2026-12-14T11:30:00Z';
+    recordOwnerReopenedDecision('dec_closed');
     currentSnap = snapReopen;
     await act(async () => {
-      triggerReopen!('dec_closed');
       await triggerRefresh!();
     });
-    expect(document.querySelector('[data-live-alert-stack]')).toBeNull();
+    expect(document.querySelectorAll('[data-live-alert]')).toHaveLength(0);
 
-    // 3. Subsequent live server snapshot with new agent decision pops calm on-screen alert
+    // 3. Genuine new agent decision pops calm on-screen alert
     currentSnap = snap2;
     await act(async () => {
       await triggerRefresh!();
@@ -406,15 +480,18 @@ describe('LiveAlertStack & Settings notification controls', () => {
     expect(alertCard.textContent).toContain('Confirm staging cutover window');
     expect(alertCard.textContent).not.toContain('dec_live_1');
 
-    // 4. Settings mute button turns off alerts, clears active cards, and persists to localStorage
-    const muteBtn = screen.getByRole('button', { name: 'Mute on-screen alerts' });
-    fireEvent.click(muteBtn);
-    await waitFor(() => expect(document.querySelector('[data-live-alert-stack]')).toBeNull());
-    expect(JSON.parse(window.localStorage.getItem(ALERT_PREFS_KEY) ?? '{}')).toMatchObject({
-      screenEnabled: false,
-    });
+    // 4. Cross-tab storage event muting alerts clears active cards immediately
+    window.localStorage.setItem(
+      ALERT_PREFS_KEY,
+      JSON.stringify({ screenEnabled: false, browserEnabled: false }),
+    );
+    fireEvent(
+      window,
+      new StorageEvent('storage', { key: ALERT_PREFS_KEY }),
+    );
+    await waitFor(() => expect(document.querySelectorAll('[data-live-alert]')).toHaveLength(0));
 
-    // Re-enable alerts, trigger new report, and verify 1-click navigation + dismiss
+    // Re-enable via Settings button, trigger new report, and verify 1-click navigation + dismiss
     fireEvent.click(screen.getByRole('button', { name: 'Turn on on-screen alerts' }));
     const snap3 = structuredClone(snap2);
     snap3.documents.push(
@@ -445,16 +522,35 @@ describe('LiveAlertStack & Settings notification controls', () => {
       return el!;
     });
     fireEvent.click(reportAlert.querySelector('[data-live-alert-open]')!);
-    await waitFor(() => expect(document.querySelector('[data-live-alert-stack]')).toBeNull());
+    await waitFor(() => expect(document.querySelectorAll('[data-live-alert]')).toHaveLength(0));
     expect(screen.getByTestId('route-probe').textContent).toBe('/projects/prj_alpha/docs/doc_new_brief');
   });
 
-  it('pauses auto-dismiss on hover and fires optional native Notification only when tab is hidden', async () => {
+  it('tracks hover and keyboard focus independently, suppresses native Notification when visible, and fires it when hidden', async () => {
     vi.useFakeTimers();
     const snap1 = baseWorkspace();
     const snap2 = structuredClone(snap1);
     snap2.items[0]!.status = 'done';
     snap2.items[0]!.doneAt = '2026-12-14T12:20:00Z';
+
+    const snap3 = structuredClone(snap2);
+    snap3.documents.push(
+      DocumentSchema.parse({
+        id: 'doc_bg_only',
+        projectId: 'prj_alpha',
+        title: 'Background Update',
+        kind: 'brief',
+        folder: 'Strategy',
+        summary: 'Background',
+        takeaway: 'Ready',
+        certainty: 'sourced',
+        html: '<main><p>bg</p></main>',
+        sourceFileIds: [],
+        updatedAt: '2026-12-14T12:25:00Z',
+        pinned: false,
+        comments: [],
+      }),
+    );
 
     const notices: Array<{ title: string; body?: string }> = [];
     class FakeNotification {
@@ -467,9 +563,11 @@ describe('LiveAlertStack & Settings notification controls', () => {
       }
     }
     vi.stubGlobal('Notification', FakeNotification);
+
+    let visibility: DocumentVisibilityState = 'visible';
     Object.defineProperty(document, 'visibilityState', {
       configurable: true,
-      get: () => 'hidden',
+      get: () => visibility,
     });
     setScreenAlertsEnabled(true);
     setBrowserNotificationsEnabled(true);
@@ -508,6 +606,8 @@ describe('LiveAlertStack & Settings notification controls', () => {
     await act(async () => {
       await triggerRefresh!();
     });
+
+    // While tab is VISIBLE: on-screen card shows, native Notification does NOT fire
     currentSnap = snap2;
     await act(async () => {
       await triggerRefresh!();
@@ -515,22 +615,41 @@ describe('LiveAlertStack & Settings notification controls', () => {
 
     const card = document.querySelector('[data-live-alert="milestone"]')!;
     expect(card).toBeTruthy();
-    expect(notices).toEqual([
-      { title: 'Milestone completed · Alpha Launch', body: 'Beta release ready' },
-    ]);
+    expect(notices).toHaveLength(0);
 
-    // Hover pauses countdown well past the 8.5s duration
+    // Focus AND hover both active: mouseLeave alone MUST NOT resume dismissal while focus stays inside
+    const openBtn = card.querySelector<HTMLButtonElement>('[data-live-alert-open]')!;
     fireEvent.mouseEnter(card);
+    fireEvent.focus(openBtn);
+    fireEvent.mouseLeave(card);
     await act(async () => {
       vi.advanceTimersByTime(15_000);
     });
     expect(document.querySelector('[data-live-alert="milestone"]')).toBeTruthy();
 
-    // Leaving resumes and dismisses cleanly
+    // Re-hover then blur: blur alone MUST NOT resume dismissal while still hovered
+    fireEvent.mouseEnter(card);
+    fireEvent.blur(openBtn, { relatedTarget: document.body });
+    await act(async () => {
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(document.querySelector('[data-live-alert="milestone"]')).toBeTruthy();
+
+    // Leaving hover (with focus already out) resumes and dismisses cleanly
     fireEvent.mouseLeave(card);
     await act(async () => {
       vi.advanceTimersByTime(9_000);
     });
     expect(document.querySelector('[data-live-alert="milestone"]')).toBeNull();
+
+    // When tab is HIDDEN: native Notification DOES fire
+    visibility = 'hidden';
+    currentSnap = snap3;
+    await act(async () => {
+      await triggerRefresh!();
+    });
+    expect(notices).toEqual([
+      { title: 'New report · Alpha Launch', body: 'Background Update' },
+    ]);
   });
 });

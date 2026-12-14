@@ -55,8 +55,38 @@ export function SettingsPage() {
     () => browserNotificationSupport(),
   );
 
+  useEffect(() => {
+    const syncPermission = () => setBrowserPermission(browserNotificationSupport());
+    window.addEventListener('focus', syncPermission);
+    document.addEventListener('visibilitychange', syncPermission);
+
+    let permStatus: PermissionStatus | null = null;
+    let active = true;
+    const queryPermissions = navigator.permissions?.query?.bind(navigator.permissions);
+    if (queryPermissions) {
+      void queryPermissions({ name: 'notifications' as PermissionName })
+        .then((status) => {
+          if (!active) return;
+          permStatus = status;
+          syncPermission();
+          status.addEventListener('change', syncPermission);
+        })
+        .catch(() => undefined);
+    }
+
+    return () => {
+      active = false;
+      window.removeEventListener('focus', syncPermission);
+      document.removeEventListener('visibilitychange', syncPermission);
+      permStatus?.removeEventListener('change', syncPermission);
+    };
+  }, []);
+
   const handleToggleBrowserNotifications = async () => {
-    if (alertPrefs.browserEnabled && browserPermission === 'granted') {
+    const livePermission = browserNotificationSupport();
+    setBrowserPermission(livePermission);
+    if (livePermission === 'denied' || livePermission === 'unsupported') return;
+    if (alertPrefs.browserEnabled && livePermission === 'granted') {
       setBrowserNotificationsEnabled(false);
       return;
     }

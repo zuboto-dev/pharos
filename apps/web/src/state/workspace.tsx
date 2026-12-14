@@ -26,6 +26,8 @@ import {
   MAX_VISIBLE_LIVE_ALERTS,
   detectWorkspaceAlerts,
   getAlertPrefs,
+  readOwnerReopenedDecisionIds,
+  recordOwnerReopenedDecision,
   type LiveAlert,
 } from '../lib/liveAlerts';
 
@@ -335,24 +337,12 @@ export function WorkspaceProvider({
   const [liveAlerts, setLiveAlerts] = useState<LiveAlert[]>([]);
   const prevLiveDataRef = useRef<WorkspaceData | null>(null);
   const seenAlertKeysRef = useRef<Set<string>>(new Set());
-  const localMutationExpiryRef = useRef<Map<string, number>>(new Map());
+  const pendingReopenDecisionIdsRef = useRef<Set<string>>(new Set());
   const toastTimersRef = useRef<Set<number>>(new Set());
 
-  const markLocalMutation = useCallback((...ids: Array<string | undefined>) => {
-    const expiresAt = Date.now() + 6_000;
-    for (const id of ids) {
-      if (id) localMutationExpiryRef.current.set(id, expiresAt);
-    }
-  }, []);
-
-  const activeLocalMutationIds = useCallback((): Set<string> => {
-    const now = Date.now();
-    const active = new Set<string>();
-    for (const [id, exp] of localMutationExpiryRef.current.entries()) {
-      if (exp > now) active.add(id);
-      else localMutationExpiryRef.current.delete(id);
-    }
-    return active;
+  const markLocalReopenDecision = useCallback((decisionId: string) => {
+    pendingReopenDecisionIdsRef.current.add(decisionId);
+    recordOwnerReopenedDecision(decisionId);
   }, []);
 
   const dismissLiveAlert = useCallback((id: string) => {
@@ -592,16 +582,31 @@ export function WorkspaceProvider({
         // Surface calm on-screen (or background browser) alerts only for live updates after
         // initial hydration, never on first load or when both channels are disabled.
         if (prevSnapshot) {
+          const ignoredReopens = readOwnerReopenedDecisionIds();
+          for (const id of pendingReopenDecisionIdsRef.current) ignoredReopens.add(id);
+          // Clear pending in-tab reopen suppression once the server snapshot reflects `open`
+          for (const id of [...pendingReopenDecisionIdsRef.current]) {
+            const dec = nextSnapshot.decisions.find((d) => d.id === id);
+            if (!dec || dec.status === 'open') {
+              pendingReopenDecisionIdsRef.current.delete(id);
+            }
+          }
+
           const prefs = getAlertPrefs();
           if (prefs.screenEnabled || prefs.browserEnabled) {
             const incoming = detectWorkspaceAlerts(prevSnapshot, nextSnapshot, {
               samplesHidden: samplesHiddenRef.current,
-              ignoreEntityIds: activeLocalMutationIds(),
+              ignoreReopenDecisionIds: ignoredReopens,
               seenDedupeKeys: seenAlertKeysRef.current,
             });
             if (incoming.length > 0) {
               for (const alert of incoming) {
                 seenAlertKeysRef.current.add(alert.dedupeKey);
+                if (alert.absorbedDedupeKeys) {
+                  for (const key of alert.absorbedDedupeKeys) {
+                    seenAlertKeysRef.current.add(key);
+                  }
+                }
               }
               while (seenAlertKeysRef.current.size > 120) {
                 const oldest = seenAlertKeysRef.current.values().next().value;
@@ -624,7 +629,7 @@ export function WorkspaceProvider({
         return false;
       }
     },
-    [activeLocalMutationIds, setCachedDocHtml, syncLatestDocs],
+    [setCachedDocHtml, syncLatestDocs],
   );
 
   const loadDocumentHtml = useCallback(
@@ -1117,7 +1122,7 @@ export function WorkspaceProvider({
   const reopenDecision = useCallback(
     (decisionId: string) => {
       const now = new Date().toISOString();
-      markLocalMutation(decisionId);
+      markLocalReopenDecision(decisionId);
       setData((prev) => ({
         ...prev,
         decisions: prev.decisions.map((d): Decision =>
@@ -1141,13 +1146,13 @@ export function WorkspaceProvider({
             headers: { 'Content-Type': 'application/json' },
             body: '{}',
           }).then(() => {
-            markLocalMutation(decisionId);
+            markLocalReopenDecision(decisionId);
             return refreshFromServer();
           }),
         );
       }
     },
-    [markLocalMutation, pushToast, refreshFromServer, track],
+    [markLocalReopenDecision, pushToast, refreshFromServer, track],
   );
 
   const markProjectViewed = useCallback((projectId: string) => {

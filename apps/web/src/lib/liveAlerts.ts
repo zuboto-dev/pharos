@@ -1,11 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import type {
-  Decision,
-  Item,
-  PharosDocument,
-  Project,
-  WorkspaceData,
-} from '@pharos/schema';
+import type { Decision, Item, PharosDocument, Project, WorkspaceData } from '@pharos/schema';
 import { decisionHref, reportHref, taskHref } from '../components/ConnectedStrip';
 
 export type LiveAlertKind = 'decision' | 'comment' | 'report' | 'milestone' | 'summary';
@@ -13,6 +7,8 @@ export type LiveAlertKind = 'decision' | 'comment' | 'report' | 'milestone' | 's
 export interface LiveAlert {
   id: string;
   dedupeKey: string;
+  /** Additional dedupe keys absorbed into a burst summary card so they never re-fire later. */
+  absorbedDedupeKeys?: readonly string[];
   kind: LiveAlertKind;
   eyebrow: string;
   title: string;
@@ -29,6 +25,7 @@ export interface AlertPrefs {
 }
 
 export const ALERT_PREFS_KEY = 'pharos-v2-alert-prefs';
+export const OWNER_REOPENED_DECISIONS_KEY = 'pharos-v2-reopened-decisions';
 export const MAX_VISIBLE_LIVE_ALERTS = 3;
 
 const DEFAULT_ALERT_PREFS: AlertPrefs = {
@@ -38,6 +35,7 @@ const DEFAULT_ALERT_PREFS: AlertPrefs = {
 
 const DECISION_DURATION_MS = 12_000;
 const STANDARD_DURATION_MS = 8_500;
+const OWNER_REOPEN_TTL_MS = 60_000;
 
 const KIND_PRIORITY: Record<LiveAlertKind, number> = {
   decision: 0,
@@ -47,15 +45,80 @@ const KIND_PRIORITY: Record<LiveAlertKind, number> = {
   summary: 4,
 };
 
-/** Strips markdown link targets holding internal Pharos IDs so alert previews show only readable titles. */
-function cleanAlertSnippet(raw: string, maxChars = 110): string {
-  const cleaned = raw
-    .replace(/\[([^\]]+)\]\((?:prj|stg|itm|doc|file|dec|cmt)_[^)]+\)/gi, '$1')
-    .replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/gi, '$1')
+const RAW_PHAROS_ID_RE = /\b(?:prj|stg|itm|doc|file|dec|cmt)_[A-Za-z0-9_-]+\b/g;
+const TYPED_PHAROS_REF_RE =
+  /\b(?:project|stage|task|item|report|document|file|decision|comment):((?:prj|stg|itm|doc|file|dec|cmt)_[A-Za-z0-9_-]+)\b/gi;
+const INTERNAL_PHAROS_URL_RE =
+  /(?:https?:\/\/[^\s)]+)?\/projects\/(?:prj_[A-Za-z0-9_-]+|[^/\s)?#]+)(?:\/docs\/(?:doc_[A-Za-z0-9_-]+|[^/\s)?#]+))?(?:\?[^\s)]*)?(?:#[^\s)]*)?/gi;
+
+function buildTitleLookup(ws: WorkspaceData): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const p of ws.projects) map.set(p.id, p.name);
+  for (const s of ws.stages) map.set(s.id, s.title);
+  for (const i of ws.items) map.set(i.id, i.title);
+  for (const d of ws.documents) map.set(d.id, d.title);
+  for (const f of ws.files) map.set(f.id, f.name);
+  for (const dec of ws.decisions) map.set(dec.id, dec.title);
+  return map;
+}
+
+/**
+ * Removes raw internal Pharos IDs, typed ID references, and internal URLs from alert prose
+ * (resolving known workspace IDs to human-readable titles so raw IDs never surface on screen
+ * or in native notifications).
+ */
+export function sanitizeAlertText(
+  raw: string,
+  titleById: ReadonlyMap<string, string>,
+  maxChars = 110,
+): string {
+  const resolveId = (id: string): string => {
+    const found = titleById.get(id);
+    return found ? found.replace(RAW_PHAROS_ID_RE, '').trim() : '';
+  };
+
+  let text = raw
+    // 1. Markdown links: keep readable label unless label itself is an ID
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label: string, target: string) => {
+      const trimmedLabel = label.trim();
+      const targetIdMatch = target.match(RAW_PHAROS_ID_RE);
+      if (RAW_PHAROS_ID_RE.test(trimmedLabel)) {
+        RAW_PHAROS_ID_RE.lastIndex = 0;
+        const resolved = trimmedLabel.replace(RAW_PHAROS_ID_RE, (id) => resolveId(id)).trim();
+        if (resolved) return resolved;
+        if (targetIdMatch?.[0]) return resolveId(targetIdMatch[0]);
+        return '';
+      }
+      RAW_PHAROS_ID_RE.lastIndex = 0;
+      return trimmedLabel;
+    })
+    // 2. Typed references like `task:itm_123` or `report:doc_123`
+    .replace(TYPED_PHAROS_REF_RE, (_m, id: string) => resolveId(id))
+    // 3. Internal Pharos URLs carrying raw IDs in path or query params
+    .replace(INTERNAL_PHAROS_URL_RE, (url) => {
+      if (!RAW_PHAROS_ID_RE.test(url)) {
+        RAW_PHAROS_ID_RE.lastIndex = 0;
+        return url;
+      }
+      RAW_PHAROS_ID_RE.lastIndex = 0;
+      const matches = url.match(RAW_PHAROS_ID_RE) ?? [];
+      const mostSpecific = matches[matches.length - 1];
+      return mostSpecific ? resolveId(mostSpecific) : '';
+    })
+    // 4. Bare backticked or parenthesized or plain raw IDs
+    .replace(/`((?:prj|stg|itm|doc|file|dec|cmt)_[A-Za-z0-9_-]+)`/g, (_m, id: string) =>
+      resolveId(id),
+    )
+    .replace(/\(\s*(?:(?:prj|stg|itm|doc|file|dec|cmt)_[A-Za-z0-9_-]+)\s*\)/g, '')
+    .replace(RAW_PHAROS_ID_RE, (id) => resolveId(id))
+    .replace(/\(\s*\)/g, '')
+    .replace(/\s+([,.;:!?])/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
-  if (cleaned.length <= maxChars) return cleaned;
-  return `${cleaned.slice(0, maxChars - 1).trimEnd()}…`;
+
+  if (text.length <= maxChars) return text;
+  text = `${text.slice(0, maxChars - 1).trimEnd()}…`;
+  return text;
 }
 
 function isAddressedToOwner(comment: {
@@ -100,58 +163,68 @@ export function detectWorkspaceAlerts(
   next: WorkspaceData,
   opts?: {
     samplesHidden?: boolean;
-    ignoreEntityIds?: ReadonlySet<string>;
+    /** Decision IDs recently reopened by the owner (suppresses only the reopen transition, never replies). */
+    ignoreReopenDecisionIds?: ReadonlySet<string>;
     seenDedupeKeys?: ReadonlySet<string>;
     now?: number;
   },
 ): LiveAlert[] {
   const samplesHidden = Boolean(opts?.samplesHidden);
-  const ignored = opts?.ignoreEntityIds;
+  const ignoredReopens = opts?.ignoreReopenDecisionIds;
   const seenKeys = opts?.seenDedupeKeys;
   const now = opts?.now ?? Date.now();
 
+  const titleById = buildTitleLookup(next);
   const nextProjects = new Map(next.projects.map((p) => [p.id, p]));
   const prevItems = new Map<string, Item>(prev.items.map((i) => [i.id, i]));
   const prevDocs = new Map<string, PharosDocument>(prev.documents.map((d) => [d.id, d]));
   const prevDecisions = new Map<string, Decision>(prev.decisions.map((d) => [d.id, d]));
 
-  const raw: LiveAlert[] = [];
+  const cleanTitle = (raw: string, fallback: string) =>
+    sanitizeAlertText(raw, titleById, 120) || fallback;
+  const cleanProject = (project: Project | undefined) =>
+    project ? sanitizeAlertText(project.name, titleById, 80) || undefined : undefined;
+
+  const raw: Array<LiveAlert & { projectId: string }> = [];
   let seq = 0;
   const nextId = (prefix: string) => `${prefix}:${now}:${++seq}`;
 
-  // 1. New or reopened decisions waiting on the owner
+  // 1. New or reopened decisions waiting on the owner + owner-addressed decision comments
   for (const dec of next.decisions) {
-    if (ignored?.has(dec.id)) continue;
     const project = nextProjects.get(dec.projectId);
     if (shouldSkipProject(project, samplesHidden)) continue;
     const prevDec = prevDecisions.get(dec.id);
-    if (dec.status === 'open' && (!prevDec || prevDec.status !== 'open')) {
+    const isReopenTransition = Boolean(prevDec && prevDec.status !== 'open' && dec.status === 'open');
+    const isNewOpen = !prevDec && dec.status === 'open';
+    const suppressReopen = isReopenTransition && Boolean(ignoredReopens?.has(dec.id));
+
+    if ((isNewOpen || isReopenTransition) && !suppressReopen) {
       raw.push({
         id: nextId('dec'),
         dedupeKey: `decision:${dec.id}:${dec.updatedAt}`,
         kind: 'decision',
         eyebrow: 'Decision waiting',
-        title: dec.title,
-        projectName: project?.name,
+        title: cleanTitle(dec.title, 'Decision waiting for your input'),
+        projectName: cleanProject(project),
+        projectId: dec.projectId,
         href: decisionHref(dec),
         createdAt: now,
         durationMs: DECISION_DURATION_MS,
       });
     }
 
-    // Decision comments addressed to the owner
     const prevCommentIds = new Set((prevDec?.comments ?? []).map((c) => c.id));
     for (const cmt of dec.comments ?? []) {
-      if (prevCommentIds.has(cmt.id) || ignored?.has(cmt.id)) continue;
-      if (!isAddressedToOwner(cmt)) continue;
+      if (prevCommentIds.has(cmt.id) || !isAddressedToOwner(cmt)) continue;
       raw.push({
         id: nextId('cmt'),
         dedupeKey: `comment:${cmt.id}`,
         kind: 'comment',
-        eyebrow: `Note from ${cmt.author}`,
-        title: dec.title,
-        detail: cleanAlertSnippet(cmt.body),
-        projectName: project?.name,
+        eyebrow: `Note from ${sanitizeAlertText(cmt.author, titleById, 40) || 'Agent'}`,
+        title: cleanTitle(dec.title, 'Decision note'),
+        detail: sanitizeAlertText(cmt.body, titleById, 110) || undefined,
+        projectName: cleanProject(project),
+        projectId: dec.projectId,
         href: decisionHref(dec),
         createdAt: now,
         durationMs: STANDARD_DURATION_MS,
@@ -161,7 +234,7 @@ export function detectWorkspaceAlerts(
 
   // 2. New or content-updated reports + report comments addressed to the owner
   for (const doc of next.documents) {
-    if (doc.archivedAt || ignored?.has(doc.id)) continue;
+    if (doc.archivedAt) continue;
     const project = nextProjects.get(doc.projectId);
     if (shouldSkipProject(project, samplesHidden)) continue;
     const prevDoc = prevDocs.get(doc.id);
@@ -172,21 +245,24 @@ export function detectWorkspaceAlerts(
         dedupeKey: `report:${doc.id}:rev:${doc.revisionNumber ?? 1}`,
         kind: 'report',
         eyebrow: 'New report',
-        title: doc.title,
-        projectName: project?.name,
+        title: cleanTitle(doc.title, 'New report'),
+        projectName: cleanProject(project),
+        projectId: doc.projectId,
         href: reportHref(doc),
         createdAt: now,
         durationMs: STANDARD_DURATION_MS,
       });
     } else if (!prevDoc.archivedAt && docContentUpdated(prevDoc, doc)) {
-      const versionToken = doc.revisionNumber ?? doc.htmlHash ?? doc.lastContentUpdatedAt ?? doc.updatedAt;
+      const versionToken =
+        doc.revisionNumber ?? doc.htmlHash ?? doc.lastContentUpdatedAt ?? doc.updatedAt;
       raw.push({
         id: nextId('doc'),
         dedupeKey: `report:${doc.id}:upd:${versionToken}`,
         kind: 'report',
         eyebrow: 'Report updated',
-        title: doc.title,
-        projectName: project?.name,
+        title: cleanTitle(doc.title, 'Report updated'),
+        projectName: cleanProject(project),
+        projectId: doc.projectId,
         href: reportHref(doc),
         createdAt: now,
         durationMs: STANDARD_DURATION_MS,
@@ -195,16 +271,16 @@ export function detectWorkspaceAlerts(
 
     const prevCommentIds = new Set((prevDoc?.comments ?? []).map((c) => c.id));
     for (const cmt of doc.comments ?? []) {
-      if (prevCommentIds.has(cmt.id) || ignored?.has(cmt.id)) continue;
-      if (!isAddressedToOwner(cmt)) continue;
+      if (prevCommentIds.has(cmt.id) || !isAddressedToOwner(cmt)) continue;
       raw.push({
         id: nextId('cmt'),
         dedupeKey: `comment:${cmt.id}`,
         kind: 'comment',
-        eyebrow: `Note from ${cmt.author}`,
-        title: doc.title,
-        detail: cleanAlertSnippet(cmt.body),
-        projectName: project?.name,
+        eyebrow: `Note from ${sanitizeAlertText(cmt.author, titleById, 40) || 'Agent'}`,
+        title: cleanTitle(doc.title, 'Report note'),
+        detail: sanitizeAlertText(cmt.body, titleById, 110) || undefined,
+        projectName: cleanProject(project),
+        projectId: doc.projectId,
         href: `${reportHref(doc)}#comments`,
         createdAt: now,
         durationMs: STANDARD_DURATION_MS,
@@ -214,7 +290,7 @@ export function detectWorkspaceAlerts(
 
   // 3. Completed milestones + task comments addressed to the owner
   for (const item of next.items) {
-    if (item.archivedAt || ignored?.has(item.id)) continue;
+    if (item.archivedAt) continue;
     const project = nextProjects.get(item.projectId);
     if (shouldSkipProject(project, samplesHidden)) continue;
     const prevItem = prevItems.get(item.id);
@@ -229,8 +305,9 @@ export function detectWorkspaceAlerts(
         dedupeKey: `milestone:${item.id}:${item.doneAt ?? 'done'}`,
         kind: 'milestone',
         eyebrow: 'Milestone completed',
-        title: item.title,
-        projectName: project?.name,
+        title: cleanTitle(item.title, 'Milestone completed'),
+        projectName: cleanProject(project),
+        projectId: item.projectId,
         href: taskHref(item),
         createdAt: now,
         durationMs: STANDARD_DURATION_MS,
@@ -239,16 +316,16 @@ export function detectWorkspaceAlerts(
 
     const prevCommentIds = new Set((prevItem?.comments ?? []).map((c) => c.id));
     for (const cmt of item.comments ?? []) {
-      if (prevCommentIds.has(cmt.id) || ignored?.has(cmt.id)) continue;
-      if (!isAddressedToOwner(cmt)) continue;
+      if (prevCommentIds.has(cmt.id) || !isAddressedToOwner(cmt)) continue;
       raw.push({
         id: nextId('cmt'),
         dedupeKey: `comment:${cmt.id}`,
         kind: 'comment',
-        eyebrow: `Note from ${cmt.author}`,
-        title: item.title,
-        detail: cleanAlertSnippet(cmt.body),
-        projectName: project?.name,
+        eyebrow: `Note from ${sanitizeAlertText(cmt.author, titleById, 40) || 'Agent'}`,
+        title: cleanTitle(item.title, 'Task note'),
+        detail: sanitizeAlertText(cmt.body, titleById, 110) || undefined,
+        projectName: cleanProject(project),
+        projectId: item.projectId,
         href: taskHref(item),
         createdAt: now,
         durationMs: STANDARD_DURATION_MS,
@@ -261,24 +338,87 @@ export function detectWorkspaceAlerts(
 
   fresh.sort((a, b) => KIND_PRIORITY[a.kind] - KIND_PRIORITY[b.kind]);
 
-  // Burst coalescing: cap a single refresh burst to MAX_VISIBLE_LIVE_ALERTS cards
+  const stripInternal = ({ projectId: _pid, ...rest }: LiveAlert & { projectId: string }): LiveAlert =>
+    rest;
+
+  // Burst coalescing: cap a single refresh burst to MAX_VISIBLE_LIVE_ALERTS cards while
+  // preserving absorbed dedupe keys and routing accurately (never promising Inbox for milestones).
   if (fresh.length > MAX_VISIBLE_LIVE_ALERTS) {
-    const keep = fresh.slice(0, MAX_VISIBLE_LIVE_ALERTS - 1);
-    const extraCount = fresh.length - keep.length;
+    const keep = fresh.slice(0, MAX_VISIBLE_LIVE_ALERTS - 1).map(stripInternal);
+    const absorbed = fresh.slice(MAX_VISIBLE_LIVE_ALERTS - 1);
+    const absorbedDedupeKeys = absorbed.map((a) => a.dedupeKey);
+    const allInboxEligible = absorbed.every((a) => a.kind === 'decision' || a.kind === 'comment');
+    const uniqueProjects = new Set(absorbed.map((a) => a.projectId));
+    const singleProjectId = uniqueProjects.size === 1 ? [...uniqueProjects][0] : undefined;
+    const singleProject = singleProjectId ? nextProjects.get(singleProjectId) : undefined;
+
+    let href = '/';
+    let title = `+${absorbed.length} more updates across your workspace`;
+    if (allInboxEligible) {
+      href = '/inbox';
+      title = `+${absorbed.length} more updates in your Inbox`;
+    } else if (singleProjectId) {
+      href = `/projects/${encodeURIComponent(singleProjectId)}`;
+      const projLabel = cleanProject(singleProject);
+      title = projLabel
+        ? `+${absorbed.length} more updates in ${projLabel}`
+        : `+${absorbed.length} more project updates`;
+    }
+
     keep.push({
       id: nextId('sum'),
-      dedupeKey: `summary:${now}:${extraCount}`,
+      dedupeKey: `summary:${absorbedDedupeKeys.join('|')}`,
+      absorbedDedupeKeys,
       kind: 'summary',
       eyebrow: 'Workspace updates',
-      title: `+${extraCount} more updates in your Inbox`,
-      href: '/inbox',
+      title,
+      href,
       createdAt: now,
       durationMs: STANDARD_DURATION_MS,
     });
     return keep;
   }
 
-  return fresh;
+  return fresh.map(stripInternal);
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Cross-tab owner reopen suppression store (prevents sibling tabs from alerting on owner reopens)
+ * ---------------------------------------------------------------------------------------------- */
+
+function readReopenMap(): Record<string, number> {
+  try {
+    if (typeof window === 'undefined') return {};
+    const raw = window.localStorage.getItem(OWNER_REOPENED_DECISIONS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const now = Date.now();
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > now) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function recordOwnerReopenedDecision(decisionId: string): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const next = readReopenMap();
+    next[decisionId] = Date.now() + OWNER_REOPEN_TTL_MS;
+    window.localStorage.setItem(OWNER_REOPENED_DECISIONS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota / private-mode errors
+  }
+}
+
+export function readOwnerReopenedDecisionIds(): Set<string> {
+  return new Set(Object.keys(readReopenMap()));
 }
 
 /* ------------------------------------------------------------------------------------------------

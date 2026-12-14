@@ -42,7 +42,9 @@ function LiveAlertCard({
   onOpen: (alert: LiveAlert) => void;
   onDismiss: (id: string) => void;
 }) {
-  const [paused, setPaused] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const paused = hovered || focused;
   const remainingRef = useRef(alert.durationMs);
   const startedAtRef = useRef<number | null>(null);
   const onDismissRef = useRef(onDismiss);
@@ -73,12 +75,12 @@ function LiveAlertCard({
     <div
       data-live-alert={alert.kind}
       data-live-alert-id={alert.id}
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
-      onFocus={() => setPaused(true)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-          setPaused(false);
+          setFocused(false);
         }
       }}
       className="pointer-events-auto flex w-full items-start gap-2 rounded-box border border-l-2 p-2.5 ph-pop"
@@ -185,18 +187,20 @@ export function LiveAlertStack() {
     }
   }, [currentRoute, currentRouteWithHash, dismissLiveAlert, liveAlerts]);
 
-  if (!prefs.screenEnabled || liveAlerts.length === 0) return null;
+  const visibleAlerts = prefs.screenEnabled ? liveAlerts : [];
 
+  // Keep the polite live region permanently mounted (empty when idle) so screen readers
+  // always announce the very first incoming alert reliably.
   return (
     <section
       role="region"
       aria-label="Live notifications"
       aria-live="polite"
       aria-atomic="false"
-      data-live-alert-stack=""
+      data-live-alert-stack={visibleAlerts.length > 0 ? 'open' : 'empty'}
       className="pointer-events-none fixed top-15 right-4 left-4 z-50 flex flex-col items-end gap-2 sm:right-6 sm:left-auto sm:w-80"
     >
-      {liveAlerts.map((alert) => (
+      {visibleAlerts.map((alert) => (
         <LiveAlertCard
           key={alert.id}
           alert={alert}

@@ -28,6 +28,7 @@ import { CopiedIcon, useCopiedTick } from './CopyReferenceButton';
 import { FindBox, type FindContext } from './FindBox';
 import { FilePreviewDrawer } from './FilePreviewDrawer';
 import { InteractiveTour } from './InteractiveTour';
+import { LiveAlertStack } from './LiveAlertStack';
 import { ConnectionDot, WaitingCount, useConnectionState } from './Marks';
 import { OnboardingDemoBar } from './OnboardingDemoBar';
 import { PharosMark } from './PharosMark';
@@ -607,6 +608,7 @@ export function AppShell() {
       <OnboardingDemoBar sidebarPinned={showFull} />
       {pick.layer}
       <SidebarTreeLayer sidebarPinned={showFull} />
+      <LiveAlertStack />
 
       {/* Wordless confirmations: a mark on screen, the words only for screen readers and the tooltip.
           Bottom left of the page, just right of the sidebar: every side panel and drawer (decision,

@@ -1080,9 +1080,17 @@ export function WorkspaceProvider({
     const now = new Date().toISOString();
     setData((prev) => ({
       ...prev,
-      documents: prev.documents.map((d) => (d.id === docId ? { ...d, lastViewedAt: now } : d)),
+      documents: prev.documents.map((d) =>
+        d.id === docId
+          ? {
+              ...d,
+              lastViewedAt: now,
+              lastViewedRevision: d.revisionNumber ?? d.lastViewedRevision ?? 1,
+            }
+          : d,
+      ),
     }));
-    if (modeRef.current === 'server') {
+    if (modeRef.current === 'server' && !demoSandboxRef.current) {
       void fetch(`/api/documents/${encodeURIComponent(docId)}/seen`, {
         method: 'POST',
         keepalive: true,

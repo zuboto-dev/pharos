@@ -1,0 +1,1014 @@
+import { z } from 'zod';
+import {
+  cleanSectionTitle,
+  decodeHtmlEntities,
+  detachString,
+  findRawTextClose,
+  hashReportHtml,
+  isTagNameChar,
+  MAX_REPORT_SECTIONS,
+  parseOpenTag,
+} from './report-meta.js';
+
+export const ReportSectionChangeKindSchema = z.enum(['added', 'modified']);
+export type ReportSectionChangeKind = z.infer<typeof ReportSectionChangeKindSchema>;
+
+export const ReportSectionDiffSchema = z.object({
+  /** 0-based index into current report's extracted section list (matches collectSectionNodes() in iframe). */
+  sectionIndex: z.number().int().nonnegative(),
+  title: z.string().min(1),
+  kind: ReportSectionChangeKindSchema,
+  /** Number of newly added or edited blocks (text blocks + figures + standalone SVGs) in this section. */
+  changedBlockCount: z.number().int().nonnegative(),
+  /** Number of blocks present in the previous revision that were removed or replaced in this section. */
+  removedBlockCount: z.number().int().nonnegative().default(0),
+  /** FNV-1a fingerprints of added/edited text blocks inside a modified section (matched in the iframe bridge). */
+  changedBlockFingerprints: z.array(z.string().min(1)).default([]),
+  /** 0-based ordinals of changed `<figure>` elements inside this section (covers diagrams, charts, images). */
+  changedFigureIndices: z.array(z.number().int().nonnegative()).default([]),
+  /** 0-based ordinals of changed standalone `<svg>` elements (outside `<figure>`) inside this section. */
+  changedSvgIndices: z.array(z.number().int().nonnegative()).default([]),
+  /** Short plain-text preview (<= 160 chars) of the first added/edited block for tooltips and summaries. */
+  preview: z.string().optional(),
+});
+export type ReportSectionDiff = z.infer<typeof ReportSectionDiffSchema>;
+
+export const ReportRevisionDiffSchema = z.object({
+  fromRevision: z.number().int().positive(),
+  toRevision: z.number().int().positive(),
+  fromUpdatedAt: z.string().optional(),
+  toUpdatedAt: z.string().optional(),
+  hasChanges: z.boolean(),
+  titleChanged: z.boolean(),
+  previousTitle: z.string().optional(),
+  currentTitle: z.string().optional(),
+  takeawayChanged: z.boolean(),
+  previousTakeaway: z.string().optional(),
+  currentTakeaway: z.string().optional(),
+  /** True when content before the first section (e.g. headline, lead, KPI strip — or whole body if unsectioned) changed. */
+  introChanged: z.boolean(),
+  introChangedBlockCount: z.number().int().nonnegative().default(0),
+  introRemovedBlockCount: z.number().int().nonnegative().default(0),
+  introChangedBlockFingerprints: z.array(z.string().min(1)).default([]),
+  introChangedFigureIndices: z.array(z.number().int().nonnegative()).default([]),
+  introChangedSvgIndices: z.array(z.number().int().nonnegative()).default([]),
+  introPreview: z.string().optional(),
+  addedSections: z.number().int().nonnegative(),
+  modifiedSections: z.number().int().nonnegative(),
+  removedSections: z.array(z.string()).default([]),
+  sections: z.array(ReportSectionDiffSchema).default([]),
+});
+export type ReportRevisionDiff = z.infer<typeof ReportRevisionDiffSchema>;
+
+export const DocumentRevisionSummarySchema = z.object({
+  revisionNumber: z.number().int().positive(),
+  title: z.string().min(1),
+  summary: z.string().min(1),
+  takeaway: z.string().min(1),
+  htmlHash: z.string().min(1),
+  createdAt: z.string().min(1),
+  isCurrent: z.boolean().optional(),
+});
+export type DocumentRevisionSummary = z.infer<typeof DocumentRevisionSummarySchema>;
+
+export const DocumentRevisionsResponseSchema = z.object({
+  documentId: z.string().min(1),
+  currentRevision: z.number().int().positive(),
+  lastViewedRevision: z.number().int().positive().nullable(),
+  revisions: z.array(DocumentRevisionSummarySchema),
+});
+export type DocumentRevisionsResponse = z.infer<typeof DocumentRevisionsResponseSchema>;
+
+export const DocumentDiffResponseSchema = z.object({
+  documentId: z.string().min(1),
+  currentRevision: z.number().int().positive(),
+  lastViewedRevision: z.number().int().positive().nullable(),
+  diff: ReportRevisionDiffSchema,
+});
+export type DocumentDiffResponse = z.infer<typeof DocumentDiffResponseSchema>;
+
+// ── Internal DOM-free HTML section & block extractor ────────────────────────
+
+const MAX_DIFF_FINGERPRINTS_PER_SECTION = 80;
+const MAX_PREVIEW_CHARS = 160;
+
+const VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
+  'param', 'source', 'track', 'wbr',
+]);
+
+const HEADING_TAGS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+
+const SPACING_TAGS = new Set([
+  'br', 'td', 'th', 'div', 'p', 'li', 'dt', 'dd', 'tr',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'figcaption', 'summary',
+]);
+
+const LEAF_TEXT_BLOCK_TAGS = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'dt', 'dd', 'summary']);
+
+function isStaticHidden(attrs: Map<string, string>): boolean {
+  if (attrs.has('hidden')) return true;
+  if (attrs.get('aria-hidden')?.trim().toLowerCase() === 'true') return true;
+  const style = attrs.get('style');
+  if (style && /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(style)) {
+    return true;
+  }
+  return false;
+}
+
+function hasClassToken(attrs: Map<string, string>, token: string): boolean {
+  const cls = attrs.get('class');
+  if (!cls) return false;
+  return cls.split(/\s+/).includes(token);
+}
+
+/**
+ * Deterministic block text hash matching the bridge's `hashNormText()` verbatim.
+ */
+export function hashNormalizedBlockText(text: string): string {
+  const norm = text.replace(/\s+/g, ' ').trim();
+  return hashReportHtml(norm);
+}
+
+function normalizePlainText(raw: string): string {
+  return decodeHtmlEntities(raw).replace(/\s+/g, ' ').trim();
+}
+
+function truncatePreview(text: string): string | undefined {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return undefined;
+  const sliced = clean.length > MAX_PREVIEW_CHARS ? `${clean.slice(0, MAX_PREVIEW_CHARS - 1).trimEnd()}…` : clean;
+  return detachString(sliced);
+}
+
+/**
+ * Normalizes a `<figure>` or `<svg>` fragment for content comparison so cosmetic
+ * whitespace or compilation markers (`data-pharos-*-compiled`) never create false diffs.
+ */
+function normalizeMarkupDigest(rawFragment: string): string {
+  const stripped = rawFragment
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/\bdata-pharos-(?:diagram|chart)-compiled\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return hashReportHtml(stripped);
+}
+
+/** Extracts visible body content (excluding `<head>` when a full HTML document is supplied). */
+function extractBodySlice(html: string): string {
+  const len = html.length;
+  let i = 0;
+  let bodyStart = -1;
+  let bodyEnd = -1;
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) break;
+    if (html.startsWith('<!--', lt)) {
+      const endComment = html.indexOf('-->', lt + 4);
+      i = endComment === -1 ? len : endComment + 3;
+      continue;
+    }
+    if (lt + 1 < len && html.charCodeAt(lt + 1) === 47 /* '/' */) {
+      let k = lt + 2;
+      while (k < len && isTagNameChar(html.charCodeAt(k))) k++;
+      const closeName = html.slice(lt + 2, k).toLowerCase();
+      const gt = html.indexOf('>', k);
+      i = gt === -1 ? len : gt + 1;
+      if (closeName === 'body' && bodyStart !== -1) {
+        bodyEnd = lt;
+      }
+      continue;
+    }
+    const open = parseOpenTag(html, lt);
+    if (!open) {
+      i = lt + 1;
+      continue;
+    }
+    i = open.endIndex;
+    if (open.tagName === 'script' || open.tagName === 'style') {
+      if (!open.selfClosing) i = findRawTextClose(html, i, open.tagName).closeEnd;
+      continue;
+    }
+    if (open.tagName === 'body' && bodyStart === -1 && !open.selfClosing) {
+      bodyStart = open.endIndex;
+    }
+  }
+
+  if (bodyStart !== -1) {
+    return html.slice(bodyStart, bodyEnd === -1 ? len : bodyEnd);
+  }
+  return html;
+}
+
+interface SectionRange {
+  title: string;
+  start: number;
+  end: number;
+  isHeading: boolean;
+}
+
+interface ParsedSectionSlices {
+  introHtml: string;
+  sections: Array<{ index: number; title: string; html: string }>;
+}
+
+/**
+ * Splits a report's body HTML into an optional intro slice (before section 0, or whole body
+ * when unsectioned) plus ordered section slices matching `collectSectionNodes()` in the iframe.
+ */
+function splitReportIntoSections(html: string): ParsedSectionSlices {
+  const body = extractBodySlice(html);
+  const len = body.length;
+
+  const dataSections: SectionRange[] = [];
+  const openDataContainers: Array<{ tagName: string; depth: number; range: SectionRange }> = [];
+  const h2Sections: SectionRange[] = [];
+
+  let i = 0;
+  let navDepth = 0;
+  let headDepth = 0;
+  let hiddenTag: string | null = null;
+  let hiddenDepth = 0;
+
+  let h2Depth = 0;
+  let h2Start = -1;
+  let h2Chunks: string[] = [];
+
+  while (i < len) {
+    const lt = body.indexOf('<', i);
+    if (lt === -1) {
+      if (h2Depth > 0 && navDepth === 0 && headDepth === 0 && hiddenDepth === 0) {
+        h2Chunks.push(body.slice(i));
+      }
+      break;
+    }
+
+    if (lt > i && h2Depth > 0 && navDepth === 0 && headDepth === 0 && hiddenDepth === 0) {
+      h2Chunks.push(body.slice(i, lt));
+    }
+
+    if (body.startsWith('<!--', lt)) {
+      const endComment = body.indexOf('-->', lt + 4);
+      i = endComment === -1 ? len : endComment + 3;
+      continue;
+    }
+
+    // Closing tag
+    if (lt + 1 < len && body.charCodeAt(lt + 1) === 47 /* '/' */) {
+      let k = lt + 2;
+      while (k < len && isTagNameChar(body.charCodeAt(k))) k++;
+      const closeName = body.slice(lt + 2, k).toLowerCase();
+      const gt = body.indexOf('>', k);
+      const closeEnd = gt === -1 ? len : gt + 1;
+      i = closeEnd;
+
+      if (closeName === 'head' && headDepth > 0) {
+        headDepth--;
+        continue;
+      }
+      if (headDepth > 0) continue;
+
+      if (closeName === 'nav' && navDepth > 0) {
+        navDepth--;
+        continue;
+      }
+      if (hiddenDepth > 0 && closeName === hiddenTag) {
+        hiddenDepth--;
+        if (hiddenDepth === 0) hiddenTag = null;
+      }
+      if (closeName === 'h2' && h2Depth > 0) {
+        h2Depth--;
+        if (
+          h2Depth === 0 &&
+          navDepth === 0 &&
+          hiddenDepth === 0 &&
+          h2Start !== -1 &&
+          h2Sections.length < MAX_REPORT_SECTIONS
+        ) {
+          const title = cleanSectionTitle(h2Chunks.join(''));
+          if (title) {
+            h2Sections.push({ title, start: h2Start, end: len, isHeading: true });
+          }
+        }
+        if (h2Depth === 0) {
+          h2Chunks = [];
+          h2Start = -1;
+        }
+      }
+
+      // Close matching open data-section container(s)
+      for (let c = openDataContainers.length - 1; c >= 0; c--) {
+        const entry = openDataContainers[c]!;
+        if (entry.tagName === closeName) {
+          entry.depth--;
+          if (entry.depth <= 0) {
+            entry.range.end = closeEnd;
+            openDataContainers.splice(c, 1);
+          }
+          break;
+        }
+      }
+      continue;
+    }
+
+    // Declaration / PI
+    if (lt + 1 < len) {
+      const nextCh = body.charCodeAt(lt + 1);
+      if (nextCh === 33 /* '!' */ || nextCh === 63 /* '?' */) {
+        const gt = body.indexOf('>', lt + 2);
+        i = gt === -1 ? len : gt + 1;
+        continue;
+      }
+    }
+
+    const openTag = parseOpenTag(body, lt);
+    if (!openTag) {
+      if (h2Depth > 0 && navDepth === 0 && headDepth === 0 && hiddenDepth === 0) {
+        h2Chunks.push('<');
+      }
+      i = lt + 1;
+      continue;
+    }
+
+    i = openTag.endIndex;
+    const isVoid = openTag.selfClosing || VOID_TAGS.has(openTag.tagName);
+
+    if (openTag.tagName === 'script' || openTag.tagName === 'style') {
+      if (!openTag.selfClosing) {
+        i = findRawTextClose(body, i, openTag.tagName).closeEnd;
+      }
+      continue;
+    }
+
+    if (openTag.tagName === 'head') {
+      if (!isVoid) headDepth++;
+      continue;
+    }
+    if (headDepth > 0) continue;
+
+    if (openTag.tagName === 'nav') {
+      if (!isVoid) navDepth++;
+      continue;
+    }
+    if (navDepth > 0) continue;
+
+    // Track depth of nested same-tag elements inside open data-section containers
+    if (!isVoid) {
+      for (let c = openDataContainers.length - 1; c >= 0; c--) {
+        if (openDataContainers[c]!.tagName === openTag.tagName) {
+          openDataContainers[c]!.depth++;
+          break;
+        }
+      }
+    }
+
+    if (hiddenDepth > 0) {
+      if (!isVoid && openTag.tagName === hiddenTag) hiddenDepth++;
+      continue;
+    }
+
+    const tagHidden = isStaticHidden(openTag.attrs);
+    if (tagHidden) {
+      if (!isVoid) {
+        hiddenTag = openTag.tagName;
+        hiddenDepth = 1;
+      }
+      continue;
+    }
+
+    if (openTag.attrs.has('data-section') && dataSections.length < MAX_REPORT_SECTIONS) {
+      const title = cleanSectionTitle(openTag.attrs.get('data-section') ?? '');
+      if (title) {
+        const isHeading = HEADING_TAGS.has(openTag.tagName);
+        const range: SectionRange = {
+          title,
+          start: lt,
+          end: len,
+          isHeading,
+        };
+        dataSections.push(range);
+        if (!isHeading && !isVoid) {
+          openDataContainers.push({ tagName: openTag.tagName, depth: 1, range });
+        }
+      }
+    }
+
+    if (openTag.tagName === 'h2' && !isVoid) {
+      if (h2Depth === 0) {
+        h2Chunks = [];
+        h2Start = lt;
+      }
+      h2Depth++;
+    }
+  }
+
+  const chosen = dataSections.length > 0 ? dataSections : h2Sections;
+  // Finalize heading-anchored section ends to the start of the next section
+  for (let idx = 0; idx < chosen.length; idx++) {
+    const cur = chosen[idx]!;
+    if (cur.isHeading) {
+      cur.end = idx + 1 < chosen.length ? chosen[idx + 1]!.start : len;
+    }
+  }
+
+  const introHtml = chosen.length > 0 ? body.slice(0, chosen[0]!.start) : body;
+  const sections = chosen.map((sec, index) => ({
+    index,
+    title: sec.title,
+    html: body.slice(sec.start, Math.max(sec.start, sec.end)),
+  }));
+
+  return { introHtml, sections };
+}
+
+interface ExtractedBlocks {
+  /** Text block fingerprints in document order (p, li, tr, h1, h3, h4, blockquote, pre, dt, dd, summary, .kpi). */
+  textBlocks: Array<{ fingerprint: string; text: string }>;
+  /** `<figure>` digests in document order (0-based ordinal matches DOM `<figure>` elements inside the section). */
+  figureDigests: Array<{ index: number; digest: string; label?: string }>;
+  /** Standalone `<svg>` digests (outside `<figure>`) in document order. */
+  svgDigests: Array<{ index: number; digest: string }>;
+  /** Overall normalized content digest of the slice so even attribute/deletion-only edits are detected. */
+  contentDigest: string;
+}
+
+/**
+ * Extracts normalized logical blocks from an HTML slice (intro or single section)
+ * without requiring a DOM. Matches the iframe bridge's block matching algorithm 1:1.
+ */
+function extractBlocksFromSlice(sliceHtml: string): ExtractedBlocks {
+  const textBlocks: Array<{ fingerprint: string; text: string }> = [];
+  const figureDigests: Array<{ index: number; digest: string; label?: string }> = [];
+  const svgDigests: Array<{ index: number; digest: string }> = [];
+  const digestParts: string[] = [];
+
+  const len = sliceHtml.length;
+  let i = 0;
+  let navDepth = 0;
+  let hiddenTag: string | null = null;
+  let hiddenDepth = 0;
+
+  // Active atomic capture states
+  interface ActiveTextCapture {
+    kind: 'atomic' | 'li' | 'leaf';
+    tagName: string;
+    depth: number;
+    chunks: string[];
+    /** For `li`: depth inside nested `ul`/`ol` whose text is excluded from this `li`'s own fingerprint. */
+    nestedListDepth: number;
+  }
+  const textStack: ActiveTextCapture[] = [];
+
+  let figureDepth = 0;
+  let figureStart = -1;
+  let svgDepth = 0;
+  let svgStart = -1;
+
+  function activeAtomic(): boolean {
+    return textStack.some((t) => t.kind === 'atomic');
+  }
+
+  function appendTextChunk(chunk: string): void {
+    if (!chunk) return;
+    digestParts.push(chunk);
+    for (let s = 0; s < textStack.length; s++) {
+      const cap = textStack[s]!;
+      if (cap.kind === 'li' && cap.nestedListDepth > 0) continue;
+      cap.chunks.push(chunk);
+    }
+  }
+
+  function emitSpacing(tagName: string): void {
+    if (!SPACING_TAGS.has(tagName)) return;
+    digestParts.push(' ');
+    for (let s = 0; s < textStack.length; s++) {
+      const cap = textStack[s]!;
+      if (cap.kind === 'li' && cap.nestedListDepth > 0) continue;
+      cap.chunks.push(' ');
+    }
+  }
+
+  function finishTextCapture(cap: ActiveTextCapture): void {
+    const norm = normalizePlainText(cap.chunks.join(''));
+    if (!norm) return;
+    textBlocks.push({
+      fingerprint: hashNormalizedBlockText(norm),
+      text: detachString(norm),
+    });
+  }
+
+  while (i < len) {
+    const lt = sliceHtml.indexOf('<', i);
+    if (lt === -1) {
+      if (navDepth === 0 && hiddenDepth === 0 && figureDepth === 0 && svgDepth === 0) {
+        appendTextChunk(sliceHtml.slice(i));
+      }
+      break;
+    }
+
+    if (lt > i && navDepth === 0 && hiddenDepth === 0 && figureDepth === 0 && svgDepth === 0) {
+      appendTextChunk(sliceHtml.slice(i, lt));
+    }
+
+    if (sliceHtml.startsWith('<!--', lt)) {
+      const endComment = sliceHtml.indexOf('-->', lt + 4);
+      i = endComment === -1 ? len : endComment + 3;
+      continue;
+    }
+
+    // Closing tag
+    if (lt + 1 < len && sliceHtml.charCodeAt(lt + 1) === 47 /* '/' */) {
+      let k = lt + 2;
+      while (k < len && isTagNameChar(sliceHtml.charCodeAt(k))) k++;
+      const closeName = sliceHtml.slice(lt + 2, k).toLowerCase();
+      const gt = sliceHtml.indexOf('>', k);
+      const closeEnd = gt === -1 ? len : gt + 1;
+      i = closeEnd;
+
+      if (closeName === 'nav' && navDepth > 0) {
+        navDepth--;
+        continue;
+      }
+      if (navDepth > 0) continue;
+
+      if (hiddenDepth > 0) {
+        if (closeName === hiddenTag) {
+          hiddenDepth--;
+          if (hiddenDepth === 0) hiddenTag = null;
+        }
+        continue;
+      }
+
+      if (figureDepth > 0) {
+        if (closeName === 'figure') {
+          figureDepth--;
+          if (figureDepth === 0 && figureStart !== -1) {
+            const rawFig = sliceHtml.slice(figureStart, closeEnd);
+            const figDigest = normalizeMarkupDigest(rawFig);
+            const capMatch = /<figcaption\b[^>]*>([\s\S]*?)<\/figcaption>/i.exec(rawFig);
+            const capText = capMatch
+              ? normalizePlainText(capMatch[1]!.replace(/<[^>]+>/g, ' '))
+              : undefined;
+            figureDigests.push({
+              index: figureDigests.length,
+              digest: figDigest,
+              label: capText ? detachString(capText) : undefined,
+            });
+            digestParts.push(` [fig:${figDigest}] `);
+            figureStart = -1;
+          }
+        }
+        continue;
+      }
+
+      if (svgDepth > 0) {
+        if (closeName === 'svg') {
+          svgDepth--;
+          if (svgDepth === 0 && svgStart !== -1) {
+            const rawSvg = sliceHtml.slice(svgStart, closeEnd);
+            const sDigest = normalizeMarkupDigest(rawSvg);
+            svgDigests.push({ index: svgDigests.length, digest: sDigest });
+            digestParts.push(` [svg:${sDigest}] `);
+            svgStart = -1;
+          }
+        }
+        continue;
+      }
+
+      emitSpacing(closeName);
+
+      // Update nested list depth on ancestor `li` captures
+      if (closeName === 'ul' || closeName === 'ol') {
+        for (let s = 0; s < textStack.length; s++) {
+          const cap = textStack[s]!;
+          if (cap.kind === 'li' && cap.nestedListDepth > 0) {
+            cap.nestedListDepth--;
+          }
+        }
+      }
+
+      // Close matching top-most text capture
+      for (let s = textStack.length - 1; s >= 0; s--) {
+        const cap = textStack[s]!;
+        if (cap.tagName === closeName) {
+          cap.depth--;
+          if (cap.depth <= 0) {
+            textStack.splice(s, 1);
+            finishTextCapture(cap);
+          }
+          break;
+        }
+      }
+      continue;
+    }
+
+    // Declaration / PI
+    if (lt + 1 < len) {
+      const nextCh = sliceHtml.charCodeAt(lt + 1);
+      if (nextCh === 33 /* '!' */ || nextCh === 63 /* '?' */) {
+        const gt = sliceHtml.indexOf('>', lt + 2);
+        i = gt === -1 ? len : gt + 1;
+        continue;
+      }
+    }
+
+    const openTag = parseOpenTag(sliceHtml, lt);
+    if (!openTag) {
+      if (navDepth === 0 && hiddenDepth === 0 && figureDepth === 0 && svgDepth === 0) {
+        appendTextChunk('<');
+      }
+      i = lt + 1;
+      continue;
+    }
+
+    i = openTag.endIndex;
+    const isVoid = openTag.selfClosing || VOID_TAGS.has(openTag.tagName);
+
+    // Inside `<figure>` keep scanning tags (including `<script type="application/json">`) until `</figure>`
+    if (figureDepth > 0) {
+      if (openTag.tagName === 'script' || openTag.tagName === 'style') {
+        if (!openTag.selfClosing) i = findRawTextClose(sliceHtml, i, openTag.tagName).closeEnd;
+      } else if (openTag.tagName === 'figure' && !isVoid) {
+        figureDepth++;
+      }
+      continue;
+    }
+
+    if (svgDepth > 0) {
+      if (openTag.tagName === 'svg' && !isVoid) svgDepth++;
+      continue;
+    }
+
+    if (openTag.tagName === 'script' || openTag.tagName === 'style') {
+      if (!openTag.selfClosing) i = findRawTextClose(sliceHtml, i, openTag.tagName).closeEnd;
+      continue;
+    }
+
+    if (openTag.tagName === 'nav') {
+      if (!isVoid) navDepth++;
+      continue;
+    }
+    if (navDepth > 0) continue;
+
+    if (hiddenDepth > 0) {
+      if (!isVoid && openTag.tagName === hiddenTag) hiddenDepth++;
+      continue;
+    }
+
+    const tagHidden = isStaticHidden(openTag.attrs);
+    if (tagHidden) {
+      if (!isVoid) {
+        hiddenTag = openTag.tagName;
+        hiddenDepth = 1;
+      }
+      continue;
+    }
+
+    // Track standalone media attributes in contentDigest so swapped images/videos mark the section modified
+    if (openTag.tagName === 'img' || openTag.tagName === 'video' || openTag.tagName === 'audio') {
+      const src = openTag.attrs.get('src') ?? '';
+      const alt = openTag.attrs.get('alt') ?? '';
+      digestParts.push(` [${openTag.tagName}:${src}|${alt}] `);
+    }
+
+    if (openTag.tagName === 'figure' && !isVoid) {
+      figureDepth = 1;
+      figureStart = lt;
+      continue;
+    }
+
+    if (openTag.tagName === 'svg' && !isVoid) {
+      svgDepth = 1;
+      svgStart = lt;
+      continue;
+    }
+
+    emitSpacing(openTag.tagName);
+
+    // Track nested `ul`/`ol` inside `li`
+    if ((openTag.tagName === 'ul' || openTag.tagName === 'ol') && !isVoid) {
+      for (let s = 0; s < textStack.length; s++) {
+        if (textStack[s]!.kind === 'li') textStack[s]!.nestedListDepth++;
+      }
+    }
+
+    // Check if this tag opens a new block capture or nests inside an existing capture of the same tag
+    const inAtomic = activeAtomic();
+    const inLiOwn = textStack.some((t) => t.kind === 'li' && t.nestedListDepth === 0);
+
+    // Increment depth for matching ancestor captures (e.g. `<div>` inside `<div class="kpi">`)
+    let incrementedSameTag = false;
+    if (!isVoid) {
+      for (let s = textStack.length - 1; s >= 0; s--) {
+        if (textStack[s]!.tagName === openTag.tagName && !(openTag.tagName === 'li' && textStack[s]!.nestedListDepth > 0)) {
+          textStack[s]!.depth++;
+          incrementedSameTag = true;
+          break;
+        }
+      }
+    }
+    if (incrementedSameTag) continue;
+
+    if (isVoid || inAtomic) continue;
+
+    if (
+      openTag.tagName === 'tr' ||
+      openTag.tagName === 'pre' ||
+      openTag.tagName === 'blockquote' ||
+      (openTag.tagName === 'div' && hasClassToken(openTag.attrs, 'kpi'))
+    ) {
+      textStack.push({
+        kind: 'atomic',
+        tagName: openTag.tagName,
+        depth: 1,
+        chunks: [],
+        nestedListDepth: 0,
+      });
+      continue;
+    }
+
+    if (openTag.tagName === 'li') {
+      textStack.push({
+        kind: 'li',
+        tagName: 'li',
+        depth: 1,
+        chunks: [],
+        nestedListDepth: 0,
+      });
+      continue;
+    }
+
+    if (!inLiOwn && LEAF_TEXT_BLOCK_TAGS.has(openTag.tagName)) {
+      textStack.push({
+        kind: 'leaf',
+        tagName: openTag.tagName,
+        depth: 1,
+        chunks: [],
+        nestedListDepth: 0,
+      });
+    }
+  }
+
+  // Flush any unclosed captures cleanly
+  while (textStack.length > 0) {
+    finishTextCapture(textStack.pop()!);
+  }
+
+  const normalizedAll = normalizePlainText(digestParts.join(''));
+  return {
+    textBlocks,
+    figureDigests,
+    svgDigests,
+    contentDigest: hashReportHtml(normalizedAll),
+  };
+}
+
+interface SliceDiffResult {
+  changed: boolean;
+  changedBlockCount: number;
+  removedBlockCount: number;
+  changedBlockFingerprints: string[];
+  changedFigureIndices: number[];
+  changedSvgIndices: number[];
+  preview?: string;
+}
+
+function diffExtractedBlocks(prev: ExtractedBlocks, curr: ExtractedBlocks): SliceDiffResult {
+  const prevTextCounts = new Map<string, number>();
+  for (const b of prev.textBlocks) {
+    prevTextCounts.set(b.fingerprint, (prevTextCounts.get(b.fingerprint) ?? 0) + 1);
+  }
+
+  const changedFpSet = new Set<string>();
+  const changedBlockFingerprints: string[] = [];
+  let changedTextCount = 0;
+  let preview: string | undefined;
+
+  for (const b of curr.textBlocks) {
+    const remaining = prevTextCounts.get(b.fingerprint) ?? 0;
+    if (remaining > 0) {
+      prevTextCounts.set(b.fingerprint, remaining - 1);
+    } else {
+      changedTextCount++;
+      if (!preview) preview = truncatePreview(b.text);
+      if (
+        !changedFpSet.has(b.fingerprint) &&
+        changedBlockFingerprints.length < MAX_DIFF_FINGERPRINTS_PER_SECTION
+      ) {
+        changedFpSet.add(b.fingerprint);
+        changedBlockFingerprints.push(b.fingerprint);
+      }
+    }
+  }
+
+  let removedBlockCount = 0;
+  for (const count of prevTextCounts.values()) {
+    removedBlockCount += count;
+  }
+
+  // Compare figures using multiset of normalized digests
+  const prevFigCounts = new Map<string, number>();
+  for (const f of prev.figureDigests) {
+    prevFigCounts.set(f.digest, (prevFigCounts.get(f.digest) ?? 0) + 1);
+  }
+  const changedFigureIndices: number[] = [];
+  for (const f of curr.figureDigests) {
+    const remaining = prevFigCounts.get(f.digest) ?? 0;
+    if (remaining > 0) {
+      prevFigCounts.set(f.digest, remaining - 1);
+    } else {
+      changedFigureIndices.push(f.index);
+      if (!preview && f.label) preview = truncatePreview(f.label);
+    }
+  }
+  for (const count of prevFigCounts.values()) {
+    removedBlockCount += count;
+  }
+
+  // Compare standalone SVGs
+  const prevSvgCounts = new Map<string, number>();
+  for (const s of prev.svgDigests) {
+    prevSvgCounts.set(s.digest, (prevSvgCounts.get(s.digest) ?? 0) + 1);
+  }
+  const changedSvgIndices: number[] = [];
+  for (const s of curr.svgDigests) {
+    const remaining = prevSvgCounts.get(s.digest) ?? 0;
+    if (remaining > 0) {
+      prevSvgCounts.set(s.digest, remaining - 1);
+    } else {
+      changedSvgIndices.push(s.index);
+    }
+  }
+  for (const count of prevSvgCounts.values()) {
+    removedBlockCount += count;
+  }
+
+  const changedBlockCount =
+    changedTextCount + changedFigureIndices.length + changedSvgIndices.length;
+  const changed =
+    changedBlockCount > 0 ||
+    removedBlockCount > 0 ||
+    prev.contentDigest !== curr.contentDigest;
+
+  return {
+    changed,
+    changedBlockCount,
+    removedBlockCount,
+    changedBlockFingerprints,
+    changedFigureIndices,
+    changedSvgIndices,
+    preview,
+  };
+}
+
+function buildSectionKey(title: string, seenCounts: Map<string, number>): string {
+  const base = title.toLowerCase().replace(/\s+/g, ' ').trim();
+  const occ = (seenCounts.get(base) ?? 0) + 1;
+  seenCounts.set(base, occ);
+  return occ === 1 ? base : `${base}#${occ}`;
+}
+
+export interface ComputeReportRevisionDiffOptions {
+  fromRevision: number;
+  toRevision: number;
+  fromUpdatedAt?: string;
+  toUpdatedAt?: string;
+  previousTitle?: string;
+  currentTitle?: string;
+  previousTakeaway?: string;
+  currentTakeaway?: string;
+}
+
+/**
+ * Computes a deterministic, DOM-free structural diff between two HTML revisions of a report.
+ * Identifies added, modified, and removed sections plus exact block-level fingerprints so
+ * the report reader can highlight only what actually changed inside the sandboxed iframe.
+ */
+export function computeReportRevisionDiff(
+  previousHtml: string,
+  currentHtml: string,
+  opts: ComputeReportRevisionDiffOptions,
+): ReportRevisionDiff {
+  const prevTitle = opts.previousTitle?.trim();
+  const currTitle = opts.currentTitle?.trim();
+  const titleChanged = Boolean(prevTitle && currTitle && prevTitle !== currTitle);
+
+  const prevTakeaway = opts.previousTakeaway?.trim();
+  const currTakeaway = opts.currentTakeaway?.trim();
+  const takeawayChanged = Boolean(prevTakeaway && currTakeaway && prevTakeaway !== currTakeaway);
+
+  const prevParsed = splitReportIntoSections(previousHtml);
+  const currParsed = splitReportIntoSections(currentHtml);
+
+  const prevIntroBlocks = extractBlocksFromSlice(prevParsed.introHtml);
+  const currIntroBlocks = extractBlocksFromSlice(currParsed.introHtml);
+  const introDiff = diffExtractedBlocks(prevIntroBlocks, currIntroBlocks);
+
+  const prevSeen = new Map<string, number>();
+  const prevSectionMap = new Map<string, { title: string; blocks: ExtractedBlocks }>();
+  for (const sec of prevParsed.sections) {
+    const key = buildSectionKey(sec.title, prevSeen);
+    prevSectionMap.set(key, {
+      title: sec.title,
+      blocks: extractBlocksFromSlice(sec.html),
+    });
+  }
+
+  const currSeen = new Map<string, number>();
+  const matchedPrevKeys = new Set<string>();
+  const sections: ReportSectionDiff[] = [];
+  let addedSections = 0;
+  let modifiedSections = 0;
+
+  for (const sec of currParsed.sections) {
+    const key = buildSectionKey(sec.title, currSeen);
+    const prevSec = prevSectionMap.get(key);
+    const currBlocks = extractBlocksFromSlice(sec.html);
+
+    if (!prevSec) {
+      addedSections++;
+      const totalBlocks =
+        currBlocks.textBlocks.length +
+        currBlocks.figureDigests.length +
+        currBlocks.svgDigests.length;
+      const secTitleLower = sec.title.toLowerCase();
+      const previewBlock =
+        currBlocks.textBlocks.find((b) => b.text.toLowerCase() !== secTitleLower) ??
+        currBlocks.textBlocks[0];
+      const firstPreview = previewBlock?.text
+        ? truncatePreview(previewBlock.text)
+        : currBlocks.figureDigests.find((f) => f.label)?.label
+          ? truncatePreview(currBlocks.figureDigests.find((f) => f.label)!.label!)
+          : undefined;
+      sections.push({
+        sectionIndex: sec.index,
+        title: sec.title,
+        kind: 'added',
+        changedBlockCount: totalBlocks,
+        removedBlockCount: 0,
+        changedBlockFingerprints: [],
+        changedFigureIndices: [],
+        changedSvgIndices: [],
+        ...(firstPreview ? { preview: firstPreview } : {}),
+      });
+      continue;
+    }
+
+    matchedPrevKeys.add(key);
+    const secDiff = diffExtractedBlocks(prevSec.blocks, currBlocks);
+    if (secDiff.changed) {
+      modifiedSections++;
+      sections.push({
+        sectionIndex: sec.index,
+        title: sec.title,
+        kind: 'modified',
+        changedBlockCount: secDiff.changedBlockCount,
+        removedBlockCount: secDiff.removedBlockCount,
+        changedBlockFingerprints: secDiff.changedBlockFingerprints,
+        changedFigureIndices: secDiff.changedFigureIndices,
+        changedSvgIndices: secDiff.changedSvgIndices,
+        ...(secDiff.preview ? { preview: secDiff.preview } : {}),
+      });
+    }
+  }
+
+  const removedSections: string[] = [];
+  for (const [key, prevSec] of prevSectionMap.entries()) {
+    if (!matchedPrevKeys.has(key)) {
+      removedSections.push(prevSec.title);
+    }
+  }
+
+  const hasChanges =
+    titleChanged ||
+    takeawayChanged ||
+    introDiff.changed ||
+    sections.length > 0 ||
+    removedSections.length > 0;
+
+  return {
+    fromRevision: opts.fromRevision,
+    toRevision: opts.toRevision,
+    ...(opts.fromUpdatedAt ? { fromUpdatedAt: opts.fromUpdatedAt } : {}),
+    ...(opts.toUpdatedAt ? { toUpdatedAt: opts.toUpdatedAt } : {}),
+    hasChanges,
+    titleChanged,
+    ...(titleChanged && prevTitle ? { previousTitle: prevTitle } : {}),
+    ...(titleChanged && currTitle ? { currentTitle: currTitle } : {}),
+    takeawayChanged,
+    ...(takeawayChanged && prevTakeaway ? { previousTakeaway: prevTakeaway } : {}),
+    ...(takeawayChanged && currTakeaway ? { currentTakeaway: currTakeaway } : {}),
+    introChanged: introDiff.changed,
+    introChangedBlockCount: introDiff.changedBlockCount,
+    introRemovedBlockCount: introDiff.removedBlockCount,
+    introChangedBlockFingerprints: introDiff.changedBlockFingerprints,
+    introChangedFigureIndices: introDiff.changedFigureIndices,
+    introChangedSvgIndices: introDiff.changedSvgIndices,
+    ...(introDiff.preview ? { introPreview: introDiff.preview } : {}),
+    addedSections,
+    modifiedSections,
+    removedSections,
+    sections,
+  };
+}

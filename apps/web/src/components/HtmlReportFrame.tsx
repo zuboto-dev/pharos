@@ -4,6 +4,7 @@ import {
   normalizeVisualReportHtml,
   withPharosFrameStyle,
   type DocumentFieldValuesInput,
+  type ReportRevisionDiff,
 } from '@pharos/schema';
 import {
   clearPendingFields,
@@ -69,6 +70,46 @@ export function scrollPageByWheel(
 /** How often answers that could not be saved are sent again. */
 export const FIELD_RETRY_MS = 10_000;
 
+export interface ReportChangeTarget {
+  key: string;
+  label: string;
+  kind: 'added' | 'modified';
+  sectionIndex: number;
+  top: number;
+}
+
+export interface ReportChangeHighlightsConfig {
+  enabled: boolean;
+  diff: ReportRevisionDiff | null;
+}
+
+function parseChangeTargets(raw: unknown): ReportChangeTarget[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: ReportChangeTarget[] = [];
+  for (const item of raw.slice(0, 60)) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec.key !== 'string' ||
+      typeof rec.label !== 'string' ||
+      (rec.kind !== 'added' && rec.kind !== 'modified') ||
+      typeof rec.sectionIndex !== 'number' ||
+      typeof rec.top !== 'number' ||
+      !Number.isFinite(rec.top)
+    ) {
+      continue;
+    }
+    out.push({
+      key: rec.key,
+      label: rec.label,
+      kind: rec.kind,
+      sectionIndex: rec.sectionIndex,
+      top: rec.top,
+    });
+  }
+  return out;
+}
+
 interface HtmlReportFrameProps {
   html: string;
   /** Optional server-computed HTML content key (used when slim workspace omitted `html`). */
@@ -76,10 +117,17 @@ interface HtmlReportFrameProps {
   title: string;
   projectId?: string;
   documentId?: string;
+  /** When set, loads the sandboxed historical snapshot at `/reports/:docId/revisions/:revisionNumber` in read-only mode. */
+  revisionNumber?: number;
+  /** Disables interactive form field loading/saving inside the frame (automatically enabled when `revisionNumber` is set). */
+  readOnly?: boolean;
   version?: string;
+  /** Optional structural diff highlights synced into the report iframe via `pharos:highlight-changes`. */
+  changeHighlights?: ReportChangeHighlightsConfig | null;
   onSectionsChange?: (sections: ReportSection[]) => void;
   /** Answered and total fill-in fields across the report; `null` when it has none. */
   onFieldTotalsChange?: (totals: ReportFieldTotals | null) => void;
+  onChangeTargetsChange?: (targets: ReportChangeTarget[]) => void;
   onFrameElement?: (el: HTMLIFrameElement | null) => void;
   onFieldSaveStatusChange?: (status: FieldSaveStatus) => void;
   /** Opens a task the report points at on this page; without it the task opens on its map. */
@@ -103,12 +151,17 @@ export function HtmlReportFrame({
   title,
   projectId,
   documentId,
+  revisionNumber,
+  readOnly,
+  changeHighlights,
   onSectionsChange,
   onFieldTotalsChange,
+  onChangeTargetsChange,
   onFrameElement,
   onFieldSaveStatusChange,
   onOpenTask,
 }: HtmlReportFrameProps) {
+  const isReadOnly = Boolean(readOnly || revisionNumber !== undefined);
   const {
     data,
     theme,
@@ -129,6 +182,8 @@ export function HtmlReportFrame({
   onSectionsChangeRef.current = onSectionsChange;
   const onFieldTotalsChangeRef = useRef(onFieldTotalsChange);
   onFieldTotalsChangeRef.current = onFieldTotalsChange;
+  const onChangeTargetsChangeRef = useRef(onChangeTargetsChange);
+  onChangeTargetsChangeRef.current = onChangeTargetsChange;
   const onFieldSaveStatusChangeRef = useRef(onFieldSaveStatusChange);
   onFieldSaveStatusChangeRef.current = onFieldSaveStatusChange;
   const onOpenTaskRef = useRef(onOpenTask);
@@ -165,7 +220,9 @@ export function HtmlReportFrame({
     [html, title, useServerRoute],
   );
   const reportSrc = useServerRoute
-    ? `/reports/${encodeURIComponent(documentId!)}?h=${encodeURIComponent(htmlKey)}`
+    ? revisionNumber !== undefined
+      ? `/reports/${encodeURIComponent(documentId!)}/revisions/${revisionNumber}`
+      : `/reports/${encodeURIComponent(documentId!)}?h=${encodeURIComponent(htmlKey)}`
     : undefined;
 
   // A different report starts at the base height before its frame is drawn. Set later, the frame
@@ -181,15 +238,45 @@ export function HtmlReportFrame({
     iframeRef.current?.contentWindow?.postMessage({ type: 'pharos:theme', theme }, '*');
   };
 
+  const postChangeHighlights = useCallback(() => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    const diff = changeHighlights?.diff ?? null;
+    const enabled = Boolean(changeHighlights?.enabled && diff && !isReadOnly);
+    if (!enabled || !diff) {
+      win.postMessage({ type: 'pharos:highlight-changes', enabled: false }, '*');
+      return;
+    }
+    win.postMessage(
+      {
+        type: 'pharos:highlight-changes',
+        enabled: true,
+        introChanged: diff.introChanged,
+        introChangedBlockFingerprints: diff.introChangedBlockFingerprints,
+        introChangedFigureIndices: diff.introChangedFigureIndices,
+        introChangedSvgIndices: diff.introChangedSvgIndices,
+        sections: diff.sections.map((s) => ({
+          sectionIndex: s.sectionIndex,
+          title: s.title,
+          kind: s.kind,
+          changedBlockFingerprints: s.changedBlockFingerprints,
+          changedFigureIndices: s.changedFigureIndices,
+          changedSvgIndices: s.changedSvgIndices,
+        })),
+      },
+      '*',
+    );
+  }, [changeHighlights, isReadOnly]);
+
   const postSavedFields = useCallback(() => {
-    if (!documentId || !iframeRef.current?.contentWindow) return;
+    if (isReadOnly || !documentId || !iframeRef.current?.contentWindow) return;
     const doc = getDocument(documentId);
     const values: DocumentFieldValuesInput = {
       ...toPlainFieldValues(doc?.fieldValues),
       ...unsavedFieldsRef.current,
     };
     iframeRef.current.contentWindow.postMessage({ type: 'pharos:fields-values', values }, '*');
-  }, [documentId, getDocument]);
+  }, [documentId, getDocument, isReadOnly]);
 
   const docIdRef = useRef(documentId);
   docIdRef.current = documentId;
@@ -243,7 +330,7 @@ export function HtmlReportFrame({
 
   // Retry unsaved answers every 10 s and when the connection comes back
   useEffect(() => {
-    if (!documentId || connectionMode !== 'server' || demoSandbox) return;
+    if (isReadOnly || !documentId || connectionMode !== 'server' || demoSandbox) return;
     const retry = () => {
       if (Object.keys(unsavedFieldsRef.current).length > 0) sendPending(documentId, false);
     };
@@ -254,7 +341,7 @@ export function HtmlReportFrame({
       window.clearInterval(timer);
       window.removeEventListener('online', retry);
     };
-  }, [connectionMode, documentId, sendPending]);
+  }, [connectionMode, demoSandbox, documentId, isReadOnly, sendPending]);
 
   // Show the working sign again and clear stale sections whenever the actual iframe target changes.
   // Depend on `srcDocHtml` (empty when using `/reports/:docId`) rather than raw `html` so on-demand
@@ -270,12 +357,18 @@ export function HtmlReportFrame({
     frozenRef.current = false;
     onSectionsChangeRef.current?.([]);
     onFieldTotalsChangeRef.current?.(null);
+    onChangeTargetsChangeRef.current?.([]);
   }, [reportSrc, srcDocHtml]);
 
   useEffect(() => {
     postTheme();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [theme, reportSrc, srcDocHtml]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    postChangeHighlights();
+  }, [loaded, postChangeHighlights]);
 
   // Parent-side check: record when focus moves into this iframe (owner clicked inside the frame).
   useEffect(() => {
@@ -315,6 +408,7 @@ export function HtmlReportFrame({
         term?: string;
         sections?: unknown;
         fields?: unknown;
+        targets?: unknown;
         values?: unknown;
         src?: unknown;
         alt?: unknown;
@@ -363,14 +457,19 @@ export function HtmlReportFrame({
         const parsed = parseReportSections(msg.sections);
         if (parsed) {
           onSectionsChangeRef.current?.(parsed);
-          const totals = parseReportFieldTotals(msg.fields);
+          const totals = isReadOnly ? null : parseReportFieldTotals(msg.fields);
           onFieldTotalsChangeRef.current?.(totals);
-          if (documentId && !demoSandbox) saveCountedFields(documentId, htmlKey, totals?.keys ?? []);
+          if (!isReadOnly && documentId && !demoSandbox) {
+            saveCountedFields(documentId, htmlKey, totals?.keys ?? []);
+          }
         }
+      } else if (msg.type === 'pharos:change-targets') {
+        const targets = parseChangeTargets(msg.targets);
+        if (targets) onChangeTargetsChangeRef.current?.(targets);
       } else if (msg.type === 'pharos:fields-request') {
-        postSavedFields();
+        if (!isReadOnly) postSavedFields();
       } else if (msg.type === 'pharos:fields') {
-        if (!documentId) return;
+        if (isReadOnly || !documentId) return;
         // Answers count as the owner's only while the owner is in the frame (or left it under 2 s ago):
         // a report's own script cannot save values the owner never typed.
         const ownerInFrame =
@@ -417,9 +516,11 @@ export function HtmlReportFrame({
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, [
+    demoSandbox,
     documentId,
     getDocument,
     htmlKey,
+    isReadOnly,
     navigate,
     openFilePreview,
     postSavedFields,
@@ -440,6 +541,7 @@ export function HtmlReportFrame({
         onLoad={() => {
           setLoaded(true);
           postTheme();
+          postChangeHighlights();
         }}
         style={{ height: `${height}px`, opacity: loaded ? 1 : 0 }}
         className="block w-full border-0 bg-transparent transition-[height,opacity] duration-150"

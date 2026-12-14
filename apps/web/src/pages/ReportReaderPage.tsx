@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   CircleHelp,
+  History,
   Link2,
   List,
   Pin,
@@ -11,17 +12,29 @@ import {
   Tag,
 } from 'lucide-react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
-import { computeConnections, type Decision } from '@pharos/schema';
+import {
+  computeConnections,
+  type Decision,
+  type DocumentDiffResponse,
+  type DocumentRevisionsResponse,
+  type DocumentRevisionSummary,
+  type ReportRevisionDiff,
+  type ReportSectionDiff,
+} from '@pharos/schema';
 import { CommentThread } from '../components/CommentThread';
 import { ConnectedStrip, reportHref } from '../components/ConnectedStrip';
 import { CopyReferenceButton, copyToClipboard } from '../components/CopyReferenceButton';
 import { DecisionDetailsDrawer } from '../components/DecisionDetails';
 import { DecisionRow } from '../components/DecisionRow';
 import { useOpenFile } from '../components/FilePreviewDrawer';
-import { HtmlReportFrame } from '../components/HtmlReportFrame';
+import {
+  HtmlReportFrame,
+  type ReportChangeTarget,
+} from '../components/HtmlReportFrame';
 import { BoardOnReport } from '../components/map/views/board/BoardOnReport';
 import { OwnerMenu } from '../components/OwnerMenu';
 import { FillMark, WaitingCount } from '../components/Marks';
+import { ReportChangesBar } from '../components/ReportChangesBar';
 import { TaskDetailsDrawer } from '../components/TaskDetails';
 import { Spinner } from '../components/WorkingSign';
 import { projectCrumb } from '../components/ProjectHeader';
@@ -88,6 +101,26 @@ function SectionFillSlot({ section }: { section: ReportSection }) {
   );
 }
 
+/** Quiet square mark in the table of contents for a new or updated section. */
+function SectionChangeMark({ diff }: { diff: ReportSectionDiff }) {
+  const isAdded = diff.kind === 'added';
+  const label = isAdded ? 'New section' : 'Updated section';
+  return (
+    <span
+      title={label}
+      data-toc-section-change={diff.kind}
+      className="inline-flex h-3 w-3 shrink-0 items-center justify-center"
+    >
+      <span
+        className={isAdded ? 'inline-block h-1.5 w-1.5' : 'inline-block h-1.5 w-1.5 border'}
+        style={isAdded ? { background: 'var(--accent)' } : { borderColor: 'var(--accent)' }}
+        aria-hidden="true"
+      />
+      <span className="sr-only">{label}</span>
+    </span>
+  );
+}
+
 /** How long the copy-link button shows its tick. */
 const LINK_COPIED_MS = 1800;
 
@@ -147,8 +180,16 @@ function fieldTotalsEqual(a: ReportFieldTotals | null, b: ReportFieldTotals | nu
 
 export function ReportReaderPage() {
   const { projectId, docId } = useParams();
-  const { data, getProject, getDocument, togglePinDocument, markDocumentViewed, isPending } =
-    useWorkspace();
+  const {
+    data,
+    getProject,
+    getDocument,
+    togglePinDocument,
+    markDocumentViewed,
+    isPending,
+    connectionMode,
+    demoSandbox,
+  } = useWorkspace();
   const navigate = useNavigate();
 
   const [sections, setSections] = useState<ReportSection[]>([]);
@@ -172,7 +213,174 @@ export function ReportReaderPage() {
   const project = projectId ? getProject(projectId) : undefined;
   const doc = docId ? getDocument(docId) : undefined;
   const activeDocId = doc?.id;
+  const currentRevision = doc?.revisionNumber ?? 1;
+  const canFetchRevisions = Boolean(
+    activeDocId && connectionMode === 'server' && !demoSandbox && currentRevision > 1,
+  );
   const hasToc = sections.length >= 2;
+
+  // Report revision history & "What changed" highlight state
+  const [initialLastViewedRevision, setInitialLastViewedRevision] = useState<number | null>(
+    () => doc?.lastViewedRevision ?? null,
+  );
+  const [revisions, setRevisions] = useState<DocumentRevisionSummary[]>([]);
+  const [activeDiff, setActiveDiff] = useState<ReportRevisionDiff | null>(null);
+  const [loadingDiff, setLoadingDiff] = useState(false);
+  const [showChangesBar, setShowChangesBar] = useState(() =>
+    Boolean(doc?.lastViewedRevision != null && (doc.revisionNumber ?? 1) > doc.lastViewedRevision),
+  );
+  const [highlightsEnabled, setHighlightsEnabled] = useState(() =>
+    Boolean(doc?.lastViewedRevision != null && (doc.revisionNumber ?? 1) > doc.lastViewedRevision),
+  );
+  const [compareFromRevision, setCompareFromRevision] = useState<number | null>(null);
+  const [viewingRevision, setViewingRevision] = useState<number | null>(null);
+  const [changeTargets, setChangeTargets] = useState<ReportChangeTarget[]>([]);
+  const [activeJumpIndex, setActiveJumpIndex] = useState(-1);
+  const pendingPulseKeyRef = useRef<string | null>(null);
+  const trackedDocRef = useRef<{ id?: string; revision: number }>({
+    id: activeDocId,
+    revision: currentRevision,
+  });
+
+  // Reset revision state when switching reports, or surface live updates if a new revision arrives while reading
+  useEffect(() => {
+    const prev = trackedDocRef.current;
+    if (prev.id !== activeDocId) {
+      trackedDocRef.current = { id: activeDocId, revision: currentRevision };
+      const baseline = doc?.lastViewedRevision ?? null;
+      const unseen = baseline !== null && currentRevision > baseline;
+      setInitialLastViewedRevision(baseline);
+      setRevisions([]);
+      setActiveDiff(null);
+      setLoadingDiff(false);
+      setCompareFromRevision(null);
+      setViewingRevision(null);
+      setChangeTargets([]);
+      setActiveJumpIndex(-1);
+      setShowChangesBar(unseen);
+      setHighlightsEnabled(unseen);
+      return;
+    }
+    if (activeDocId && currentRevision > prev.revision) {
+      const priorRev = prev.revision;
+      trackedDocRef.current = { id: activeDocId, revision: currentRevision };
+      setInitialLastViewedRevision(priorRev);
+      setCompareFromRevision(null);
+      setViewingRevision(null);
+      setActiveJumpIndex(-1);
+      setShowChangesBar(true);
+      setHighlightsEnabled(true);
+    }
+  }, [activeDocId, currentRevision, doc?.lastViewedRevision]);
+
+  // Fetch compact revision metadata list whenever the report has > 1 revisions on the server
+  useEffect(() => {
+    if (!canFetchRevisions || !activeDocId) {
+      setRevisions([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    void fetch(`/api/documents/${encodeURIComponent(activeDocId)}/revisions`, {
+      signal: ctrl.signal,
+    })
+      .then((res) => (res.ok ? (res.json() as Promise<DocumentRevisionsResponse>) : null))
+      .then((json) => {
+        if (ctrl.signal.aborted || !json) return;
+        setRevisions(json.revisions);
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [activeDocId, canFetchRevisions, currentRevision]);
+
+  // Fetch structural diff whenever the "What changed" bar is open on the latest revision
+  useEffect(() => {
+    if (!canFetchRevisions || !activeDocId || !showChangesBar || viewingRevision !== null) {
+      setLoadingDiff(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    const params = new URLSearchParams();
+    const fromRev =
+      compareFromRevision ??
+      (initialLastViewedRevision !== null && initialLastViewedRevision < currentRevision
+        ? initialLastViewedRevision
+        : null);
+    if (fromRev !== null) params.set('from', String(fromRev));
+    params.set('to', String(currentRevision));
+    const qs = params.toString();
+    setLoadingDiff(true);
+    void fetch(`/api/documents/${encodeURIComponent(activeDocId)}/diff${qs ? `?${qs}` : ''}`, {
+      signal: ctrl.signal,
+    })
+      .then((res) => (res.ok ? (res.json() as Promise<DocumentDiffResponse>) : null))
+      .then((json) => {
+        if (ctrl.signal.aborted) return;
+        setActiveDiff(json?.diff ?? null);
+        setActiveJumpIndex(-1);
+        setLoadingDiff(false);
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setLoadingDiff(false);
+      });
+    return () => ctrl.abort();
+  }, [
+    activeDocId,
+    canFetchRevisions,
+    compareFromRevision,
+    currentRevision,
+    initialLastViewedRevision,
+    showChangesBar,
+    viewingRevision,
+  ]);
+
+  const isUnseenUpdate =
+    initialLastViewedRevision !== null && currentRevision > initialLastViewedRevision;
+
+  const changeHighlights = useMemo(
+    () =>
+      showChangesBar && viewingRevision === null && activeDiff
+        ? { enabled: highlightsEnabled, diff: activeDiff }
+        : { enabled: false, diff: null },
+    [activeDiff, highlightsEnabled, showChangesBar, viewingRevision],
+  );
+
+  const sectionDiffByIndex = useMemo(() => {
+    const map = new Map<number, ReportSectionDiff>();
+    if (!showChangesBar || !highlightsEnabled || viewingRevision !== null || !activeDiff) {
+      return map;
+    }
+    for (const secDiff of activeDiff.sections) {
+      map.set(secDiff.sectionIndex, secDiff);
+    }
+    return map;
+  }, [activeDiff, highlightsEnabled, showChangesBar, viewingRevision]);
+
+  const effectiveJumpTargets = useMemo<ReportChangeTarget[]>(() => {
+    if (!showChangesBar || viewingRevision !== null || !activeDiff?.hasChanges) return [];
+    if (changeTargets.length > 0) return changeTargets;
+    const fallback: ReportChangeTarget[] = [];
+    for (const secDiff of activeDiff.sections) {
+      const sec = sections[secDiff.sectionIndex];
+      if (!sec) continue;
+      fallback.push({
+        key: `sec:${secDiff.sectionIndex}`,
+        label: secDiff.title,
+        kind: secDiff.kind,
+        sectionIndex: secDiff.sectionIndex,
+        top: sec.top,
+      });
+    }
+    return fallback;
+  }, [activeDiff, changeTargets, sections, showChangesBar, viewingRevision]);
+
+  const handleChangeTargetsChange = useCallback((next: ReportChangeTarget[]) => {
+    setChangeTargets(next);
+    if (pendingPulseKeyRef.current && next.length > 0) {
+      const key = pendingPulseKeyRef.current;
+      pendingPulseKeyRef.current = null;
+      frameElRef.current?.contentWindow?.postMessage({ type: 'pharos:pulse-change', key }, '*');
+    }
+  }, []);
 
   // A link to the report's comments (…/docs/<id>#comments) lands on the thread
   const { hash } = useLocation();
@@ -352,6 +560,37 @@ export function ReportReaderPage() {
     [getScrollMetrics, sections],
   );
 
+  const jumpToNextChange = useCallback(() => {
+    if (effectiveJumpTargets.length === 0) return;
+    const wasEnabled = highlightsEnabled;
+    if (!wasEnabled) setHighlightsEnabled(true);
+    const nextIdx = (activeJumpIndex + 1) % effectiveJumpTargets.length;
+    const target = effectiveJumpTargets[nextIdx];
+    if (!target) return;
+    setActiveJumpIndex(nextIdx);
+    const metrics = getScrollMetrics();
+    if (metrics) {
+      const top = computeSectionScrollTarget({
+        iframeTop: metrics.iframeTop,
+        sectionTop: target.top,
+      });
+      const behavior = scrollBehavior();
+      if (metrics.scroller) {
+        metrics.scroller.scrollTo({ top, behavior });
+      } else {
+        window.scrollTo({ top, behavior });
+      }
+    }
+    if (wasEnabled) {
+      frameElRef.current?.contentWindow?.postMessage(
+        { type: 'pharos:pulse-change', key: target.key },
+        '*',
+      );
+    } else {
+      pendingPulseKeyRef.current = target.key;
+    }
+  }, [activeJumpIndex, effectiveJumpTargets, getScrollMetrics, highlightsEnabled]);
+
   // ?section=<title> (from a decision's details) opens the report at that section, once
   const [searchParams, setSearchParams] = useSearchParams();
   const sectionParam = searchParams.get('section');
@@ -529,6 +768,38 @@ export function ReportReaderPage() {
               </span>
             )}
 
+            {canFetchRevisions && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (viewingRevision !== null) {
+                    setViewingRevision(null);
+                    setShowChangesBar(true);
+                    return;
+                  }
+                  const nextOpen = !showChangesBar;
+                  setShowChangesBar(nextOpen);
+                  if (nextOpen) setHighlightsEnabled(true);
+                }}
+                aria-pressed={showChangesBar || viewingRevision !== null}
+                data-version-history-btn=""
+                title={
+                  isUnseenUpdate
+                    ? `Updated to v${currentRevision} since your last read — show what changed`
+                    : `Version v${currentRevision} — compare revisions and view history`
+                }
+                className="ph-icon-btn inline-flex items-center gap-1 border-[var(--line)] px-2 text-small font-semibold hover:border-[var(--line-strong)]"
+                style={
+                  showChangesBar || viewingRevision !== null || isUnseenUpdate
+                    ? { color: 'var(--accent)', borderColor: 'var(--accent)' }
+                    : undefined
+                }
+              >
+                <History className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="tabular">v{currentRevision}</span>
+              </button>
+            )}
+
             {hasToc && currentSection && (
               <div ref={tocMenuRef} className="relative xl:hidden">
                 <button
@@ -574,6 +845,7 @@ export function ReportReaderPage() {
                     <ol className="m-0 list-none space-y-0.5 p-0">
                       {sections.map((section, idx) => {
                         const isActive = idx === safeActiveIndex;
+                        const secDiff = sectionDiffByIndex.get(idx);
                         return (
                           <li key={`${idx}-${section.title}`}>
                             <button
@@ -596,6 +868,7 @@ export function ReportReaderPage() {
                                 {idx + 1}
                               </span>
                               <span className="min-w-0 flex-1 truncate">{section.title}</span>
+                              {secDiff && <SectionChangeMark diff={secDiff} />}
                               {fieldTotals && <SectionFillSlot section={section} />}
                             </button>
                           </li>
@@ -688,6 +961,37 @@ export function ReportReaderPage() {
               resetKey={doc.id}
             />
             <BoardOnReport doc={doc} />
+            {canFetchRevisions && (showChangesBar || viewingRevision !== null) && (
+              <ReportChangesBar
+                currentRevision={currentRevision}
+                initialLastViewedRevision={initialLastViewedRevision}
+                revisions={revisions}
+                diff={activeDiff}
+                loadingDiff={loadingDiff}
+                isUnseenUpdate={isUnseenUpdate && compareFromRevision === null}
+                highlightsEnabled={highlightsEnabled}
+                viewingRevision={viewingRevision}
+                jumpCount={effectiveJumpTargets.length}
+                activeJumpIndex={activeJumpIndex}
+                onToggleHighlights={() => setHighlightsEnabled((v) => !v)}
+                onJumpToNextChange={jumpToNextChange}
+                onSelectCompareFrom={(revNum) => {
+                  setViewingRevision(null);
+                  setCompareFromRevision(revNum);
+                  setShowChangesBar(true);
+                  setHighlightsEnabled(true);
+                }}
+                onSelectViewRevision={(revNum) => {
+                  setViewingRevision(revNum);
+                  setActiveJumpIndex(-1);
+                }}
+                onDismiss={() => {
+                  setShowChangesBar(false);
+                  setHighlightsEnabled(false);
+                  setViewingRevision(null);
+                }}
+              />
+            )}
             <section aria-label={doc.title}>
               <HtmlReportFrame
                 html={doc.html}
@@ -695,9 +999,13 @@ export function ReportReaderPage() {
                 title={doc.title}
                 projectId={project.id}
                 documentId={doc.id}
+                revisionNumber={viewingRevision ?? undefined}
+                readOnly={viewingRevision !== null}
                 version={doc.updatedAt}
+                changeHighlights={changeHighlights}
                 onSectionsChange={handleSectionsChange}
                 onFieldTotalsChange={handleFieldTotalsChange}
+                onChangeTargetsChange={handleChangeTargetsChange}
                 onFrameElement={handleFrameElement}
                 onFieldSaveStatusChange={handleFieldSaveStatusChange}
                 onOpenTask={openTaskPanel}
@@ -766,6 +1074,7 @@ export function ReportReaderPage() {
                 >
                   {sections.map((section, idx) => {
                     const isActive = idx === safeActiveIndex;
+                    const secDiff = sectionDiffByIndex.get(idx);
                     return (
                       <li key={`${idx}-${section.title}`}>
                         <button
@@ -787,6 +1096,7 @@ export function ReportReaderPage() {
                             {idx + 1}
                           </span>
                           <span className="min-w-0 flex-1 truncate">{section.title}</span>
+                          {secDiff && <SectionChangeMark diff={secDiff} />}
                           {fieldTotals && <SectionFillSlot section={section} />}
                         </button>
                       </li>

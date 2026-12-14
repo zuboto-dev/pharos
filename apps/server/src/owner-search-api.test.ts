@@ -916,6 +916,7 @@ describe('Owner escape hatches, backup cleanup, auth enforcement & zero surface 
         expect(tables).toEqual([
           'decisions',
           'document_field_values',
+          'document_revisions',
           'documents',
           'files',
           'item_comments',

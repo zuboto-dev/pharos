@@ -807,6 +807,47 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       return;
     }
 
+    // ── Sandboxed CSP Visual Report Revision Route (/reports/:docId/revisions/:revNum) ──
+    const reportRevisionMatch = pathname.match(/^\/reports\/([^/]+)\/revisions\/([^/]+)$/);
+    if (reportRevisionMatch && method === 'GET') {
+      if (!store.getDocumentRevisionHtml) {
+        sendJson(res, 501, {
+          error: 'Report revision history is not supported by this storage adapter',
+        });
+        return;
+      }
+      let docId: string;
+      try {
+        docId = decodeURIComponent(reportRevisionMatch[1]!);
+      } catch {
+        throw new PharosStoreError('Invalid percent-encoding in document ID', 400);
+      }
+      const rawRev = reportRevisionMatch[2]!.trim();
+      if (!/^\d+$/.test(rawRev)) {
+        throw new PharosStoreError('Revision number must be a positive integer', 400);
+      }
+      const revNum = Number.parseInt(rawRev, 10);
+      if (!Number.isSafeInteger(revNum) || revNum < 1) {
+        throw new PharosStoreError('Revision number must be a positive integer', 400);
+      }
+      const { title, html } = await store.getDocumentRevisionHtml(docId, revNum);
+      const normalizedHtml = normalizeVisualReportHtml(html, title);
+      await sendBodyMaybeGzip(
+        req,
+        res,
+        200,
+        {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': reportCspHeader,
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'Cache-Control': 'no-store',
+        },
+        withPharosFrameStyle(normalizedHtml),
+      );
+      return;
+    }
+
     // ── Sandboxed CSP Visual Report Route (/reports/:docId) ─────────────────
     const reportMatch = pathname.match(/^\/reports\/([^/]+)$/);
     if (reportMatch && method === 'GET') {
@@ -1010,6 +1051,65 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const rawWs = await store.getWorkspace(slim ? { slim: true } : undefined);
       const payload = slim ? slimWorkspaceFallback(rawWs) : rawWs;
       await sendJson(res, 200, payload, req);
+      return;
+    }
+
+    // ── Report Revisions & Structural Diff (HTTP-only, never MCP) ───────────
+    const docRevisionsMatch = pathname.match(/^\/api\/documents\/([^/]+)\/revisions$/);
+    if (docRevisionsMatch && method === 'GET') {
+      if (!store.listDocumentRevisions) {
+        sendJson(res, 501, {
+          error: 'Report revision history is not supported by this storage adapter',
+        });
+        return;
+      }
+      let docId: string;
+      try {
+        docId = decodeURIComponent(docRevisionsMatch[1]!);
+      } catch {
+        throw new PharosStoreError('Invalid percent-encoding in document ID', 400);
+      }
+      await sendJson(res, 200, await store.listDocumentRevisions(docId), req);
+      return;
+    }
+
+    const docDiffMatch = pathname.match(/^\/api\/documents\/([^/]+)\/diff$/);
+    if (docDiffMatch && method === 'GET') {
+      if (!store.getDocumentRevisionDiff) {
+        sendJson(res, 501, {
+          error: 'Report revision diff is not supported by this storage adapter',
+        });
+        return;
+      }
+      let docId: string;
+      try {
+        docId = decodeURIComponent(docDiffMatch[1]!);
+      } catch {
+        throw new PharosStoreError('Invalid percent-encoding in document ID', 400);
+      }
+      const parseRevParam = (name: string): number | undefined => {
+        const raw = url.searchParams.get(name);
+        if (raw === null || raw.trim() === '') return undefined;
+        if (!/^\d+$/.test(raw.trim())) {
+          throw new PharosStoreError(`${name} must be a positive integer`, 400);
+        }
+        const parsed = Number.parseInt(raw.trim(), 10);
+        if (!Number.isSafeInteger(parsed) || parsed < 1) {
+          throw new PharosStoreError(`${name} must be a positive integer`, 400);
+        }
+        return parsed;
+      };
+      const fromRevision = parseRevParam('from');
+      const toRevision = parseRevParam('to');
+      await sendJson(
+        res,
+        200,
+        await store.getDocumentRevisionDiff(docId, {
+          ...(fromRevision !== undefined ? { fromRevision } : {}),
+          ...(toRevision !== undefined ? { toRevision } : {}),
+        }),
+        req,
+      );
       return;
     }
 

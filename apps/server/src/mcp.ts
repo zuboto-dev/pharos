@@ -36,6 +36,8 @@ export interface CreatePharosMcpServerOptions {
 export const OWNER_READ_STATE_KEYS: ReadonlySet<string> = new Set([
   'lastViewedAt',
   'previousLastViewedAt',
+  'lastViewedRevision',
+  'previousLastViewedRevision',
 ]);
 
 function withoutOwnerReadState(key: string, value: unknown) {

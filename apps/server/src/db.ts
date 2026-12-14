@@ -53,6 +53,7 @@ import {
   WorkspaceDataSchema,
   computeProjectFolders,
   computeProjectProgress,
+  computeReportRevisionDiff,
   computeSubprojectRollup,
   extractBoardBlockFromHtml,
   extractReportReferences,
@@ -82,9 +83,12 @@ import {
   type DeclineDecisionInput,
   type DeferDecisionInput,
   type DocumentComment,
+  type DocumentDiffResponse,
   type DocumentFieldPrimitive,
   type DocumentFieldValuesInput,
   type DocumentFieldValuesMap,
+  type DocumentRevisionsResponse,
+  type DocumentRevisionSummary,
   type FileLocationType,
   type FilePreviewSection,
   type FileType,
@@ -138,6 +142,8 @@ import {
   PharosStoreError,
   type AttachFileOptions,
   type DeleteFileResult,
+  type DocumentRevisionHtmlResult,
+  type GetDocumentRevisionDiffOptions,
   type GetWorkspaceOptions,
   type InboxNoteRow,
   type PharosStorePort,
@@ -429,6 +435,15 @@ interface RawItemCommentRow {
   created_at: string;
 }
 
+const MAX_DOCUMENT_REVISIONS = 10;
+
+function stripPharosInjectedHeadAndBridge(html: string): string {
+  return html
+    .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?Content-Security-Policy["']?[^>]*>/gi, '')
+    .replace(/<script\b[^>]*data-pharos-bridge="1"[^>]*>[\s\S]*?<\/script>/gi, '')
+    .trim();
+}
+
 interface RawDocumentRow {
   id: string;
   project_id: string;
@@ -444,8 +459,22 @@ interface RawDocumentRow {
   comments_json: string;
   pinned: number;
   last_viewed_at: string | null;
+  revision_number?: number | null;
+  last_viewed_revision?: number | null;
+  last_content_updated_at?: string | null;
   archived_at?: string | null;
   updated_at: string;
+}
+
+interface RawDocumentRevisionRow {
+  document_id: string;
+  revision_number: number;
+  title: string;
+  summary: string;
+  takeaway: string;
+  html: string;
+  html_hash: string;
+  created_at: string;
 }
 
 interface RawDocumentFieldValueRow {
@@ -627,9 +656,25 @@ export class PharosStore implements PharosStorePort {
         comments_json TEXT NOT NULL DEFAULT '[]',
         pinned INTEGER NOT NULL DEFAULT 0,
         last_viewed_at TEXT,
+        revision_number INTEGER NOT NULL DEFAULT 1,
+        last_viewed_revision INTEGER,
+        last_content_updated_at TEXT,
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_documents_project ON documents(project_id, folder);
+
+      CREATE TABLE IF NOT EXISTS document_revisions (
+        document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        revision_number INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        takeaway TEXT NOT NULL,
+        html TEXT NOT NULL,
+        html_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (document_id, revision_number)
+      );
+      CREATE INDEX IF NOT EXISTS idx_document_revisions_doc ON document_revisions(document_id, revision_number DESC);
 
       CREATE TABLE IF NOT EXISTS document_field_values (
         document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
@@ -754,6 +799,22 @@ export class PharosStore implements PharosStorePort {
     // The owner can archive a report or a task: hidden by default, kept, and taken back
     ensureColumn('documents', 'archived_at', 'TEXT');
     ensureColumn('items', 'archived_at', 'TEXT');
+    // Report revision tracking & last-viewed revision pointer
+    ensureColumn('documents', 'revision_number', 'INTEGER NOT NULL DEFAULT 1');
+    ensureColumn('documents', 'last_viewed_revision', 'INTEGER');
+    ensureColumn('documents', 'last_content_updated_at', 'TEXT');
+    this.db.exec(`
+      UPDATE documents
+      SET last_content_updated_at = updated_at
+      WHERE last_content_updated_at IS NULL
+    `);
+    this.db.exec(`
+      UPDATE documents
+      SET last_viewed_revision = revision_number
+      WHERE last_viewed_at IS NOT NULL
+        AND last_viewed_revision IS NULL
+        AND last_viewed_at >= updated_at
+    `);
   }
 
   close(): void {
@@ -960,6 +1021,13 @@ export class PharosStore implements PharosStorePort {
       pinned: row.pinned === 1,
       ...(fieldValues && Object.keys(fieldValues).length > 0 ? { fieldValues } : {}),
       ...(row.last_viewed_at ? { lastViewedAt: row.last_viewed_at } : {}),
+      ...(row.revision_number != null && Number(row.revision_number) >= 1
+        ? { revisionNumber: Number(row.revision_number) }
+        : { revisionNumber: 1 }),
+      ...(row.last_viewed_revision != null && Number(row.last_viewed_revision) >= 1
+        ? { lastViewedRevision: Number(row.last_viewed_revision) }
+        : {}),
+      ...(row.last_content_updated_at ? { lastContentUpdatedAt: row.last_content_updated_at } : {}),
       ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
       updatedAt: row.updated_at,
     };
@@ -1141,7 +1209,8 @@ export class PharosStore implements PharosStorePort {
         .prepare(
           `SELECT id, project_id, folder, title, kind, summary, takeaway, certainty,
                   '' AS html, sources_json, warnings_json, comments_json, pinned,
-                  last_viewed_at, archived_at, updated_at
+                  last_viewed_at, revision_number, last_viewed_revision, last_content_updated_at,
+                  archived_at, updated_at
            FROM documents
            ORDER BY updated_at DESC, rowid DESC`,
         )
@@ -1155,7 +1224,8 @@ export class PharosStore implements PharosStorePort {
         .prepare(
           `SELECT id, project_id, folder, title, kind, summary, takeaway, certainty,
                   sources_json, warnings_json, comments_json, pinned,
-                  last_viewed_at, archived_at, updated_at, octet_length(html) AS html_bytes
+                  last_viewed_at, revision_number, last_viewed_revision, last_content_updated_at,
+                  archived_at, updated_at, octet_length(html) AS html_bytes
            FROM documents
            ORDER BY updated_at DESC, rowid DESC`,
         )
@@ -1261,6 +1331,7 @@ export class PharosStore implements PharosStorePort {
       this.db.exec(`
         DELETE FROM decisions;
         DELETE FROM requests;
+        DELETE FROM document_revisions;
         DELETE FROM document_field_values;
         DELETE FROM documents;
         DELETE FROM item_comments;
@@ -1388,8 +1459,12 @@ export class PharosStore implements PharosStorePort {
       }
 
       const insDoc = this.db.prepare(`
-        INSERT INTO documents (id, project_id, folder, title, kind, summary, takeaway, certainty, html, sources_json, warnings_json, comments_json, pinned, last_viewed_at, archived_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO documents (id, project_id, folder, title, kind, summary, takeaway, certainty, html, sources_json, warnings_json, comments_json, pinned, last_viewed_at, revision_number, last_viewed_revision, last_content_updated_at, archived_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      const insDocRev = this.db.prepare(`
+        INSERT OR REPLACE INTO document_revisions (document_id, revision_number, title, summary, takeaway, html, html_hash, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const insFieldVal = this.db.prepare(`
         INSERT INTO document_field_values (document_id, key, value_json, updated_at, updated_by)
@@ -1404,6 +1479,8 @@ export class PharosStore implements PharosStorePort {
                 takeaway: d.takeaway,
                 sourceFileIds: d.sourceFileIds,
               }).warnings;
+        const revNum = d.revisionNumber ?? 1;
+        const contentUpdatedAt = d.lastContentUpdatedAt ?? d.updatedAt;
         insDoc.run(
           d.id,
           d.projectId,
@@ -1419,8 +1496,21 @@ export class PharosStore implements PharosStorePort {
           JSON.stringify(d.comments ?? []),
           d.pinned ? 1 : 0,
           d.lastViewedAt ?? null,
+          revNum,
+          d.lastViewedRevision ?? null,
+          contentUpdatedAt,
           d.archivedAt ?? null,
           d.updatedAt,
+        );
+        insDocRev.run(
+          d.id,
+          revNum,
+          d.title,
+          d.summary,
+          d.takeaway,
+          normalizedHtml,
+          hashReportHtml(normalizedHtml),
+          contentUpdatedAt,
         );
         if (d.fieldValues) {
           for (const [key, entry] of Object.entries(d.fieldValues)) {
@@ -2844,7 +2934,10 @@ export class PharosStore implements PharosStorePort {
       const existingAny = input.id
         ? (this.db
             .prepare(
-              'SELECT id, project_id, pinned, kind, certainty, sources_json FROM documents WHERE id = ?',
+              `SELECT id, project_id, pinned, kind, certainty, sources_json,
+                      title, summary, takeaway, html, updated_at,
+                      revision_number, last_viewed_revision, last_content_updated_at
+               FROM documents WHERE id = ?`,
             )
             .get(input.id) as
             | {
@@ -2854,6 +2947,14 @@ export class PharosStore implements PharosStorePort {
                 kind: string;
                 certainty: string;
                 sources_json: string;
+                title: string;
+                summary: string;
+                takeaway: string;
+                html: string;
+                updated_at: string;
+                revision_number: number | null;
+                last_viewed_revision: number | null;
+                last_content_updated_at: string | null;
               }
             | undefined)
         : undefined;
@@ -2923,10 +3024,55 @@ export class PharosStore implements PharosStorePort {
         sourceFileIds,
       });
 
+      const nextHtmlHash = hashReportHtml(normalizedHtml);
+      let nextRevisionNumber = 1;
+      let nextContentUpdatedAt = now;
+      let shouldRecordRevision = true;
+
+      if (existing) {
+        const prevRevNum = Math.max(1, Number(existing.revision_number ?? 1));
+        const prevContentUpdatedAt = existing.last_content_updated_at ?? existing.updated_at;
+        // Backfill the prior revision snapshot if missing (e.g. first update of a pre-upgrade report)
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO document_revisions
+               (document_id, revision_number, title, summary, takeaway, html, html_hash, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            docId,
+            prevRevNum,
+            existing.title,
+            existing.summary,
+            existing.takeaway,
+            existing.html,
+            hashReportHtml(existing.html),
+            prevContentUpdatedAt,
+          );
+
+        const sameTitle = existing.title.trim() === input.title.trim();
+        const sameTakeaway = existing.takeaway.trim() === input.takeaway.trim();
+        const sameHtml =
+          existing.html === normalizedHtml ||
+          stripPharosInjectedHeadAndBridge(existing.html) ===
+            stripPharosInjectedHeadAndBridge(normalizedHtml);
+        const contentChanged = !(sameTitle && sameTakeaway && sameHtml);
+
+        if (contentChanged) {
+          nextRevisionNumber = prevRevNum + 1;
+          nextContentUpdatedAt = now;
+          shouldRecordRevision = true;
+        } else {
+          nextRevisionNumber = prevRevNum;
+          nextContentUpdatedAt = prevContentUpdatedAt;
+          shouldRecordRevision = false;
+        }
+      }
+
       this.db
         .prepare(
-          `INSERT INTO documents (id, project_id, folder, title, kind, summary, takeaway, certainty, html, sources_json, warnings_json, pinned, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO documents (id, project_id, folder, title, kind, summary, takeaway, certainty, html, sources_json, warnings_json, pinned, revision_number, last_content_updated_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              folder = excluded.folder,
              title = excluded.title,
@@ -2938,6 +3084,8 @@ export class PharosStore implements PharosStorePort {
              sources_json = excluded.sources_json,
              warnings_json = excluded.warnings_json,
              pinned = excluded.pinned,
+             revision_number = excluded.revision_number,
+             last_content_updated_at = excluded.last_content_updated_at,
              updated_at = excluded.updated_at`,
         )
         .run(
@@ -2953,8 +3101,40 @@ export class PharosStore implements PharosStorePort {
           JSON.stringify(sourceFileIds),
           JSON.stringify(lint.warnings),
           pinned,
+          nextRevisionNumber,
+          nextContentUpdatedAt,
           now,
         );
+
+      if (shouldRecordRevision) {
+        this.db
+          .prepare(
+            `INSERT INTO document_revisions
+               (document_id, revision_number, title, summary, takeaway, html, html_hash, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(document_id, revision_number) DO UPDATE SET
+               title = excluded.title,
+               summary = excluded.summary,
+               takeaway = excluded.takeaway,
+               html = excluded.html,
+               html_hash = excluded.html_hash,
+               created_at = excluded.created_at`,
+          )
+          .run(
+            docId,
+            nextRevisionNumber,
+            input.title,
+            input.summary,
+            input.takeaway,
+            normalizedHtml,
+            nextHtmlHash,
+            nextContentUpdatedAt,
+          );
+        this.pruneDocumentRevisionsTx(
+          docId,
+          existing?.last_viewed_revision != null ? Number(existing.last_viewed_revision) : null,
+        );
+      }
 
       if (input.fieldValues && Object.keys(input.fieldValues).length > 0) {
         const updatedBy = input.agent ?? 'agent';
@@ -4373,24 +4553,74 @@ export class PharosStore implements PharosStorePort {
     });
   }
 
+  private pruneDocumentRevisionsTx(docId: string, preserveRevision: number | null): void {
+    const revRows = this.db
+      .prepare(
+        'SELECT revision_number FROM document_revisions WHERE document_id = ? ORDER BY revision_number DESC',
+      )
+      .all(docId) as Array<{ revision_number: number }>;
+    if (revRows.length <= MAX_DOCUMENT_REVISIONS) return;
+    const keep = new Set<number>(
+      revRows.slice(0, MAX_DOCUMENT_REVISIONS).map((r) => Number(r.revision_number)),
+    );
+    if (preserveRevision != null && Number.isInteger(preserveRevision) && preserveRevision >= 1) {
+      keep.add(preserveRevision);
+    }
+    const delStmt = this.db.prepare(
+      'DELETE FROM document_revisions WHERE document_id = ? AND revision_number = ?',
+    );
+    for (const row of revRows) {
+      const revNum = Number(row.revision_number);
+      if (!keep.has(revNum)) {
+        delStmt.run(docId, revNum);
+      }
+    }
+  }
+
   markDocumentViewed(docId: string): {
     documentId: string;
     projectId: string;
     previousLastViewedAt: string | null;
     lastViewedAt: string;
+    previousLastViewedRevision: number | null;
+    lastViewedRevision: number;
   } {
-    const row = this.db.prepare('SELECT * FROM documents WHERE id = ?').get(docId) as
-      RawDocumentRow | undefined;
-    if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
-    const previousLastViewedAt = row.last_viewed_at ?? null;
-    const now = nowIso();
-    this.db.prepare('UPDATE documents SET last_viewed_at = ? WHERE id = ?').run(now, docId);
-    return {
-      documentId: docId,
-      projectId: row.project_id,
-      previousLastViewedAt,
-      lastViewedAt: now,
-    };
+    return this.withTransaction(() => {
+      const row = this.db
+        .prepare(
+          'SELECT id, project_id, last_viewed_at, revision_number, last_viewed_revision FROM documents WHERE id = ?',
+        )
+        .get(docId) as
+        | {
+            id: string;
+            project_id: string;
+            last_viewed_at: string | null;
+            revision_number: number | null;
+            last_viewed_revision: number | null;
+          }
+        | undefined;
+      if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
+      const previousLastViewedAt = row.last_viewed_at ?? null;
+      const previousLastViewedRevision =
+        row.last_viewed_revision != null ? Number(row.last_viewed_revision) : null;
+      const currentRevision = Math.max(1, Number(row.revision_number ?? 1));
+      const now = nowIso();
+      this.db
+        .prepare(
+          'UPDATE documents SET last_viewed_at = ?, last_viewed_revision = ? WHERE id = ?',
+        )
+        .run(now, currentRevision, docId);
+      // Tidy any previously pinned revision row once the owner catches up to latest
+      this.pruneDocumentRevisionsTx(docId, currentRevision);
+      return {
+        documentId: docId,
+        projectId: row.project_id,
+        previousLastViewedAt,
+        lastViewedAt: now,
+        previousLastViewedRevision,
+        lastViewedRevision: currentRevision,
+      };
+    });
   }
 
   private upsertFieldValuesTx(
@@ -4506,6 +4736,278 @@ export class PharosStore implements PharosStorePort {
     return {
       title: row.title,
       html: normalizeVisualReportHtml(row.html, row.title),
+    };
+  }
+
+  listDocumentRevisions(docId: string): DocumentRevisionsResponse {
+    const doc = this.db
+      .prepare(
+        `SELECT id, title, summary, takeaway, html, revision_number, last_viewed_revision,
+                last_content_updated_at, updated_at
+         FROM documents WHERE id = ?`,
+      )
+      .get(docId) as
+      | {
+          id: string;
+          title: string;
+          summary: string;
+          takeaway: string;
+          html: string;
+          revision_number: number | null;
+          last_viewed_revision: number | null;
+          last_content_updated_at: string | null;
+          updated_at: string;
+        }
+      | undefined;
+    if (!doc) throw new PharosStoreError(`Document not found: ${docId}`, 404);
+
+    const currentRevision = Math.max(1, Number(doc.revision_number ?? 1));
+    const lastViewedRevision =
+      doc.last_viewed_revision != null && Number(doc.last_viewed_revision) >= 1
+        ? Number(doc.last_viewed_revision)
+        : null;
+
+    const revRows = this.db
+      .prepare(
+        `SELECT revision_number, title, summary, takeaway, html_hash, created_at
+         FROM document_revisions
+         WHERE document_id = ?
+         ORDER BY revision_number DESC`,
+      )
+      .all(docId) as Array<{
+      revision_number: number;
+      title: string;
+      summary: string;
+      takeaway: string;
+      html_hash: string;
+      created_at: string;
+    }>;
+
+    const revisions: DocumentRevisionSummary[] =
+      revRows.length > 0
+        ? revRows.map((r) => ({
+            revisionNumber: Number(r.revision_number),
+            title: r.title,
+            summary: r.summary,
+            takeaway: r.takeaway,
+            htmlHash: r.html_hash,
+            createdAt: r.created_at,
+            ...(Number(r.revision_number) === currentRevision ? { isCurrent: true } : {}),
+          }))
+        : [
+            {
+              revisionNumber: currentRevision,
+              title: doc.title,
+              summary: doc.summary,
+              takeaway: doc.takeaway,
+              htmlHash: hashReportHtml(doc.html),
+              createdAt: doc.last_content_updated_at ?? doc.updated_at,
+              isCurrent: true,
+            },
+          ];
+
+    return {
+      documentId: docId,
+      currentRevision,
+      lastViewedRevision,
+      revisions,
+    };
+  }
+
+  getDocumentRevisionHtml(docId: string, revisionNumber: number): DocumentRevisionHtmlResult {
+    if (!Number.isInteger(revisionNumber) || revisionNumber < 1) {
+      throw new PharosStoreError('Revision number must be a positive integer', 400);
+    }
+    const doc = this.db
+      .prepare(
+        'SELECT id, title, html, revision_number, last_content_updated_at, updated_at FROM documents WHERE id = ?',
+      )
+      .get(docId) as
+      | {
+          id: string;
+          title: string;
+          html: string;
+          revision_number: number | null;
+          last_content_updated_at: string | null;
+          updated_at: string;
+        }
+      | undefined;
+    if (!doc) throw new PharosStoreError(`Document not found: ${docId}`, 404);
+
+    const rev = this.db
+      .prepare(
+        `SELECT revision_number, title, html, created_at
+         FROM document_revisions
+         WHERE document_id = ? AND revision_number = ?`,
+      )
+      .get(docId, revisionNumber) as
+      | { revision_number: number; title: string; html: string; created_at: string }
+      | undefined;
+    if (rev) {
+      return {
+        documentId: docId,
+        revisionNumber: Number(rev.revision_number),
+        title: rev.title,
+        html: normalizeVisualReportHtml(rev.html, rev.title),
+        createdAt: rev.created_at,
+      };
+    }
+
+    const currentRevision = Math.max(1, Number(doc.revision_number ?? 1));
+    if (revisionNumber === currentRevision) {
+      return {
+        documentId: docId,
+        revisionNumber: currentRevision,
+        title: doc.title,
+        html: normalizeVisualReportHtml(doc.html, doc.title),
+        createdAt: doc.last_content_updated_at ?? doc.updated_at,
+      };
+    }
+
+    throw new PharosStoreError(`Revision v${revisionNumber} not found for document: ${docId}`, 404);
+  }
+
+  getDocumentRevisionDiff(
+    docId: string,
+    opts?: GetDocumentRevisionDiffOptions,
+  ): DocumentDiffResponse {
+    const doc = this.db
+      .prepare(
+        `SELECT id, title, takeaway, html, revision_number, last_viewed_revision,
+                last_content_updated_at, updated_at
+         FROM documents WHERE id = ?`,
+      )
+      .get(docId) as
+      | {
+          id: string;
+          title: string;
+          takeaway: string;
+          html: string;
+          revision_number: number | null;
+          last_viewed_revision: number | null;
+          last_content_updated_at: string | null;
+          updated_at: string;
+        }
+      | undefined;
+    if (!doc) throw new PharosStoreError(`Document not found: ${docId}`, 404);
+
+    const currentRevision = Math.max(1, Number(doc.revision_number ?? 1));
+    const lastViewedRevision =
+      doc.last_viewed_revision != null && Number(doc.last_viewed_revision) >= 1
+        ? Number(doc.last_viewed_revision)
+        : null;
+
+    const toRevision = opts?.toRevision ?? currentRevision;
+    if (!Number.isInteger(toRevision) || toRevision < 1) {
+      throw new PharosStoreError('to revision must be a positive integer', 400);
+    }
+
+    const availableRevNums = (
+      this.db
+        .prepare(
+          'SELECT revision_number FROM document_revisions WHERE document_id = ? ORDER BY revision_number DESC',
+        )
+        .all(docId) as Array<{ revision_number: number }>
+    ).map((r) => Number(r.revision_number));
+    if (!availableRevNums.includes(currentRevision)) {
+      availableRevNums.unshift(currentRevision);
+    }
+
+    let fromRevision: number;
+    if (opts?.fromRevision !== undefined) {
+      if (!Number.isInteger(opts.fromRevision) || opts.fromRevision < 1) {
+        throw new PharosStoreError('from revision must be a positive integer', 400);
+      }
+      fromRevision = opts.fromRevision;
+    } else if (
+      lastViewedRevision != null &&
+      lastViewedRevision < toRevision &&
+      availableRevNums.includes(lastViewedRevision)
+    ) {
+      fromRevision = lastViewedRevision;
+    } else {
+      const prior = availableRevNums.find((n) => n < toRevision);
+      fromRevision = prior ?? toRevision;
+    }
+
+    if (fromRevision > toRevision) {
+      throw new PharosStoreError('from revision must be less than or equal to to revision', 400);
+    }
+
+    const loadSnapshot = (revNum: number) => {
+      const revRow = this.db
+        .prepare(
+          `SELECT revision_number, title, takeaway, html, created_at
+           FROM document_revisions
+           WHERE document_id = ? AND revision_number = ?`,
+        )
+        .get(docId, revNum) as RawDocumentRevisionRow | undefined;
+      if (revRow) {
+        return {
+          revisionNumber: Number(revRow.revision_number),
+          title: revRow.title,
+          takeaway: revRow.takeaway,
+          html: revRow.html,
+          createdAt: revRow.created_at,
+        };
+      }
+      if (revNum === currentRevision) {
+        return {
+          revisionNumber: currentRevision,
+          title: doc.title,
+          takeaway: doc.takeaway,
+          html: doc.html,
+          createdAt: doc.last_content_updated_at ?? doc.updated_at,
+        };
+      }
+      throw new PharosStoreError(`Revision v${revNum} not found for document: ${docId}`, 404);
+    };
+
+    const toSnap = loadSnapshot(toRevision);
+    if (fromRevision === toRevision) {
+      return {
+        documentId: docId,
+        currentRevision,
+        lastViewedRevision,
+        diff: {
+          fromRevision,
+          toRevision,
+          fromUpdatedAt: toSnap.createdAt,
+          toUpdatedAt: toSnap.createdAt,
+          hasChanges: false,
+          titleChanged: false,
+          takeawayChanged: false,
+          introChanged: false,
+          introChangedBlockCount: 0,
+          introRemovedBlockCount: 0,
+          introChangedBlockFingerprints: [],
+          introChangedFigureIndices: [],
+          introChangedSvgIndices: [],
+          addedSections: 0,
+          modifiedSections: 0,
+          removedSections: [],
+          sections: [],
+        },
+      };
+    }
+
+    const fromSnap = loadSnapshot(fromRevision);
+    const diff = computeReportRevisionDiff(fromSnap.html, toSnap.html, {
+      fromRevision: fromSnap.revisionNumber,
+      toRevision: toSnap.revisionNumber,
+      fromUpdatedAt: fromSnap.createdAt,
+      toUpdatedAt: toSnap.createdAt,
+      previousTitle: fromSnap.title,
+      currentTitle: toSnap.title,
+      previousTakeaway: fromSnap.takeaway,
+      currentTakeaway: toSnap.takeaway,
+    });
+
+    return {
+      documentId: docId,
+      currentRevision,
+      lastViewedRevision,
+      diff,
     };
   }
 

@@ -138,8 +138,10 @@ function LiveAlertCard({
 }
 
 /**
- * Calm top-right on-screen alert cards for live agent activity (new/updated reports,
+ * Calm bottom-left on-screen alert cards for live agent activity (new/updated reports,
  * decisions waiting on the owner, completed milestones, and owner-addressed notes).
+ * Layered at z-30 (above page content and TopBar, below z-40 right-side drawers) so
+ * alerts never cover drawer action buttons at any viewport width.
  */
 export function LiveAlertStack({ sidebarPinned = false }: { sidebarPinned?: boolean }) {
   const { liveAlerts, dismissLiveAlert, clearLiveAlerts } = useWorkspace();
@@ -198,7 +200,7 @@ export function LiveAlertStack({ sidebarPinned = false }: { sidebarPinned?: bool
       aria-live="polite"
       aria-atomic="false"
       data-live-alert-stack={visibleAlerts.length > 0 ? 'open' : 'empty'}
-      className={`pointer-events-none fixed bottom-16 z-50 flex w-72 flex-col items-start gap-2 sm:w-80 ${
+      className={`pointer-events-none fixed bottom-16 z-30 flex w-72 flex-col items-start gap-2 sm:w-80 ${
         sidebarPinned ? 'left-65' : 'left-17'
       }`}
     >

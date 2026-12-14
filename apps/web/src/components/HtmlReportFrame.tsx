@@ -199,19 +199,12 @@ export function HtmlReportFrame({
   const unsavedFieldsRef = useRef<DocumentFieldValuesInput>({});
   const saveSeqRef = useRef(0);
   const bridgeDirtyRef = useRef(false);
-  const bridgeReadyRef = useRef(false);
+  const loadedFrameRef = useRef<{ frame: HTMLIFrameElement; ackKey: string } | null>(null);
+  const bridgeReadyFrameRef = useRef<{ frame: HTMLIFrameElement; ackKey: string } | null>(null);
   const liveAckSrcRef = useRef<string | null>(null);
   const flushRequestedAtRef = useRef(-Infinity);
   const flushWaitersRef = useRef<Map<number, () => void>>(new Map());
   const flushSeqRef = useRef(0);
-
-  const maybeAckLiveDisplayed = useCallback(() => {
-    if (activeTargetRef.current.readOnly || !loadedRef.current || !bridgeReadyRef.current) return;
-    const ackKey = `${activeTargetRef.current.src ?? 'srcdoc'}|${activeTargetRef.current.liveRevisionNumber ?? 1}`;
-    if (liveAckSrcRef.current === ackKey) return;
-    liveAckSrcRef.current = ackKey;
-    onLiveLoadedRef.current?.(activeTargetRef.current.liveRevisionNumber ?? 1);
-  }, []);
 
   const [height, setHeight] = useState(560);
   // Growth guard: a report whose content is sized to the frame (e.g. 100vh) would grow forever.
@@ -275,6 +268,27 @@ export function HtmlReportFrame({
   const activeDocumentId = activeTarget.documentId;
   const reportSrc = activeTarget.src;
   const activeHtmlKey = activeTarget.htmlKey;
+  const activeAckKey = `${reportSrc ?? `srcdoc:${activeHtmlKey}`}|${activeTarget.liveRevisionNumber ?? 1}`;
+  const activeAckKeyRef = useRef(activeAckKey);
+  activeAckKeyRef.current = activeAckKey;
+
+  const maybeAckLiveDisplayed = useCallback(() => {
+    const target = activeTargetRef.current;
+    const frame = iframeRef.current;
+    const ackKey = activeAckKeyRef.current;
+    if (target.readOnly || !frame) return;
+    if (
+      loadedFrameRef.current?.frame !== frame ||
+      loadedFrameRef.current?.ackKey !== ackKey ||
+      bridgeReadyFrameRef.current?.frame !== frame ||
+      bridgeReadyFrameRef.current?.ackKey !== ackKey
+    ) {
+      return;
+    }
+    if (liveAckSrcRef.current === ackKey) return;
+    liveAckSrcRef.current = ackKey;
+    onLiveLoadedRef.current?.(target.liveRevisionNumber ?? 1);
+  }, []);
 
   useEffect(() => {
     const cur = activeTargetRef.current;
@@ -295,8 +309,11 @@ export function HtmlReportFrame({
     };
 
     const win = iframeRef.current?.contentWindow;
+    const currentFrameLoaded = Boolean(
+      iframeRef.current && loadedFrameRef.current?.frame === iframeRef.current,
+    );
     const mustFlushOutgoing = Boolean(
-      srcChanged && !cur.readOnly && loadedRef.current && win && bridgeDirtyRef.current,
+      srcChanged && !cur.readOnly && currentFrameLoaded && win && bridgeDirtyRef.current,
     );
     if (!mustFlushOutgoing) {
       setActiveTarget(nextTarget);
@@ -459,11 +476,27 @@ export function HtmlReportFrame({
   // Depend on `srcDocHtml` (empty when using `/reports/:docId`) rather than raw `html` so on-demand
   // hydration of `doc.html` never resets `loaded` while the server iframe URL stays unchanged.
   useEffect(() => {
-    setLoaded(false);
-    loadedRef.current = false;
+    const frame = iframeRef.current;
+    const ackKey = activeAckKeyRef.current;
+    const currentAlreadyLoaded = Boolean(
+      frame && loadedFrameRef.current?.frame === frame && loadedFrameRef.current?.ackKey === ackKey,
+    );
+    setLoaded(currentAlreadyLoaded);
+    loadedRef.current = currentAlreadyLoaded;
+    if (!currentAlreadyLoaded) {
+      loadedFrameRef.current = null;
+    }
+    if (
+      !frame ||
+      bridgeReadyFrameRef.current?.frame !== frame ||
+      bridgeReadyFrameRef.current?.ackKey !== ackKey
+    ) {
+      bridgeReadyFrameRef.current = null;
+    }
     bridgeDirtyRef.current = false;
-    bridgeReadyRef.current = false;
-    liveAckSrcRef.current = null;
+    if (liveAckSrcRef.current !== ackKey) {
+      liveAckSrcRef.current = null;
+    }
     lastFrameFocusAtRef.current = -Infinity;
     // Each report measures itself from the start: a growth stop left by the previous report
     // would keep a long report shorter than its content (then it scrolls inside the frame).
@@ -539,11 +572,15 @@ export function HtmlReportFrame({
       // the report's own Pharos bridge has signaled readiness (HTTP 404/500 pages never run the bridge).
       if (
         !activeTargetRef.current.readOnly &&
+        iframeRef.current &&
         (msg.type === 'pharos:height' ||
           msg.type === 'pharos:sections' ||
           msg.type === 'pharos:fields-request')
       ) {
-        bridgeReadyRef.current = true;
+        bridgeReadyFrameRef.current = {
+          frame: iframeRef.current,
+          ackKey: activeAckKeyRef.current,
+        };
         maybeAckLiveDisplayed();
       }
       if (msg.type === 'pharos:wheel') {
@@ -676,15 +713,18 @@ export function HtmlReportFrame({
     <div className="relative" aria-busy={!loaded}>
       <ThinBar label="Loading report" active={!loaded} />
       <iframe
-        key={useServerRoute ? reportSrc : 'srcdoc'}
+        key={useServerRoute ? reportSrc : `srcdoc:${activeHtmlKey}`}
         ref={setFrameRef}
         title={title}
         src={reportSrc}
         srcDoc={useServerRoute ? undefined : srcDocHtml}
         sandbox="allow-scripts"
-        onLoad={() => {
+        onLoad={(e) => {
+          const el = e.currentTarget;
+          if (el !== iframeRef.current) return;
           setLoaded(true);
           loadedRef.current = true;
+          loadedFrameRef.current = { frame: el, ackKey: activeAckKey };
           postTheme();
           postChangeHighlights();
           maybeAckLiveDisplayed();

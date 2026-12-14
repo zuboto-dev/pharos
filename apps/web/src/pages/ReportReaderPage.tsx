@@ -256,6 +256,10 @@ export function ReportReaderPage() {
   hasExplicitRevisionRef.current = doc?.revisionNumber !== undefined;
   const viewingRevisionRef = useRef<number | null>(viewingRevision);
   viewingRevisionRef.current = viewingRevision;
+  const compareFromRevisionRef = useRef<number | null>(compareFromRevision);
+  compareFromRevisionRef.current = compareFromRevision;
+  const activeDiffFromRef = useRef<number | null>(activeDiff?.fromRevision ?? null);
+  activeDiffFromRef.current = activeDiff?.fromRevision ?? null;
   const trackedDocRef = useRef<{ id?: string; revision: number }>({
     id: activeDocId,
     revision: currentRevision,
@@ -325,11 +329,18 @@ export function ReportReaderPage() {
       .then((json) => {
         if (ctrl.signal.aborted || !json) return;
         setRevisions(json.revisions);
-        // If a live publish pruned an explicitly selected baseline, fall back cleanly
-        setCompareFromRevision((cur) => {
-          if (cur === null) return null;
-          return json.revisions.some((r) => r.revisionNumber === cur) ? cur : null;
-        });
+        const retained = new Set(json.revisions.map((r) => r.revisionNumber));
+        // If a live publish or another tab pruned an explicitly selected baseline, fall back cleanly;
+        // if an automatic comparison's baseline was pruned, re-fetch with fallback=1 so diff & selector agree.
+        if (compareFromRevisionRef.current !== null && !retained.has(compareFromRevisionRef.current)) {
+          setCompareFromRevision(null);
+        } else if (
+          compareFromRevisionRef.current === null &&
+          activeDiffFromRef.current !== null &&
+          !retained.has(activeDiffFromRef.current)
+        ) {
+          setDiffRetryNonce((n) => n + 1);
+        }
       })
       .catch(() => {});
     return () => ctrl.abort();
@@ -420,9 +431,11 @@ export function ReportReaderPage() {
       if (secDiff.titleKey) byTitleKey.set(secDiff.titleKey, secDiff);
       else byRawIndex.set(secDiff.sectionIndex, secDiff);
     }
+    const hasExplicitKeys = sections.some((s) => s.titleKey !== undefined);
     const seen = new Map<string, number>();
     sections.forEach((section, idx) => {
-      const key = section.titleKey || buildTocSectionKey(section.title, seen);
+      if (hasExplicitKeys && !section.titleKey) return;
+      const key = hasExplicitKeys ? section.titleKey! : buildTocSectionKey(section.title, seen);
       const hit = byTitleKey.get(key) ?? byRawIndex.get(idx);
       if (hit) map.set(idx, hit);
     });
@@ -432,10 +445,12 @@ export function ReportReaderPage() {
   const effectiveJumpTargets = useMemo<ReportChangeTarget[]>(() => {
     if (!showChangesBar || viewingRevision !== null || !activeDiff?.hasChanges) return [];
     if (changeTargets.length > 0) return changeTargets;
+    const hasExplicitKeys = sections.some((s) => s.titleKey !== undefined);
     const seen = new Map<string, number>();
     const tocByTitleKey = new Map<string, { idx: number; section: ReportSection }>();
     sections.forEach((section, idx) => {
-      const key = section.titleKey || buildTocSectionKey(section.title, seen);
+      if (hasExplicitKeys && !section.titleKey) return;
+      const key = hasExplicitKeys ? section.titleKey! : buildTocSectionKey(section.title, seen);
       tocByTitleKey.set(key, { idx, section });
     });
     const fallback: ReportChangeTarget[] = [];
@@ -463,7 +478,13 @@ export function ReportReaderPage() {
   );
   const selectedCompareFrom = useMemo(() => {
     if (compareFromRevision !== null) return compareFromRevision;
-    if (activeDiff?.fromRevision !== undefined) return activeDiff.fromRevision;
+    if (
+      activeDiff?.fromRevision !== undefined &&
+      (priorRevisions.length === 0 ||
+        priorRevisions.some((r) => r.revisionNumber === activeDiff.fromRevision))
+    ) {
+      return activeDiff.fromRevision;
+    }
     if (
       initialLastViewedRevision !== null &&
       initialLastViewedRevision < currentRevision &&

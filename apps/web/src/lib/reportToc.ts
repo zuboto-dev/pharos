@@ -92,11 +92,11 @@ export function parseReportSections(raw: unknown, sectionKeys?: unknown): Report
     const cleanTitle = title.replace(/\s+/g, ' ').trim().slice(0, MAX_SECTION_TITLE_CHARS);
     if (!cleanTitle) continue;
     const fields = parseSectionFieldCount((entry as { fields?: unknown }).fields);
-    const rawKey = keyList && typeof keyList[i] === 'string' && keyList[i] ? (keyList[i] as string) : undefined;
+    const rawKey = keyList && typeof keyList[i] === 'string' ? (keyList[i] as string) : undefined;
     out.push({
       title: cleanTitle,
       top,
-      ...(rawKey ? { titleKey: rawKey } : {}),
+      ...(rawKey !== undefined ? { titleKey: rawKey } : {}),
       ...(fields ? { fields } : {}),
     });
     if (out.length >= MAX_REPORT_SECTIONS) break;

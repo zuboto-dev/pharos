@@ -2324,7 +2324,7 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
       var hasStaticDivergence = false;
       for (var sk = 0; sk < sections.length; sk++) {
         var visKey = buildDomSectionKey(sections[sk].title, visSeen);
-        if (staticKeys.keyByVisibleIndex[sk] && staticKeys.keyByVisibleIndex[sk] !== visKey) {
+        if (staticKeys.keyByVisibleIndex[sk] !== visKey) {
           hasStaticDivergence = true;
           break;
         }

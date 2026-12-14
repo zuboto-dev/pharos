@@ -286,7 +286,16 @@ export function WorkspaceProvider({
   modeRef.current = connectionMode;
 
   const MAX_CLIENT_DOC_HTML_CACHE = 24;
-  const docHtmlCacheRef = useRef(new Map<string, { version: string; html: string }>());
+  interface CachedDocHtmlEntry {
+    version: string;
+    updatedAt: string;
+    htmlHash?: string;
+    html: string;
+    sectionTitles?: string[];
+    hasBoard?: boolean;
+    boardJson?: string;
+  }
+  const docHtmlCacheRef = useRef(new Map<string, CachedDocHtmlEntry>());
   const inFlightDocHtmlRef = useRef(new Map<string, Promise<string | null>>());
   const refreshSeqRef = useRef(0);
   const appliedRefreshSeqRef = useRef(0);
@@ -305,7 +314,15 @@ export function WorkspaceProvider({
     );
     for (const d of data.documents) {
       if (!d.htmlOmitted && d.html && docHtmlCacheRef.current.size < MAX_CLIENT_DOC_HTML_CACHE) {
-        docHtmlCacheRef.current.set(d.id, { version: d.htmlHash ?? d.updatedAt, html: d.html });
+        docHtmlCacheRef.current.set(d.id, {
+          version: d.htmlHash ?? d.updatedAt,
+          updatedAt: d.updatedAt,
+          ...(d.htmlHash ? { htmlHash: d.htmlHash } : {}),
+          html: d.html,
+          ...(d.sectionTitles ? { sectionTitles: d.sectionTitles } : {}),
+          ...(d.hasBoard ? { hasBoard: true } : {}),
+          ...(d.boardJson !== undefined ? { boardJson: d.boardJson } : {}),
+        });
       }
     }
   }
@@ -319,10 +336,10 @@ export function WorkspaceProvider({
     );
   }, []);
 
-  const setCachedDocHtml = useCallback((docId: string, version: string, html: string): void => {
+  const setCachedDocHtml = useCallback((docId: string, entry: CachedDocHtmlEntry): void => {
     const cache = docHtmlCacheRef.current;
     cache.delete(docId);
-    cache.set(docId, { version, html });
+    cache.set(docId, entry);
     while (cache.size > MAX_CLIENT_DOC_HTML_CACHE) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
@@ -361,16 +378,27 @@ export function WorkspaceProvider({
           if (!liveIds.has(cachedId)) cache.delete(cachedId);
         }
 
-        // First update cache entries against incoming snapshot metadata
+        // First reconcile cache entries against incoming snapshot metadata without allowing
+        // an older in-flight workspace snapshot to clobber a newer hydrated document.
         for (const doc of parsed.data.documents) {
           const version = doc.htmlHash ?? doc.updatedAt;
+          const hit = cache.get(doc.id);
+          if (hit && doc.updatedAt < hit.updatedAt) {
+            // Incoming snapshot is older than already-hydrated document: keep newer cached entry
+            continue;
+          }
           if (!doc.htmlOmitted && doc.html) {
-            setCachedDocHtml(doc.id, version, doc.html);
-          } else {
-            const hit = cache.get(doc.id);
-            if (hit && hit.version !== version) {
-              cache.delete(doc.id);
-            }
+            setCachedDocHtml(doc.id, {
+              version,
+              updatedAt: doc.updatedAt,
+              ...(doc.htmlHash ? { htmlHash: doc.htmlHash } : {}),
+              html: doc.html,
+              ...(doc.sectionTitles ? { sectionTitles: doc.sectionTitles } : {}),
+              ...(doc.hasBoard ? { hasBoard: true } : {}),
+              ...(doc.boardJson !== undefined ? { boardJson: doc.boardJson } : {}),
+            });
+          } else if (hit && hit.version !== version) {
+            cache.delete(doc.id);
           }
         }
 
@@ -378,6 +406,18 @@ export function WorkspaceProvider({
         const hydratedDocs = parsed.data.documents.map((doc) => {
           const version = doc.htmlHash ?? doc.updatedAt;
           const hit = cache.get(doc.id);
+          if (hit && doc.updatedAt < hit.updatedAt) {
+            return {
+              ...doc,
+              html: hit.html,
+              htmlOmitted: undefined,
+              updatedAt: hit.updatedAt,
+              ...(hit.htmlHash ? { htmlHash: hit.htmlHash } : {}),
+              ...(hit.sectionTitles ? { sectionTitles: hit.sectionTitles } : {}),
+              ...(hit.hasBoard ? { hasBoard: true } : {}),
+              ...(hit.boardJson !== undefined ? { boardJson: hit.boardJson } : {}),
+            };
+          }
           if (hit && hit.version === version) {
             return { ...doc, html: hit.html, htmlOmitted: undefined };
           }
@@ -440,21 +480,27 @@ export function WorkspaceProvider({
             return null;
           }
 
-          setCachedDocHtml(hydrated.id, fetchedVersion, hydrated.html);
+          setCachedDocHtml(hydrated.id, {
+            version: fetchedVersion,
+            updatedAt: hydrated.updatedAt,
+            ...(hydrated.htmlHash ? { htmlHash: hydrated.htmlHash } : {}),
+            html: hydrated.html,
+            ...(hydrated.sectionTitles ? { sectionTitles: hydrated.sectionTitles } : {}),
+            ...(hydrated.hasBoard ? { hasBoard: true } : {}),
+            ...(hydrated.boardJson !== undefined ? { boardJson: hydrated.boardJson } : {}),
+          });
           latestDocVersionsRef.current?.set(hydrated.id, {
             updatedAt: hydrated.updatedAt,
             ...(hydrated.htmlHash ? { htmlHash: hydrated.htmlHash } : {}),
           });
 
-          // Pure updater: reconciles React state strictly against docHtmlCacheRef so
-          // both cache and React state stay bounded at <= MAX_CLIENT_DOC_HTML_CACHE.
+          // Snapshot allowed cache IDs OUTSIDE setData so the React state updater is
+          // strictly pure (reads zero mutable refs, safe under React 19 StrictMode).
+          const allowedHydratedIds = new Set(docHtmlCacheRef.current.keys());
+
           setData((prev) => {
-            const cache = docHtmlCacheRef.current;
             const current = prev.documents.find((d) => d.id === hydrated.id);
-            const canApplyHydrated =
-              Boolean(current) &&
-              !isStaleAgainst(current!, hydrated) &&
-              cache.get(hydrated.id)?.version === fetchedVersion;
+            const canApplyHydrated = Boolean(current) && !isStaleAgainst(current!, hydrated);
 
             let changed = false;
             const nextDocs = prev.documents.map((d) => {
@@ -474,7 +520,7 @@ export function WorkspaceProvider({
                 }
                 return d;
               }
-              if (d.html && !cache.has(d.id)) {
+              if (d.html && !allowedHydratedIds.has(d.id)) {
                 changed = true;
                 return { ...d, html: '', htmlOmitted: true };
               }

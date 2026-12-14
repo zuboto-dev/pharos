@@ -505,6 +505,7 @@ interface RawFileRow {
   summary: string;
   preview_sections_json: string;
   updated_at: string;
+  generation?: string | null;
 }
 
 interface CachedDocumentMeta {
@@ -689,7 +690,8 @@ export class PharosStore implements PharosStorePort {
         certainty TEXT NOT NULL DEFAULT 'confirmed',
         summary TEXT NOT NULL,
         preview_sections_json TEXT NOT NULL DEFAULT '[]',
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        generation TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_files_project ON files(project_id, folder);
     `);
@@ -748,6 +750,7 @@ export class PharosStore implements PharosStorePort {
     ensureColumn('decisions', 'comments_json', "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn('files', 'location_type', 'TEXT');
     ensureColumn('files', 'location', 'TEXT');
+    ensureColumn('files', 'generation', 'TEXT');
     // The owner can archive a report or a task: hidden by default, kept, and taken back
     ensureColumn('documents', 'archived_at', 'TEXT');
     ensureColumn('items', 'archived_at', 'TEXT');
@@ -1499,8 +1502,8 @@ export class PharosStore implements PharosStorePort {
       });
 
       const insFile = this.db.prepare(`
-        INSERT INTO files (id, project_id, name, folder, file_type, mime_type, size_bytes, size_label, storage_key, location_type, location, certainty, summary, preview_sections_json, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO files (id, project_id, name, folder, file_type, mime_type, size_bytes, size_label, storage_key, location_type, location, certainty, summary, preview_sections_json, updated_at, generation)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const { f, content, locationType, location } of preparedFiles) {
         let storageKey: string | null = null;
@@ -1533,6 +1536,7 @@ export class PharosStore implements PharosStorePort {
           f.summary,
           JSON.stringify(f.previewSections ?? []),
           f.updatedAt,
+          randomBytes(12).toString('hex'),
         );
       }
     });
@@ -3269,10 +3273,11 @@ export class PharosStore implements PharosStorePort {
         }
       }
 
+      const newGeneration = randomBytes(12).toString('hex');
       this.db
         .prepare(
-          `INSERT INTO files (id, project_id, name, folder, file_type, mime_type, size_bytes, size_label, storage_key, location_type, location, certainty, summary, preview_sections_json, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO files (id, project_id, name, folder, file_type, mime_type, size_bytes, size_label, storage_key, location_type, location, certainty, summary, preview_sections_json, updated_at, generation)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              name = excluded.name,
              folder = excluded.folder,
@@ -3286,7 +3291,8 @@ export class PharosStore implements PharosStorePort {
              certainty = excluded.certainty,
              summary = excluded.summary,
              preview_sections_json = excluded.preview_sections_json,
-             updated_at = excluded.updated_at`,
+             updated_at = excluded.updated_at,
+             generation = CASE WHEN excluded.storage_key IS NOT NULL THEN excluded.generation ELSE COALESCE(files.generation, excluded.generation) END`,
         )
         .run(
           fileId,
@@ -3304,6 +3310,7 @@ export class PharosStore implements PharosStorePort {
           input.summary,
           previewSectionsJson,
           now,
+          newGeneration,
         );
 
       if (input.linkDocumentId) {
@@ -4585,9 +4592,17 @@ export class PharosStore implements PharosStorePort {
     stream: Readable,
     opts?: { mimeType?: string; maxBytes?: number },
   ): Promise<{ file: AttachedFile; projectId: string }> {
-    const row = this.db.prepare('SELECT * FROM files WHERE id = ?').get(fileId) as
-      RawFileRow | undefined;
-    if (!row) throw new PharosStoreError(`File not found: ${fileId}`, 404);
+    const { row, expectedGeneration } = this.withTransaction(() => {
+      const existing = this.db.prepare('SELECT * FROM files WHERE id = ?').get(fileId) as
+        RawFileRow | undefined;
+      if (!existing) throw new PharosStoreError(`File not found: ${fileId}`, 404);
+      let gen = existing.generation;
+      if (!gen) {
+        gen = randomBytes(12).toString('hex');
+        this.db.prepare('UPDATE files SET generation = ? WHERE id = ?').run(gen, fileId);
+      }
+      return { row: existing, expectedGeneration: gen };
+    });
 
     const maxBytes = opts?.maxBytes ?? MAX_STREAM_UPLOAD_BYTES;
     const safeName = sanitizeSegment(row.name, 'attachment');
@@ -4646,13 +4661,13 @@ export class PharosStore implements PharosStorePort {
         throw new PharosStoreError('Upload body is empty', 400);
       }
 
-      // Atomically revalidate the file row, update metadata, and move bytes into place
-      // inside a single synchronous transaction so concurrent deleteFile() cannot race
-      // with an in-flight upload and leave orphaned/restored bytes on disk.
+      // Atomically revalidate the file row AND its original attachment generation, update
+      // metadata, and move bytes into place inside a single synchronous transaction so
+      // concurrent deleteFile() or delete+re-attach under the same ID cannot be overwritten.
       return this.withTransaction(() => {
         const currentRow = this.db.prepare('SELECT * FROM files WHERE id = ?').get(fileId) as
           RawFileRow | undefined;
-        if (!currentRow) {
+        if (!currentRow || currentRow.generation !== expectedGeneration) {
           throw new PharosStoreError(`File not found: ${fileId}`, 404);
         }
 
@@ -4674,13 +4689,24 @@ export class PharosStore implements PharosStorePort {
         }
 
         const now = nowIso();
+        const nextGeneration = randomBytes(12).toString('hex');
         const updateRes = this.db
           .prepare(
             `UPDATE files
-             SET storage_key = ?, size_bytes = ?, size_label = ?, mime_type = ?, file_type = ?, updated_at = ?
-             WHERE id = ?`,
+             SET storage_key = ?, size_bytes = ?, size_label = ?, mime_type = ?, file_type = ?, updated_at = ?, generation = ?
+             WHERE id = ? AND generation = ?`,
           )
-          .run(finalStorageKey, bytesWritten, formatBytes(bytesWritten), storedMime, nextFileType, now, fileId);
+          .run(
+            finalStorageKey,
+            bytesWritten,
+            formatBytes(bytesWritten),
+            storedMime,
+            nextFileType,
+            now,
+            nextGeneration,
+            fileId,
+            expectedGeneration,
+          );
         if (Number(updateRes.changes) !== 1) {
           throw new PharosStoreError(`File not found: ${fileId}`, 404);
         }

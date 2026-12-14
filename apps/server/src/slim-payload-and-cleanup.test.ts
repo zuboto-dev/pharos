@@ -464,4 +464,55 @@ describe('Slim /api/workspace, gzip compression, on-demand doc fetch & DELETE /a
       store.close();
     }
   });
+
+  it('rejects old in-flight upload with 404 when the file is deleted and recreated with the same ID', async () => {
+    const home = makeTempHome();
+    const store = new PharosStore(home);
+    try {
+      const project = store.createProject({
+        name: 'Recreate Race',
+        summary: 'Ensure deleted upload never overwrites a replacement attachment reusing the same ID',
+      });
+      store.attachFile({
+        id: 'file_reused_1',
+        projectId: project.id,
+        topic: 'Media',
+        name: 'note.txt',
+        summary: 'Original attachment',
+        locationType: 'attached',
+      });
+
+      const oldStream = new PassThrough();
+      const oldUpload = store.writeStoredFileContent('file_reused_1', oldStream, {
+        mimeType: 'text/plain',
+      });
+
+      oldStream.write(Buffer.from('old-'));
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Delete original attachment and immediately recreate with the EXACT same ID
+      store.deleteFile('file_reused_1');
+      store.attachFile({
+        id: 'file_reused_1',
+        projectId: project.id,
+        topic: 'Media',
+        name: 'note.txt',
+        summary: 'Replacement attachment',
+        contentText: 'REPLACEMENT',
+      });
+
+      oldStream.end(Buffer.from('bytes'));
+
+      await expect(oldUpload).rejects.toMatchObject({ statusCode: 404 });
+
+      // Replacement content on disk must remain completely untouched and no tmp files left behind
+      const content = store.getStoredFileContent('file_reused_1');
+      expect(content.buffer.toString('utf-8')).toBe('REPLACEMENT');
+      const projectFilesDir = join(home, 'files', project.id);
+      const entries = readdirSync(projectFilesDir);
+      expect(entries.some((name) => name.includes('.tmp-'))).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
 });

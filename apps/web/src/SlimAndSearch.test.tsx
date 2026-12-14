@@ -717,4 +717,89 @@ describe('Slim workspace hydration, FindBox /api/search integration & file delet
     expect(fetchCount).toBe(26);
     expect(loadedCount).toBeLessThanOrEqual(24);
   });
+
+  it('preserves newer hydrated v2 HTML when an older in-flight /api/workspace v1 snapshot resolves afterwards', async () => {
+    const base = makeSlimWorkspace();
+    const doc = base.documents[0]!;
+    const v1Html = '<main><h1>Old V1</h1></main>';
+    const v2Html = '<main><h1>Fresh V2</h1></main>';
+    const v1Hash = hashReportHtml(v1Html);
+    const v2Hash = hashReportHtml(v2Html);
+    doc.html = '';
+    doc.htmlOmitted = true;
+    doc.htmlHash = v1Hash;
+    doc.updatedAt = '2026-12-14T10:00:00.000Z';
+
+    let resolveOldWorkspace!: (res: Response) => void;
+    const oldWorkspacePromise = new Promise<Response>((resolve) => {
+      resolveOldWorkspace = resolve;
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/workspace') return oldWorkspacePromise;
+        if (url === `/api/documents/${encodeURIComponent(doc.id)}`) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                document: {
+                  ...doc,
+                  html: v2Html,
+                  htmlOmitted: undefined,
+                  htmlHash: v2Hash,
+                  updatedAt: '2026-12-14T10:05:00.000Z',
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 200 }));
+      }),
+    );
+
+    let api!: ReturnType<typeof useWorkspace>;
+    function Probe() {
+      api = useWorkspace();
+      const cur = api.getDocument(doc.id);
+      return (
+        <span
+          data-rev-html={cur?.html ?? ''}
+          data-rev-hash={cur?.htmlHash ?? ''}
+          data-rev-updated={cur?.updatedAt ?? ''}
+        />
+      );
+    }
+
+    render(
+      <MemoryRouter>
+        <WorkspaceProvider initialData={base} initialConnectionMode="server">
+          <Probe />
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      // 1. Start older workspace refresh (v1)
+      const refreshP = api.refreshWorkspace();
+      // 2. Newer hydration (v2) completes first
+      const hydrated = await api.loadDocumentHtml(doc.id);
+      expect(hydrated).toBe(v2Html);
+      // 3. Earlier stale workspace snapshot (v1 slim) resolves afterwards
+      resolveOldWorkspace(
+        new Response(JSON.stringify(base), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await refreshP;
+    });
+
+    const probe = document.querySelector('[data-rev-html]')!;
+    expect(probe.getAttribute('data-rev-html')).toBe(v2Html);
+    expect(probe.getAttribute('data-rev-hash')).toBe(v2Hash);
+    expect(probe.getAttribute('data-rev-updated')).toBe('2026-12-14T10:05:00.000Z');
+  });
 });

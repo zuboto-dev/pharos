@@ -303,27 +303,36 @@ function CompactRow({ doc, project }: { doc: PharosDocument; project: Project })
 function ReportMedia({ doc, small = false }: { doc: PharosDocument; small?: boolean }) {
   const { theme, data, connectionMode, loadDocumentHtml } = useWorkspace();
   const containerRef = useRef<HTMLDivElement | null>(null);
+  // Track last requested doc version so LRU cache eviction never causes a refetch loop
+  // when more than 24 report thumbnails are visible at once.
+  const requestedKeyRef = useRef<string | null>(null);
+  const requestKey = `${doc.id}@${doc.htmlHash ?? doc.updatedAt}`;
   const needsHtml = Boolean(doc.htmlOmitted && !doc.html && connectionMode === 'server');
 
   useEffect(() => {
-    if (!needsHtml) return;
+    if (!needsHtml || requestedKeyRef.current === requestKey) return;
     const el = containerRef.current;
-    if (!el || typeof IntersectionObserver === 'undefined') {
+    const triggerLoad = () => {
+      if (requestedKeyRef.current === requestKey) return;
+      requestedKeyRef.current = requestKey;
       void loadDocumentHtml(doc.id);
+    };
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      triggerLoad();
       return;
     }
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
           observer.disconnect();
-          void loadDocumentHtml(doc.id);
+          triggerLoad();
         }
       },
       { rootMargin: '120px' },
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [doc.id, loadDocumentHtml, needsHtml]);
+  }, [doc.id, loadDocumentHtml, needsHtml, requestKey]);
 
   const pictureDoc = useMemo(() => reportPictureDoc(doc.html, theme), [doc.html, theme]);
   const imageFile = useMemo(

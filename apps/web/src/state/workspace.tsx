@@ -284,25 +284,50 @@ export function WorkspaceProvider({
 
   const modeRef = useRef<ConnectionMode>(connectionMode);
   modeRef.current = connectionMode;
-  const dataRef = useRef(data);
-  dataRef.current = data;
 
   const MAX_CLIENT_DOC_HTML_CACHE = 24;
   const docHtmlCacheRef = useRef(new Map<string, { version: string; html: string }>());
   const inFlightDocHtmlRef = useRef(new Map<string, Promise<string | null>>());
+  const refreshSeqRef = useRef(0);
+  const appliedRefreshSeqRef = useRef(0);
 
-  const setCachedDocHtml = useCallback((docId: string, version: string, html: string): string[] => {
+  // Synchronous canonical map of latest document version metadata ONLY (never retains
+  // HTML bodies; updated immediately on workspace refresh & hydration before React 19 renders).
+  const latestDocVersionsRef = useRef<Map<string, { updatedAt: string; htmlHash?: string }> | null>(
+    null,
+  );
+  if (latestDocVersionsRef.current === null) {
+    latestDocVersionsRef.current = new Map(
+      data.documents.map((d) => [
+        d.id,
+        { updatedAt: d.updatedAt, ...(d.htmlHash ? { htmlHash: d.htmlHash } : {}) },
+      ]),
+    );
+    for (const d of data.documents) {
+      if (!d.htmlOmitted && d.html && docHtmlCacheRef.current.size < MAX_CLIENT_DOC_HTML_CACHE) {
+        docHtmlCacheRef.current.set(d.id, { version: d.htmlHash ?? d.updatedAt, html: d.html });
+      }
+    }
+  }
+
+  const syncLatestDocs = useCallback((docs: readonly PharosDocument[]) => {
+    latestDocVersionsRef.current = new Map(
+      docs.map((d) => [
+        d.id,
+        { updatedAt: d.updatedAt, ...(d.htmlHash ? { htmlHash: d.htmlHash } : {}) },
+      ]),
+    );
+  }, []);
+
+  const setCachedDocHtml = useCallback((docId: string, version: string, html: string): void => {
     const cache = docHtmlCacheRef.current;
     cache.delete(docId);
     cache.set(docId, { version, html });
-    const evicted: string[] = [];
     while (cache.size > MAX_CLIENT_DOC_HTML_CACHE) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
       cache.delete(oldest);
-      evicted.push(oldest);
     }
-    return evicted;
   }, []);
 
   const pushToast = useCallback((text: string, tone: 'ok' | 'info' = 'ok') => {
@@ -313,47 +338,68 @@ export function WorkspaceProvider({
     }, 3200);
   }, []);
 
-  const refreshFromServer = useCallback(async (signal?: AbortSignal): Promise<boolean> => {
-    try {
-      const res = await fetch('/api/workspace', {
-        headers: { Accept: 'application/json' },
-        cache: 'no-store',
-        signal,
-      });
-      if (!res.ok) return false;
-      const json: unknown = await res.json();
-      const parsed = WorkspaceDataSchema.safeParse(json);
-      if (!parsed.success) return false;
-      const cache = docHtmlCacheRef.current;
-      const liveIds = new Set(parsed.data.documents.map((d) => d.id));
-      for (const cachedId of [...cache.keys()]) {
-        if (!liveIds.has(cachedId)) cache.delete(cachedId);
-      }
-      const hydratedDocs = parsed.data.documents.map((doc) => {
-        const version = doc.htmlHash ?? doc.updatedAt;
-        if (!doc.htmlOmitted && doc.html) {
-          setCachedDocHtml(doc.id, version, doc.html);
+  const refreshFromServer = useCallback(
+    async (signal?: AbortSignal): Promise<boolean> => {
+      const seq = ++refreshSeqRef.current;
+      try {
+        const res = await fetch('/api/workspace', {
+          headers: { Accept: 'application/json' },
+          cache: 'no-store',
+          signal,
+        });
+        if (!res.ok) return false;
+        const json: unknown = await res.json();
+        const parsed = WorkspaceDataSchema.safeParse(json);
+        if (!parsed.success) return false;
+        // Ignore out-of-order older snapshots
+        if (seq < appliedRefreshSeqRef.current) return false;
+        appliedRefreshSeqRef.current = seq;
+
+        const cache = docHtmlCacheRef.current;
+        const liveIds = new Set(parsed.data.documents.map((d) => d.id));
+        for (const cachedId of [...cache.keys()]) {
+          if (!liveIds.has(cachedId)) cache.delete(cachedId);
+        }
+
+        // First update cache entries against incoming snapshot metadata
+        for (const doc of parsed.data.documents) {
+          const version = doc.htmlHash ?? doc.updatedAt;
+          if (!doc.htmlOmitted && doc.html) {
+            setCachedDocHtml(doc.id, version, doc.html);
+          } else {
+            const hit = cache.get(doc.id);
+            if (hit && hit.version !== version) {
+              cache.delete(doc.id);
+            }
+          }
+        }
+
+        // Reconcile React documents strictly against bounded cache (<= MAX_CLIENT_DOC_HTML_CACHE)
+        const hydratedDocs = parsed.data.documents.map((doc) => {
+          const version = doc.htmlHash ?? doc.updatedAt;
+          const hit = cache.get(doc.id);
+          if (hit && hit.version === version) {
+            return { ...doc, html: hit.html, htmlOmitted: undefined };
+          }
+          if (!doc.htmlOmitted && doc.html) {
+            return { ...doc, html: '', htmlOmitted: true };
+          }
           return doc;
-        }
-        const hit = cache.get(doc.id);
-        if (hit && hit.version === version) {
-          // Promote recently used cache entry
-          setCachedDocHtml(doc.id, version, hit.html);
-          return { ...doc, html: hit.html, htmlOmitted: undefined };
-        }
-        if (hit && hit.version !== version) {
-          cache.delete(doc.id);
-        }
-        return doc;
-      });
-      setData({ ...parsed.data, documents: hydratedDocs });
-      setConnectionMode('server');
-      setRevision((r) => r + 1);
-      return true;
-    } catch {
-      return false;
-    }
-  }, [setCachedDocHtml]);
+        });
+
+        // Update synchronous ref BEFORE queuing React setData so same-batch
+        // loadDocumentHtml responses immediately see the newer version.
+        syncLatestDocs(hydratedDocs);
+        setData({ ...parsed.data, documents: hydratedDocs });
+        setConnectionMode('server');
+        setRevision((r) => r + 1);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [setCachedDocHtml, syncLatestDocs],
+  );
 
   const loadDocumentHtml = useCallback(
     async (docId: string, retryOnStale = true): Promise<string | null> => {
@@ -362,8 +408,8 @@ export function WorkspaceProvider({
       if (existingInFlight) return existingInFlight;
 
       const isStaleAgainst = (
-        current: PharosDocument,
-        hydrated: PharosDocument,
+        current: { updatedAt: string; htmlHash?: string },
+        hydrated: { updatedAt: string; htmlHash?: string },
       ): boolean =>
         hydrated.updatedAt < current.updatedAt ||
         (hydrated.updatedAt === current.updatedAt &&
@@ -385,26 +431,36 @@ export function WorkspaceProvider({
           const hydrated = parsed.data;
           const fetchedVersion = hydrated.htmlHash ?? hydrated.updatedAt;
 
-          // Check synchronously against latest workspace ref (React 19 batches setData updaters asynchronously)
-          const latestCurrent = dataRef.current.documents.find((d) => d.id === hydrated.id);
+          // Check synchronously against latestDocVersionsRef (updated immediately by
+          // refreshFromServer, even inside the same React 19 batch before render).
+          const latestCurrent = latestDocVersionsRef.current?.get(hydrated.id);
           if (!latestCurrent) return null;
           if (isStaleAgainst(latestCurrent, hydrated)) {
             shouldRetryStale = retryOnStale;
             return null;
           }
 
-          const evictedIds = setCachedDocHtml(hydrated.id, fetchedVersion, hydrated.html);
-          const evictedSet = evictedIds.length > 0 ? new Set(evictedIds) : null;
+          setCachedDocHtml(hydrated.id, fetchedVersion, hydrated.html);
+          latestDocVersionsRef.current?.set(hydrated.id, {
+            updatedAt: hydrated.updatedAt,
+            ...(hydrated.htmlHash ? { htmlHash: hydrated.htmlHash } : {}),
+          });
 
+          // Pure updater: reconciles React state strictly against docHtmlCacheRef so
+          // both cache and React state stay bounded at <= MAX_CLIENT_DOC_HTML_CACHE.
           setData((prev) => {
+            const cache = docHtmlCacheRef.current;
             const current = prev.documents.find((d) => d.id === hydrated.id);
-            if (!current || isStaleAgainst(current, hydrated)) {
-              return prev;
-            }
-            return {
-              ...prev,
-              documents: prev.documents.map((d) => {
-                if (d.id === hydrated.id) {
+            const canApplyHydrated =
+              Boolean(current) &&
+              !isStaleAgainst(current!, hydrated) &&
+              cache.get(hydrated.id)?.version === fetchedVersion;
+
+            let changed = false;
+            const nextDocs = prev.documents.map((d) => {
+              if (d.id === hydrated.id) {
+                if (canApplyHydrated) {
+                  changed = true;
                   return {
                     ...d,
                     html: hydrated.html,
@@ -416,12 +472,15 @@ export function WorkspaceProvider({
                     ...(hydrated.boardJson !== undefined ? { boardJson: hydrated.boardJson } : {}),
                   };
                 }
-                if (evictedSet?.has(d.id) && d.html) {
-                  return { ...d, html: '', htmlOmitted: true };
-                }
                 return d;
-              }),
-            };
+              }
+              if (d.html && !cache.has(d.id)) {
+                changed = true;
+                return { ...d, html: '', htmlOmitted: true };
+              }
+              return d;
+            });
+            return changed ? { ...prev, documents: nextDocs } : prev;
           });
           return hydrated.html;
         } catch {
@@ -544,7 +603,8 @@ export function WorkspaceProvider({
     if (modeRef.current === 'server') return;
 
     setPreviewFileId(null);
-
+    docHtmlCacheRef.current.clear();
+    syncLatestDocs(INITIAL_WORKSPACE.documents);
     setData(INITIAL_WORKSPACE);
     try {
       window.localStorage.removeItem(STORAGE_KEY);
@@ -552,7 +612,7 @@ export function WorkspaceProvider({
       // Ignore
     }
     pushToast('Sample workspace reset', 'info');
-  }, [pushToast]);
+  }, [pushToast, syncLatestDocs]);
 
   const getProject = useCallback(
     (id: string) => data.projects.find((p) => p.id === id),

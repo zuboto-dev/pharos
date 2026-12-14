@@ -1,7 +1,9 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { PassThrough } from 'node:stream';
 import { gunzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -307,7 +309,8 @@ describe('Slim /api/workspace, gzip compression, on-demand doc fetch & DELETE /a
   });
 
   it('filters GET /api/search by state and updatedAfter before applying limit so eligible matches are never truncated', async () => {
-    const store = new PharosStore(makeTempHome());
+    const home = makeTempHome();
+    const store = new PharosStore(home);
     const handle = createPharosHttpServer({ store });
     try {
       const { url } = await handle.listen(0, '127.0.0.1');
@@ -316,7 +319,7 @@ describe('Slim /api/workspace, gzip compression, on-demand doc fetch & DELETE /a
         summary: 'Server-side state & date filtering before limit',
       });
       const oldDate = '2026-01-10T10:00:00.000Z';
-      const recentDate = '2026-12-13T10:00:00.000Z';
+      const cutoffDate = '2026-06-01T00:00:00.000Z';
 
       store.upsertProgress({
         project: { id: project.id },
@@ -331,34 +334,133 @@ describe('Slim /api/workspace, gzip compression, on-demand doc fetch & DELETE /a
             doneAt: oldDate,
           })),
           {
+            id: 'itm_open_old',
+            title: 'Zebra stale open task',
+            kind: 'action' as const,
+            status: 'open' as const,
+            summary: 'Open item backdated before cutoff',
+            doneWhen: 'Verified',
+            reviewers: ['Claude'],
+          },
+          {
             id: 'itm_open_target',
             title: 'Zebra target task',
             kind: 'action' as const,
             status: 'open' as const,
-            summary: 'Active open match',
+            summary: 'Active recent open match',
             doneWhen: 'Verified',
             reviewers: ['Claude'],
           },
         ],
       });
 
-      // Backdate the 110 done items so only itm_open_target is recent
-      const searchOpen = await fetch(
-        `${url}/api/search?q=zebra&state=open&updatedAfter=${encodeURIComponent(recentDate)}&limit=5`,
+      // Independently backdate updated_at in SQLite so updatedAfter is verified against real timestamps
+      const rawDb = new DatabaseSync(join(home, 'pharos.db'));
+      try {
+        rawDb
+          .prepare("UPDATE items SET updated_at = ? WHERE id LIKE 'itm_done_%' OR id = 'itm_open_old'")
+          .run(oldDate);
+      } finally {
+        rawDb.close();
+      }
+
+      const searchOpenRecent = await fetch(
+        `${url}/api/search?q=zebra&state=open&updatedAfter=${encodeURIComponent(cutoffDate)}&limit=5`,
       );
-      expect(searchOpen.status).toBe(200);
-      const body = (await searchOpen.json()) as {
+      expect(searchOpenRecent.status).toBe(200);
+      const body = (await searchOpenRecent.json()) as {
         total: number;
         results: Array<{ id: string }>;
       };
       expect(body.total).toBe(1);
       expect(body.results.map((r) => r.id)).toEqual(['itm_open_target']);
 
+      // updatedAfter alone (without state filter) also skips all 111 backdated items
+      const searchDateOnly = await fetch(
+        `${url}/api/search?q=zebra&updatedAfter=${encodeURIComponent(cutoffDate)}&limit=5`,
+      );
+      expect(searchDateOnly.status).toBe(200);
+      const dateBody = (await searchDateOnly.json()) as {
+        total: number;
+        results: Array<{ id: string }>;
+      };
+      expect(dateBody.total).toBe(1);
+      expect(dateBody.results.map((r) => r.id)).toEqual(['itm_open_target']);
+
       // Invalid state / updatedAfter rejected cleanly with 400
       expect((await fetch(`${url}/api/search?q=zebra&state=bogus`)).status).toBe(400);
       expect((await fetch(`${url}/api/search?q=zebra&updatedAfter=not-a-date`)).status).toBe(400);
     } finally {
       await handle.close();
+      store.close();
+    }
+  });
+
+  it('matches DOMParser section extraction for quoted attributes containing >, embedded attr text, hex entities, and case-sensitive arrows', () => {
+    expect(
+      extractReportSectionTitles('<section data-section="A > B"><h2>Other</h2></section>'),
+    ).toEqual(['A > B']);
+
+    expect(
+      extractReportSectionTitles(
+        `<section title='See data-section="Example" syntax'><h2>Real heading</h2></section>`,
+      ),
+    ).toEqual(['Real heading']);
+
+    expect(
+      extractReportSectionTitles('<h2>Caf&#xE9; &amp; &rArr; &rarr; Tea</h2>'),
+    ).toEqual(['Café & ⇒ → Tea']);
+
+    expect(
+      extractReportSectionTitles(
+        '<nav><section data-section="Nav Skip"></section></nav><section data-section="Kept &mdash; &euro;50"></section>',
+      ),
+    ).toEqual(['Kept — €50']);
+  });
+
+  it('rejects in-flight writeStoredFileContent with 404 and leaves no restored or temp bytes when deleteFile races mid-upload', async () => {
+    const home = makeTempHome();
+    const store = new PharosStore(home);
+    try {
+      const project = store.createProject({
+        name: 'Upload Race',
+        summary: 'Verify concurrent deleteFile vs writeStoredFileContent',
+      });
+      const attached = store.attachFile({
+        id: 'file_race_1',
+        projectId: project.id,
+        topic: 'Media',
+        name: 'clip.bin',
+        summary: 'Streaming upload target',
+        locationType: 'attached',
+      });
+
+      const stream = new PassThrough();
+      const uploadPromise = store.writeStoredFileContent(attached.id, stream, {
+        mimeType: 'application/octet-stream',
+      });
+
+      // Emit first chunk so temp file is created and stream is active
+      stream.write(Buffer.from('chunk-1-'));
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Delete the file while the upload is still in flight
+      store.deleteFile(attached.id);
+
+      // Finish the stream
+      stream.end(Buffer.from('chunk-2'));
+
+      await expect(uploadPromise).rejects.toMatchObject({ statusCode: 404 });
+
+      // Neither final file nor temporary upload file may remain on disk
+      const projectFilesDir = join(home, 'files', project.id);
+      if (existsSync(projectFilesDir)) {
+        expect(readdirSync(projectFilesDir)).toEqual([]);
+      }
+      expect(store.getWorkspace({ slim: true }).files.find((f) => f.id === attached.id)).toBeUndefined();
+      // Keep dirname import used cleanly if needed
+      expect(dirname(projectFilesDir)).toBe(join(home, 'files'));
+    } finally {
       store.close();
     }
   });

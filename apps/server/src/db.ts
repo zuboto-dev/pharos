@@ -4646,38 +4646,53 @@ export class PharosStore implements PharosStorePort {
         throw new PharosStoreError('Upload body is empty', 400);
       }
 
-      const verifiedDest = resolveSafeStoragePath(this.paths.filesDir, storageKey);
-      renameSync(tmpPath, verifiedDest);
+      // Atomically revalidate the file row, update metadata, and move bytes into place
+      // inside a single synchronous transaction so concurrent deleteFile() cannot race
+      // with an in-flight upload and leave orphaned/restored bytes on disk.
+      return this.withTransaction(() => {
+        const currentRow = this.db.prepare('SELECT * FROM files WHERE id = ?').get(fileId) as
+          RawFileRow | undefined;
+        if (!currentRow) {
+          throw new PharosStoreError(`File not found: ${fileId}`, 404);
+        }
+
+        const finalStorageKey = currentRow.storage_key ?? storageKey;
+        const verifiedDest = ensureSafeStorageParentDir(this.paths.filesDir, finalStorageKey);
+
+        const rawMime = sanitizeExplicitMimeType(opts?.mimeType?.split(';')[0]);
+        const storedMime =
+          rawMime && rawMime !== 'application/octet-stream'
+            ? rawMime
+            : (currentRow.mime_type ?? inferMimeType(currentRow.name));
+        const resolvedMime = inferMimeType(currentRow.name, storedMime);
+        let nextFileType = currentRow.file_type as FileType;
+        if (nextFileType === 'document') {
+          if (resolvedMime.startsWith('video/')) nextFileType = 'video';
+          else if (resolvedMime.startsWith('audio/')) nextFileType = 'audio';
+          else if (resolvedMime.startsWith('image/')) nextFileType = 'image';
+          else if (resolvedMime === 'application/pdf') nextFileType = 'pdf';
+        }
+
+        const now = nowIso();
+        const updateRes = this.db
+          .prepare(
+            `UPDATE files
+             SET storage_key = ?, size_bytes = ?, size_label = ?, mime_type = ?, file_type = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(finalStorageKey, bytesWritten, formatBytes(bytesWritten), storedMime, nextFileType, now, fileId);
+        if (Number(updateRes.changes) !== 1) {
+          throw new PharosStoreError(`File not found: ${fileId}`, 404);
+        }
+
+        renameSync(tmpPath, verifiedDest);
+        const updated = this.db.prepare('SELECT * FROM files WHERE id = ?').get(fileId) as unknown as RawFileRow;
+        return { file: this.mapFile(updated), projectId: currentRow.project_id };
+      });
     } catch (err) {
       cleanupTmp();
       throw err;
     }
-
-    const rawMime = sanitizeExplicitMimeType(opts?.mimeType?.split(';')[0]);
-    const storedMime =
-      rawMime && rawMime !== 'application/octet-stream'
-        ? rawMime
-        : (row.mime_type ?? inferMimeType(row.name));
-    const resolvedMime = inferMimeType(row.name, storedMime);
-    let nextFileType = row.file_type as FileType;
-    if (nextFileType === 'document') {
-      if (resolvedMime.startsWith('video/')) nextFileType = 'video';
-      else if (resolvedMime.startsWith('audio/')) nextFileType = 'audio';
-      else if (resolvedMime.startsWith('image/')) nextFileType = 'image';
-      else if (resolvedMime === 'application/pdf') nextFileType = 'pdf';
-    }
-
-    const now = nowIso();
-    this.db
-      .prepare(
-        `UPDATE files
-         SET storage_key = ?, size_bytes = ?, size_label = ?, mime_type = ?, file_type = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(storageKey, bytesWritten, formatBytes(bytesWritten), storedMime, nextFileType, now, fileId);
-
-    const updated = this.db.prepare('SELECT * FROM files WHERE id = ?').get(fileId) as unknown as RawFileRow;
-    return { file: this.mapFile(updated), projectId: row.project_id };
   }
 
   // ── Owner rename & delete of reports and tasks (web app only, no agent tool) ──

@@ -6,12 +6,14 @@ import { DecisionDetailsBody } from './components/DecisionDetails';
 import { FilePreviewDrawer } from './components/FilePreviewDrawer';
 import { FindBox } from './components/FindBox';
 import { HtmlReportFrame } from './components/HtmlReportFrame';
+import { LibraryReports } from './components/LibraryViews';
 import { isBoardReport, listBoards, parseBoardFromDocument } from './components/map/views/board/board';
 import { INITIAL_WORKSPACE } from './data/fixtures';
 import { WorkspaceProvider, useWorkspace } from './state/workspace';
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   window.localStorage.clear();
 });
@@ -490,5 +492,229 @@ describe('Slim workspace hydration, FindBox /api/search integration & file delet
     const boards = listBoards({ documents: [slimBoardDoc] });
     expect(boards).toHaveLength(1);
     expect(boards[0]?.by).toBe('Codex');
+  });
+
+  it('retries stale hydration and preserves <= 24 React cap when refresh and stale response land in the same act() batch', async () => {
+    const base = structuredClone(INITIAL_WORKSPACE);
+    const template = base.documents[0]!;
+    const v1Html = '<main><h1>Target V1</h1></main>';
+    const v2Html = '<main><h1>Target V2</h1></main>';
+    const v1Hash = hashReportHtml(v1Html);
+    const v2Hash = hashReportHtml(v2Html);
+
+    // 24 pre-hydrated docs + 1 slim target doc (index 24)
+    base.documents = Array.from({ length: 25 }, (_, idx) => {
+      if (idx < 24) {
+        const html = `<main><h1>Cached ${idx}</h1></main>`;
+        return {
+          ...template,
+          id: `doc_batch_${idx}`,
+          title: `Cached ${idx}`,
+          html,
+          htmlOmitted: undefined,
+          htmlHash: hashReportHtml(html),
+          updatedAt: '2026-12-14T10:00:00.000Z',
+        };
+      }
+      return {
+        ...template,
+        id: 'doc_batch_target',
+        title: 'Target Doc',
+        html: '',
+        htmlOmitted: true,
+        htmlHash: v1Hash,
+        updatedAt: '2026-12-14T10:00:00.000Z',
+      };
+    });
+
+    let resolveStale!: (res: Response) => void;
+    const stalePromise = new Promise<Response>((resolve) => {
+      resolveStale = resolve;
+    });
+    let targetFetches = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/workspace') {
+          const newer = structuredClone(base);
+          newer.documents = newer.documents.map((d) =>
+            d.id === 'doc_batch_target'
+              ? { ...d, html: '', htmlOmitted: true, htmlHash: v2Hash, updatedAt: '2026-12-14T10:05:00.000Z' }
+              : { ...d, html: '', htmlOmitted: true },
+          );
+          return Promise.resolve(
+            new Response(JSON.stringify(newer), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+          );
+        }
+        if (url === '/api/documents/doc_batch_target') {
+          targetFetches += 1;
+          if (targetFetches === 1) return stalePromise;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                document: {
+                  ...base.documents[24]!,
+                  html: v2Html,
+                  htmlOmitted: undefined,
+                  htmlHash: v2Hash,
+                  updatedAt: '2026-12-14T10:05:00.000Z',
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 200 }));
+      }),
+    );
+
+    let api!: ReturnType<typeof useWorkspace>;
+    function Probe() {
+      api = useWorkspace();
+      const target = api.getDocument('doc_batch_target');
+      const loadedCount = api.data.documents.filter((d) => !d.htmlOmitted && d.html.length > 0).length;
+      return (
+        <span
+          data-batch-target-html={target?.html ?? ''}
+          data-batch-loaded-count={String(loadedCount)}
+        />
+      );
+    }
+
+    render(
+      <MemoryRouter>
+        <WorkspaceProvider initialData={base} initialConnectionMode="server">
+          <Probe />
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+
+    // Run BOTH refreshWorkspace() AND stale response resolution inside ONE single act() batch
+    let returnedHtml: string | null = null;
+    await act(async () => {
+      const loadP = api.loadDocumentHtml('doc_batch_target');
+      await api.refreshWorkspace();
+      resolveStale(
+        new Response(
+          JSON.stringify({
+            document: {
+              ...base.documents[24]!,
+              html: v1Html,
+              htmlOmitted: undefined,
+              htmlHash: v1Hash,
+              updatedAt: '2026-12-14T10:00:00.000Z',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      returnedHtml = await loadP;
+    });
+
+    expect(targetFetches).toBe(2);
+    expect(returnedHtml).toBe(v2Html);
+    const probe = document.querySelector('[data-batch-target-html]')!;
+    expect(probe.getAttribute('data-batch-target-html')).toBe(v2Html);
+    expect(Number(probe.getAttribute('data-batch-loaded-count'))).toBeLessThanOrEqual(24);
+  });
+
+  it('does not loop refetches when > 24 ReportMedia previews are visible simultaneously', async () => {
+    const base = structuredClone(INITIAL_WORKSPACE);
+    const project = base.projects[0]!;
+    const template = base.documents[0]!;
+    base.documents = Array.from({ length: 26 }, (_, idx) => {
+      const html = `<main><svg viewBox="0 0 80 40"><rect width="80" height="40"/></svg><p>Preview ${idx}</p></main>`;
+      return {
+        ...template,
+        id: `doc_vis_${idx}`,
+        projectId: project.id,
+        title: `Visible Report ${idx}`,
+        html: '',
+        htmlOmitted: true,
+        htmlHash: hashReportHtml(html),
+        updatedAt: '2026-12-14T10:00:00.000Z',
+      };
+    });
+
+    // Simulate all 26 previews intersecting the viewport simultaneously
+    class ImmediateIntersectionObserver {
+      private cb: IntersectionObserverCallback;
+      constructor(cb: IntersectionObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element) {
+        this.cb(
+          [{ isIntersecting: true, target } as IntersectionObserverEntry],
+          this as unknown as IntersectionObserver,
+        );
+      }
+      disconnect() {}
+      unobserve() {}
+      takeRecords() {
+        return [];
+      }
+      root = null;
+      rootMargin = '';
+      thresholds = [0];
+    }
+    vi.stubGlobal('IntersectionObserver', ImmediateIntersectionObserver);
+
+    let fetchCount = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        const m = /^\/api\/documents\/(doc_vis_\d+)$/.exec(url);
+        if (m) {
+          fetchCount += 1;
+          const id = m[1]!;
+          const idx = id.replace('doc_vis_', '');
+          const html = `<main><svg viewBox="0 0 80 40"><rect width="80" height="40"/></svg><p>Preview ${idx}</p></main>`;
+          return new Response(
+            JSON.stringify({
+              document: {
+                ...base.documents.find((d) => d.id === id)!,
+                html,
+                htmlOmitted: undefined,
+                htmlHash: hashReportHtml(html),
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 200 });
+      }),
+    );
+
+    let loadedCount = 0;
+    function GalleryHarness() {
+      const { data } = useWorkspace();
+      loadedCount = data.documents.filter((d) => !d.htmlOmitted && d.html.length > 0).length;
+      return <LibraryReports view="media" docs={data.documents} project={project} />;
+    }
+
+    render(
+      <MemoryRouter>
+        <WorkspaceProvider initialData={base} initialConnectionMode="server">
+          <GalleryHarness />
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+
+    // Wait for all 26 initial hydrations to settle, then allow extra ticks to ensure no eviction loop
+    await waitFor(() => {
+      expect(fetchCount).toBe(26);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    expect(fetchCount).toBe(26);
+    expect(loadedCount).toBeLessThanOrEqual(24);
   });
 });

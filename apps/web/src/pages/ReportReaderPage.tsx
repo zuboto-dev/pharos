@@ -691,6 +691,7 @@ export function ReportReaderPage() {
             <section aria-label={doc.title}>
               <HtmlReportFrame
                 html={doc.html}
+                htmlHash={doc.htmlHash}
                 title={doc.title}
                 projectId={project.id}
                 documentId={doc.id}

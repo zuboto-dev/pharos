@@ -1,12 +1,15 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { CircleHelp, Copy, FileText, Folder, Hash, ListChecks, ListFilter, Paperclip, Search, X } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router';
+import { SearchWorkspaceResponseSchema, type SearchResult } from '@pharos/schema';
 import { DECISION_TONE } from '../lib/counts';
 import { classifyRouteKind, sendFrictionEvent } from '../lib/frictionSignals';
 import {
   FINDER_KINDS,
   buildFinderIndex,
+  finderKindToServerKind,
   highlightParts,
+  mergeServerSearchHits,
   queryWords,
   readRecent,
   referenceLink,
@@ -132,6 +135,14 @@ function ResultRow({
           </span>
           <span className="block truncate text-small" style={{ color: 'var(--faint)' }} data-finder-path="">
             <Highlighted text={pathText} words={words} />
+            {entry.snippet && (
+              <>
+                {' · '}
+                <span style={{ color: 'var(--mute)' }} data-finder-snippet="">
+                  <Highlighted text={entry.snippet} words={words} />
+                </span>
+              </>
+            )}
           </span>
         </span>
         <span className="shrink-0 text-small font-semibold" style={{ color: statusColor(entry, data) }}>
@@ -412,6 +423,10 @@ export function FindBox({
   const [filters, setFilters] = useState<FinderFilters>({});
   const [showFilters, setShowFilters] = useState(false);
   const [activeKey, setActiveKey] = useState<string | undefined>(undefined);
+  const [serverHits, setServerHits] = useState<{ key: string; results: SearchResult[] }>({
+    key: '',
+    results: [],
+  });
 
   useEffect(() => {
     searchRef.current?.focus();
@@ -431,6 +446,55 @@ export function FindBox({
   }, []);
 
   const words = useMemo(() => queryWords(query), [query]);
+  const trimmedQuery = query.trim();
+  const serverKind = finderKindToServerKind(filters.kind);
+  const shouldSearchServer =
+    connectionMode === 'server' &&
+    words.length > 0 &&
+    trimmedQuery.length > 0 &&
+    filters.kind !== 'section';
+  const serverSearchKey = shouldSearchServer
+    ? `${trimmedQuery}\0${filters.projectId ?? ''}\0${serverKind ?? ''}`
+    : '';
+
+  // Query server full-text `/api/search` (report HTML prose & comments) alongside instant local results
+  useEffect(() => {
+    if (!shouldSearchServer) {
+      setServerHits({ key: '', results: [] });
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams({
+        q: trimmedQuery,
+        includeArchived: '1',
+        limit: '40',
+      });
+      if (filters.projectId) params.set('projectId', filters.projectId);
+      if (serverKind) params.set('kinds', serverKind);
+
+      fetch(`/api/search?${params.toString()}`, {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+        signal: controller.signal,
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((json: unknown) => {
+          if (controller.signal.aborted || !json) return;
+          const parsed = SearchWorkspaceResponseSchema.safeParse(json);
+          if (!parsed.success) return;
+          setServerHits({ key: serverSearchKey, results: parsed.data.results });
+        })
+        .catch(() => {
+          // Keep instant local results if server search is unavailable or aborted
+        });
+    }, 120);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [shouldSearchServer, trimmedQuery, filters.projectId, serverKind, serverSearchKey]);
 
   const rows: Row[] = useMemo(() => {
     if (words.length === 0) {
@@ -450,8 +514,22 @@ export function FindBox({
         ...g.entries.map((entry) => ({ type: 'entry' as const, entry })),
       ]);
     }
-    return searchFinder(index, query, filters).map((entry) => ({ type: 'entry' as const, entry }));
-  }, [words, index, query, filters, context.onScreen, data]);
+    const localMatches = searchFinder(index, query, filters);
+    const activeServerResults =
+      shouldSearchServer && serverHits.key === serverSearchKey ? serverHits.results : [];
+    const merged = mergeServerSearchHits(localMatches, activeServerResults, index, filters);
+    return merged.map((entry) => ({ type: 'entry' as const, entry }));
+  }, [
+    words,
+    index,
+    query,
+    filters,
+    context.onScreen,
+    data,
+    shouldSearchServer,
+    serverHits,
+    serverSearchKey,
+  ]);
 
   // The highlighted row is kept by what it is, so new data from an agent does not move it
   const resetKey = JSON.stringify([query, filters]);

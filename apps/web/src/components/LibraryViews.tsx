@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ImageIcon, LayoutGrid, List, Pin, Rows3 } from 'lucide-react';
 import { Link } from 'react-router';
 import type { Decision, PharosDocument, Project } from '@pharos/schema';
@@ -113,7 +113,8 @@ function PinButton({ doc }: { doc: PharosDocument }) {
  * the report last showed in this browser; answers come from Pharos.
  */
 function FillProgress({ doc }: { doc: PharosDocument }) {
-  const keys = useMemo(() => loadCountedFields(doc.id, hashHtml(doc.html)), [doc.id, doc.html]);
+  const htmlKey = doc.htmlHash || hashHtml(doc.html);
+  const keys = useMemo(() => loadCountedFields(doc.id, htmlKey), [doc.id, htmlKey]);
   if (!keys) return null;
   const total = keys.length;
   const answered = Math.min(countAnswered(keys, doc.fieldValues), total);
@@ -300,7 +301,30 @@ function CompactRow({ doc, project }: { doc: PharosDocument; project: Project })
 
 /** The report's first picture or chart; else a picture among its sources; else a plain grey area. */
 function ReportMedia({ doc, small = false }: { doc: PharosDocument; small?: boolean }) {
-  const { theme, data, connectionMode } = useWorkspace();
+  const { theme, data, connectionMode, loadDocumentHtml } = useWorkspace();
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const needsHtml = Boolean(doc.htmlOmitted && !doc.html && connectionMode === 'server');
+
+  useEffect(() => {
+    if (!needsHtml) return;
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      void loadDocumentHtml(doc.id);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          observer.disconnect();
+          void loadDocumentHtml(doc.id);
+        }
+      },
+      { rootMargin: '120px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [doc.id, loadDocumentHtml, needsHtml]);
+
   const pictureDoc = useMemo(() => reportPictureDoc(doc.html, theme), [doc.html, theme]);
   const imageFile = useMemo(
     () =>
@@ -314,6 +338,7 @@ function ReportMedia({ doc, small = false }: { doc: PharosDocument; small?: bool
   const kind = pictureDoc ? 'picture' : imageFile ? 'file' : 'none';
   return (
     <div
+      ref={containerRef}
       data-library-media={kind}
       title={kind === 'none' ? 'No picture in this report' : undefined}
       className={

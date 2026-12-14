@@ -380,6 +380,7 @@ export function DecisionDetailsBody({ decision, onClose, onOpenTask }: DecisionD
     connectionMode,
     getProject,
     getDocument,
+    loadDocumentHtml,
     answerDecision,
     addThreadComment,
     deferDecision,
@@ -468,6 +469,11 @@ export function DecisionDetailsBody({ decision, onClose, onOpenTask }: DecisionD
 
   const project = getProject(decision.projectId);
   const report = decision.documentId ? getDocument(decision.documentId) : undefined;
+  useEffect(() => {
+    if (report?.htmlOmitted && !report.html && connectionMode === 'server') {
+      void loadDocumentHtml(report.id);
+    }
+  }, [report?.id, report?.htmlOmitted, report?.html, connectionMode, loadDocumentHtml]);
   // In the order the agent attached them
   const files = decision.sourceFileIds.flatMap((id) => data.files.filter((f) => f.id === id));
   // Attached pictures whose bytes the server holds lead the panel; other files stay as chips
@@ -478,7 +484,10 @@ export function DecisionDetailsBody({ decision, onClose, onOpenTask }: DecisionD
   const chipFiles = files.filter((f) => !pictures.some((p) => p.file.id === f.id));
   const pictureImages: ViewerImage[] = pictures.map((p) => ({ src: p.src, alt: p.file.summary }));
   const lines = useMemo(() => contextLines(decision.context), [decision.context]);
-  const sections = useMemo(() => (report ? reportSectionTitles(report.html) : []), [report]);
+  const sections = useMemo(
+    () => (report ? (report.sectionTitles ?? reportSectionTitles(report.html)) : []),
+    [report],
+  );
   const image = useMemo(() => (report ? reportFirstImageSrc(report.html) : null), [report]);
   const chosen = decision.options.find((o) => o.id === decision.chosenOptionId);
   const reportPath = report ? `/projects/${decision.projectId}/docs/${report.id}` : null;

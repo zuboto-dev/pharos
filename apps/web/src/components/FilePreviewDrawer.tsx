@@ -1,10 +1,12 @@
-import { Maximize2, X } from 'lucide-react';
+import { Maximize2, Trash2, X } from 'lucide-react';
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { computeConnections, type AttachedFile } from '@pharos/schema';
 import { certaintyMeta, formatShortDate } from '../lib/theme';
+import { useOwnerActions } from '../state/ownerActions';
 import { useWorkspace } from '../state/workspace';
 import { ConnectedStrip } from './ConnectedStrip';
 import { CopyReferenceButton } from './CopyReferenceButton';
+import { DeleteThingConfirm } from './OwnerMenu';
 import { classifySourceFile } from '../lib/sourceFileViewer';
 import { FileTypeIcon } from './FileTypeIcon';
 import { SourceLocation } from './SourceLocation';
@@ -226,8 +228,13 @@ export function FilePreviewContent({
 
 export function FilePreviewDrawer() {
   const { previewFileId, closeFilePreview, getFile, connectionMode } = useWorkspace();
+  const { removeFile } = useOwnerActions();
   const [imageLoaded, setImageLoaded] = useState(false);
-  useEffect(() => setImageLoaded(false), [previewFileId]);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  useEffect(() => {
+    setImageLoaded(false);
+    setConfirmDelete(false);
+  }, [previewFileId]);
   // Escape closes the drawer, unless another window (the file viewer, a picture) is open over it.
   // A decision or task drawer (z-40) always sits under this one (z-50), so it does not hold Escape back.
   useEffect(() => {
@@ -282,6 +289,17 @@ export function FilePreviewDrawer() {
             />
             <button
               type="button"
+              onClick={() => setConfirmDelete(true)}
+              aria-label={`Delete ${file.name}`}
+              title={`Delete ${file.name}`}
+              data-file-delete={file.id}
+              className="grid h-ctl-sm w-ctl-sm cursor-pointer place-items-center rounded-ctl hover:bg-[var(--surface-2)]"
+              style={{ color: 'var(--mute)' }}
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
               onClick={closeFilePreview}
               aria-label="Close"
               title="Close"
@@ -292,6 +310,20 @@ export function FilePreviewDrawer() {
             </button>
           </span>
         </div>
+
+        {confirmDelete && (
+          <DeleteThingConfirm
+            kind="file"
+            title={file.name}
+            onCancel={() => setConfirmDelete(false)}
+            onArchive={null}
+            onDelete={() => {
+              setConfirmDelete(false);
+              void removeFile(file.id);
+              closeFilePreview();
+            }}
+          />
+        )}
 
         <div className="ph-scroll flex-1 overflow-y-auto px-5 py-5">
           <FilePreviewContent

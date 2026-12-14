@@ -1,5 +1,6 @@
 import {
   DocumentFieldValuesInputSchema,
+  hashReportHtml,
   type DocumentFieldValuesInput,
   type DocumentFieldValuesMap,
 } from '@pharos/schema';
@@ -64,12 +65,7 @@ export function clearPendingFields(docId: string): void {
 
 /** Short content key for a report's HTML (length plus FNV-1a hash). */
 export function hashHtml(html: string): string {
-  let h = 2166136261;
-  for (let i = 0; i < html.length; i++) {
-    h ^= html.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return `${html.length}-${(h >>> 0).toString(36)}`;
+  return hashReportHtml(html);
 }
 
 const COUNTED_PREFIX = 'pharos-v2-report-fields-counted:';

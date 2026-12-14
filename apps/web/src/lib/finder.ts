@@ -1,4 +1,9 @@
-import { inferFileLocationType, type WorkspaceData } from '@pharos/schema';
+import {
+  inferFileLocationType,
+  type SearchResult,
+  type SearchResultKind,
+  type WorkspaceData,
+} from '@pharos/schema';
 import { fileParent } from './askTargets';
 import { ownerComments } from './counts';
 import { reportSectionTitles } from './decisionDetails';
@@ -45,6 +50,8 @@ export interface FinderEntry {
   statusWord: string;
   /** Last change (ISO). */
   date: string;
+  /** Optional highlighted prose or comment snippet returned by server full-text `/api/search`. */
+  snippet?: string;
   /* Search fields, lower case, built once. */
   titleLower: string;
   titleWords: string[];
@@ -209,7 +216,7 @@ export function buildFinderIndex(data: WorkspaceData): FinderIndex {
     );
   }
   for (const doc of data.documents) {
-    const sections = reportSections(doc.html);
+    const sections = doc.sectionTitles ?? reportSections(doc.html);
     const path = [...trail(doc.projectId), 'Library', doc.topic ?? doc.folder];
     add(
       {
@@ -347,6 +354,72 @@ export function searchFinder(
       (a.e.date < b.e.date ? 1 : a.e.date > b.e.date ? -1 : 0),
   );
   return scored.map((x) => x.e);
+}
+
+const SERVER_TO_FINDER_KIND: Record<SearchResultKind, FinderKind> = {
+  project: 'project',
+  document: 'report',
+  item: 'task',
+  decision: 'decision',
+  file: 'file',
+};
+
+const FINDER_TO_SERVER_KIND: Partial<Record<FinderKind, SearchResultKind>> = {
+  project: 'project',
+  report: 'document',
+  task: 'item',
+  decision: 'decision',
+  file: 'file',
+};
+
+/** Maps a Finder kind chip to the corresponding `/api/search` kind parameter (`null` for `section`). */
+export function finderKindToServerKind(kind: FinderKind | undefined): SearchResultKind | null {
+  return kind ? (FINDER_TO_SERVER_KIND[kind] ?? null) : null;
+}
+
+/**
+ * Merges server full-text `/api/search` results (which index full report HTML prose and
+ * comments) with local metadata matches, enriching matched rows with snippets and appending
+ * full-text-only matches while honoring all active `FinderFilters`.
+ */
+export function mergeServerSearchHits(
+  localEntries: readonly FinderEntry[],
+  serverResults: readonly SearchResult[],
+  index: FinderIndex,
+  filters: FinderFilters = {},
+  now: number = Date.now(),
+): FinderEntry[] {
+  if (serverResults.length === 0) return [...localEntries];
+  const snippetByKey = new Map<string, string>();
+  const extraHits: FinderEntry[] = [];
+  const localKeys = new Set(localEntries.map((e) => e.key));
+
+  for (const hit of serverResults) {
+    const finderKind = SERVER_TO_FINDER_KIND[hit.kind];
+    if (!finderKind) continue;
+    const key = `${finderKind}:${hit.id}`;
+    const snippet = hit.snippet.trim();
+    if (snippet && !snippetByKey.has(key)) {
+      snippetByKey.set(key, snippet);
+    }
+    if (localKeys.has(key)) continue;
+    const existing = index.byKey.get(key);
+    if (!existing || !passesFilters(existing, filters, now)) continue;
+    localKeys.add(key);
+    extraHits.push(snippet ? { ...existing, snippet } : existing);
+  }
+
+  const enrichedLocal = localEntries.map((e) => {
+    const snippet = snippetByKey.get(e.key);
+    return snippet ? { ...e, snippet } : e;
+  });
+
+  if (extraHits.length === 0) return enrichedLocal;
+  const activeLocal = enrichedLocal.filter((e) => !e.archived);
+  const archivedLocal = enrichedLocal.filter((e) => e.archived);
+  const activeExtra = extraHits.filter((e) => !e.archived);
+  const archivedExtra = extraHits.filter((e) => e.archived);
+  return [...activeLocal, ...activeExtra, ...archivedLocal, ...archivedExtra];
 }
 
 /** Words typed in the search field that become chips, with what they set. */

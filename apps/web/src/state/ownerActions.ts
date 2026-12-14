@@ -73,6 +73,34 @@ export function withoutThing(data: WorkspaceData, kind: OwnerThing, id: string):
   };
 }
 
+/** The workspace without one attached file, and without dangling file links on items/reports/decisions/requests. */
+export function withoutFile(data: WorkspaceData, fileId: string): WorkspaceData {
+  return {
+    ...data,
+    files: data.files.filter((f) => f.id !== fileId),
+    items: data.items.map((i) =>
+      i.evidenceFileIds.includes(fileId)
+        ? { ...i, evidenceFileIds: i.evidenceFileIds.filter((x) => x !== fileId) }
+        : i,
+    ),
+    documents: data.documents.map((d) =>
+      d.sourceFileIds.includes(fileId)
+        ? { ...d, sourceFileIds: d.sourceFileIds.filter((x) => x !== fileId) }
+        : d,
+    ),
+    decisions: data.decisions.map((d) =>
+      d.sourceFileIds.includes(fileId)
+        ? { ...d, sourceFileIds: d.sourceFileIds.filter((x) => x !== fileId) }
+        : d,
+    ),
+    requests: data.requests.map((r) =>
+      r.referenceFileIds.includes(fileId)
+        ? { ...r, referenceFileIds: r.referenceFileIds.filter((x) => x !== fileId) }
+        : r,
+    ),
+  };
+}
+
 /**
  * Rename and delete for reports and tasks. Each shows at once; with the server connected it is
  * then saved, and read again from the server when saving fails. A rename can be taken back with
@@ -196,5 +224,17 @@ export function useOwnerActions() {
     [run],
   );
 
-  return { rename, remove, setArchived, renameTopic };
+  /** Deletes a file for good after owner confirmation (`DELETE /api/files/:id?confirm=1`). */
+  const removeFile = useCallback(
+    (fileId: string) => {
+      sidebarLayer.clearUndo();
+      return run(
+        (d) => withoutFile(d, fileId),
+        () => send('DELETE', `/api/files/${encodeURIComponent(fileId)}?confirm=1`),
+      );
+    },
+    [run],
+  );
+
+  return { rename, remove, removeFile, setArchived, renameTopic };
 }

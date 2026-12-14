@@ -20,7 +20,7 @@ import type {
   Project,
   WorkspaceData,
 } from '@pharos/schema';
-import { WorkspaceDataSchema } from '@pharos/schema';
+import { DocumentSchema, WorkspaceDataSchema } from '@pharos/schema';
 import { INITIAL_WORKSPACE, REFERENCE_TODAY } from '../data/fixtures';
 
 export type ThemeMode = 'light' | 'dark';
@@ -114,6 +114,8 @@ interface WorkspaceContextValue {
   getProject: (id: string) => Project | undefined;
   getFile: (id: string) => AttachedFile | undefined;
   getDocument: (id: string) => PharosDocument | undefined;
+  /** Hydrates full report HTML on demand when `/api/workspace` omitted it (slim mode). */
+  loadDocumentHtml: (docId: string) => Promise<string | null>;
 
   // Interactive mutations (persisted to local SQLite when connected; localStorage fallback offline)
   togglePinDocument: (docId: string) => void;
@@ -283,6 +285,9 @@ export function WorkspaceProvider({
   const modeRef = useRef<ConnectionMode>(connectionMode);
   modeRef.current = connectionMode;
 
+  const docHtmlCacheRef = useRef(new Map<string, { version: string; html: string }>());
+  const inFlightDocHtmlRef = useRef(new Map<string, Promise<string | null>>());
+
   const pushToast = useCallback((text: string, tone: 'ok' | 'info' = 'ok') => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
     setToasts((prev) => [...prev.slice(-2), { id, text, tone }]);
@@ -302,13 +307,70 @@ export function WorkspaceProvider({
       const json: unknown = await res.json();
       const parsed = WorkspaceDataSchema.safeParse(json);
       if (!parsed.success) return false;
-      setData(parsed.data);
+      const cache = docHtmlCacheRef.current;
+      const hydratedDocs = parsed.data.documents.map((doc) => {
+        const version = doc.htmlHash ?? doc.updatedAt;
+        if (!doc.htmlOmitted && doc.html) {
+          cache.set(doc.id, { version, html: doc.html });
+          return doc;
+        }
+        const hit = cache.get(doc.id);
+        if (hit && hit.version === version) {
+          return { ...doc, html: hit.html, htmlOmitted: undefined };
+        }
+        return doc;
+      });
+      setData({ ...parsed.data, documents: hydratedDocs });
       setConnectionMode('server');
       setRevision((r) => r + 1);
       return true;
     } catch {
       return false;
     }
+  }, []);
+
+  const loadDocumentHtml = useCallback(async (docId: string): Promise<string | null> => {
+    if (modeRef.current !== 'server') return null;
+    const existingInFlight = inFlightDocHtmlRef.current.get(docId);
+    if (existingInFlight) return existingInFlight;
+
+    const task = (async (): Promise<string | null> => {
+      try {
+        const res = await fetch(`/api/documents/${encodeURIComponent(docId)}`, {
+          headers: { Accept: 'application/json' },
+          cache: 'no-store',
+        });
+        if (!res.ok) return null;
+        const body = (await res.json()) as { document?: unknown };
+        const parsed = DocumentSchema.safeParse(body?.document);
+        if (!parsed.success || !parsed.data.html) return null;
+        const hydrated = parsed.data;
+        const version = hydrated.htmlHash ?? hydrated.updatedAt;
+        docHtmlCacheRef.current.set(hydrated.id, { version, html: hydrated.html });
+        setData((prev) => ({
+          ...prev,
+          documents: prev.documents.map((d) =>
+            d.id === hydrated.id
+              ? {
+                  ...d,
+                  html: hydrated.html,
+                  htmlOmitted: undefined,
+                  ...(hydrated.htmlHash ? { htmlHash: hydrated.htmlHash } : {}),
+                  ...(hydrated.sectionTitles ? { sectionTitles: hydrated.sectionTitles } : {}),
+                }
+              : d,
+          ),
+        }));
+        return hydrated.html;
+      } catch {
+        return null;
+      } finally {
+        inFlightDocHtmlRef.current.delete(docId);
+      }
+    })();
+
+    inFlightDocHtmlRef.current.set(docId, task);
+    return task;
   }, []);
 
   // Connect to live local M2 server & SSE stream when available (skipped in unit test mode)
@@ -903,6 +965,7 @@ export function WorkspaceProvider({
       getProject,
       getFile,
       getDocument,
+      loadDocumentHtml,
       togglePinDocument,
       answerDecision,
       deferDecision,
@@ -945,6 +1008,7 @@ export function WorkspaceProvider({
       getProject,
       getFile,
       getDocument,
+      loadDocumentHtml,
       togglePinDocument,
       answerDecision,
       deferDecision,
@@ -974,6 +1038,11 @@ export function useWorkspace(): WorkspaceContextValue {
   const ctx = useContext(WorkspaceContext);
   if (!ctx) throw new Error('useWorkspace must be used inside WorkspaceProvider');
   return ctx;
+}
+
+/** Optional workspace lookup for map sub-views that tests may mount standalone. */
+export function useOptionalWorkspace(): WorkspaceContextValue | null {
+  return useContext(WorkspaceContext);
 }
 
 export function findItem(items: readonly Item[], id: string | null): Item | undefined {

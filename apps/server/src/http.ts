@@ -11,13 +11,19 @@ import { tmpdir } from 'node:os';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   buildReportCspHeader,
+  extractReportSectionTitles,
   FrictionEventInputSchema,
+  hashReportHtml,
+  htmlHasBoardBlock,
   MCP_TOOL_NAMES,
   normalizeVisualReportHtml,
   withPharosFrameStyle,
+  type PharosDocument,
+  type WorkspaceData,
 } from '@pharos/schema';
 import { ZodError } from 'zod';
 import {
@@ -161,14 +167,98 @@ const STATIC_MIME: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'X-Content-Type-Options': 'nosniff',
-    'Cache-Control': 'no-store',
+const COMPRESSIBLE_STATIC_EXTS = new Set(['.html', '.js', '.css', '.svg', '.json']);
+const MIN_GZIP_BYTES = 1024;
+const MAX_BOARD_INLINE_BYTES = 131_072;
+
+function acceptsGzip(req: IncomingMessage | undefined): boolean {
+  const raw = req?.headers['accept-encoding'];
+  const value = Array.isArray(raw) ? raw.join(',') : raw;
+  if (!value) return false;
+  for (const part of value.split(',')) {
+    const [codingRaw, ...params] = part.split(';');
+    const coding = codingRaw?.trim().toLowerCase();
+    if (coding !== 'gzip' && coding !== 'x-gzip') continue;
+    let q = 1;
+    for (const p of params) {
+      const m = /^\s*q\s*=\s*([0-9.]+)\s*$/i.exec(p);
+      if (m) {
+        q = Number(m[1]);
+        break;
+      }
+    }
+    if (Number.isFinite(q) && q > 0) return true;
+  }
+  return false;
+}
+
+function sendBodyMaybeGzip(
+  req: IncomingMessage | undefined,
+  res: ServerResponse,
+  status: number,
+  headers: Record<string, string>,
+  payload: string | Buffer,
+): void {
+  const rawBuf = typeof payload === 'string' ? Buffer.from(payload, 'utf-8') : payload;
+  if (rawBuf.byteLength >= MIN_GZIP_BYTES) {
+    const nextHeaders: Record<string, string> = { ...headers, Vary: 'Accept-Encoding' };
+    if (acceptsGzip(req)) {
+      const gz = gzipSync(rawBuf, { level: 6 });
+      nextHeaders['Content-Encoding'] = 'gzip';
+      nextHeaders['Content-Length'] = String(gz.byteLength);
+      res.writeHead(status, nextHeaders);
+      res.end(gz);
+      return;
+    }
+    nextHeaders['Content-Length'] = String(rawBuf.byteLength);
+    res.writeHead(status, nextHeaders);
+    res.end(rawBuf);
+    return;
+  }
+  res.writeHead(status, { ...headers, 'Content-Length': String(rawBuf.byteLength) });
+  res.end(rawBuf);
+}
+
+function slimWorkspaceFallback(ws: WorkspaceData): WorkspaceData {
+  let changed = false;
+  const documents: PharosDocument[] = ws.documents.map((doc) => {
+    if (doc.htmlOmitted) return doc;
+    if (!doc.html) return doc;
+    const isBoard = doc.kind === 'board' || htmlHasBoardBlock(doc.html);
+    if (isBoard && Buffer.byteLength(doc.html, 'utf-8') <= MAX_BOARD_INLINE_BYTES) {
+      if (doc.htmlHash && doc.sectionTitles) return doc;
+      changed = true;
+      return {
+        ...doc,
+        htmlHash: doc.htmlHash ?? hashReportHtml(doc.html),
+        sectionTitles: doc.sectionTitles ?? extractReportSectionTitles(doc.html),
+      };
+    }
+    changed = true;
+    return {
+      ...doc,
+      html: '',
+      htmlOmitted: true,
+      htmlHash: doc.htmlHash ?? hashReportHtml(doc.html),
+      sectionTitles: doc.sectionTitles ?? extractReportSectionTitles(doc.html),
+    };
   });
-  res.end(payload);
+  return changed ? { ...ws, documents } : ws;
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown, req?: IncomingMessage): void {
+  const payload = JSON.stringify(body);
+  sendBodyMaybeGzip(
+    req,
+    res,
+    status,
+    {
+      'Content-Type': 'application/json; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
+    },
+    payload,
+  );
 }
 
 function sendError(res: ServerResponse, err: unknown): void {
@@ -324,6 +414,7 @@ function escapeHtmlText(text: string): string {
 function serveHtmlIndex(
   indexHtmlPath: string,
   meta: { envLabel?: string; version?: string; commitSha?: string },
+  req: IncomingMessage,
   res: ServerResponse,
 ): void {
   const { envLabel, version, commitSha } = meta;
@@ -352,14 +443,14 @@ function serveHtmlIndex(
     const tag = `    <meta name="pharos-build" ${attrs.join(' ')} />\n  </head>`;
     html = html.replace(/<\/head>/i, tag);
   }
-  res.writeHead(200, headers);
-  res.end(html);
+  sendBodyMaybeGzip(req, res, 200, headers, html);
 }
 
 function tryServeStatic(
   staticDir: string,
   pathname: string,
   meta: { envLabel?: string; version?: string; commitSha?: string },
+  req: IncomingMessage,
   res: ServerResponse,
 ): boolean {
   if (!existsSync(staticDir)) return false;
@@ -370,7 +461,7 @@ function tryServeStatic(
 
   if (!rel.startsWith('..') && existsSync(candidate) && statSync(candidate).isFile()) {
     if (rel === 'index.html') {
-      serveHtmlIndex(candidate, meta, res);
+      serveHtmlIndex(candidate, meta, req, res);
       return true;
     }
     const ext = extname(candidate).toLowerCase();
@@ -381,15 +472,21 @@ function tryServeStatic(
     if (rel === 'favicon.svg') {
       headers['Cache-Control'] = 'no-cache';
     }
-    res.writeHead(200, headers);
-    res.end(readFileSync(candidate));
+    const content = readFileSync(candidate);
+    if (COMPRESSIBLE_STATIC_EXTS.has(ext)) {
+      sendBodyMaybeGzip(req, res, 200, headers, content);
+    } else {
+      headers['Content-Length'] = String(content.byteLength);
+      res.writeHead(200, headers);
+      res.end(content);
+    }
     return true;
   }
 
   // SPA client-side route fallback
   const indexHtml = join(root, 'index.html');
   if (existsSync(indexHtml)) {
-    serveHtmlIndex(indexHtml, meta, res);
+    serveHtmlIndex(indexHtml, meta, req, res);
     return true;
   }
 
@@ -650,14 +747,19 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const docId = decodeURIComponent(reportMatch[1]!);
       const { title, html } = await store.getDocumentHtml(docId);
       const normalizedHtml = normalizeVisualReportHtml(html, title);
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Content-Security-Policy': reportCspHeader,
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-        'Cache-Control': 'no-store',
-      });
-      res.end(withPharosFrameStyle(normalizedHtml));
+      sendBodyMaybeGzip(
+        req,
+        res,
+        200,
+        {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': reportCspHeader,
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'Cache-Control': 'no-store',
+        },
+        withPharosFrameStyle(normalizedHtml),
+      );
       return;
     }
 
@@ -758,9 +860,45 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       return;
     }
 
-    // ── Full Workspace Snapshot ─────────────────────────────────────────────
+    // ── Workspace Snapshot (slim by default; pass ?includeHtml=1 or ?slim=0 for full HTML) ──
     if (pathname === '/api/workspace' && method === 'GET') {
-      sendJson(res, 200, await store.getWorkspace());
+      const includeHtmlParam = url.searchParams.get('includeHtml');
+      const slimParam = url.searchParams.get('slim');
+      const wantFullHtml =
+        includeHtmlParam === '1' ||
+        includeHtmlParam === 'true' ||
+        slimParam === '0' ||
+        slimParam === 'false';
+      const slim = !wantFullHtml;
+      const rawWs = await store.getWorkspace(slim ? { slim: true } : undefined);
+      const payload = slim ? slimWorkspaceFallback(rawWs) : rawWs;
+      sendJson(res, 200, payload, req);
+      return;
+    }
+
+    // ── Single Document Fetch (on-demand full HTML + metadata) ──────────────
+    const docGetMatch = pathname.match(/^\/api\/documents\/([^/]+)$/);
+    if (docGetMatch && method === 'GET') {
+      const docId = decodeURIComponent(docGetMatch[1]!);
+      let document: PharosDocument;
+      if (store.getDocument) {
+        document = await store.getDocument(docId);
+      } else {
+        const ws = await store.getWorkspace();
+        const found = ws.documents.find((d) => d.id === docId);
+        if (!found) {
+          throw new PharosStoreError(`Document not found: ${docId}`, 404);
+        }
+        const html = found.html || (await store.getDocumentHtml(docId)).html;
+        document = {
+          ...found,
+          html,
+          htmlOmitted: undefined,
+          htmlHash: found.htmlHash ?? hashReportHtml(html),
+          sectionTitles: found.sectionTitles ?? extractReportSectionTitles(html),
+        };
+      }
+      sendJson(res, 200, { document }, req);
       return;
     }
 
@@ -817,7 +955,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const projectId = url.searchParams.get('projectId') || undefined;
       const forAgent = url.searchParams.get('forAgent') || undefined;
       const includeResolved = url.searchParams.get('includeResolved') === 'true';
-      sendJson(res, 200, await store.listInbox({ projectId, forAgent, includeResolved }));
+      sendJson(res, 200, await store.listInbox({ projectId, forAgent, includeResolved }), req);
       return;
     }
 
@@ -833,7 +971,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       if (!parsed.ok) {
         throw new PharosStoreError(parsed.error, 400);
       }
-      sendJson(res, 200, await store.searchWorkspace(parsed.value));
+      sendJson(res, 200, await store.searchWorkspace(parsed.value), req);
       return;
     }
 
@@ -1056,6 +1194,26 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         file,
         contentUrl: file.hasContent ? `/api/files/${file.id}/content` : null,
       });
+      return;
+    }
+
+    if (filePatchMatch && method === 'DELETE') {
+      if (!store.deleteFile) {
+        sendJson(res, 501, {
+          error: 'File deletion is not supported by this storage adapter',
+        });
+        return;
+      }
+      if (url.searchParams.get('confirm') !== '1') {
+        throw new PharosStoreError('Delete needs the owner to confirm first (confirm=1)', 428);
+      }
+      const fileId = decodeURIComponent(filePatchMatch[1]!);
+      const deleted = await store.deleteFile(fileId);
+      sseHub.broadcast('file_deleted', {
+        projectId: deleted.projectId,
+        entityId: deleted.deletedFileId,
+      });
+      sendJson(res, 200, deleted);
       return;
     }
 
@@ -1372,7 +1530,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
 
     // ── Static Desktop Web App (Production) ─────────────────────────────────
     if (staticDir && method === 'GET' && !pathname.startsWith('/api/')) {
-      if (tryServeStatic(staticDir, pathname, { envLabel, version, commitSha }, res)) return;
+      if (tryServeStatic(staticDir, pathname, { envLabel, version, commitSha }, req, res)) return;
     }
 
     sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });

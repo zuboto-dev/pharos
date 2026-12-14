@@ -6,6 +6,7 @@ import { useDecisionParam } from '../../../../lib/decisionDetails';
 import { computeFitViewport, MIN_MAP_ZOOM } from '../../../../lib/mapZoom';
 import { formatShortDate } from '../../../../lib/theme';
 import { useReducedMotion } from '../../../../lib/useReducedMotion';
+import { useOptionalWorkspace } from '../../../../state/workspace';
 import { isTypingTarget, useMapCamera, ZoomControls } from '../../camera';
 import { DECISION_PANEL_W, EXPANDED_FIT_MAX, MAP_PAD_X, MAP_PAD_Y, PANEL_W } from '../../ui';
 import type { MapSelection, MapViewProps } from '../../types';
@@ -41,7 +42,17 @@ export function BoardView({
   panelWidth,
   bar,
 }: MapViewProps & { docId: string }) {
+  const workspace = useOptionalWorkspace();
   const doc = data.documents.find((d) => d.id === docId);
+  useEffect(() => {
+    if (
+      doc?.htmlOmitted &&
+      !doc.html &&
+      workspace?.connectionMode === 'server'
+    ) {
+      void workspace.loadDocumentHtml(doc.id);
+    }
+  }, [doc?.id, doc?.htmlOmitted, doc?.html, workspace]);
   const parsed = useMemo(() => (doc ? parseBoard(doc.html ?? '') : null), [doc]);
   const board = parsed?.ok ? parsed.board : null;
   const stageNames = useMemo(

@@ -1,6 +1,7 @@
 export * from './entities.js';
 export * from './contracts.js';
 export * from './html-safety.js';
+export * from './report-meta.js';
 export * from './connections.js';
 export * from './diagrams/index.js';
 export * from './charts/index.js';

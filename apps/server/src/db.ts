@@ -55,7 +55,10 @@ import {
   computeProjectProgress,
   computeSubprojectRollup,
   extractReportReferences,
+  extractReportSectionTitles,
   findNextDeadline,
+  hashReportHtml,
+  htmlHasBoardBlock,
   inferFileLocationType,
   isValidDocumentFieldKey,
   lintVisualReportHtml,
@@ -134,6 +137,8 @@ import {
 import {
   PharosStoreError,
   type AttachFileOptions,
+  type DeleteFileResult,
+  type GetWorkspaceOptions,
   type InboxNoteRow,
   type PharosStorePort,
   type ProjectSummaryRow,
@@ -502,10 +507,22 @@ interface RawFileRow {
   updated_at: string;
 }
 
+interface CachedDocumentMeta {
+  updatedAt: string;
+  htmlBytes: number;
+  htmlHash: string;
+  sectionTitles: string[];
+  boardHtml?: string;
+}
+
+const MAX_BOARD_INLINE_BYTES = 131_072;
+const MAX_DOC_META_CACHE_ENTRIES = 5_000;
+
 export class PharosStore implements PharosStorePort {
   readonly paths: PharosPaths;
   private readonly db: DatabaseSync;
   private readonly documentTextCache = new DocumentTextCache();
+  private readonly documentMetaCache = new Map<string, CachedDocumentMeta>();
   private closed = false;
 
   constructor(homeOverride?: string) {
@@ -740,6 +757,7 @@ export class PharosStore implements PharosStorePort {
     if (!this.closed) {
       this.closed = true;
       this.documentTextCache.clear();
+      this.documentMetaCache.clear();
       this.frictionLedger?.close();
       this.frictionLedger = null;
       this.db.close();
@@ -906,7 +924,11 @@ export class PharosStore implements PharosStorePort {
     return map && Object.keys(map).length > 0 ? map : undefined;
   }
 
-  private mapDocument(row: RawDocumentRow, fieldValues?: DocumentFieldValuesMap): PharosDocument {
+  private mapDocument(
+    row: RawDocumentRow,
+    fieldValues?: DocumentFieldValuesMap,
+    extra?: { htmlOmitted?: boolean; htmlHash?: string; sectionTitles?: string[] },
+  ): PharosDocument {
     return {
       id: row.id,
       projectId: row.project_id,
@@ -918,6 +940,9 @@ export class PharosStore implements PharosStorePort {
       takeaway: row.takeaway,
       certainty: row.certainty as PharosDocument['certainty'],
       html: row.html,
+      ...(extra?.htmlOmitted ? { htmlOmitted: true } : {}),
+      ...(extra?.htmlHash ? { htmlHash: extra.htmlHash } : {}),
+      ...(extra?.sectionTitles ? { sectionTitles: extra.sectionTitles } : {}),
       sourceFileIds: safeJsonParse<string[]>(row.sources_json, []),
       qualityWarnings: safeJsonParse<string[]>(row.warnings_json, []),
       comments: safeJsonParse<DocumentComment[]>(row.comments_json, []),
@@ -1016,7 +1041,50 @@ export class PharosStore implements PharosStorePort {
     return this.mapProject(row);
   }
 
-  getWorkspace(): WorkspaceData {
+  private getCachedDocumentMeta(
+    docId: string,
+    updatedAt: string,
+    htmlBytes: number,
+  ): CachedDocumentMeta | undefined {
+    const hit = this.documentMetaCache.get(docId);
+    if (!hit) return undefined;
+    if (hit.updatedAt !== updatedAt || hit.htmlBytes !== htmlBytes) {
+      this.documentMetaCache.delete(docId);
+      return undefined;
+    }
+    this.documentMetaCache.delete(docId);
+    this.documentMetaCache.set(docId, hit);
+    return hit;
+  }
+
+  private setCachedDocumentMeta(
+    docId: string,
+    kind: string,
+    updatedAt: string,
+    htmlBytes: number,
+    html: string,
+  ): CachedDocumentMeta {
+    this.documentMetaCache.delete(docId);
+    const isBoard = kind === 'board' || htmlHasBoardBlock(html);
+    const entry: CachedDocumentMeta = {
+      updatedAt,
+      htmlBytes,
+      htmlHash: hashReportHtml(html),
+      sectionTitles: extractReportSectionTitles(html),
+      ...(isBoard && htmlBytes <= MAX_BOARD_INLINE_BYTES ? { boardHtml: html } : {}),
+    };
+    while (this.documentMetaCache.size >= MAX_DOC_META_CACHE_ENTRIES) {
+      const oldest = this.documentMetaCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.documentMetaCache.delete(oldest);
+    }
+    this.documentMetaCache.set(docId, entry);
+    return entry;
+  }
+
+  getWorkspace(opts?: GetWorkspaceOptions): WorkspaceData {
+    const slim = Boolean(opts?.slim);
+    const includeMeta = opts?.includeMeta !== false;
     const projects = (
       this.db
         .prepare('SELECT * FROM projects ORDER BY sort_order ASC, rowid ASC')
@@ -1046,11 +1114,94 @@ export class PharosStore implements PharosStorePort {
       )
       .all() as unknown as RawDocumentFieldValueRow[];
     const fieldValuesByDocId = this.mapDocumentFieldValues(fieldValueRows);
-    const documents = (
-      this.db
-        .prepare('SELECT * FROM documents ORDER BY updated_at DESC, rowid DESC')
-        .all() as unknown as RawDocumentRow[]
-    ).map((r) => this.mapDocument(r, fieldValuesByDocId.get(r.id)));
+
+    let documents: PharosDocument[];
+    if (!slim) {
+      documents = (
+        this.db
+          .prepare('SELECT * FROM documents ORDER BY updated_at DESC, rowid DESC')
+          .all() as unknown as RawDocumentRow[]
+      ).map((r) => this.mapDocument(r, fieldValuesByDocId.get(r.id)));
+    } else if (!includeMeta) {
+      // Zero HTML blob reads for internal MCP summary / snapshot / inbox queries
+      const slimRows = this.db
+        .prepare(
+          `SELECT id, project_id, folder, title, kind, summary, takeaway, certainty,
+                  '' AS html, sources_json, warnings_json, comments_json, pinned,
+                  last_viewed_at, archived_at, updated_at
+           FROM documents
+           ORDER BY updated_at DESC, rowid DESC`,
+        )
+        .all() as unknown as RawDocumentRow[];
+      documents = slimRows.map((r) =>
+        this.mapDocument(r, fieldValuesByDocId.get(r.id), { htmlOmitted: true }),
+      );
+    } else {
+      type SlimDocRow = Omit<RawDocumentRow, 'html'> & { html_bytes: number };
+      const slimRows = this.db
+        .prepare(
+          `SELECT id, project_id, folder, title, kind, summary, takeaway, certainty,
+                  sources_json, warnings_json, comments_json, pinned,
+                  last_viewed_at, archived_at, updated_at, octet_length(html) AS html_bytes
+           FROM documents
+           ORDER BY updated_at DESC, rowid DESC`,
+        )
+        .all() as unknown as SlimDocRow[];
+
+      const metaById = new Map<string, CachedDocumentMeta>();
+      const missingMeta = new Map<string, { kind: string; updatedAt: string; htmlBytes: number }>();
+      for (const row of slimRows) {
+        const htmlBytes = Number(row.html_bytes ?? 0);
+        const hit = this.getCachedDocumentMeta(row.id, row.updated_at, htmlBytes);
+        if (hit) {
+          metaById.set(row.id, hit);
+        } else {
+          missingMeta.set(row.id, { kind: row.kind, updatedAt: row.updated_at, htmlBytes });
+        }
+      }
+
+      if (missingMeta.size > 0) {
+        const missingIds = [...missingMeta.keys()];
+        const BATCH_SIZE = 200;
+        for (let offset = 0; offset < missingIds.length; offset += BATCH_SIZE) {
+          const batch = missingIds.slice(offset, offset + BATCH_SIZE);
+          const placeholders = batch.map(() => '?').join(', ');
+          const htmlRows = this.db
+            .prepare(`SELECT id, html FROM documents WHERE id IN (${placeholders})`)
+            .all(...batch) as Array<{ id: string; html: string }>;
+          for (const hRow of htmlRows) {
+            const info = missingMeta.get(hRow.id);
+            if (!info) continue;
+            metaById.set(
+              hRow.id,
+              this.setCachedDocumentMeta(
+                hRow.id,
+                info.kind,
+                info.updatedAt,
+                info.htmlBytes,
+                hRow.html,
+              ),
+            );
+          }
+        }
+      }
+
+      documents = slimRows.map((r) => {
+        const meta = metaById.get(r.id);
+        const inlineHtml = meta?.boardHtml ?? '';
+        const omitted = meta?.boardHtml === undefined;
+        return this.mapDocument(
+          { ...r, html: inlineHtml },
+          fieldValuesByDocId.get(r.id),
+          {
+            htmlOmitted: omitted,
+            ...(meta?.htmlHash ? { htmlHash: meta.htmlHash } : {}),
+            ...(meta?.sectionTitles ? { sectionTitles: meta.sectionTitles } : {}),
+          },
+        );
+      });
+    }
+
     const requests = (
       this.db
         .prepare('SELECT * FROM requests ORDER BY created_at DESC, rowid DESC')
@@ -1369,6 +1520,7 @@ export class PharosStore implements PharosStorePort {
       }
     });
     this.documentTextCache.clear();
+    this.documentMetaCache.clear();
   }
 
   // ── MCP Read Tools ─────────────────────────────────────────────────────────
@@ -1458,7 +1610,7 @@ export class PharosStore implements PharosStorePort {
     category?: string;
     parentProjectId?: string;
   }): ProjectSummaryRow[] {
-    const ws = this.withoutArchived(this.getWorkspace());
+    const ws = this.withoutArchived(this.getWorkspace({ slim: true, includeMeta: false }));
     let resolvedParentFilter: string | 'root' | undefined;
     if (filter?.parentProjectId) {
       const raw = filter.parentProjectId.trim();
@@ -1480,7 +1632,7 @@ export class PharosStore implements PharosStorePort {
 
   getProjectSnapshot(idOrSlug: string, opts?: { includeArchived?: boolean }) {
     const project = this.resolveProject(idOrSlug);
-    const all = this.getWorkspace();
+    const all = this.getWorkspace({ slim: true, includeMeta: false });
     const ws = opts?.includeArchived ? all : this.withoutArchived(all);
     const stages = ws.stages.filter((s) => s.projectId === project.id);
     const items = ws.items.filter((i) => i.projectId === project.id);
@@ -1516,7 +1668,7 @@ export class PharosStore implements PharosStorePort {
       items,
       folders,
       topics: folders,
-      documents: docs.map(({ html: _html, ...meta }) => ({
+      documents: docs.map(({ html: _html, htmlOmitted: _omitted, ...meta }) => ({
         ...meta,
         reportUrl: `/reports/${meta.id}`,
       })),
@@ -1542,7 +1694,7 @@ export class PharosStore implements PharosStorePort {
 
   listInbox(opts?: { projectId?: string; forAgent?: string; includeResolved?: boolean }) {
     // Archived reports and tasks stay out; a task still waits on (or is freed by) an archived one
-    const all = this.getWorkspace();
+    const all = this.getWorkspace({ slim: true, includeMeta: false });
     const ws = this.withoutArchived(all);
     let filterProjectId: string | undefined;
     if (opts?.projectId) {
@@ -2932,6 +3084,7 @@ export class PharosStore implements PharosStorePort {
       };
     });
     this.documentTextCache.delete(published.document.id);
+    this.documentMetaCache.delete(published.document.id);
     return published;
   }
 
@@ -3930,6 +4083,7 @@ export class PharosStore implements PharosStorePort {
       return { deletedProjectId: existing.id, detachedSubprojectIds, unreferencedKeys };
     });
     this.documentTextCache.clear();
+    this.documentMetaCache.clear();
 
     for (const key of result.unreferencedKeys) {
       try {
@@ -4299,6 +4453,18 @@ export class PharosStore implements PharosStorePort {
 
   // ── Sandboxed HTML Report & Stored File Retrieval ──────────────────────────
 
+  getDocument(docId: string): PharosDocument {
+    const row = this.db.prepare('SELECT * FROM documents WHERE id = ?').get(docId) as
+      RawDocumentRow | undefined;
+    if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
+    const htmlHash = hashReportHtml(row.html);
+    const sectionTitles = extractReportSectionTitles(row.html);
+    return this.mapDocument(row, this.getDocumentFieldValuesMap(docId), {
+      htmlHash,
+      sectionTitles,
+    });
+  }
+
   getDocumentHtml(docId: string): { title: string; html: string } {
     const row = this.db.prepare('SELECT title, html FROM documents WHERE id = ?').get(docId) as
       { title: string; html: string } | undefined;
@@ -4513,6 +4679,7 @@ export class PharosStore implements PharosStorePort {
       return { deletedDocumentId: row.id, projectId: row.project_id };
     });
     this.documentTextCache.delete(deleted.deletedDocumentId);
+    this.documentMetaCache.delete(deleted.deletedDocumentId);
     return deleted;
   }
 
@@ -4536,6 +4703,51 @@ export class PharosStore implements PharosStorePort {
       this.db.prepare('DELETE FROM items WHERE id = ?').run(row.id);
       return { deletedItemId: row.id, projectId: row.project_id };
     });
+  }
+
+  /**
+   * Deletes an attached file for good (owner HTTP control, never MCP).
+   * Removes dangling file ID references from items, documents, decisions, and requests,
+   * and unlinks unreferenced stored bytes safely under `<PHAROS_HOME>/files/` after commit.
+   */
+  deleteFile(fileId: string): DeleteFileResult {
+    const result = this.withTransaction(() => {
+      const row = this.db
+        .prepare('SELECT id, project_id, storage_key FROM files WHERE id = ?')
+        .get(fileId) as { id: string; project_id: string; storage_key: string | null } | undefined;
+      if (!row) throw new PharosStoreError(`File not found: ${fileId}`, 404);
+
+      this.dropIdFromJsonListInTx('items', 'evidence_json', row.id);
+      this.dropIdFromJsonListInTx('documents', 'sources_json', row.id);
+      this.dropIdFromJsonListInTx('decisions', 'sources_json', row.id);
+      this.dropIdFromJsonListInTx('requests', 'reference_files_json', row.id);
+      this.db.prepare('DELETE FROM files WHERE id = ?').run(row.id);
+
+      let unreferencedKey: string | null = null;
+      if (row.storage_key) {
+        const ref = this.db
+          .prepare('SELECT COUNT(*) AS cnt FROM files WHERE storage_key = ?')
+          .get(row.storage_key) as { cnt: number };
+        if (Number(ref.cnt) === 0) {
+          unreferencedKey = row.storage_key;
+        }
+      }
+      return { deletedFileId: row.id, projectId: row.project_id, unreferencedKey };
+    });
+
+    if (result.unreferencedKey) {
+      try {
+        const target = resolveSafeStoragePath(this.paths.filesDir, result.unreferencedKey);
+        const st = lstatSync(target);
+        if (!st.isSymbolicLink() && st.isFile()) {
+          unlinkSync(target);
+        }
+      } catch {
+        // Ignore cleanup failure when the stored file is already missing on disk
+      }
+    }
+
+    return { deletedFileId: result.deletedFileId, projectId: result.projectId };
   }
 
   /** Archives a report or a task, or brings it back. The date stays, as for a rename. */
@@ -4594,10 +4806,23 @@ export class PharosStore implements PharosStorePort {
   }
 
   private dropIdFromItemListsInTx(column: 'related_docs_json' | 'depends_on_json', id: string): void {
+    this.dropIdFromJsonListInTx('items', column, id);
+  }
+
+  private dropIdFromJsonListInTx(
+    table: 'items' | 'documents' | 'decisions' | 'requests',
+    column:
+      | 'related_docs_json'
+      | 'depends_on_json'
+      | 'evidence_json'
+      | 'sources_json'
+      | 'reference_files_json',
+    id: string,
+  ): void {
     const rows = this.db
-      .prepare(`SELECT id, ${column} AS list FROM items WHERE ${column} LIKE ?`)
+      .prepare(`SELECT id, ${column} AS list FROM ${table} WHERE ${column} LIKE ?`)
       .all(`%${JSON.stringify(id).slice(1, -1)}%`) as Array<{ id: string; list: string }>;
-    const update = this.db.prepare(`UPDATE items SET ${column} = ? WHERE id = ?`);
+    const update = this.db.prepare(`UPDATE ${table} SET ${column} = ? WHERE id = ?`);
     for (const r of rows) {
       const list = safeJsonParse<string[]>(r.list, []);
       if (!list.includes(id)) continue;

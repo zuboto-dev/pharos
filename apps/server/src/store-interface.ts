@@ -295,6 +295,20 @@ export interface RenamedEntityResult {
   title: string;
 }
 
+export interface GetWorkspaceOptions {
+  /**
+   * When true, omits full report HTML bodies for non-board documents (setting `html: ''`,
+   * `htmlOmitted: true`, and lightweight `htmlHash` / `sectionTitles` metadata) to keep
+   * workspace and SSE refresh payloads compact.
+   */
+  slim?: boolean;
+  /**
+   * When false alongside `slim: true`, skips computing `htmlHash` / `sectionTitles`
+   * (used internally by `listInbox`, `listProjectsSummary`, and `getProjectSnapshot`).
+   */
+  includeMeta?: boolean;
+}
+
 export interface DeleteDocumentResult {
   deletedDocumentId: string;
   projectId: string;
@@ -302,6 +316,11 @@ export interface DeleteDocumentResult {
 
 export interface DeleteItemResult {
   deletedItemId: string;
+  projectId: string;
+}
+
+export interface DeleteFileResult {
+  deletedFileId: string;
   projectId: string;
 }
 
@@ -369,13 +388,15 @@ export interface PharosStorePort {
 
   // ── Read Queries ──────────────────────────────────────────────────────────
 
-  getWorkspace(): MaybePromise<WorkspaceData>;
+  getWorkspace(opts?: GetWorkspaceOptions): MaybePromise<WorkspaceData>;
   listProjectsSummary(filter?: ListProjectsSummaryFilter): MaybePromise<ProjectSummaryRow[]>;
   getProjectSnapshot(
     idOrSlug: string,
     opts?: { includeArchived?: boolean },
   ): MaybePromise<ProjectSnapshot>;
   listInbox(opts?: ListInboxOptions): MaybePromise<InboxResult>;
+  /** Optional single-document fetch returning full HTML and metadata for on-demand hydration. */
+  getDocument?(docId: string): MaybePromise<PharosDocument>;
   getDocumentHtml(docId: string): MaybePromise<{ title: string; html: string }>;
   getStoredFileContent(fileId: string): MaybePromise<StoredFileContent>;
   /** Optional zero-buffer descriptor for streaming reads and HTTP 206 byte-range requests. */
@@ -456,6 +477,8 @@ export interface PharosStorePort {
   deleteDocument(docId: string): MaybePromise<DeleteDocumentResult>;
   renameItem(itemId: string, rawInput: RenameTitleInput): MaybePromise<RenamedEntityResult>;
   deleteItem(itemId: string): MaybePromise<DeleteItemResult>;
+  /** Optional owner file cleanup (`DELETE /api/files/:id?confirm=1`; HTTP-only, never MCP). */
+  deleteFile?(fileId: string): MaybePromise<DeleteFileResult>;
   setArchived(
     kind: 'document' | 'item',
     id: string,

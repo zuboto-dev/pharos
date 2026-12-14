@@ -388,7 +388,13 @@ export const DocumentSchema = z.object({
   summary: z.string().min(1),
   takeaway: z.string().min(1),
   certainty: CertaintySchema,
-  html: z.string().min(1),
+  html: z.string(),
+  /** True when the response omitted full report HTML (slim workspace payload); fetch via GET /api/documents/:id. */
+  htmlOmitted: z.boolean().optional(),
+  /** Short deterministic FNV-1a content key for the report HTML (present in slim payloads for stable caching). */
+  htmlHash: z.string().min(1).optional(),
+  /** Pre-extracted section titles ([data-section] or h2) so search and previews work without full HTML. */
+  sectionTitles: z.array(z.string()).optional(),
   sourceFileIds: z.array(z.string()).default([]),
   qualityWarnings: z.array(z.string()).default([]),
   pinned: z.boolean().default(false),

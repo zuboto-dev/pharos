@@ -13,9 +13,14 @@ import { BOARD_TOP, isBoardReport, layoutBoard, parseBoard, resolveBoard, type B
  * open it on the map. Draws nothing for a report that is not a board.
  */
 export function BoardOnReport({ doc }: { doc: PharosDocument }) {
-  const { data, openFilePreview } = useWorkspace();
+  const { data, openFilePreview, connectionMode, loadDocumentHtml } = useWorkspace();
   const navigate = useNavigate();
   const decisionPanel = useDecisionParam();
+  useEffect(() => {
+    if (doc.kind === 'board' && doc.htmlOmitted && !doc.html && connectionMode === 'server') {
+      void loadDocumentHtml(doc.id);
+    }
+  }, [doc.id, doc.kind, doc.htmlOmitted, doc.html, connectionMode, loadDocumentHtml]);
   const parsed = useMemo(() => (isBoardReport(doc) ? parseBoard(doc.html) : null), [doc]);
   const board = parsed?.ok ? parsed.board : null;
   const src = useMemo(() => {

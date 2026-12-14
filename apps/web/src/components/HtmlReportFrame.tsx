@@ -71,6 +71,8 @@ export const FIELD_RETRY_MS = 10_000;
 
 interface HtmlReportFrameProps {
   html: string;
+  /** Optional server-computed HTML content key (used when slim workspace omitted `html`). */
+  htmlHash?: string;
   title: string;
   projectId?: string;
   documentId?: string;
@@ -97,6 +99,7 @@ interface HtmlReportFrameProps {
  */
 export function HtmlReportFrame({
   html,
+  htmlHash,
   title,
   projectId,
   documentId,
@@ -152,7 +155,7 @@ export function HtmlReportFrame({
 
   // Key the server route by HTML content hash so field saves (which bump updatedAt / SSE)
   // do not reload the iframe while the owner is typing.
-  const htmlKey = useMemo(() => hashHtml(html), [html]);
+  const htmlKey = useMemo(() => htmlHash || hashHtml(html), [htmlHash, html]);
   const useServerRoute = connectionMode === 'server' && Boolean(documentId);
   // Offline (no server) the report is shown from memory: it gets the same bridge the server adds,
   // so it still reports its height and follows light and dark mode.

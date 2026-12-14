@@ -9,9 +9,10 @@ const BUTTON =
 const QUIET = { borderColor: 'var(--line-strong)', color: 'var(--ink)' } as const;
 
 const WORD: Record<OwnerThing, string> = { report: 'report', task: 'task' };
-const GOES_WITH: Record<OwnerThing, string> = {
+const GOES_WITH: Record<OwnerThing | 'file', string> = {
   report: 'Its comments and form answers go with it. This cannot be undone.',
   task: 'Its comments go with it. This cannot be undone.',
+  file: 'Any stored copy and links from tasks, reports, or decisions will be removed. This cannot be undone.',
 };
 
 /** A small dialog over a dimmed page, as the sidebar's; Escape or a click outside closes it. */
@@ -85,7 +86,7 @@ export function DeleteThingConfirm({
   onArchive,
   onDelete,
 }: {
-  kind: OwnerThing;
+  kind: OwnerThing | 'file';
   title: string;
   onCancel: () => void;
   /** Keeps it, hidden; null when it is archived already. */

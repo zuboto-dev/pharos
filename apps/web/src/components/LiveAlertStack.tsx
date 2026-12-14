@@ -141,7 +141,7 @@ function LiveAlertCard({
  * Calm top-right on-screen alert cards for live agent activity (new/updated reports,
  * decisions waiting on the owner, completed milestones, and owner-addressed notes).
  */
-export function LiveAlertStack() {
+export function LiveAlertStack({ sidebarPinned = false }: { sidebarPinned?: boolean }) {
   const { liveAlerts, dismissLiveAlert, clearLiveAlerts } = useWorkspace();
   const prefs = useAlertPrefs();
   const navigate = useNavigate();
@@ -198,7 +198,9 @@ export function LiveAlertStack() {
       aria-live="polite"
       aria-atomic="false"
       data-live-alert-stack={visibleAlerts.length > 0 ? 'open' : 'empty'}
-      className="pointer-events-none fixed top-15 right-4 left-4 z-50 flex flex-col items-end gap-2 sm:right-6 sm:left-auto sm:w-80"
+      className={`pointer-events-none fixed bottom-16 z-50 flex w-72 flex-col items-start gap-2 sm:w-80 ${
+        sidebarPinned ? 'left-65' : 'left-17'
+      }`}
     >
       {visibleAlerts.map((alert) => (
         <LiveAlertCard

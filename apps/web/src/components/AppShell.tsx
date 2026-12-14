@@ -608,7 +608,7 @@ export function AppShell() {
       <OnboardingDemoBar sidebarPinned={showFull} />
       {pick.layer}
       <SidebarTreeLayer sidebarPinned={showFull} />
-      <LiveAlertStack />
+      <LiveAlertStack sidebarPinned={showFull} />
 
       {/* Wordless confirmations: a mark on screen, the words only for screen readers and the tooltip.
           Bottom left of the page, just right of the sidebar: every side panel and drawer (decision,

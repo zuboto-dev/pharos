@@ -45,11 +45,11 @@ const KIND_PRIORITY: Record<LiveAlertKind, number> = {
   summary: 4,
 };
 
-const RAW_PHAROS_ID_RE = /\b(?:prj|stg|itm|doc|file|dec|cmt)_[A-Za-z0-9_-]+\b/g;
+const RAW_PHAROS_ID_RE = /\b(?:prj|stg|itm|doc|file|dec|cmt|req)_[A-Za-z0-9_-]+\b/g;
 const TYPED_PHAROS_REF_RE =
-  /\b(?:project|stage|task|item|report|document|file|decision|comment):((?:prj|stg|itm|doc|file|dec|cmt)_[A-Za-z0-9_-]+)\b/gi;
+  /\b(?:project|stage|task|item|report|document|file|decision|comment|request):((?:prj|stg|itm|doc|file|dec|cmt|req)_[A-Za-z0-9_-]+)\b/gi;
 const INTERNAL_PHAROS_URL_RE =
-  /(?:https?:\/\/[^\s)]+)?\/projects\/(?:prj_[A-Za-z0-9_-]+|[^/\s)?#]+)(?:\/docs\/(?:doc_[A-Za-z0-9_-]+|[^/\s)?#]+))?(?:\?[^\s)]*)?(?:#[^\s)]*)?/gi;
+  /(?:https?:\/\/[^\s)]+)?\/(?:projects|inbox|reports|api\/files)(?:\/[^\s)]*|\?[^\s)]*)/gi;
 
 function buildTitleLookup(ws: WorkspaceData): Map<string, string> {
   const map = new Map<string, string>();
@@ -106,10 +106,10 @@ export function sanitizeAlertText(
       return mostSpecific ? resolveId(mostSpecific) : '';
     })
     // 4. Bare backticked or parenthesized or plain raw IDs
-    .replace(/`((?:prj|stg|itm|doc|file|dec|cmt)_[A-Za-z0-9_-]+)`/g, (_m, id: string) =>
+    .replace(/`((?:prj|stg|itm|doc|file|dec|cmt|req)_[A-Za-z0-9_-]+)`/g, (_m, id: string) =>
       resolveId(id),
     )
-    .replace(/\(\s*(?:(?:prj|stg|itm|doc|file|dec|cmt)_[A-Za-z0-9_-]+)\s*\)/g, '')
+    .replace(/\(\s*(?:(?:prj|stg|itm|doc|file|dec|cmt|req)_[A-Za-z0-9_-]+)\s*\)/g, '')
     .replace(RAW_PHAROS_ID_RE, (id) => resolveId(id))
     .replace(/\(\s*\)/g, '')
     .replace(/\s+([,.;:!?])/g, '$1')
@@ -414,6 +414,18 @@ export function recordOwnerReopenedDecision(decisionId: string): void {
     window.localStorage.setItem(OWNER_REOPENED_DECISIONS_KEY, JSON.stringify(next));
   } catch {
     // Ignore storage quota / private-mode errors
+  }
+}
+
+export function clearOwnerReopenedDecision(decisionId: string): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const next = readReopenMap();
+    if (!(decisionId in next)) return;
+    delete next[decisionId];
+    window.localStorage.setItem(OWNER_REOPENED_DECISIONS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage errors
   }
 }
 

@@ -24,6 +24,7 @@ import { DocumentSchema, WorkspaceDataSchema } from '@pharos/schema';
 import { INITIAL_WORKSPACE, REFERENCE_TODAY } from '../data/fixtures';
 import {
   MAX_VISIBLE_LIVE_ALERTS,
+  clearOwnerReopenedDecision,
   detectWorkspaceAlerts,
   getAlertPrefs,
   readOwnerReopenedDecisionIds,
@@ -345,6 +346,11 @@ export function WorkspaceProvider({
     recordOwnerReopenedDecision(decisionId);
   }, []);
 
+  const clearLocalReopenDecision = useCallback((decisionId: string) => {
+    pendingReopenDecisionIdsRef.current.delete(decisionId);
+    clearOwnerReopenedDecision(decisionId);
+  }, []);
+
   const dismissLiveAlert = useCallback((id: string) => {
     setLiveAlerts((prev) => prev.filter((a) => a.id !== id));
   }, []);
@@ -584,10 +590,10 @@ export function WorkspaceProvider({
         if (prevSnapshot) {
           const ignoredReopens = readOwnerReopenedDecisionIds();
           for (const id of pendingReopenDecisionIdsRef.current) ignoredReopens.add(id);
-          // Clear pending in-tab reopen suppression once the server snapshot reflects `open`
+          // Clear pending in-tab reopen suppression only once the server snapshot confirms `open`
           for (const id of [...pendingReopenDecisionIdsRef.current]) {
             const dec = nextSnapshot.decisions.find((d) => d.id === id);
-            if (!dec || dec.status === 'open') {
+            if (dec?.status === 'open') {
               pendingReopenDecisionIdsRef.current.delete(id);
             }
           }
@@ -600,15 +606,19 @@ export function WorkspaceProvider({
               seenDedupeKeys: seenAlertKeysRef.current,
             });
             if (incoming.length > 0) {
+              let batchKeysAdded = 0;
               for (const alert of incoming) {
                 seenAlertKeysRef.current.add(alert.dedupeKey);
+                batchKeysAdded += 1;
                 if (alert.absorbedDedupeKeys) {
                   for (const key of alert.absorbedDedupeKeys) {
                     seenAlertKeysRef.current.add(key);
+                    batchKeysAdded += 1;
                   }
                 }
               }
-              while (seenAlertKeysRef.current.size > 120) {
+              const maxSeenKeys = Math.max(500, batchKeysAdded);
+              while (seenAlertKeysRef.current.size > maxSeenKeys) {
                 const oldest = seenAlertKeysRef.current.values().next().value;
                 if (!oldest) break;
                 seenAlertKeysRef.current.delete(oldest);
@@ -1145,14 +1155,23 @@ export function WorkspaceProvider({
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: '{}',
-          }).then(() => {
-            markLocalReopenDecision(decisionId);
-            return refreshFromServer();
-          }),
+          })
+            .then((res) => {
+              if (!res.ok) {
+                clearLocalReopenDecision(decisionId);
+              } else {
+                markLocalReopenDecision(decisionId);
+              }
+              return refreshFromServer();
+            })
+            .catch(() => {
+              clearLocalReopenDecision(decisionId);
+              return refreshFromServer();
+            }),
         );
       }
     },
-    [markLocalReopenDecision, pushToast, refreshFromServer, track],
+    [clearLocalReopenDecision, markLocalReopenDecision, pushToast, refreshFromServer, track],
   );
 
   const markProjectViewed = useCallback((projectId: string) => {

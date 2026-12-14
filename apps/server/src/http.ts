@@ -11,14 +11,15 @@ import { tmpdir } from 'node:os';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   buildReportCspHeader,
+  extractBoardBlockFromHtml,
   extractReportSectionTitles,
   FrictionEventInputSchema,
   hashReportHtml,
-  htmlHasBoardBlock,
   MCP_TOOL_NAMES,
   normalizeVisualReportHtml,
   withPharosFrameStyle,
@@ -169,16 +170,19 @@ const STATIC_MIME: Record<string, string> = {
 
 const COMPRESSIBLE_STATIC_EXTS = new Set(['.html', '.js', '.css', '.svg', '.json']);
 const MIN_GZIP_BYTES = 1024;
-const MAX_BOARD_INLINE_BYTES = 131_072;
+const gzipAsync = promisify(gzip);
 
+/** RFC 9110 §12.5.3 negotiation for gzip (explicit gzip/x-gzip takes precedence over `*`). */
 function acceptsGzip(req: IncomingMessage | undefined): boolean {
   const raw = req?.headers['accept-encoding'];
   const value = Array.isArray(raw) ? raw.join(',') : raw;
   if (!value) return false;
+  let explicitGzipQ: number | null = null;
+  let wildcardQ: number | null = null;
   for (const part of value.split(',')) {
     const [codingRaw, ...params] = part.split(';');
     const coding = codingRaw?.trim().toLowerCase();
-    if (coding !== 'gzip' && coding !== 'x-gzip') continue;
+    if (!coding) continue;
     let q = 1;
     for (const p of params) {
       const m = /^\s*q\s*=\s*([0-9.]+)\s*$/i.exec(p);
@@ -187,23 +191,30 @@ function acceptsGzip(req: IncomingMessage | undefined): boolean {
         break;
       }
     }
-    if (Number.isFinite(q) && q > 0) return true;
+    if (!Number.isFinite(q) || q < 0) continue;
+    if (coding === 'gzip' || coding === 'x-gzip') {
+      explicitGzipQ = explicitGzipQ === null ? q : Math.max(explicitGzipQ, q);
+    } else if (coding === '*') {
+      wildcardQ = wildcardQ === null ? q : Math.max(wildcardQ, q);
+    }
   }
-  return false;
+  if (explicitGzipQ !== null) return explicitGzipQ > 0;
+  return wildcardQ !== null && wildcardQ > 0;
 }
 
-function sendBodyMaybeGzip(
+async function sendBodyMaybeGzip(
   req: IncomingMessage | undefined,
   res: ServerResponse,
   status: number,
   headers: Record<string, string>,
   payload: string | Buffer,
-): void {
+): Promise<void> {
   const rawBuf = typeof payload === 'string' ? Buffer.from(payload, 'utf-8') : payload;
   if (rawBuf.byteLength >= MIN_GZIP_BYTES) {
     const nextHeaders: Record<string, string> = { ...headers, Vary: 'Accept-Encoding' };
     if (acceptsGzip(req)) {
-      const gz = gzipSync(rawBuf, { level: 6 });
+      const gz = await gzipAsync(rawBuf, { level: 6 });
+      if (res.writableEnded || res.destroyed) return;
       nextHeaders['Content-Encoding'] = 'gzip';
       nextHeaders['Content-Length'] = String(gz.byteLength);
       res.writeHead(status, nextHeaders);
@@ -224,16 +235,8 @@ function slimWorkspaceFallback(ws: WorkspaceData): WorkspaceData {
   const documents: PharosDocument[] = ws.documents.map((doc) => {
     if (doc.htmlOmitted) return doc;
     if (!doc.html) return doc;
-    const isBoard = doc.kind === 'board' || htmlHasBoardBlock(doc.html);
-    if (isBoard && Buffer.byteLength(doc.html, 'utf-8') <= MAX_BOARD_INLINE_BYTES) {
-      if (doc.htmlHash && doc.sectionTitles) return doc;
-      changed = true;
-      return {
-        ...doc,
-        htmlHash: doc.htmlHash ?? hashReportHtml(doc.html),
-        sectionTitles: doc.sectionTitles ?? extractReportSectionTitles(doc.html),
-      };
-    }
+    const boardBlock = extractBoardBlockFromHtml(doc.html);
+    const hasBoard = doc.kind === 'board' || boardBlock !== null;
     changed = true;
     return {
       ...doc,
@@ -241,14 +244,16 @@ function slimWorkspaceFallback(ws: WorkspaceData): WorkspaceData {
       htmlOmitted: true,
       htmlHash: doc.htmlHash ?? hashReportHtml(doc.html),
       sectionTitles: doc.sectionTitles ?? extractReportSectionTitles(doc.html),
+      ...(hasBoard ? { hasBoard: true } : {}),
+      ...(boardBlock ? { boardJson: boardBlock } : {}),
     };
   });
   return changed ? { ...ws, documents } : ws;
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, req?: IncomingMessage): void {
+function sendJson(res: ServerResponse, status: number, body: unknown, req?: IncomingMessage): Promise<void> {
   const payload = JSON.stringify(body);
-  sendBodyMaybeGzip(
+  return sendBodyMaybeGzip(
     req,
     res,
     status,
@@ -411,12 +416,12 @@ function escapeHtmlText(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function serveHtmlIndex(
+async function serveHtmlIndex(
   indexHtmlPath: string,
   meta: { envLabel?: string; version?: string; commitSha?: string },
   req: IncomingMessage,
   res: ServerResponse,
-): void {
+): Promise<void> {
   const { envLabel, version, commitSha } = meta;
   const headers = {
     'Content-Type': 'text/html; charset=utf-8',
@@ -443,16 +448,16 @@ function serveHtmlIndex(
     const tag = `    <meta name="pharos-build" ${attrs.join(' ')} />\n  </head>`;
     html = html.replace(/<\/head>/i, tag);
   }
-  sendBodyMaybeGzip(req, res, 200, headers, html);
+  await sendBodyMaybeGzip(req, res, 200, headers, html);
 }
 
-function tryServeStatic(
+async function tryServeStatic(
   staticDir: string,
   pathname: string,
   meta: { envLabel?: string; version?: string; commitSha?: string },
   req: IncomingMessage,
   res: ServerResponse,
-): boolean {
+): Promise<boolean> {
   if (!existsSync(staticDir)) return false;
   const root = resolve(staticDir);
   const relReq = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
@@ -461,7 +466,7 @@ function tryServeStatic(
 
   if (!rel.startsWith('..') && existsSync(candidate) && statSync(candidate).isFile()) {
     if (rel === 'index.html') {
-      serveHtmlIndex(candidate, meta, req, res);
+      await serveHtmlIndex(candidate, meta, req, res);
       return true;
     }
     const ext = extname(candidate).toLowerCase();
@@ -474,7 +479,7 @@ function tryServeStatic(
     }
     const content = readFileSync(candidate);
     if (COMPRESSIBLE_STATIC_EXTS.has(ext)) {
-      sendBodyMaybeGzip(req, res, 200, headers, content);
+      await sendBodyMaybeGzip(req, res, 200, headers, content);
     } else {
       headers['Content-Length'] = String(content.byteLength);
       res.writeHead(200, headers);
@@ -486,7 +491,7 @@ function tryServeStatic(
   // SPA client-side route fallback
   const indexHtml = join(root, 'index.html');
   if (existsSync(indexHtml)) {
-    serveHtmlIndex(indexHtml, meta, req, res);
+    await serveHtmlIndex(indexHtml, meta, req, res);
     return true;
   }
 
@@ -747,7 +752,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const docId = decodeURIComponent(reportMatch[1]!);
       const { title, html } = await store.getDocumentHtml(docId);
       const normalizedHtml = normalizeVisualReportHtml(html, title);
-      sendBodyMaybeGzip(
+      await sendBodyMaybeGzip(
         req,
         res,
         200,
@@ -872,7 +877,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const slim = !wantFullHtml;
       const rawWs = await store.getWorkspace(slim ? { slim: true } : undefined);
       const payload = slim ? slimWorkspaceFallback(rawWs) : rawWs;
-      sendJson(res, 200, payload, req);
+      await sendJson(res, 200, payload, req);
       return;
     }
 
@@ -890,15 +895,19 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           throw new PharosStoreError(`Document not found: ${docId}`, 404);
         }
         const html = found.html || (await store.getDocumentHtml(docId)).html;
+        const boardBlock = extractBoardBlockFromHtml(html);
+        const hasBoard = found.kind === 'board' || boardBlock !== null;
         document = {
           ...found,
           html,
           htmlOmitted: undefined,
           htmlHash: found.htmlHash ?? hashReportHtml(html),
           sectionTitles: found.sectionTitles ?? extractReportSectionTitles(html),
+          ...(hasBoard ? { hasBoard: true } : {}),
+          ...(boardBlock ? { boardJson: boardBlock } : {}),
         };
       }
-      sendJson(res, 200, { document }, req);
+      await sendJson(res, 200, { document }, req);
       return;
     }
 
@@ -955,7 +964,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const projectId = url.searchParams.get('projectId') || undefined;
       const forAgent = url.searchParams.get('forAgent') || undefined;
       const includeResolved = url.searchParams.get('includeResolved') === 'true';
-      sendJson(res, 200, await store.listInbox({ projectId, forAgent, includeResolved }), req);
+      await sendJson(res, 200, await store.listInbox({ projectId, forAgent, includeResolved }), req);
       return;
     }
 
@@ -971,7 +980,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       if (!parsed.ok) {
         throw new PharosStoreError(parsed.error, 400);
       }
-      sendJson(res, 200, await store.searchWorkspace(parsed.value), req);
+      await sendJson(res, 200, await store.searchWorkspace(parsed.value), req);
       return;
     }
 
@@ -1530,7 +1539,8 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
 
     // ── Static Desktop Web App (Production) ─────────────────────────────────
     if (staticDir && method === 'GET' && !pathname.startsWith('/api/')) {
-      if (tryServeStatic(staticDir, pathname, { envLabel, version, commitSha }, req, res)) return;
+      if (await tryServeStatic(staticDir, pathname, { envLabel, version, commitSha }, req, res))
+        return;
     }
 
     sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });

@@ -395,6 +395,10 @@ export const DocumentSchema = z.object({
   htmlHash: z.string().min(1).optional(),
   /** Pre-extracted section titles ([data-section] or h2) so search and previews work without full HTML. */
   sectionTitles: z.array(z.string()).optional(),
+  /** True when the report carries a modern or legacy Pharos board block (even when full HTML is omitted). */
+  hasBoard: z.boolean().optional(),
+  /** Compact extracted board JSON block (detached from full HTML) so map boards render in slim mode. */
+  boardJson: z.string().optional(),
   sourceFileIds: z.array(z.string()).default([]),
   qualityWarnings: z.array(z.string()).default([]),
   pinned: z.boolean().default(false),

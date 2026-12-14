@@ -11,7 +11,7 @@ import { isTypingTarget, useMapCamera, ZoomControls } from '../../camera';
 import { DECISION_PANEL_W, EXPANDED_FIT_MAX, MAP_PAD_X, MAP_PAD_Y, PANEL_W } from '../../ui';
 import type { MapSelection, MapViewProps } from '../../types';
 import { BoardDrawing, BoardLegend } from './BoardDrawing';
-import { layoutBoard, parseBoard, resolveBoard, BOARD_TOP, type BoardRef, type BoardTone } from './board';
+import { layoutBoard, parseBoardFromDocument, resolveBoard, BOARD_TOP, type BoardRef, type BoardTone } from './board';
 
 export const BOARD_HELP =
   'A board an agent drew for this project. Each box that points to a task, decision, report or file shows its state now: a report opens its page, a task, decision or file opens beside the map; the other boxes are the agent\'s own words. A dashed box points to something that is no longer in this project. Drag to move; Ctrl + wheel, pinch, or + / - / 0 / F zoom.';
@@ -48,12 +48,13 @@ export function BoardView({
     if (
       doc?.htmlOmitted &&
       !doc.html &&
+      !doc.boardJson &&
       workspace?.connectionMode === 'server'
     ) {
       void workspace.loadDocumentHtml(doc.id);
     }
-  }, [doc?.id, doc?.htmlOmitted, doc?.html, workspace]);
-  const parsed = useMemo(() => (doc ? parseBoard(doc.html ?? '') : null), [doc]);
+  }, [doc?.id, doc?.htmlOmitted, doc?.html, doc?.boardJson, workspace]);
+  const parsed = useMemo(() => (doc ? parseBoardFromDocument(doc) : null), [doc]);
   const board = parsed?.ok ? parsed.board : null;
   const stageNames = useMemo(
     () => new Map(data.stages.map((s) => [s.id, s.title.split(' · ')[0]!.trim()])),

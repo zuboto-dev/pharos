@@ -71,7 +71,6 @@ describe('Slim /api/workspace, gzip compression, on-demand doc fetch & DELETE /a
     try {
       const { url } = await handle.listen(0, '127.0.0.1');
       const project = store.createProject({
-        id: 'prj_perf',
         name: 'Payload Perf',
         summary: 'Slim payload verification',
       });
@@ -111,6 +110,24 @@ describe('Slim /api/workspace, gzip compression, on-demand doc fetch & DELETE /a
         html: boardHtml,
       });
 
+      // Oversized (>150 KB) report carrying a legacy board block (<script id="pharos-board" type="application/json">)
+      const legacyOversizedBoardHtml = `<main class="page pharos-editorial">
+        <h1>Legacy Embedded Board</h1>
+        <h2><span class="sec-num">1</span>Owner&rsquo;s <code>Run</code>book</h2>
+        <p>${'Oversized filler content for board report. '.repeat(4000)}</p>
+        <script id="pharos-board" type="application/json">{"title":"Legacy Map","nodes":[{"id":"a","label":"Legacy Goal","kind":"goal"}],"edges":[]}</script>
+      </main>`;
+      store.publishDocument({
+        id: 'doc_board_legacy_big',
+        projectId: project.id,
+        topic: 'Audits',
+        kind: 'report',
+        title: 'Legacy Big Board Report',
+        summary: 'Report with embedded legacy board',
+        takeaway: 'Legacy board stays discoverable even when >150 KB HTML is slimmed.',
+        html: legacyOversizedBoardHtml,
+      });
+
       // Compare raw full payload vs raw slim payload
       const fullRes = await rawGet(url, '/api/workspace?includeHtml=1', { 'Accept-Encoding': 'identity' });
       const slimRes = await rawGet(url, '/api/workspace', { 'Accept-Encoding': 'identity' });
@@ -129,26 +146,44 @@ describe('Slim /api/workspace, gzip compression, on-demand doc fetch & DELETE /a
       expect(heavyDoc.sectionTitles).toEqual(extractReportSectionTitles(publishedHeavyHtml));
       expect(heavyDoc.sectionTitles).toEqual(['Executive Summary', 'Cost Breakdown & Risks']);
 
-      // Board document stays inline for instant map rendering
+      // Both modern and oversized legacy boards stay discoverable via hasBoard + boardJson while omitting full HTML
       const boardDoc = slimWs.documents.find((d) => d.id === 'doc_board_1')!;
-      expect(boardDoc.html).toContain('application/pharos-board+json');
-      expect(boardDoc.htmlOmitted).toBeUndefined();
+      expect(boardDoc.html).toBe('');
+      expect(boardDoc.htmlOmitted).toBe(true);
+      expect(boardDoc.hasBoard).toBe(true);
+      expect(boardDoc.boardJson).toContain('"Release Map"');
+
+      const legacyBoardDoc = slimWs.documents.find((d) => d.id === 'doc_board_legacy_big')!;
+      expect(legacyBoardDoc.html).toBe('');
+      expect(legacyBoardDoc.htmlOmitted).toBe(true);
+      expect(legacyBoardDoc.hasBoard).toBe(true);
+      expect(legacyBoardDoc.boardJson).toContain('"Legacy Map"');
+      expect(legacyBoardDoc.sectionTitles).toEqual(['1Owner’s Runbook']);
+
+      // Fail-closed snapshot protection: replaceWorkspace refuses slim documents so HTML is never lost
+      expect(() => store.replaceWorkspace(slimWs)).toThrow(/slim\/omitted document HTML/i);
 
       // Explicit ?slim=0 returns full HTML
       const slimZero = await rawGet(url, '/api/workspace?slim=0', { 'Accept-Encoding': 'identity' });
       const fullWs = JSON.parse(slimZero.body.toString('utf-8')) as WorkspaceData;
       expect(fullWs.documents.find((d) => d.id === 'doc_heavy_0')?.html).toContain('Quarterly Telemetry Audit');
 
-      // Gzip compression works when Accept-Encoding: gzip is sent, and respects gzip;q=0
+      // Async gzip compression works for explicit gzip and wildcard *, and respects q=0
       const gzRes = await rawGet(url, '/api/workspace', { 'Accept-Encoding': 'gzip, deflate' });
       expect(gzRes.status).toBe(200);
       expect(gzRes.headers['content-encoding']).toBe('gzip');
       expect(gzRes.headers['vary']).toBe('Accept-Encoding');
       expect(gzRes.body.byteLength).toBeLessThan(slimRes.body.byteLength);
       const decompressed = JSON.parse(gunzipSync(gzRes.body).toString('utf-8')) as WorkspaceData;
-      expect(decompressed.documents).toHaveLength(7);
+      expect(decompressed.documents).toHaveLength(8);
 
-      const gzRejected = await rawGet(url, '/api/workspace', { 'Accept-Encoding': 'gzip;q=0, identity' });
+      const gzWildcard = await rawGet(url, '/api/workspace', { 'Accept-Encoding': '*' });
+      expect(gzWildcard.headers['content-encoding']).toBe('gzip');
+
+      const gzWildcardOff = await rawGet(url, '/api/workspace', { 'Accept-Encoding': '*;q=0' });
+      expect(gzWildcardOff.headers['content-encoding']).toBeUndefined();
+
+      const gzRejected = await rawGet(url, '/api/workspace', { 'Accept-Encoding': 'gzip;q=0, *' });
       expect(gzRejected.headers['content-encoding']).toBeUndefined();
 
       // On-demand single document fetch returns full HTML + hash + sectionTitles
@@ -180,7 +215,6 @@ describe('Slim /api/workspace, gzip compression, on-demand doc fetch & DELETE /a
     try {
       const { url } = await handle.listen(0, '127.0.0.1');
       const project = store.createProject({
-        id: 'prj_files',
         name: 'File Cleanup',
         summary: 'Test safe owner file delete',
       });
@@ -236,6 +270,7 @@ describe('Slim /api/workspace, gzip compression, on-demand doc fetch & DELETE /a
       const req = store.createRequest({
         projectId: project.id,
         targetFolder: 'Proofs',
+        kind: 'question',
         prompt: 'Check receipt',
         referenceFileIds: [file.id],
       });

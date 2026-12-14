@@ -285,8 +285,20 @@ export function WorkspaceProvider({
   const modeRef = useRef<ConnectionMode>(connectionMode);
   modeRef.current = connectionMode;
 
+  const MAX_CLIENT_DOC_HTML_CACHE = 24;
   const docHtmlCacheRef = useRef(new Map<string, { version: string; html: string }>());
   const inFlightDocHtmlRef = useRef(new Map<string, Promise<string | null>>());
+
+  const setCachedDocHtml = useCallback((docId: string, version: string, html: string) => {
+    const cache = docHtmlCacheRef.current;
+    cache.delete(docId);
+    cache.set(docId, { version, html });
+    while (cache.size > MAX_CLIENT_DOC_HTML_CACHE) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }, []);
 
   const pushToast = useCallback((text: string, tone: 'ok' | 'info' = 'ok') => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -308,15 +320,24 @@ export function WorkspaceProvider({
       const parsed = WorkspaceDataSchema.safeParse(json);
       if (!parsed.success) return false;
       const cache = docHtmlCacheRef.current;
+      const liveIds = new Set(parsed.data.documents.map((d) => d.id));
+      for (const cachedId of [...cache.keys()]) {
+        if (!liveIds.has(cachedId)) cache.delete(cachedId);
+      }
       const hydratedDocs = parsed.data.documents.map((doc) => {
         const version = doc.htmlHash ?? doc.updatedAt;
         if (!doc.htmlOmitted && doc.html) {
-          cache.set(doc.id, { version, html: doc.html });
+          setCachedDocHtml(doc.id, version, doc.html);
           return doc;
         }
         const hit = cache.get(doc.id);
         if (hit && hit.version === version) {
+          // Promote recently used cache entry
+          setCachedDocHtml(doc.id, version, hit.html);
           return { ...doc, html: hit.html, htmlOmitted: undefined };
+        }
+        if (hit && hit.version !== version) {
+          cache.delete(doc.id);
         }
         return doc;
       });
@@ -327,7 +348,7 @@ export function WorkspaceProvider({
     } catch {
       return false;
     }
-  }, []);
+  }, [setCachedDocHtml]);
 
   const loadDocumentHtml = useCallback(async (docId: string): Promise<string | null> => {
     if (modeRef.current !== 'server') return null;
@@ -345,23 +366,47 @@ export function WorkspaceProvider({
         const parsed = DocumentSchema.safeParse(body?.document);
         if (!parsed.success || !parsed.data.html) return null;
         const hydrated = parsed.data;
-        const version = hydrated.htmlHash ?? hydrated.updatedAt;
-        docHtmlCacheRef.current.set(hydrated.id, { version, html: hydrated.html });
-        setData((prev) => ({
-          ...prev,
-          documents: prev.documents.map((d) =>
-            d.id === hydrated.id
-              ? {
-                  ...d,
-                  html: hydrated.html,
-                  htmlOmitted: undefined,
-                  ...(hydrated.htmlHash ? { htmlHash: hydrated.htmlHash } : {}),
-                  ...(hydrated.sectionTitles ? { sectionTitles: hydrated.sectionTitles } : {}),
-                }
-              : d,
-          ),
-        }));
-        return hydrated.html;
+        const fetchedVersion = hydrated.htmlHash ?? hydrated.updatedAt;
+        let accepted = false;
+        setData((prev) => {
+          const current = prev.documents.find((d) => d.id === hydrated.id);
+          if (!current) return prev;
+          // Reject stale responses if a newer SSE update landed while this fetch was in flight
+          if (hydrated.updatedAt < current.updatedAt) {
+            return prev;
+          }
+          if (
+            hydrated.updatedAt === current.updatedAt &&
+            current.htmlHash &&
+            hydrated.htmlHash &&
+            current.htmlHash !== hydrated.htmlHash
+          ) {
+            return prev;
+          }
+          accepted = true;
+          return {
+            ...prev,
+            documents: prev.documents.map((d) =>
+              d.id === hydrated.id
+                ? {
+                    ...d,
+                    html: hydrated.html,
+                    htmlOmitted: undefined,
+                    updatedAt: hydrated.updatedAt,
+                    ...(hydrated.htmlHash ? { htmlHash: hydrated.htmlHash } : {}),
+                    ...(hydrated.sectionTitles ? { sectionTitles: hydrated.sectionTitles } : {}),
+                    ...(hydrated.hasBoard ? { hasBoard: true } : {}),
+                    ...(hydrated.boardJson !== undefined ? { boardJson: hydrated.boardJson } : {}),
+                  }
+                : d,
+            ),
+          };
+        });
+        if (accepted) {
+          setCachedDocHtml(hydrated.id, fetchedVersion, hydrated.html);
+          return hydrated.html;
+        }
+        return null;
       } catch {
         return null;
       } finally {
@@ -371,7 +416,7 @@ export function WorkspaceProvider({
 
     inFlightDocHtmlRef.current.set(docId, task);
     return task;
-  }, []);
+  }, [setCachedDocHtml]);
 
   // Connect to live local M2 server & SSE stream when available (skipped in unit test mode)
   useEffect(() => {

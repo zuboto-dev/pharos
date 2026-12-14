@@ -6,7 +6,7 @@ import { useDecisionParam } from '../../../../lib/decisionDetails';
 import { useWorkspace } from '../../../../state/workspace';
 import { BoardDrawing, BoardLegend } from './BoardDrawing';
 import { BOARD_VIEW_PREFIX } from './def';
-import { BOARD_TOP, isBoardReport, layoutBoard, parseBoard, resolveBoard, type BoardRef, type BoardTone } from './board';
+import { BOARD_TOP, isBoardReport, layoutBoard, parseBoardFromDocument, resolveBoard, type BoardRef, type BoardTone } from './board';
 
 /**
  * On a board's report page: the same drawing as on the map, fitted to the column, with a link to
@@ -16,12 +16,13 @@ export function BoardOnReport({ doc }: { doc: PharosDocument }) {
   const { data, openFilePreview, connectionMode, loadDocumentHtml } = useWorkspace();
   const navigate = useNavigate();
   const decisionPanel = useDecisionParam();
+  const boardDoc = isBoardReport(doc);
   useEffect(() => {
-    if (doc.kind === 'board' && doc.htmlOmitted && !doc.html && connectionMode === 'server') {
+    if (boardDoc && !doc.boardJson && doc.htmlOmitted && !doc.html && connectionMode === 'server') {
       void loadDocumentHtml(doc.id);
     }
-  }, [doc.id, doc.kind, doc.htmlOmitted, doc.html, connectionMode, loadDocumentHtml]);
-  const parsed = useMemo(() => (isBoardReport(doc) ? parseBoard(doc.html) : null), [doc]);
+  }, [boardDoc, doc.id, doc.boardJson, doc.htmlOmitted, doc.html, connectionMode, loadDocumentHtml]);
+  const parsed = useMemo(() => (boardDoc ? parseBoardFromDocument(doc) : null), [boardDoc, doc]);
   const board = parsed?.ok ? parsed.board : null;
   const src = useMemo(() => {
     const mine = <T extends { projectId: string }>(rows: T[]) => rows.filter((r) => r.projectId === doc.projectId);

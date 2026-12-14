@@ -54,11 +54,11 @@ import {
   computeProjectFolders,
   computeProjectProgress,
   computeSubprojectRollup,
+  extractBoardBlockFromHtml,
   extractReportReferences,
   extractReportSectionTitles,
   findNextDeadline,
   hashReportHtml,
-  htmlHasBoardBlock,
   inferFileLocationType,
   isValidDocumentFieldKey,
   lintVisualReportHtml,
@@ -512,10 +512,10 @@ interface CachedDocumentMeta {
   htmlBytes: number;
   htmlHash: string;
   sectionTitles: string[];
-  boardHtml?: string;
+  hasBoard: boolean;
+  boardJson?: string;
 }
 
-const MAX_BOARD_INLINE_BYTES = 131_072;
 const MAX_DOC_META_CACHE_ENTRIES = 5_000;
 
 export class PharosStore implements PharosStorePort {
@@ -927,7 +927,13 @@ export class PharosStore implements PharosStorePort {
   private mapDocument(
     row: RawDocumentRow,
     fieldValues?: DocumentFieldValuesMap,
-    extra?: { htmlOmitted?: boolean; htmlHash?: string; sectionTitles?: string[] },
+    extra?: {
+      htmlOmitted?: boolean;
+      htmlHash?: string;
+      sectionTitles?: string[];
+      hasBoard?: boolean;
+      boardJson?: string;
+    },
   ): PharosDocument {
     return {
       id: row.id,
@@ -943,6 +949,8 @@ export class PharosStore implements PharosStorePort {
       ...(extra?.htmlOmitted ? { htmlOmitted: true } : {}),
       ...(extra?.htmlHash ? { htmlHash: extra.htmlHash } : {}),
       ...(extra?.sectionTitles ? { sectionTitles: extra.sectionTitles } : {}),
+      ...(extra?.hasBoard ? { hasBoard: true } : {}),
+      ...(extra?.boardJson !== undefined ? { boardJson: extra.boardJson } : {}),
       sourceFileIds: safeJsonParse<string[]>(row.sources_json, []),
       qualityWarnings: safeJsonParse<string[]>(row.warnings_json, []),
       comments: safeJsonParse<DocumentComment[]>(row.comments_json, []),
@@ -1065,13 +1073,15 @@ export class PharosStore implements PharosStorePort {
     html: string,
   ): CachedDocumentMeta {
     this.documentMetaCache.delete(docId);
-    const isBoard = kind === 'board' || htmlHasBoardBlock(html);
+    const boardBlock = extractBoardBlockFromHtml(html);
+    const hasBoard = kind === 'board' || boardBlock !== null;
     const entry: CachedDocumentMeta = {
       updatedAt,
       htmlBytes,
       htmlHash: hashReportHtml(html),
       sectionTitles: extractReportSectionTitles(html),
-      ...(isBoard && htmlBytes <= MAX_BOARD_INLINE_BYTES ? { boardHtml: html } : {}),
+      hasBoard,
+      ...(boardBlock ? { boardJson: boardBlock } : {}),
     };
     while (this.documentMetaCache.size >= MAX_DOC_META_CACHE_ENTRIES) {
       const oldest = this.documentMetaCache.keys().next().value;
@@ -1188,15 +1198,15 @@ export class PharosStore implements PharosStorePort {
 
       documents = slimRows.map((r) => {
         const meta = metaById.get(r.id);
-        const inlineHtml = meta?.boardHtml ?? '';
-        const omitted = meta?.boardHtml === undefined;
         return this.mapDocument(
-          { ...r, html: inlineHtml },
+          { ...r, html: '' },
           fieldValuesByDocId.get(r.id),
           {
-            htmlOmitted: omitted,
+            htmlOmitted: true,
             ...(meta?.htmlHash ? { htmlHash: meta.htmlHash } : {}),
             ...(meta?.sectionTitles ? { sectionTitles: meta.sectionTitles } : {}),
+            ...(meta?.hasBoard ? { hasBoard: true } : {}),
+            ...(meta?.boardJson !== undefined ? { boardJson: meta.boardJson } : {}),
           },
         );
       });
@@ -1235,6 +1245,13 @@ export class PharosStore implements PharosStorePort {
     starterFiles?: ReadonlyArray<{ fileId: string; content: string | Buffer }>,
   ): void {
     const data = WorkspaceDataSchema.parse(raw);
+    const slimDoc = data.documents.find((d) => d.htmlOmitted || d.html.trim().length === 0);
+    if (slimDoc) {
+      throw new PharosStoreError(
+        `Cannot replace workspace with slim/omitted document HTML ("${slimDoc.id}"); pass full documents from getWorkspace({ slim: false }).`,
+        400,
+      );
+    }
     const starterById = new Map((starterFiles ?? []).map((f) => [f.fileId, f.content]));
 
     this.withTransaction(() => {
@@ -4459,9 +4476,13 @@ export class PharosStore implements PharosStorePort {
     if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
     const htmlHash = hashReportHtml(row.html);
     const sectionTitles = extractReportSectionTitles(row.html);
+    const boardBlock = extractBoardBlockFromHtml(row.html);
+    const hasBoard = row.kind === 'board' || boardBlock !== null;
     return this.mapDocument(row, this.getDocumentFieldValuesMap(docId), {
       htmlHash,
       sectionTitles,
+      ...(hasBoard ? { hasBoard: true } : {}),
+      ...(boardBlock ? { boardJson: boardBlock } : {}),
     });
   }
 
@@ -4742,8 +4763,15 @@ export class PharosStore implements PharosStorePort {
         if (!st.isSymbolicLink() && st.isFile()) {
           unlinkSync(target);
         }
-      } catch {
-        // Ignore cleanup failure when the stored file is already missing on disk
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code !== 'ENOENT') {
+          console.warn(
+            `[pharos] failed to unlink deleted file storage key "${result.unreferencedKey}": ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
       }
     }
 

@@ -5,6 +5,8 @@ import { hashReportHtml, type WorkspaceData } from '@pharos/schema';
 import { DecisionDetailsBody } from './components/DecisionDetails';
 import { FilePreviewDrawer } from './components/FilePreviewDrawer';
 import { FindBox } from './components/FindBox';
+import { HtmlReportFrame } from './components/HtmlReportFrame';
+import { isBoardReport, listBoards, parseBoardFromDocument } from './components/map/views/board/board';
 import { INITIAL_WORKSPACE } from './data/fixtures';
 import { WorkspaceProvider, useWorkspace } from './state/workspace';
 
@@ -132,6 +134,7 @@ describe('Slim workspace hydration, FindBox /api/search integration & file delet
 
     const fullHtml =
       '<main class="page pharos-editorial"><h1>Hydrated</h1><svg viewBox="0 0 360 180"><rect width="360" height="180"/></svg></main>';
+    doc.htmlHash = hashReportHtml(fullHtml);
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === `/api/documents/${encodeURIComponent(doc.id)}`) {
@@ -241,5 +244,164 @@ describe('Slim workspace hydration, FindBox /api/search integration & file delet
         url: `/api/files/${encodeURIComponent(targetFile.id)}?confirm=1`,
       });
     });
+  });
+
+  it('keeps server-mode HtmlReportFrame visible when doc.html hydrates after iframe load', async () => {
+    const data = makeSlimWorkspace();
+    const doc = data.documents[0]!;
+    const fullHtml = '<main class="page pharos-editorial"><h1>Loaded Report</h1></main>';
+    const stableHash = hashReportHtml(fullHtml);
+    doc.htmlHash = stableHash;
+
+    const { rerender } = render(
+      <MemoryRouter>
+        <WorkspaceProvider initialData={data} initialConnectionMode="server">
+          <HtmlReportFrame
+            html=""
+            htmlHash={stableHash}
+            title={doc.title}
+            projectId={doc.projectId}
+            documentId={doc.id}
+          />
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+
+    const iframe = document.querySelector('iframe') as HTMLIFrameElement;
+    expect(iframe).not.toBeNull();
+    fireEvent.load(iframe);
+    expect(iframe.style.opacity).toBe('1');
+
+    // Hydrating doc.html while htmlHash (iframe src) stays identical must NOT reset opacity to 0
+    rerender(
+      <MemoryRouter>
+        <WorkspaceProvider initialData={data} initialConnectionMode="server">
+          <HtmlReportFrame
+            html={fullHtml}
+            htmlHash={stableHash}
+            title={doc.title}
+            projectId={doc.projectId}
+            documentId={doc.id}
+          />
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+
+    expect(iframe.style.opacity).toBe('1');
+  });
+
+  it('rejects stale loadDocumentHtml responses when a newer SSE revision arrived in flight', async () => {
+    const data = makeSlimWorkspace();
+    const doc = data.documents[0]!;
+    const oldHtml = '<main><h1>Version 1</h1></main>';
+    const newHtml = '<main><h1>Version 2</h1></main>';
+    const oldHash = hashReportHtml(oldHtml);
+    const newHash = hashReportHtml(newHtml);
+    doc.html = '';
+    doc.htmlOmitted = true;
+    doc.htmlHash = oldHash;
+    doc.updatedAt = '2026-12-14T10:00:00.000Z';
+
+    let resolveStaleDoc!: (res: Response) => void;
+    const staleDocPromise = new Promise<Response>((resolve) => {
+      resolveStaleDoc = resolve;
+    });
+
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === `/api/documents/${encodeURIComponent(doc.id)}`) {
+        return staleDocPromise;
+      }
+      if (url === '/api/workspace') {
+        const newer = structuredClone(data);
+        newer.documents[0] = {
+          ...doc,
+          html: '',
+          htmlOmitted: true,
+          htmlHash: newHash,
+          updatedAt: '2026-12-14T10:05:00.000Z',
+        };
+        return Promise.resolve(
+          new Response(JSON.stringify(newer), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let api!: ReturnType<typeof useWorkspace>;
+    function Probe() {
+      api = useWorkspace();
+      const cur = api.getDocument(doc.id);
+      return <span data-probe-html={cur?.html ?? ''} data-probe-hash={cur?.htmlHash ?? ''} />;
+    }
+
+    render(
+      <MemoryRouter>
+        <WorkspaceProvider initialData={data} initialConnectionMode="server">
+          <Probe />
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+
+    // Start hydration for v1, then let a newer v2 SSE refresh land before v1 resolves
+    const loadPromise = api.loadDocumentHtml(doc.id);
+    await act(async () => {
+      await api.refreshWorkspace();
+    });
+    await act(async () => {
+      resolveStaleDoc(
+        new Response(
+          JSON.stringify({
+            document: {
+              ...doc,
+              html: oldHtml,
+              htmlOmitted: undefined,
+              htmlHash: oldHash,
+              updatedAt: '2026-12-14T10:00:00.000Z',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await loadPromise;
+    });
+
+    const probe = document.querySelector('[data-probe-hash]')!;
+    expect(probe.getAttribute('data-probe-hash')).toBe(newHash);
+    expect(probe.getAttribute('data-probe-html')).toBe('');
+  });
+
+  it('discovers and parses slim boards via hasBoard + boardJson even when full HTML is omitted', () => {
+    const data = makeSlimWorkspace();
+    const base = data.documents[0]!;
+    const slimBoardDoc = {
+      ...base,
+      id: 'doc_slim_board',
+      kind: 'report' as const,
+      title: 'Slim Embedded Board',
+      html: '',
+      htmlOmitted: true,
+      hasBoard: true,
+      boardJson: JSON.stringify({
+        title: 'Embedded Goal Board',
+        by: 'Codex',
+        nodes: [{ id: 'g', label: 'Launch', kind: 'goal' }],
+        edges: [],
+      }),
+    };
+    expect(isBoardReport(slimBoardDoc)).toBe(true);
+    const parsed = parseBoardFromDocument(slimBoardDoc);
+    expect(parsed?.ok).toBe(true);
+    if (parsed?.ok) {
+      expect(parsed.board.by).toBe('Codex');
+      expect(parsed.board.nodes).toHaveLength(1);
+    }
+    const boards = listBoards({ documents: [slimBoardDoc] });
+    expect(boards).toHaveLength(1);
+    expect(boards[0]?.by).toBe('Codex');
   });
 });

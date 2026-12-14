@@ -404,7 +404,7 @@ export function FindBox({
   /** After a copy: the sidebar button shows its tick. */
   onCopied: () => void;
 }) {
-  const { data, connectionMode } = useWorkspace();
+  const { data, connectionMode, revision } = useWorkspace();
   const navigate = useNavigate();
   const location = useLocation();
   const listId = useId();
@@ -453,8 +453,9 @@ export function FindBox({
     words.length > 0 &&
     trimmedQuery.length > 0 &&
     filters.kind !== 'section';
+  const searchLimit = filters.state || filters.thisWeek ? '100' : '50';
   const serverSearchKey = shouldSearchServer
-    ? `${trimmedQuery}\0${filters.projectId ?? ''}\0${serverKind ?? ''}`
+    ? `${trimmedQuery}\0${filters.projectId ?? ''}\0${serverKind ?? ''}\0${searchLimit}\0${revision}`
     : '';
 
   // Query server full-text `/api/search` (report HTML prose & comments) alongside instant local results
@@ -468,7 +469,7 @@ export function FindBox({
       const params = new URLSearchParams({
         q: trimmedQuery,
         includeArchived: '1',
-        limit: '40',
+        limit: searchLimit,
       });
       if (filters.projectId) params.set('projectId', filters.projectId);
       if (serverKind) params.set('kinds', serverKind);
@@ -494,7 +495,7 @@ export function FindBox({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [shouldSearchServer, trimmedQuery, filters.projectId, serverKind, serverSearchKey]);
+  }, [shouldSearchServer, trimmedQuery, filters.projectId, serverKind, searchLimit, serverSearchKey]);
 
   const rows: Row[] = useMemo(() => {
     if (words.length === 0) {

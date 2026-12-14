@@ -1,18 +1,19 @@
 /**
  * Lightweight, DOM-free metadata helpers for visual HTML reports.
  * Shared between `@pharos/server` (slim workspace projections) and `@pharos/web`
- * so hashes and section lists match identically whether full HTML is loaded or omitted.
+ * so hashes, section lists, and board blocks match identically whether full HTML
+ * is loaded or omitted.
  */
 
 const MAX_REPORT_SECTIONS = 50;
 const MAX_SECTION_TITLE_CHARS = 80;
+const MAX_BOARD_JSON_CHARS = 100_000;
 
 const STRIP_NON_BODY_RE = /<!--[\s\S]*?-->|<(nav|script|style)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const DATA_SECTION_ATTR_RE =
   /\bdata-section\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
 const H2_ELEMENT_RE = /<h2\b[^>]*>([\s\S]*?)<\/h2>/gi;
-const BOARD_SCRIPT_RE =
-  /<script\b[^>]*\btype\s*=\s*(?:"application\/pharos-board\+json"|'application\/pharos-board\+json')[^>]*>/i;
+const SCRIPT_BLOCK_RE = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
 
 const BASIC_ENTITIES: Record<string, string> = {
   amp: '&',
@@ -25,7 +26,37 @@ const BASIC_ENTITIES: Record<string, string> = {
   mdash: '—',
   hellip: '…',
   middot: '·',
+  lsquo: '‘',
+  rsquo: '’',
+  ldquo: '“',
+  rdquo: '”',
+  copy: '©',
+  reg: '®',
+  trade: '™',
+  times: '×',
+  plusmn: '±',
+  bull: '•',
+  rarr: '→',
+  larr: '←',
 };
+
+/**
+ * Forces a fresh flat string allocation detached from any parent V8 SlicedString
+ * so caching short extracted metadata never pins multi-megabyte report HTML in memory.
+ */
+function detachString(value: string): string {
+  if (value.length === 0) return '';
+  let out = '';
+  for (let i = 0; i < value.length; i += 4096) {
+    const end = Math.min(value.length, i + 4096);
+    const codes = new Array<number>(end - i);
+    for (let j = i; j < end; j++) {
+      codes[j - i] = value.charCodeAt(j);
+    }
+    out += String.fromCharCode(...codes);
+  }
+  return out;
+}
 
 function decodeBasicEntities(raw: string): string {
   if (!raw.includes('&')) return raw;
@@ -44,10 +75,11 @@ function decodeBasicEntities(raw: string): string {
 }
 
 function cleanSectionTitle(raw: string): string {
-  return decodeBasicEntities(raw)
+  const normalized = decodeBasicEntities(raw)
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, MAX_SECTION_TITLE_CHARS);
+  return detachString(normalized);
 }
 
 /** Short deterministic content key for a report's HTML (length plus FNV-1a hash). */
@@ -62,7 +94,8 @@ export function hashReportHtml(html: string): string {
 
 /**
  * Extracts section titles from a visual report without requiring a DOM:
- * prefers `[data-section]` attributes outside `<nav>`, falling back to `<h2>` headings.
+ * prefers `[data-section]` attributes outside `<nav>`, falling back to `<h2>` headings
+ * matching `DOMParser` `textContent` normalization. Returned strings are detached from `html`.
  */
 export function extractReportSectionTitles(html: string): string[] {
   if (!html) return [];
@@ -82,7 +115,8 @@ export function extractReportSectionTitles(html: string): string[] {
   const fromH2: string[] = [];
   H2_ELEMENT_RE.lastIndex = 0;
   while ((m = H2_ELEMENT_RE.exec(cleaned)) !== null) {
-    const innerText = (m[1] ?? '').replace(/<[^>]*>/g, ' ');
+    // Strip inline tags without adding artificial spaces so textContent matches DOMParser
+    const innerText = (m[1] ?? '').replace(/<[^>]*>/g, '');
     const title = cleanSectionTitle(innerText);
     if (!title) continue;
     fromH2.push(title);
@@ -91,7 +125,32 @@ export function extractReportSectionTitles(html: string): string[] {
   return fromH2;
 }
 
-/** Returns true when a report's HTML embeds a Pharos agent board JSON block. */
+function isBoardScriptTagAttrs(attrs: string): boolean {
+  const type = /\btype\s*=\s*["']?([^"'\s>]+)/i.exec(attrs)?.[1]?.toLowerCase();
+  if (type === 'application/pharos-board+json') return true;
+  const id = /\bid\s*=\s*["']?([^"'\s>]+)/i.exec(attrs)?.[1];
+  return type === 'application/json' && id === 'pharos-board';
+}
+
+/**
+ * Extracts the raw board JSON block from a report's HTML (matching both modern
+ * `<script type="application/pharos-board+json">` and legacy `<script type="application/json" id="pharos-board">`),
+ * detached from the parent HTML string. Returns `null` when absent.
+ */
+export function extractBoardBlockFromHtml(html: string): string | null {
+  if (!html || !/pharos-board/i.test(html)) return null;
+  SCRIPT_BLOCK_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SCRIPT_BLOCK_RE.exec(html)) !== null) {
+    if (isBoardScriptTagAttrs(m[1] ?? '')) {
+      const raw = m[2] ?? '';
+      return raw.length <= MAX_BOARD_JSON_CHARS ? detachString(raw) : '';
+    }
+  }
+  return null;
+}
+
+/** Returns true when a report's HTML embeds a modern or legacy Pharos board block. */
 export function htmlHasBoardBlock(html: string): boolean {
-  return Boolean(html) && BOARD_SCRIPT_RE.test(html);
+  return extractBoardBlockFromHtml(html) !== null;
 }

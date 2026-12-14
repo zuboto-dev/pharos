@@ -227,6 +227,17 @@ export function parseBoard(html: string): BoardParse | null {
   return block === null ? null : parseBoardJson(block);
 }
 
+/** Parses a board from pre-extracted `boardJson` (slim mode) or falls back to `html`. */
+export function parseBoardFromDocument(doc: {
+  html?: string;
+  boardJson?: string;
+}): BoardParse | null {
+  if (doc.boardJson !== undefined && doc.boardJson.length > 0) {
+    return parseBoardJson(doc.boardJson);
+  }
+  return parseBoard(doc.html ?? '');
+}
+
 /* ------------------------------------------------------------------------------------------------
  * Boards of a project
  * ---------------------------------------------------------------------------------------------- */
@@ -239,9 +250,19 @@ export interface BoardEntry {
   updatedAt: string;
 }
 
-/** A report that is a board: kind "board", or any report carrying a board block. */
-export function isBoardReport(doc: { kind: string; html?: string }): boolean {
-  return doc.kind === 'board' || findBoardBlock(doc.html ?? '') !== null;
+/** A report that is a board: kind "board", server-flagged `hasBoard`, or any report carrying a board block. */
+export function isBoardReport(doc: {
+  kind: string;
+  html?: string;
+  hasBoard?: boolean;
+  boardJson?: string;
+}): boolean {
+  return (
+    doc.kind === 'board' ||
+    Boolean(doc.hasBoard) ||
+    Boolean(doc.boardJson) ||
+    findBoardBlock(doc.html ?? '') !== null
+  );
 }
 
 /** The project's boards, newest first (archived ones left out). */
@@ -249,7 +270,7 @@ export function listBoards(data: Pick<MapData, 'documents'>): BoardEntry[] {
   const out: BoardEntry[] = [];
   for (const d of data.documents) {
     if (d.archivedAt || !isBoardReport(d)) continue;
-    const parsed = parseBoard(d.html ?? '');
+    const parsed = parseBoardFromDocument(d);
     const by = parsed?.ok ? parsed.board.by : undefined;
     out.push({ id: d.id, title: d.title, ...(by ? { by } : {}), updatedAt: d.updatedAt });
   }

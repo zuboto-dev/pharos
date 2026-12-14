@@ -251,7 +251,9 @@ export function HtmlReportFrame({
     };
   }, [connectionMode, documentId, sendPending]);
 
-  // Show the working sign again and clear stale sections whenever a different report starts loading.
+  // Show the working sign again and clear stale sections whenever the actual iframe target changes.
+  // Depend on `srcDocHtml` (empty when using `/reports/:docId`) rather than raw `html` so on-demand
+  // hydration of `doc.html` never resets `loaded` while the server iframe URL stays unchanged.
   useEffect(() => {
     setLoaded(false);
     lastFrameFocusAtRef.current = -Infinity;
@@ -263,12 +265,12 @@ export function HtmlReportFrame({
     frozenRef.current = false;
     onSectionsChangeRef.current?.([]);
     onFieldTotalsChangeRef.current?.(null);
-  }, [reportSrc, html]);
+  }, [reportSrc, srcDocHtml]);
 
   useEffect(() => {
     postTheme();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [theme, html, reportSrc]);
+  }, [theme, reportSrc, srcDocHtml]);
 
   // Parent-side check: record when focus moves into this iframe (owner clicked inside the frame).
   useEffect(() => {

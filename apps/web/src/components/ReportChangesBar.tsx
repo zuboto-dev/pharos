@@ -136,7 +136,7 @@ export function ReportChangesBar({
                     if (Number.isInteger(num) && num >= 1) onSelectViewRevision(num);
                   }
                 }}
-                className="h-ctl-sm max-w-24 cursor-pointer truncate rounded-ctl border px-1.5 text-small sm:max-w-44 sm:px-2"
+                className="h-ctl-sm max-w-20 cursor-pointer truncate rounded-ctl border px-1.5 text-small sm:max-w-44 sm:px-2"
                 style={{
                   borderColor: 'var(--line-control)',
                   background: 'var(--card)',

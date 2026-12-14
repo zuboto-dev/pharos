@@ -164,7 +164,7 @@ export function ConnectedStrip({
 
   const strip = layout === 'strip';
   const row = strip
-    ? 'inline-flex min-h-6 min-w-10 shrink max-w-full cursor-pointer items-center gap-1.5 overflow-hidden whitespace-nowrap rounded-ctl py-0.5 text-body font-normal text-inherit no-underline transition hover:text-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]'
+    ? 'inline-flex min-h-6 min-w-8 shrink max-w-full cursor-pointer items-center gap-1.5 overflow-hidden whitespace-nowrap rounded-ctl py-0.5 text-body font-normal text-inherit no-underline transition hover:text-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)] sm:min-w-10'
     : 'flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 border-b py-2 text-left text-body font-normal text-inherit no-underline transition hover:text-[var(--accent)]';
   const taskRowClass = strip ? `${row} md:min-w-28` : row;
   const rowStyle = strip ? undefined : { borderColor: 'var(--line)' };
@@ -226,7 +226,7 @@ export function ConnectedStrip({
         role="group"
         aria-label={`Connected ${label.toLowerCase()}`}
         data-connected-group={key}
-        className={strip ? 'flex w-full min-w-0 items-start gap-x-3' : 'min-w-0'}
+        className={strip ? 'flex w-full min-w-0 items-start gap-x-2 sm:gap-x-3' : 'min-w-0'}
       >
         {/* In the strip the label is as tall as one row, so it centres on the first row; its
             minimum width puts every group's first icon on one line across stacked rows */}
@@ -248,8 +248,8 @@ export function ConnectedStrip({
               data-connected-items={key}
               className={
                 open
-                  ? 'flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-0.5'
-                  : 'flex min-w-0 flex-1 flex-nowrap items-center gap-x-3 overflow-hidden'
+                  ? 'flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 sm:gap-x-3'
+                  : 'flex min-w-0 flex-1 flex-nowrap items-center gap-x-2 overflow-hidden sm:gap-x-3'
               }
             >
               {visibleRows}

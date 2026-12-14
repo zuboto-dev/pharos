@@ -148,10 +148,14 @@ describe('Concise comment guidance & non-blocking length warnings', () => {
     }
   });
 
-  it('documents the concise-comment and human-readable-title rules in MCP instructions and setup rules', () => {
+  it('documents the proactive session rhythm, concise-comment, and human-readable-title rules in MCP instructions and setup rules', () => {
+    expect(PHAROS_MCP_INSTRUCTIONS).toMatch(/use Pharos proactively/i);
+    expect(PHAROS_MCP_INSTRUCTIONS).toMatch(/list_projects and list_inbox/);
     expect(PHAROS_MCP_INSTRUCTIONS).toMatch(/1-3 sentences/);
     expect(PHAROS_MCP_INSTRUCTIONS).toMatch(/publish_document/);
     expect(PHAROS_MCP_INSTRUCTIONS).toMatch(/human-readable/i);
+    expect(PHAROS_AGENT_RULES).toMatch(/Use Pharos Proactively/i);
+    expect(PHAROS_AGENT_RULES).toMatch(/Orient automatically at session start/i);
     expect(PHAROS_AGENT_RULES).toMatch(/Speak in human-readable titles, never raw IDs/);
     expect(PHAROS_AGENT_RULES).toMatch(/Keep comments short and link reports/);
     expect(PHAROS_AGENT_RULES).toMatch(/1–3 sentences/);

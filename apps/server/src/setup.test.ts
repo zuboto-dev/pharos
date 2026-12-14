@@ -636,4 +636,141 @@ describe('runSetupCommand', () => {
       configured: ['antigravity', 'codex'],
     });
   });
+
+  it('installs and executes proactive SessionStart hooks for Antigravity and Claude Code safely, preserving user hooks and honoring --no-hook / --uninstall', () => {
+    const fakeHome = makeTempDir('pharos-proactive-hooks-');
+    const anchoredWs = makeTempDir('pharos-anchored-ws-');
+    const plainWs = makeTempDir('pharos-plain-ws-');
+    mkdirSync(join(fakeHome, '.gemini', 'config'), { recursive: true });
+    mkdirSync(join(fakeHome, '.claude'), { recursive: true });
+
+    // Pre-existing Claude settings with a user hook and unrelated setting
+    const claudeSettingsPath = join(fakeHome, '.claude', 'settings.json');
+    writeFileSync(
+      claudeSettingsPath,
+      JSON.stringify(
+        {
+          permissions: { allow: ['Bash(git status)'] },
+          hooks: {
+            SessionStart: [
+              {
+                matcher: 'startup',
+                hooks: [{ type: 'command', command: 'echo user-startup-hook' }],
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    // Run setup with workspace project anchor
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['antigravity', 'claude'],
+      skillSourceDir: skillDir,
+      projectId: 'prj_proactive_demo',
+      projectDir: anchoredWs,
+    });
+
+    // 1. Antigravity hooks.json carries both SessionStart and PostToolUse
+    const agyPluginDir = join(fakeHome, '.gemini', 'config', 'plugins', 'pharos');
+    const agyHooksJson = JSON.parse(readFileSync(join(agyPluginDir, 'hooks.json'), 'utf8'));
+    expect(agyHooksJson['pharos-session-orient']?.SessionStart).toHaveLength(1);
+    expect(agyHooksJson['pharos-report-nudge']?.PostToolUse).toHaveLength(1);
+
+    const agyOrientScript = join(agyPluginDir, 'hooks', 'session-orient.mjs');
+    const agyAnchoredOut = JSON.parse(
+      execFileSync(process.execPath, [agyOrientScript], {
+        input: JSON.stringify({ cwd: anchoredWs }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(agyAnchoredOut.injectSteps?.[0]?.systemMessage?.systemMessage).toContain(
+      'prj_proactive_demo',
+    );
+    expect(agyAnchoredOut.injectSteps?.[0]?.systemMessage?.systemMessage).toContain(
+      'pharos:project_snapshot',
+    );
+
+    const agyPlainOut = JSON.parse(
+      execFileSync(process.execPath, [agyOrientScript], {
+        input: JSON.stringify({ cwd: plainWs }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(agyPlainOut.injectSteps?.[0]?.systemMessage?.systemMessage).toContain(
+      'pharos:list_projects',
+    );
+
+    // Malformed stdin fails open cleanly to {}
+    const agyBadOut = JSON.parse(
+      execFileSync(process.execPath, [agyOrientScript], {
+        input: '{bad json',
+        encoding: 'utf8',
+      }),
+    );
+    expect(agyBadOut).toEqual({});
+
+    // 2. Claude Code settings.json merged Pharos hook alongside user hook and unrelated settings
+    const claudeSettings = JSON.parse(readFileSync(claudeSettingsPath, 'utf8'));
+    expect(claudeSettings.permissions).toEqual({ allow: ['Bash(git status)'] });
+    expect(claudeSettings.hooks.SessionStart).toHaveLength(2);
+    expect(claudeSettings.hooks.SessionStart[0].hooks[0].command).toBe('echo user-startup-hook');
+
+    const claudeOrientScript = join(fakeHome, '.claude', 'hooks', 'pharos-session-orient.mjs');
+    const claudeAnchoredText = execFileSync(process.execPath, [claudeOrientScript], {
+      input: JSON.stringify({ cwd: anchoredWs }),
+      encoding: 'utf8',
+    });
+    expect(claudeAnchoredText).toContain('prj_proactive_demo');
+    expect(claudeAnchoredText).toContain('pharos:upsert_progress');
+
+    // Symlinked AGENTS.md is never followed
+    const symlinkWs = makeTempDir('pharos-symlink-ws-');
+    symlinkSync(join(anchoredWs, 'AGENTS.md'), join(symlinkWs, 'AGENTS.md'));
+    const claudeSymlinkText = execFileSync(process.execPath, [claudeOrientScript], {
+      input: JSON.stringify({ cwd: symlinkWs }),
+      encoding: 'utf8',
+    });
+    expect(claudeSymlinkText).not.toContain('prj_proactive_demo');
+    expect(claudeSymlinkText).toContain('pharos:list_projects');
+
+    // Repeat setup is idempotent
+    const secondRun = runSetupCommand({
+      userHome: fakeHome,
+      agents: ['claude'],
+      skillSourceDir: skillDir,
+    });
+    expect(secondRun.actions.find((a) => a.path === claudeSettingsPath)?.action).toBe('preserve');
+    expect(secondRun.actions.find((a) => a.path === claudeOrientScript)?.action).toBe('preserve');
+
+    // --no-hook removes Pharos hooks from both clients while preserving user hooks
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['antigravity', 'claude'],
+      skillSourceDir: skillDir,
+      includeHook: false,
+    });
+    expect(existsSync(agyOrientScript)).toBe(false);
+    expect(existsSync(claudeOrientScript)).toBe(false);
+    const afterNoHook = JSON.parse(readFileSync(claudeSettingsPath, 'utf8'));
+    expect(afterNoHook.hooks.SessionStart).toHaveLength(1);
+    expect(afterNoHook.hooks.SessionStart[0].hooks[0].command).toBe('echo user-startup-hook');
+
+    // Invalid ~/.claude/settings.json aborts atomically before mutating earlier clients
+    const badHome = makeTempDir('pharos-bad-claude-settings-');
+    mkdirSync(join(badHome, '.gemini'), { recursive: true });
+    mkdirSync(join(badHome, '.claude'), { recursive: true });
+    writeFileSync(join(badHome, '.claude', 'settings.json'), '{"hooks": "invalid"}');
+    expect(() =>
+      runSetupCommand({
+        userHome: badHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/Invalid "hooks" field/);
+    expect(existsSync(join(badHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+  });
 });

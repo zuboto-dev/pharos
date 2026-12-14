@@ -944,7 +944,7 @@ export function ReportReaderPage() {
                     ? `Updated to v${currentRevision} since your last read — show what changed`
                     : `Version v${currentRevision} — compare revisions and view history`
                 }
-                className="ph-icon-btn inline-flex items-center gap-1 border-[var(--line)] px-2 text-small font-semibold hover:border-[var(--line-strong)]"
+                className="ph-icon-btn inline-flex items-center gap-1 whitespace-nowrap border-[var(--line)] px-2 text-small font-semibold hover:border-[var(--line-strong)]"
                 style={
                   showChangesBar || viewingRevision !== null || isUnseenUpdate
                     ? { color: 'var(--accent)', borderColor: 'var(--accent)' }
@@ -967,7 +967,7 @@ export function ReportReaderPage() {
                   aria-haspopup="menu"
                   data-toc-trigger=""
                   // A hairline at rest, so it reads as a button and not as more of the path
-                  className="ph-icon-btn inline-flex items-center gap-1.5 border-[var(--line)] px-2 text-body font-normal hover:border-[var(--line-strong)]"
+                  className="ph-icon-btn inline-flex items-center gap-1.5 whitespace-nowrap border-[var(--line)] px-2 text-body font-normal hover:border-[var(--line-strong)]"
                   style={
                     showTocMenu ? { color: 'var(--accent)', borderColor: 'var(--accent)' } : undefined
                   }

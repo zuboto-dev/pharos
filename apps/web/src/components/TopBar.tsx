@@ -62,9 +62,9 @@ export function TopBar({
       className="sticky top-0 z-20 border-b"
       style={{ background: 'var(--card)', borderColor: 'var(--line)' }}
     >
-      <div data-top-bar-row="" className={`${PAGE_COLUMN} flex h-[52px] items-center gap-3`}>
+      <div data-top-bar-row="" className={`${PAGE_COLUMN} flex h-[52px] flex-nowrap items-center gap-3`}>
         <nav aria-label="Where you are" data-top-bar-crumbs="" className="min-w-0 flex-1">
-          <ol className="m-0 flex min-w-0 list-none items-center gap-1.5 p-0 text-body">
+          <ol className="m-0 flex min-w-0 flex-nowrap list-none items-center gap-1.5 p-0 text-body">
             {crumbs.map((crumb, idx) => {
               const last = idx === crumbs.length - 1;
               const layout = crumbLayout(idx, crumbs.length);
@@ -122,7 +122,7 @@ export function TopBar({
             })}
           </ol>
         </nav>
-        <div data-top-bar-actions="" className="ml-auto flex shrink-0 items-center gap-1.5">
+        <div data-top-bar-actions="" className="ml-auto flex shrink-0 flex-nowrap items-center gap-1.5">
           {actions}
         </div>
       </div>
@@ -157,7 +157,7 @@ export function Chip({
     <span
       data-title-chip={kind}
       title={title}
-      className={`tabular inline-flex shrink-0 items-center gap-1 text-small ${
+      className={`tabular inline-flex shrink-0 items-center gap-1 text-small whitespace-nowrap ${
         kind === 'state' && mark ? 'ph-status' : kind === 'state' ? 'font-semibold' : ''
       }`}
       style={{ color: fg }}

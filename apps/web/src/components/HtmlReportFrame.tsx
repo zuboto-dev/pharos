@@ -268,7 +268,10 @@ export function HtmlReportFrame({
   const activeDocumentId = activeTarget.documentId;
   const reportSrc = activeTarget.src;
   const activeHtmlKey = activeTarget.htmlKey;
-  const activeAckKey = `${reportSrc ?? `srcdoc:${activeHtmlKey}`}|${activeTarget.liveRevisionNumber ?? 1}`;
+  const iframeMountKey = useServerRoute
+    ? reportSrc
+    : `srcdoc:${activeDocumentId ?? ''}:${activeTarget.liveRevisionNumber ?? 1}:${activeHtmlKey}`;
+  const activeAckKey = `${iframeMountKey}|${activeTarget.liveRevisionNumber ?? 1}`;
   const activeAckKeyRef = useRef(activeAckKey);
   activeAckKeyRef.current = activeAckKey;
 
@@ -507,7 +510,7 @@ export function HtmlReportFrame({
     onSectionsChangeRef.current?.([]);
     onFieldTotalsChangeRef.current?.(null);
     onChangeTargetsChangeRef.current?.([]);
-  }, [reportSrc, srcDocHtml]);
+  }, [iframeMountKey, reportSrc, srcDocHtml]);
 
   useEffect(() => {
     postTheme();
@@ -713,7 +716,7 @@ export function HtmlReportFrame({
     <div className="relative" aria-busy={!loaded}>
       <ThinBar label="Loading report" active={!loaded} />
       <iframe
-        key={useServerRoute ? reportSrc : `srcdoc:${activeHtmlKey}`}
+        key={iframeMountKey}
         ref={setFrameRef}
         title={title}
         src={reportSrc}

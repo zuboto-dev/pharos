@@ -2678,7 +2678,8 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
       return;
     }
     var sec = collectSectionNodes();
-    var domByTitleKey = computeStaticSectionKeys(sec).byKey;
+    var staticKeys = computeStaticSectionKeys(sec);
+    var domByTitleKey = staticKeys.byKey;
     // 1. Content outside named sections (leading intro/KPIs, inter-section prose, trailing notes, or whole body)
     var outsideMatchedAfterIntro = [];
     if (payload.introChanged) {
@@ -2723,7 +2724,11 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
         domIdx = Object.prototype.hasOwnProperty.call(domByTitleKey, sd.titleKey)
           ? domByTitleKey[sd.titleKey]
           : -1;
-      } else if (typeof sd.sectionIndex === 'number' && sec.list[sd.sectionIndex]) {
+      } else if (
+        typeof sd.sectionIndex === 'number' &&
+        sec.list[sd.sectionIndex] &&
+        staticKeys.keyByVisibleIndex[sd.sectionIndex]
+      ) {
         domIdx = sd.sectionIndex;
       }
       if (domIdx < 0) continue;

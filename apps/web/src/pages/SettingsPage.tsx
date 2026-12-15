@@ -5,6 +5,8 @@ import {
   Bell,
   BellOff,
   BellRing,
+  Bookmark,
+  CalendarDays,
   Database,
   Download,
   Eye,
@@ -28,6 +30,7 @@ import {
   setScreenAlertsEnabled,
   useAlertPrefs,
 } from '../lib/liveAlerts';
+import { PHAROS_PLUGINS, setPluginEnabled, usePluginPrefs } from '../lib/plugins';
 import { formatClaimTime } from '../lib/theme';
 import { useServerHealth } from '../lib/serverInfo';
 import { useWorkspace } from '../state/workspace';
@@ -45,12 +48,14 @@ export function SettingsPage() {
     refreshLocalAgents,
     connectLocalAgents,
     resetDemo,
+    pushToast,
   } = useWorkspace();
   const health = useServerHealth();
   const address = useMcpAddress();
   const h = health.state === 'ready' ? health.value : null;
   const [connectingLocal, setConnectingLocal] = useState(false);
   const alertPrefs = useAlertPrefs();
+  const pluginPrefs = usePluginPrefs();
   const [browserPermission, setBrowserPermission] = useState<'unsupported' | NotificationPermission>(
     () => browserNotificationSupport(),
   );
@@ -275,6 +280,77 @@ export function SettingsPage() {
             }
           />
         )}
+      </MoreSection>
+
+      <MoreSection
+        title="Plugins"
+        side={
+          <span className="text-small font-normal" style={{ color: 'var(--mute)' }}>
+            Optional · 0 extra agent tools
+          </span>
+        }
+      >
+        {PHAROS_PLUGINS.map((plugin) => {
+          const enabled = pluginPrefs[plugin.id];
+          const Icon = plugin.id === 'calendar' ? CalendarDays : Bookmark;
+          return (
+            <MoreRow
+              key={plugin.id}
+              icon={<Icon className="h-4 w-4" aria-hidden="true" />}
+              label={plugin.name}
+              value={`${enabled ? 'On' : 'Off'} · ${plugin.description}`}
+              title={plugin.description}
+              dataAttrs={{ 'data-setting': `plugin-${plugin.id}` }}
+              actions={
+                <>
+                  {enabled && (
+                    <Link
+                      to={plugin.route}
+                      title={`Open ${plugin.name}`}
+                      aria-label={`Open ${plugin.name}`}
+                      className="ph-icon-btn"
+                    >
+                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    </Link>
+                  )}
+                  <button
+                    type="button"
+                    data-plugin-toggle={plugin.id}
+                    aria-pressed={enabled}
+                    aria-label={
+                      enabled ? `Disable ${plugin.name} plugin` : `Enable ${plugin.name} plugin`
+                    }
+                    title={
+                      enabled ? `Turn off ${plugin.name} plugin` : `Turn on ${plugin.name} plugin`
+                    }
+                    onClick={() => {
+                      const res = setPluginEnabled(plugin.id, !enabled);
+                      if (!res.persisted) {
+                        pushToast('Saved for this session only (browser storage unavailable)', 'info');
+                      }
+                    }}
+                    className="h-ctl-sm cursor-pointer rounded-ctl border px-2.5 text-small font-semibold transition hover:bg-[var(--surface-2)]"
+                    style={
+                      enabled
+                        ? {
+                            borderColor: 'var(--line-strong)',
+                            color: 'var(--ink)',
+                            background: 'var(--surface-2)',
+                          }
+                        : {
+                            borderColor: 'var(--line)',
+                            color: 'var(--mute)',
+                            background: 'transparent',
+                          }
+                    }
+                  >
+                    {enabled ? 'On' : 'Off'}
+                  </button>
+                </>
+              }
+            />
+          );
+        })}
       </MoreSection>
 
       <MoreSection

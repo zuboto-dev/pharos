@@ -1,15 +1,29 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { BookOpen, Bookmark, Ellipsis, Plug, Settings, type LucideIcon } from 'lucide-react';
+import { BookOpen, Bookmark, CalendarDays, Ellipsis, Plug, Settings, type LucideIcon } from 'lucide-react';
 import { NavLink } from 'react-router';
+import { usePluginPrefs, type PharosPluginId } from '../lib/plugins';
 
-/** The four pages behind the sidebar's More button, the same in the full sidebar and the rail. */
-export const MORE_PAGES: Array<{ to: string; label: string; Icon: LucideIcon }> = [
-  { to: '/settings', label: 'Settings', Icon: Settings },
-  { to: '/guides', label: 'Guides', Icon: BookOpen },
-  { to: '/bookmarks', label: 'Bookmarks', Icon: Bookmark },
-  { to: '/agents', label: 'Connected agents', Icon: Plug },
+interface MorePageDescriptor {
+  to: string;
+  label: string;
+  Icon: LucideIcon;
+  plugin?: PharosPluginId;
+  defaultShown?: boolean;
+}
+
+const ALL_MORE_PAGES: readonly MorePageDescriptor[] = [
+  { to: '/settings', label: 'Settings', Icon: Settings, defaultShown: true },
+  { to: '/guides', label: 'Guides', Icon: BookOpen, defaultShown: true },
+  { to: '/bookmarks', label: 'Bookmarks', Icon: Bookmark, plugin: 'bookmarks', defaultShown: true },
+  { to: '/calendar', label: 'Calendar', Icon: CalendarDays, plugin: 'calendar', defaultShown: false },
+  { to: '/agents', label: 'Connected agents', Icon: Plug, defaultShown: true },
 ];
+
+/** Default pages behind the sidebar's More button, the same in the full sidebar and the rail. */
+export const MORE_PAGES: Array<{ to: string; label: string; Icon: LucideIcon }> = ALL_MORE_PAGES
+  .filter((p) => p.defaultShown)
+  .map(({ to, label, Icon }) => ({ to, label, Icon }));
 
 const MENU_WIDTH = 224;
 
@@ -24,6 +38,10 @@ export function SidebarMore({
   placement: 'sidebar' | 'rail';
   onOpenChange?: (open: boolean) => void;
 }) {
+  const pluginPrefs = usePluginPrefs();
+  const visiblePages = ALL_MORE_PAGES.filter((p) => !p.plugin || pluginPrefs[p.plugin]);
+  const buttonTitle = `More: ${visiblePages.map((p) => p.label.toLowerCase()).join(', ')}`;
+
   const [open, setOpenState] = useState(false);
   const [pos, setPos] = useState<{ left: number; bottom: number } | null>(null);
   const btnRef = useRef<HTMLButtonElement | null>(null);
@@ -102,7 +120,7 @@ export function SidebarMore({
         ref={btnRef}
         type="button"
         onClick={() => setOpen(!open)}
-        title="More: settings, guides, bookmarks, connected agents"
+        title={buttonTitle}
         aria-label="More"
         aria-haspopup="menu"
         aria-expanded={open}
@@ -129,7 +147,7 @@ export function SidebarMore({
             className="ph-panel ph-pop ph-menu-in fixed z-50 w-56 py-1"
             style={{ left: pos.left, bottom: pos.bottom }}
           >
-            {MORE_PAGES.map(({ to, label, Icon }) => (
+            {visiblePages.map(({ to, label, Icon }) => (
               <NavLink
                 key={to}
                 to={to}

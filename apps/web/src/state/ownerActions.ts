@@ -1,7 +1,20 @@
-import { useCallback } from 'react';
-import type { WorkspaceData } from '@pharos/schema';
+import { useCallback, useRef } from 'react';
+import {
+  inferFileLocationType,
+  validateFileLocation,
+  type AttachedFile,
+  type WorkspaceData,
+} from '@pharos/schema';
 import { sidebarLayer } from './sidebarLayer';
 import { useWorkspace } from './workspace';
+
+export const MAX_BOOKMARK_TITLE_LEN = 200;
+export const MAX_BOOKMARK_URL_LEN = 2000;
+export const PENDING_BOOKMARK_ID_PREFIX = 'file_bm_pending_';
+
+export function isPendingBookmarkId(id: string): boolean {
+  return id.startsWith(PENDING_BOOKMARK_ID_PREFIX);
+}
 
 /** The things the owner can rename or delete from their … menu (projects have their own, in the sidebar). */
 export type OwnerThing = 'report' | 'task';
@@ -16,6 +29,23 @@ async function send(method: string, url: string, body?: unknown): Promise<void> 
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   if (!res.ok) throw new Error(`${method} ${url} ${res.status}`);
+}
+
+async function sendJson<T>(method: string, url: string, body?: unknown): Promise<T | null> {
+  const res = await fetch(url, {
+    method,
+    headers:
+      body === undefined
+        ? { Accept: 'application/json' }
+        : { 'Content-Type': 'application/json', Accept: 'application/json' },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  if (!res.ok) throw new Error(`${method} ${url} ${res.status}`);
+  try {
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
 }
 
 function renamed(data: WorkspaceData, kind: OwnerThing, id: string, title: string): WorkspaceData {
@@ -109,6 +139,8 @@ export function withoutFile(data: WorkspaceData, fileId: string): WorkspaceData 
 export function useOwnerActions() {
   const { data, connectionMode, demoSandbox, editWorkspace, refreshWorkspace, pushToast } =
     useWorkspace();
+  const dataRef = useRef(data);
+  dataRef.current = data;
   const server = connectionMode === 'server' && !demoSandbox;
 
   const run = useCallback(
@@ -285,15 +317,247 @@ export function useOwnerActions() {
 
   /** Deletes a file for good after owner confirmation (`DELETE /api/files/:id?confirm=1`). */
   const removeFile = useCallback(
-    (fileId: string) => {
+    async (fileId: string) => {
+      if (isPendingBookmarkId(fileId)) return false;
       sidebarLayer.clearUndo();
-      return run(
-        (d) => withoutFile(d, fileId),
-        () => send('DELETE', `/api/files/${encodeURIComponent(fileId)}?confirm=1`),
+      const snap = dataRef.current;
+      const existingIndex = snap.files.findIndex((f) => f.id === fileId);
+      const existingFile = existingIndex >= 0 ? snap.files[existingIndex] : undefined;
+      const itemRefIds = new Set(
+        snap.items.filter((i) => i.evidenceFileIds.includes(fileId)).map((i) => i.id),
       );
+      const docRefIds = new Set(
+        snap.documents.filter((d) => d.sourceFileIds.includes(fileId)).map((d) => d.id),
+      );
+      const decRefIds = new Set(
+        snap.decisions.filter((d) => d.sourceFileIds.includes(fileId)).map((d) => d.id),
+      );
+      const reqRefIds = new Set(
+        snap.requests.filter((r) => r.referenceFileIds.includes(fileId)).map((r) => r.id),
+      );
+
+      editWorkspace((d) => withoutFile(d, fileId));
+      if (!server) return true;
+      try {
+        await send('DELETE', `/api/files/${encodeURIComponent(fileId)}?confirm=1`);
+        const refreshed = await refreshWorkspace();
+        if (!refreshed) {
+          pushToast('Removed, but could not refresh workspace', 'info');
+        }
+        return true;
+      } catch {
+        // Explicit operation-specific rollback even if workspace refresh also fails
+        if (existingFile) {
+          editWorkspace((d) => {
+            if (d.files.some((f) => f.id === fileId)) return d;
+            const files = [...d.files];
+            files.splice(Math.min(existingIndex, files.length), 0, existingFile);
+            return {
+              ...d,
+              files,
+              items: d.items.map((i) =>
+                itemRefIds.has(i.id) && !i.evidenceFileIds.includes(fileId)
+                  ? { ...i, evidenceFileIds: [...i.evidenceFileIds, fileId] }
+                  : i,
+              ),
+              documents: d.documents.map((doc) =>
+                docRefIds.has(doc.id) && !doc.sourceFileIds.includes(fileId)
+                  ? { ...doc, sourceFileIds: [...doc.sourceFileIds, fileId] }
+                  : doc,
+              ),
+              decisions: d.decisions.map((dec) =>
+                decRefIds.has(dec.id) && !dec.sourceFileIds.includes(fileId)
+                  ? { ...dec, sourceFileIds: [...dec.sourceFileIds, fileId] }
+                  : dec,
+              ),
+              requests: d.requests.map((req) =>
+                reqRefIds.has(req.id) && !req.referenceFileIds.includes(fileId)
+                  ? { ...req, referenceFileIds: [...req.referenceFileIds, fileId] }
+                  : req,
+              ),
+            };
+          });
+        }
+        void refreshWorkspace();
+        pushToast('Could not delete bookmark', 'info');
+        return false;
+      }
     },
-    [run],
+    [editWorkspace, pushToast, refreshWorkspace, server],
   );
 
-  return { rename, remove, removeFile, setArchived, setArchivedMany, renameTopic };
+  /** Creates a saved web/cloud bookmark via `POST /api/files` (zero new MCP tools). */
+  const addBookmark = useCallback(
+    async (input: {
+      projectId: string;
+      name: string;
+      location: string;
+      topic?: string;
+      summary?: string;
+    }) => {
+      const location = input.location.trim();
+      const name = input.name.trim();
+      const topic = input.topic?.trim() || 'Bookmarks';
+      const summary = input.summary?.trim() || `Saved link: ${name}`;
+      if (!name || name.length > MAX_BOOKMARK_TITLE_LEN) return false;
+      if (!location || location.length > MAX_BOOKMARK_URL_LEN) return false;
+      const locationType = inferFileLocationType(location, false);
+      if (locationType !== 'web' && locationType !== 'cloud') return false;
+      const locCheck = validateFileLocation(locationType, location);
+      if (!locCheck.ok) return false;
+
+      const now = new Date().toISOString();
+      const prefix = server ? PENDING_BOOKMARK_ID_PREFIX : 'file_bm_';
+      const tempId = `${prefix}${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const optimistic: AttachedFile = {
+        id: tempId,
+        projectId: input.projectId,
+        name,
+        folder: topic,
+        topic,
+        fileType: 'note',
+        sizeLabel: 'Web link',
+        hasContent: false,
+        locationType,
+        location,
+        certainty: 'sourced',
+        updatedAt: now,
+        summary,
+        previewSections: [],
+      };
+      editWorkspace((d) => ({ ...d, files: [optimistic, ...d.files] }));
+      if (!server) return true;
+
+      try {
+        const res = await sendJson<{ file?: AttachedFile }>('POST', '/api/files', {
+          projectId: input.projectId,
+          name,
+          topic,
+          fileType: 'note',
+          locationType,
+          location,
+          summary,
+        });
+        if (res?.file) {
+          const savedFile = res.file;
+          editWorkspace((d) => ({
+            ...d,
+            files: d.files.some((f) => f.id === savedFile.id)
+              ? d.files.filter((f) => f.id !== tempId).map((f) => (f.id === savedFile.id ? savedFile : f))
+              : d.files.map((f) => (f.id === tempId ? savedFile : f)),
+          }));
+        }
+        const refreshed = await refreshWorkspace();
+        if (!refreshed && !res?.file) {
+          editWorkspace((d) => ({ ...d, files: d.files.filter((f) => f.id !== tempId) }));
+          pushToast('Saved, but could not refresh workspace', 'info');
+        } else if (!refreshed) {
+          pushToast('Saved, but could not refresh workspace', 'info');
+        }
+        return true;
+      } catch {
+        // Explicit rollback of the unsaved optimistic entry even if refresh fails
+        editWorkspace((d) => ({ ...d, files: d.files.filter((f) => f.id !== tempId) }));
+        void refreshWorkspace();
+        pushToast('Could not save bookmark', 'info');
+        return false;
+      }
+    },
+    [editWorkspace, pushToast, refreshWorkspace, server],
+  );
+
+  /** Edits only the changed fields of a bookmark via `PATCH /api/files/:id`. */
+  const updateBookmark = useCallback(
+    async (
+      fileId: string,
+      patch: { name?: string; location?: string; topic?: string; summary?: string },
+    ) => {
+      if (isPendingBookmarkId(fileId)) return false;
+      const body: Record<string, string> = {};
+      const localPatch: Partial<AttachedFile> = {};
+
+      if (patch.name !== undefined) {
+        const name = patch.name.trim();
+        if (!name || name.length > MAX_BOOKMARK_TITLE_LEN) return false;
+        body.name = name;
+        localPatch.name = name;
+      }
+      if (patch.location !== undefined) {
+        const location = patch.location.trim();
+        if (!location || location.length > MAX_BOOKMARK_URL_LEN) return false;
+        const locationType = inferFileLocationType(location, false);
+        if (locationType !== 'web' && locationType !== 'cloud') return false;
+        const locCheck = validateFileLocation(locationType, location);
+        if (!locCheck.ok) return false;
+        body.location = location;
+        body.locationType = locationType;
+        localPatch.location = location;
+        localPatch.locationType = locationType;
+      }
+      if (patch.topic !== undefined) {
+        const topic = patch.topic.trim() || 'Bookmarks';
+        body.topic = topic;
+        localPatch.folder = topic;
+        localPatch.topic = topic;
+      }
+      if (patch.summary !== undefined) {
+        const summary = patch.summary.trim();
+        if (!summary) return false;
+        body.summary = summary;
+        localPatch.summary = summary;
+      }
+      if (Object.keys(body).length === 0) return true;
+
+      const previousFile = dataRef.current.files.find((f) => f.id === fileId);
+      const now = new Date().toISOString();
+      editWorkspace((d) => ({
+        ...d,
+        files: d.files.map((f) => (f.id === fileId ? { ...f, ...localPatch, updatedAt: now } : f)),
+      }));
+      if (!server) return true;
+
+      try {
+        const res = await sendJson<{ file?: AttachedFile }>(
+          'PATCH',
+          `/api/files/${encodeURIComponent(fileId)}`,
+          body,
+        );
+        if (res?.file) {
+          const savedFile = res.file;
+          editWorkspace((d) => ({
+            ...d,
+            files: d.files.map((f) => (f.id === fileId ? savedFile : f)),
+          }));
+        }
+        const refreshed = await refreshWorkspace();
+        if (!refreshed) {
+          pushToast('Updated, but could not refresh workspace', 'info');
+        }
+        return true;
+      } catch {
+        // Explicit rollback to prior snapshot even if workspace refresh fails
+        if (previousFile) {
+          editWorkspace((d) => ({
+            ...d,
+            files: d.files.map((f) => (f.id === fileId ? previousFile : f)),
+          }));
+        }
+        void refreshWorkspace();
+        pushToast('Could not update bookmark', 'info');
+        return false;
+      }
+    },
+    [editWorkspace, pushToast, refreshWorkspace, server],
+  );
+
+  return {
+    rename,
+    remove,
+    removeFile,
+    addBookmark,
+    updateBookmark,
+    setArchived,
+    setArchivedMany,
+    renameTopic,
+  };
 }

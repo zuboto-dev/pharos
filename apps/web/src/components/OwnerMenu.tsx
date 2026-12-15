@@ -82,12 +82,14 @@ function OwnerDialog({
 export function DeleteThingConfirm({
   kind,
   title,
+  detail,
   onCancel,
   onArchive,
   onDelete,
 }: {
   kind: OwnerThing | 'file';
   title: string;
+  detail?: string;
   onCancel: () => void;
   /** Keeps it, hidden; null when it is archived already. */
   onArchive: (() => void) | null;
@@ -103,7 +105,7 @@ export function DeleteThingConfirm({
       data="data-owner-delete-confirm"
     >
       <p className="mb-4 text-body" style={{ color: 'var(--mute)' }}>
-        {GOES_WITH[kind]}
+        {detail ?? GOES_WITH[kind]}
       </p>
       <div className="flex items-center justify-end gap-2">
         <button ref={cancelRef} type="button" onClick={onCancel} className={BUTTON} style={QUIET}>

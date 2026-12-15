@@ -82,6 +82,7 @@ export type ResolveCommentInput = z.infer<typeof ResolveCommentInputSchema>;
 
 export const UpdateFileLocationInputSchema = z
   .object({
+    name: z.string().trim().min(1).max(200).optional(),
     locationType: FileLocationTypeSchema.optional(),
     location: z.string().trim().min(1).max(2000).nullable().optional(),
     topic: z.string().trim().min(1).optional(),
@@ -90,12 +91,13 @@ export const UpdateFileLocationInputSchema = z
   })
   .refine(
     (v) =>
+      v.name !== undefined ||
       v.locationType !== undefined ||
       v.location !== undefined ||
       v.topic !== undefined ||
       v.folder !== undefined ||
       v.summary !== undefined,
-    { message: 'Provide locationType, location, topic, folder, or summary to update.' },
+    { message: 'Provide name, locationType, location, topic, folder, or summary to update.' },
   );
 export type UpdateFileLocationInput = z.infer<typeof UpdateFileLocationInputSchema>;
 

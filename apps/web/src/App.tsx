@@ -3,6 +3,7 @@ import { AppShell } from './components/AppShell';
 import { AppErrorBoundary } from './components/ErrorBoundary';
 import { AgentsPage } from './pages/AgentsPage';
 import { BookmarksPage } from './pages/BookmarksPage';
+import { CalendarPage } from './pages/CalendarPage';
 import { GuidesPage } from './pages/GuidesPage';
 import { NeedsYouPage } from './pages/NeedsYouPage';
 import { OnboardingPage } from './pages/OnboardingPage';
@@ -32,6 +33,7 @@ export function App() {
               <Route path="/guides" element={<GuidesPage />} />
               <Route path="/onboarding" element={<OnboardingPage />} />
               <Route path="/bookmarks" element={<BookmarksPage />} />
+              <Route path="/calendar" element={<CalendarPage />} />
               <Route path="/agents" element={<AgentsPage />} />
               <Route path="/projects/:projectId" element={<ProjectProgressPage />} />
               <Route path="/projects/:projectId/tasks" element={<TasksRedirect />} />

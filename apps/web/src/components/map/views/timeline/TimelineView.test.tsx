@@ -16,15 +16,17 @@ import {
   computeTimelineLayout,
   HOUR_W,
   hourDays,
+  localClock,
   STACK_CAP,
   timelineColumns,
   timelineModel,
   toCentral,
+  toLocalTime,
   xOf,
 } from './timelineLayout';
 
 /**
- * The Timeline view: tasks, reports and decisions on a date line in US Central time, one lane per
+ * The Timeline view: tasks, reports and decisions on a date line in local time, one lane per
  * stage. Only the Timeline view is checked here; other views may come and go.
  */
 
@@ -154,23 +156,29 @@ describe('Timeline: the view and when it shows', () => {
   });
 });
 
-describe('Timeline: Central days and hours', () => {
-  it('turns time stamps into Central days and hours with Intl, across both daylight-saving changes', () => {
+describe('Timeline: local time zones and DST', () => {
+  it('turns time stamps into days and hours with Intl across DST and multiple IANA time zones', () => {
+    const chicago = 'America/Chicago';
     // Fall back, Nov 1 2026: 1 am comes twice; both land in the same hour of the same day
-    expect(toCentral('2026-11-01T06:30:00.000Z')).toEqual({ day: '2026-11-01', hour: 1, minute: 30 });
-    expect(toCentral('2026-11-01T07:30:00.000Z')).toEqual({ day: '2026-11-01', hour: 1, minute: 30 });
+    expect(toCentral('2026-11-01T06:30:00.000Z', chicago)).toEqual({ day: '2026-11-01', hour: 1, minute: 30 });
+    expect(toCentral('2026-11-01T07:30:00.000Z', chicago)).toEqual({ day: '2026-11-01', hour: 1, minute: 30 });
     // A fixed -6 offset would put this on Oct 31; a fixed -5 would put the next one on Nov 2
-    expect(toCentral('2026-11-01T05:30:00.000Z')).toEqual({ day: '2026-11-01', hour: 0, minute: 30 });
-    expect(toCentral('2026-11-02T05:30:00.000Z')).toEqual({ day: '2026-11-01', hour: 23, minute: 30 });
+    expect(toCentral('2026-11-01T05:30:00.000Z', chicago)).toEqual({ day: '2026-11-01', hour: 0, minute: 30 });
+    expect(toCentral('2026-11-02T05:30:00.000Z', chicago)).toEqual({ day: '2026-11-01', hour: 23, minute: 30 });
     // Spring forward, Mar 8 2026: 2 am does not exist
-    expect(toCentral('2026-03-08T07:30:00.000Z')).toEqual({ day: '2026-03-08', hour: 1, minute: 30 });
-    expect(toCentral('2026-03-08T08:30:00.000Z')).toEqual({ day: '2026-03-08', hour: 3, minute: 30 });
-    // A date with no hour is a Central day as it is (not midnight UTC moved back a day)
-    expect(toCentral('2026-12-18')).toEqual({ day: '2026-12-18' });
-    expect(toCentral('not a date')).toBeNull();
+    expect(toCentral('2026-03-08T07:30:00.000Z', chicago)).toEqual({ day: '2026-03-08', hour: 1, minute: 30 });
+    expect(toCentral('2026-03-08T08:30:00.000Z', chicago)).toEqual({ day: '2026-03-08', hour: 3, minute: 30 });
+    // Multi-timezone projection without hardcoding US Central
+    expect(toLocalTime('2026-12-09T20:36:00.000Z', 'Asia/Seoul')).toEqual({ day: '2026-12-10', hour: 5, minute: 36 });
+    expect(toLocalTime('2026-12-09T20:36:00.000Z', 'UTC')).toEqual({ day: '2026-12-09', hour: 20, minute: 36 });
+    // A date with no hour stays fixed to its calendar day regardless of time zone
+    expect(toLocalTime('2026-12-18', 'Asia/Seoul')).toEqual({ day: '2026-12-18' });
+    expect(toLocalTime('2026-12-18', 'UTC')).toEqual({ day: '2026-12-18' });
+    expect(toLocalTime('not a date', chicago)).toBeNull();
   });
 
-  it('buckets a busy fall-back day by its Central hours, and its neighbours by day', () => {
+  it('buckets a busy fall-back day by its local hours, and its neighbours by day', () => {
+    const chicago = 'America/Chicago';
     const d = mapDataFor(timelineWorkspace(), 'prj_permit');
     const base = d.items.find((i) => i.id === 'itm_prm_7')!;
     const at = (id: string, doneAt: string): MapItem => ({ ...base, id, doneAt });
@@ -179,9 +187,9 @@ describe('Timeline: Central days and hours', () => {
       at('late', '2026-11-02T05:30:00.000Z'), // Nov 1, 11:30 pm
       at('next', '2026-11-02T15:00:00.000Z'), // Nov 2, 9 am
     ];
-    const model = timelineModel({ stages: d.stages, items, documents: [], decisions: [] });
+    const model = timelineModel({ stages: d.stages, items, documents: [], decisions: [] }, chicago);
     const now = new Date('2026-11-03T18:00:00.000Z');
-    const layout = computeTimelineLayout(model, { now });
+    const layout = computeTimelineLayout(model, { now, timeZone: chicago });
     const nov1 = layout.columns.find((c) => c.kind !== 'fold' && c.day === '2026-11-01')!;
     expect(nov1.kind).toBe('hours');
     expect(layout.columns.find((c) => c.kind !== 'fold' && c.day === '2026-11-02')!.kind).toBe('day');
@@ -194,17 +202,18 @@ describe('Timeline: Central days and hours', () => {
     const over = layout.overflow.find((o) => o.hour && o.day === '2026-11-01')!;
     expect(over.hidden).toBe(BUSY_DAY + 1 - STACK_CAP);
     // An old busy day is one column unless the person splits it
-    const later = computeTimelineLayout(model, { now: new Date('2026-12-09T18:00:00.000Z') });
+    const later = computeTimelineLayout(model, { now: new Date('2026-12-09T18:00:00.000Z'), timeZone: chicago });
     expect(later.columns.find((c) => c.kind !== 'fold' && c.day === '2026-11-01')!.kind).toBe('day');
     expect(hourDays(model, '2026-12-09', new Map([['2026-11-01', true]])).has('2026-11-01')).toBe(true);
   });
 });
 
 describe('Timeline: places', () => {
-  const model = () => timelineModel(mapDataFor(timelineWorkspace(), 'prj_permit'));
+  const chicago = 'America/Chicago';
+  const model = () => timelineModel(mapDataFor(timelineWorkspace(), 'prj_permit'), chicago);
 
   it('stops a tall column at the cap and shows "+ N"; the selection stays in sight', () => {
-    const layout = computeTimelineLayout(model(), { now: NOW });
+    const layout = computeTimelineLayout(model(), { now: NOW, timeZone: chicago });
     const burstMarks = layout.marks.filter((m) => m.mark.key.startsWith('task:itm_tl_burst_'));
     expect(burstMarks).toHaveLength(STACK_CAP);
     const over = layout.overflow.find((o) => o.day === '2026-12-08' && o.hour)!;
@@ -213,7 +222,7 @@ describe('Timeline: places', () => {
     expect(layout.columns.find((c) => c.kind !== 'fold' && c.day === '2026-12-08')!.kind).toBe('hours');
     expect(over.box.y + over.box.h).toBeLessThanOrEqual(Math.min(...burstMarks.map((m) => m.box.y)));
     const last = BURST[BURST.length - 1]!;
-    const kept = computeTimelineLayout(model(), { now: NOW, keepVisible: last });
+    const kept = computeTimelineLayout(model(), { now: NOW, keepVisible: last, timeZone: chicago });
     expect(kept.marks.some((m) => m.mark.key === `task:${last}`)).toBe(true);
     expect(kept.marks.filter((m) => m.mark.key.startsWith('task:itm_tl_burst_'))).toHaveLength(STACK_CAP);
   });
@@ -223,7 +232,7 @@ describe('Timeline: places', () => {
     const lane = m.lanes.find((l) => l.key === 'stg_prm_3')!;
     expect(lane.undated.map((i) => i.id)).toEqual(['itm_prm_5']);
     expect(m.marks.some((x) => x.key === 'task:itm_prm_5')).toBe(false);
-    const layout = computeTimelineLayout(m, { now: NOW });
+    const layout = computeTimelineLayout(m, { now: NOW, timeZone: chicago });
     const placed = layout.lanes.find((l) => l.lane.key === 'stg_prm_3')!;
     expect(placed.undated[0]!.box.x).toBeGreaterThanOrEqual(layout.axisEnd);
     expect(placed.undated[0]!.box.x).toBe(layout.sideX);
@@ -237,14 +246,18 @@ describe('Timeline: places', () => {
     expect(bar.box.w).toBe(dec7.w - 4);
   });
 
-  it("draws today's line at now in Central time, and marks due days and stage targets on the axis", () => {
-    const layout = computeTimelineLayout(model(), { now: NOW });
+  it("draws today's line at now in the active time zone, and marks due days and stage targets on the axis", () => {
+    const layout = computeTimelineLayout(model(), { now: NOW, timeZone: chicago });
     const cols = layout.columns;
     const dec9 = cols.find((c) => c.kind !== 'fold' && c.day === '2026-12-09')!;
     // 2:36 pm: 14 h 36 min into Dec 9
     if (dec9.kind === 'hours') expect(layout.today.x).toBeCloseTo(dec9.x + (14 + 36 / 60) * HOUR_W);
     else expect(layout.today.x).toBeCloseTo(dec9.x + ((14 * 60 + 36) / 1440) * dec9.w);
     expect(layout.today.label).toBe('now · 2:36 pm');
+    // Same instant in Asia/Seoul lands on Dec 10, 5:36 am
+    const seoulModel = timelineModel(mapDataFor(timelineWorkspace(), 'prj_permit'), 'Asia/Seoul');
+    const seoulLayout = computeTimelineLayout(seoulModel, { now: NOW, timeZone: 'Asia/Seoul' });
+    expect(seoulLayout.today.label).toBe('now · 5:36 am');
     expect(layout.axisMarks.filter((a) => a.kind === 'due').map((a) => a.day)).toEqual(
       expect.arrayContaining(['2026-12-18', '2026-12-21', '2026-12-12']),
     );
@@ -261,12 +274,14 @@ describe('Timeline: on the page', () => {
   it('draws lanes, the today line, the side column, "+ N", and marks that can be picked', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(NOW);
+    const burstDay = toLocalTime('2026-12-09T02:28:00.000Z')!.day;
     const { container } = renderAt('/projects/prj_permit?view=timeline');
     expect(container.querySelector('[data-map-view]')?.getAttribute('data-map-view')).toBe('timeline');
     expect(container.querySelector('[data-timeline-lane="stg_prm_3"]')).not.toBeNull();
     expect(container.querySelector('[data-timeline-today]')).not.toBeNull();
-    expect(container.querySelector('[data-timeline-now]')!.textContent).toBe('now · 2:36 pm');
-    expect(container.querySelector('[data-timeline-day="2026-12-08"]')!.hasAttribute('data-split')).toBe(true);
+    expect(container.querySelector('[data-timeline-now]')!.textContent).toBe(`now · ${localClock(NOW)}`);
+    expect(container.querySelector('[data-timeline-legend]')!.textContent).toContain('now (local time)');
+    expect(container.querySelector(`[data-timeline-day="${burstDay}"]`)!.hasAttribute('data-split')).toBe(true);
     expect([...container.querySelectorAll('[data-timeline-more]')].map((e) => e.textContent)).toContain(`+ ${BURST.length - STACK_CAP}`);
     expect(container.querySelector('[data-timeline-undated="stg_prm_3"]')).not.toBeNull();
     expect(container.querySelector('[data-timeline-bar]')).not.toBeNull();

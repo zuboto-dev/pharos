@@ -16,14 +16,18 @@ import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
+  buildCalendarIcs,
   buildReportCspHeader,
+  collectCalendarEvents,
   extractBoardBlockFromHtml,
   extractReportSectionTitles,
   FrictionEventInputSchema,
   hashReportHtml,
+  isValidIanaTimeZone,
   MCP_TOOL_NAMES,
   normalizeVisualReportHtml,
   withPharosFrameStyle,
+  type CalendarEventKind,
   type PharosDocument,
   type WorkspaceData,
 } from '@pharos/schema';
@@ -2409,6 +2413,65 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       }
       const summary = await store.getFrictionSummary(days);
       sendJson(res, 200, summary);
+      return;
+    }
+
+    // ── Optional RFC 5545 Calendar Feed (.ics export for Calendar plugin) ───
+    if (pathname === '/api/calendar.ics' && method === 'GET') {
+      const projectIdParam = url.searchParams.get('projectId')?.trim() || undefined;
+      const includeDoneParam = url.searchParams.get('includeDone')?.trim();
+      const includeDone = includeDoneParam === '1' || includeDoneParam === 'true';
+      const includeSamplesParam = url.searchParams.get('includeSamples')?.trim();
+      const includeSamples = !(includeSamplesParam === '0' || includeSamplesParam === 'false');
+      const tzParam = url.searchParams.get('tz')?.trim() || undefined;
+      if (tzParam && !isValidIanaTimeZone(tzParam)) {
+        throw new PharosStoreError('Invalid tz parameter (expected an IANA time zone name)', 400);
+      }
+      const kindParam = url.searchParams.get('kinds')?.trim();
+      let kinds: CalendarEventKind[] | undefined;
+      if (kindParam) {
+        const allowed = new Set<CalendarEventKind>(['task', 'stage', 'decision']);
+        const parsedKinds = kindParam
+          .split(',')
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean);
+        for (const k of parsedKinds) {
+          if (!allowed.has(k as CalendarEventKind)) {
+            throw new PharosStoreError('kinds must contain only task, stage, or decision', 400);
+          }
+        }
+        if (parsedKinds.length > 0) kinds = parsedKinds as CalendarEventKind[];
+      }
+
+      const workspace = await store.getWorkspace({ slim: true, includeMeta: false });
+      if (projectIdParam && !workspace.projects.some((p) => p.id === projectIdParam)) {
+        throw new PharosStoreError(`Project not found: ${projectIdParam}`, 404);
+      }
+      const selectedProject = projectIdParam
+        ? workspace.projects.find((p) => p.id === projectIdParam)
+        : undefined;
+      const events = collectCalendarEvents(workspace, {
+        ...(projectIdParam ? { projectId: projectIdParam } : {}),
+        includeDone,
+        includeSamples,
+        ...(kinds ? { kinds } : {}),
+        ...(tzParam ? { timeZone: tzParam } : {}),
+      });
+      const ics = buildCalendarIcs(events, {
+        calendarName: selectedProject ? `Pharos — ${selectedProject.name}` : 'Pharos Calendar',
+      });
+      const safeFilename = selectedProject
+        ? `pharos-${selectedProject.slug.replace(/[^a-z0-9_-]/gi, '') || 'calendar'}.ics`
+        : 'pharos-calendar.ics';
+      const payload = Buffer.from(ics, 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'text/calendar; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${safeFilename}"`,
+        'Content-Length': String(payload.length),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(payload);
       return;
     }
 

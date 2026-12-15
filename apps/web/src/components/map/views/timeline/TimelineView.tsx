@@ -17,6 +17,7 @@ import {
   pickKey,
   refId,
   refTitle,
+  resolveLocalTimeZone,
   timelineModel,
   whenLabel,
   type Box,
@@ -26,7 +27,7 @@ import {
 } from './timelineLayout';
 
 export const TIMELINE_HELP =
-  'When things were done and when they are due, one lane per stage, in US Central time. Busy recent days are shown by the hour; click a day to show it by the hour or as one column. A done date with no hour is a bar across the day. Tasks not done with no due date sit in the column on the right. Click a mark to open it. Drag to move, Ctrl + wheel or + / - / 0 / F to zoom. Archived tasks are left out.';
+  'When things were done and when they are due, one lane per stage, in local time. Busy recent days are shown by the hour; click a day to show it by the hour or as one column. A done date with no hour is a bar across the day. Tasks not done with no due date sit in the column on the right. Click a mark to open it. Drag to move, Ctrl + wheel or + / - / 0 / F to zoom. Archived tasks are left out.';
 
 /** How often today's line moves. */
 const NOW_TICK_MS = 60_000;
@@ -47,7 +48,7 @@ const STATUS_WORD: Record<MapItem['status'], string> = {
   blocked: 'blocked',
 };
 
-/** Timeline: tasks, reports and decisions on a date line in Central time, one lane per stage. */
+/** Timeline: tasks, reports and decisions on a date line in local time, one lane per stage. */
 export function TimelineView({
   data,
   changed,
@@ -65,14 +66,15 @@ export function TimelineView({
   const decisionPanel = useDecisionParam();
   const now = useNow();
   const [override, setOverride] = useState<ReadonlyMap<DayKey, boolean>>(() => new Map());
-  const model = useMemo(() => timelineModel(data), [data]);
+  const timeZone = resolveLocalTimeZone();
+  const model = useMemo(() => timelineModel(data, timeZone), [data, timeZone]);
   const selectedId = decisionPanel.openId ?? (selected ? selected.id : null);
   // The minute matters for today's line only; the rest is worked out again when the day changes
   const nowMinute = Math.floor(now.getTime() / NOW_TICK_MS);
   const layout = useMemo(
-    () => computeTimelineLayout(model, { now, override, keepVisible: selectedId ?? undefined }),
+    () => computeTimelineLayout(model, { now, override, keepVisible: selectedId ?? undefined, timeZone }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [model, override, selectedId, nowMinute],
+    [model, override, selectedId, nowMinute, timeZone],
   );
   const viewportRef = useRef<HTMLDivElement | null>(null);
 
@@ -578,9 +580,9 @@ export function TimelineView({
               <i className="inline-block h-2 w-2 rotate-45" style={{ background: 'var(--card)', boxShadow: 'inset 0 0 0 1.5px var(--ink)' }} />
               stage target
             </span>
-            <span className="inline-flex items-center gap-1.5">
+            <span className="inline-flex items-center gap-1.5" title={`Time zone: ${timeZone}`}>
               <i className="inline-block h-3 w-0.5" style={{ background: 'var(--accent)' }} />
-              now (Central time)
+              now (local time)
             </span>
           </div>
         </div>

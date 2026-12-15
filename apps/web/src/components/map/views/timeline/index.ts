@@ -3,7 +3,7 @@ import { hasDates } from '../../availability';
 import type { MapViewDef } from '../../types';
 import { TIMELINE_HELP, TimelineView } from './TimelineView';
 
-/** Timeline: when things were done and when they are due, on a date line in Central time. */
+/** Timeline: when things were done and when they are due, on a date line in local time. */
 const timeline: MapViewDef = {
   id: 'timeline',
   label: 'Timeline',

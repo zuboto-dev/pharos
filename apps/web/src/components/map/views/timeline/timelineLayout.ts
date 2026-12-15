@@ -1,10 +1,15 @@
+import {
+  instantToCalendarTime,
+  parseCalendarDateTime,
+  resolveCalendarTimeZone,
+} from '@pharos/schema';
 import type { MapData, MapDecision, MapDocument, MapItem } from '../../types';
 
 /**
  * The Timeline view's data and places, worked out from the project's own dates. Every time is
- * shown in US Central time: a full time stamp is turned into a Central day and hour by Intl
- * (America/Chicago), never by a fixed offset, so days and hours stay right across daylight
- * saving. A date without an hour ("2026-12-18") already names a Central day and is used as it is.
+ * shown in the viewer's local time zone (resolved by Intl, never a hardcoded city or fixed
+ * offset), so days and hours stay right across daylight saving. A date without an hour
+ * ("2026-12-18") already names a calendar day and is used as it is.
  *
  *   lane      one per stage, in order; then "No stage" (tasks without a stage, reports, and
  *             decisions without a stage).
@@ -21,7 +26,10 @@ import type { MapData, MapDecision, MapDocument, MapItem } from '../../types';
  * Archived tasks and archived reports are left out.
  */
 
-export const CENTRAL = 'America/Chicago';
+/** Resolves the viewer's current IANA time zone (falling back to 'UTC'). */
+export function resolveLocalTimeZone(): string {
+  return resolveCalendarTimeZone();
+}
 
 /** A day split by the hour: more than this many things with an hour on that day. */
 export const BUSY_DAY = 15;
@@ -57,51 +65,47 @@ export const LEGEND_GAP = 14;
 export const LEGEND_H = 20;
 
 /* ------------------------------------------------------------------------------------------------
- * Central time
+ * Local time
  * ---------------------------------------------------------------------------------------------- */
 
-/** A Central day as "YYYY-MM-DD". */
+/** A local calendar day as "YYYY-MM-DD". */
 export type DayKey = string;
 
-export interface CentralTime {
+export interface LocalTime {
   day: DayKey;
-  /** 0 to 23, Central; missing for a date with no hour. */
+  /** 0 to 23 in the active time zone; missing for a date with no hour. */
   hour?: number;
   minute?: number;
 }
+/** @deprecated Use `LocalTime`. */
+export type CentralTime = LocalTime;
 
-const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
-
-let partsFormat: Intl.DateTimeFormat | null = null;
-function centralFormat(): Intl.DateTimeFormat {
-  partsFormat ??= new Intl.DateTimeFormat('en-US', {
-    timeZone: CENTRAL,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  });
-  return partsFormat;
+/** A stored date or time stamp as a local day and hour; null when it cannot be read. */
+export function toLocalTime(
+  value: string | undefined | null,
+  timeZone = resolveLocalTimeZone(),
+): LocalTime | null {
+  return parseCalendarDateTime(value, timeZone);
 }
 
-/** A stored date or time stamp as a Central day and hour; null when it cannot be read. */
-export function toCentral(value: string | undefined | null): CentralTime | null {
-  const v = (value ?? '').trim();
-  if (!v) return null;
-  if (DATE_ONLY.test(v)) return { day: v };
-  const d = new Date(v);
-  if (Number.isNaN(d.getTime())) return null;
-  return instantToCentral(d);
+export function instantToLocal(d: Date, timeZone = resolveLocalTimeZone()): LocalTime {
+  const parsed = instantToCalendarTime(d, timeZone);
+  if (parsed) return parsed;
+  const iso = d.toISOString();
+  return { day: iso.slice(0, 10), hour: Number(iso.slice(11, 13)), minute: Number(iso.slice(14, 16)) };
 }
 
-export function instantToCentral(d: Date): CentralTime {
-  const parts: Record<string, string> = {};
-  for (const p of centralFormat().formatToParts(d)) parts[p.type] = p.value;
-  // "24" never comes with h23, but keep midnight at 0 whatever the engine says
-  const hour = Number(parts.hour) % 24;
-  return { day: `${parts.year}-${parts.month}-${parts.day}`, hour, minute: Number(parts.minute) };
+/** Alias kept for existing imports; defaults to the viewer's local time zone. */
+export function toCentral(
+  value: string | undefined | null,
+  timeZone = resolveLocalTimeZone(),
+): LocalTime | null {
+  return toLocalTime(value, timeZone);
+}
+
+/** Alias kept for existing imports; defaults to the viewer's local time zone. */
+export function instantToCentral(d: Date, timeZone = resolveLocalTimeZone()): LocalTime {
+  return instantToLocal(d, timeZone);
 }
 
 const keyToUtc = (day: DayKey) => {
@@ -131,16 +135,21 @@ export function dayLabel(day: DayKey, weekday = false): string {
   }).replace(',', '');
 }
 
-/** "2:36 pm", Central. */
-export function centralClock(d: Date): string {
+/** "2:36 pm" in the active time zone (default local). */
+export function localClock(d: Date, timeZone = resolveLocalTimeZone()): string {
   return d
-    .toLocaleTimeString('en-US', { timeZone: CENTRAL, hour: 'numeric', minute: '2-digit' })
+    .toLocaleTimeString('en-US', { timeZone, hour: 'numeric', minute: '2-digit' })
     .replace(' AM', ' am')
     .replace(' PM', ' pm');
 }
 
+/** Alias kept for existing imports; formats in the viewer's local time zone. */
+export function centralClock(d: Date, timeZone = resolveLocalTimeZone()): string {
+  return localClock(d, timeZone);
+}
+
 /** "Dec 8, 8:28 pm" for a time with an hour, "Dec 8" for a day. */
-export function whenLabel(at: CentralTime): string {
+export function whenLabel(at: LocalTime): string {
   if (at.hour === undefined) return dayLabel(at.day);
   const h12 = at.hour % 12 === 0 ? 12 : at.hour % 12;
   return `${dayLabel(at.day)}, ${h12}:${String(at.minute ?? 0).padStart(2, '0')} ${at.hour < 12 ? 'am' : 'pm'}`;
@@ -159,7 +168,7 @@ export interface TimelineMark {
   ref: ThingRef;
   kind: MarkKind;
   lane: string;
-  at: CentralTime;
+  at: LocalTime;
 }
 
 export interface TimelineBar {
@@ -184,7 +193,7 @@ export interface TimelineModel {
   lanes: TimelineLane[];
   marks: TimelineMark[];
   bars: TimelineBar[];
-  /** Things with an hour, per Central day (the busy count). */
+  /** Things with an hour, per local day (the busy count). */
   perDay: Map<DayKey, number>;
 }
 
@@ -196,7 +205,10 @@ export const refTitle = (ref: ThingRef) => (ref.kind === 'task' ? ref.item.title
 
 const STATUS_ORDER: Record<MapItem['status'], number> = { in_progress: 0, blocked: 1, open: 2, done: 3 };
 
-export function timelineModel(data: Pick<MapData, 'stages' | 'items' | 'documents' | 'decisions'>): TimelineModel {
+export function timelineModel(
+  data: Pick<MapData, 'stages' | 'items' | 'documents' | 'decisions'>,
+  timeZone = resolveLocalTimeZone(),
+): TimelineModel {
   const stages = [...data.stages].sort((a, b) => a.order - b.order);
   const stageIds = new Set(stages.map((s) => s.id));
   const laneOf = (stageId: string | undefined) => (stageId && stageIds.has(stageId) ? stageId : NO_STAGE);
@@ -208,13 +220,13 @@ export function timelineModel(data: Pick<MapData, 'stages' | 'items' | 'document
   for (const item of items) {
     const lane = laneOf(item.stageId);
     if (item.status === 'done') {
-      const at = toCentral(item.doneAt);
+      const at = toLocalTime(item.doneAt, timeZone);
       if (!at) continue;
       if (at.hour === undefined) bars.push({ key: `bar:${item.id}`, item, lane, day: at.day });
       else marks.push({ key: `task:${item.id}`, ref: { kind: 'task', item }, kind: 'done', lane, at });
       continue;
     }
-    const due = toCentral(item.dueDate);
+    const due = toLocalTime(item.dueDate, timeZone);
     if (due) {
       // A due date is a day: it stands for the end of that day
       marks.push({ key: `task:${item.id}`, ref: { kind: 'task', item }, kind: 'due', lane, at: { day: due.day } });
@@ -226,11 +238,13 @@ export function timelineModel(data: Pick<MapData, 'stages' | 'items' | 'document
   }
   for (const doc of data.documents) {
     if (doc.archivedAt) continue;
-    const at = toCentral(doc.updatedAt);
+    const at = toLocalTime(doc.updatedAt, timeZone);
     if (at) marks.push({ key: `report:${doc.id}`, ref: { kind: 'report', doc }, kind: 'report', lane: NO_STAGE, at });
   }
   for (const decision of data.decisions) {
-    const at = (decision.status === 'open' && toCentral(decision.dueDate)) || toCentral(decision.updatedAt);
+    const at =
+      (decision.status === 'open' && toLocalTime(decision.dueDate, timeZone)) ||
+      toLocalTime(decision.updatedAt, timeZone);
     if (!at) continue;
     marks.push({
       key: `decision:${decision.id}`,
@@ -248,7 +262,7 @@ export function timelineModel(data: Pick<MapData, 'stages' | 'items' | 'document
       title: s.title,
       done: own.filter((i) => i.status === 'done').length,
       total: own.length,
-      target: toCentral(s.targetDate)?.day,
+      target: toLocalTime(s.targetDate, timeZone)?.day,
       undated: (undated.get(s.id) ?? []).sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]),
     };
   });
@@ -327,8 +341,8 @@ export function timelineColumns(model: TimelineModel, today: DayKey, hours: Read
   });
 }
 
-/** Where on the axis a Central time falls (the middle of its slot), or the moment itself with `exact`. */
-export function xOf(cols: readonly TimelineColumn[], at: CentralTime, exact = false): number | undefined {
+/** Where on the axis a local time falls (the middle of its slot), or the moment itself with `exact`. */
+export function xOf(cols: readonly TimelineColumn[], at: LocalTime, exact = false): number | undefined {
   const col = cols.find((c) => c.kind !== 'fold' && c.day === at.day);
   if (!col) return undefined;
   const minutes = at.hour === undefined ? undefined : at.hour * 60 + (at.minute ?? 0);
@@ -415,9 +429,11 @@ export interface LayoutOptions {
   override?: ReadonlyMap<DayKey, boolean>;
   /** A thing to keep in sight inside a capped column (the selection). */
   keepVisible?: string;
+  /** Viewer's IANA time zone (defaults to `resolveLocalTimeZone()`). */
+  timeZone?: string;
 }
 
-const slotOf = (col: TimelineColumn, at: CentralTime) => (col.kind === 'hours' ? (at.hour ?? 23) : 0);
+const slotOf = (col: TimelineColumn, at: LocalTime) => (col.kind === 'hours' ? (at.hour ?? 23) : 0);
 
 const markOrder = (a: TimelineMark, b: TimelineMark) => {
   const ah = a.at.hour ?? 24;
@@ -426,7 +442,8 @@ const markOrder = (a: TimelineMark, b: TimelineMark) => {
 };
 
 export function computeTimelineLayout(model: TimelineModel, opts: LayoutOptions): TimelineLayout {
-  const nowAt = instantToCentral(opts.now);
+  const timeZone = opts.timeZone ?? resolveLocalTimeZone();
+  const nowAt = instantToLocal(opts.now, timeZone);
   const today = nowAt.day;
   const hours = hourDays(model, today, opts.override);
   const columns = timelineColumns(model, today, hours);
@@ -565,7 +582,7 @@ export function computeTimelineLayout(model: TimelineModel, opts: LayoutOptions)
     bars,
     overflow,
     axisMarks,
-    today: { x: todayX, label: `now · ${centralClock(opts.now)}` },
+    today: { x: todayX, label: `now · ${localClock(opts.now, timeZone)}` },
     sideX,
     legendY: y + LEGEND_GAP,
   };

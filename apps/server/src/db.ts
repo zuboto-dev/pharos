@@ -4537,6 +4537,7 @@ export class PharosStore implements PharosStorePort {
         RawFileRow | undefined;
       if (!row) throw new PharosStoreError(`File not found: ${fileId}`, 404);
 
+      const nextName = input.name ?? row.name;
       const nextFolder = input.topic ?? input.folder ?? row.folder;
       const nextSummary = input.summary ?? row.summary;
       const nextLocation =
@@ -4565,10 +4566,10 @@ export class PharosStore implements PharosStorePort {
       this.db
         .prepare(
           `UPDATE files
-           SET folder = ?, summary = ?, location_type = ?, location = ?, updated_at = ?
+           SET name = ?, folder = ?, summary = ?, location_type = ?, location = ?, updated_at = ?
            WHERE id = ?`,
         )
-        .run(nextFolder, nextSummary, nextLocationType, nextLocation, now, fileId);
+        .run(nextName, nextFolder, nextSummary, nextLocationType, nextLocation, now, fileId);
       this.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(now, row.project_id);
 
       const saved = this.db

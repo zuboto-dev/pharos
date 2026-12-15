@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { UpsertDeploymentEnvironmentInputSchema } from './deployments.js';
 import {
   AccentColorSchema,
   CertaintySchema,
@@ -459,6 +460,13 @@ export const UpsertProgressInputSchema = z.object({
     }),
   stages: z.array(UpsertStageInputSchema).optional(),
   items: z.array(UpsertItemInputSchema).optional(),
+  deployments: z
+    .array(UpsertDeploymentEnvironmentInputSchema)
+    .max(5)
+    .optional()
+    .describe(
+      'Optional deployment environment updates (local_dev, local_stage, remote_dev, remote_stage, remote_production) merged by key',
+    ),
   comments: z.array(UpsertItemCommentInputSchema).optional(),
   resolveComments: z.array(ResolveCommentActionSchema).optional(),
 });

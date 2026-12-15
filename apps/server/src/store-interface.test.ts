@@ -761,6 +761,20 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
       const { url } = await handle.listen(0, '127.0.0.1');
       const optional501Checks: Array<{ label: string; path: string; init?: RequestInit }> = [
         { label: 'POST /api/items/:id/release', path: '/api/items/itm_any/release', init: { method: 'POST' } },
+        {
+          label: 'PATCH /api/projects/:id/deployments',
+          path: '/api/projects/prj_mem_1/deployments',
+          init: {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deployments: [{ key: 'local_dev', status: 'healthy' }] }),
+          },
+        },
+        {
+          label: 'POST /api/projects/:id/deployments/probe',
+          path: '/api/projects/prj_mem_1/deployments/probe',
+          init: { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+        },
         { label: 'DELETE /api/files/:id', path: '/api/files/file_any?confirm=1', init: { method: 'DELETE' } },
         {
           label: 'PUT /api/files/:id/content',
@@ -781,6 +795,49 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
         const body = (await res.json()) as { error: string };
         expect(body.error).toMatch(/not supported|not enabled/i);
       }
+
+      // MCP upsert_progress with deployments must also reject cleanly when adapter omits upsertProjectDeployments
+      const initRes = await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'test-client', version: '1.0' },
+          },
+        }),
+      });
+      expect(initRes.status).toBe(200);
+      const sessionId = initRes.headers.get('mcp-session-id');
+      const mcpDepRes = await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'upsert_progress',
+            arguments: {
+              project: { id: 'prj_mem_1' },
+              deployments: [{ key: 'local_dev', status: 'healthy', version: 'v1.0.0' }],
+            },
+          },
+        }),
+      });
+      const mcpDepText = await mcpDepRes.text();
+      expect(mcpDepText).toMatch(/deployments are not supported/i);
     } finally {
       await handle.close();
       await store.close();

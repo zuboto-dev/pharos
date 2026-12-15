@@ -22,13 +22,19 @@ import {
   extractBoardBlockFromHtml,
   extractReportSectionTitles,
   FrictionEventInputSchema,
+  getDeploymentStageDef,
   hashReportHtml,
   isValidIanaTimeZone,
   MCP_TOOL_NAMES,
   normalizeVisualReportHtml,
+  areCommitShasEquivalent,
+  PatchProjectDeploymentsInputSchema,
+  ProbeProjectDeploymentsInputSchema,
   withPharosFrameStyle,
   type CalendarEventKind,
+  type DeploymentStageKey,
   type PharosDocument,
+  type UpsertDeploymentEnvironmentInput,
   type WorkspaceData,
 } from '@pharos/schema';
 import { ZodError } from 'zod';
@@ -60,6 +66,12 @@ import {
   type AgentConnection,
 } from './agent-connection.js';
 import { createPharosMcpServer } from './mcp.js';
+import {
+  capProbeNote,
+  probeDeploymentHealthUrl,
+  type DeploymentProbeOutcome,
+  type ProbeDeploymentHealthOptions,
+} from './deployment-probe.js';
 import {
   classifyFileDeliveryPolicy,
   isSafeReportMediaMime,
@@ -159,6 +171,11 @@ export interface PharosServerOptions {
   importRoots?: readonly string[];
   /** Explicit opt-in allowing non-loopback binds without full built-in auth (`PHAROS_ALLOW_UNAUTHENTICATED_LAN=1`). */
   allowUnauthenticatedLan?: boolean;
+  /** Optional custom deployment health probe implementation (defaults to SSRF-hardened HTTPS probe). */
+  probeDeploymentHealth?: (
+    healthUrl: string,
+    opts?: ProbeDeploymentHealthOptions,
+  ) => Promise<Omit<DeploymentProbeOutcome, 'key'>>;
 }
 
 export interface PharosHttpServerHandle {
@@ -1984,6 +2001,188 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         entityId: updated.id,
       });
       sendJson(res, 200, { project: updated });
+      return;
+    }
+
+    // ── Project Deployment Stages (owner updates + remote health probe) ─────
+    const projectDeploymentsMatch = pathname.match(/^\/api\/projects\/([^/]+)\/deployments$/);
+    if (projectDeploymentsMatch && method === 'PATCH') {
+      if (!store.upsertProjectDeployments) {
+        sendJson(res, 501, {
+          error: 'Project deployments are not supported by this storage adapter',
+        });
+        return;
+      }
+      const projectId = decodeURIComponent(projectDeploymentsMatch[1]!);
+      const body = await readJsonBody(req);
+      const parsed = PatchProjectDeploymentsInputSchema.parse(body);
+      const result = await store.upsertProjectDeployments(projectId, parsed.deployments, 'owner');
+      sseHub.broadcast('project_deployments_updated', {
+        projectId: result.projectId,
+        entityId: result.projectId,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    const projectDeploymentsProbeMatch = pathname.match(
+      /^\/api\/projects\/([^/]+)\/deployments\/probe$/,
+    );
+    if (projectDeploymentsProbeMatch && method === 'POST') {
+      if (!store.upsertProjectDeployments) {
+        sendJson(res, 501, {
+          error: 'Project deployment probing is not supported by this storage adapter',
+        });
+        return;
+      }
+      assertEmptyOrJsonContentType(req);
+      const rawBody = await readJsonBody(req, { requireJsonContentType: false });
+      const parsed = ProbeProjectDeploymentsInputSchema.parse(rawBody ?? {});
+      const projectId = decodeURIComponent(projectDeploymentsProbeMatch[1]!);
+      const snapshot = await store.getProjectSnapshot(projectId);
+      const currentDeps = snapshot.project.deployments ?? [];
+      const byKey = new Map(currentDeps.map((d) => [d.key, d]));
+
+      const requestedKeys: DeploymentStageKey[] = parsed.keys
+        ? [...new Set(parsed.keys)]
+        : currentDeps
+            .filter((d) => getDeploymentStageDef(d.key).scope === 'remote' && Boolean(d.healthUrl))
+            .map((d) => d.key);
+
+      const probeFn = options.probeDeploymentHealth ?? probeDeploymentHealthUrl;
+      const now = new Date().toISOString();
+      const results: DeploymentProbeOutcome[] = [];
+      const toProbe: Array<{ key: DeploymentStageKey; healthUrl: string; prev: (typeof currentDeps)[number] }> = [];
+
+      for (const key of requestedKeys) {
+        const def = getDeploymentStageDef(key);
+        const existing = byKey.get(key);
+        if (def.scope !== 'remote') {
+          results.push({
+            key,
+            ok: false,
+            skipped: true,
+            status: existing?.status ?? 'not_configured',
+            note: 'Local stages are reported by local agents or edited manually',
+            checkedAt: now,
+          });
+          continue;
+        }
+        if (!existing?.healthUrl) {
+          results.push({
+            key,
+            ok: false,
+            skipped: true,
+            status: existing?.status ?? 'not_configured',
+            note: 'No remote health URL configured',
+            checkedAt: now,
+          });
+          continue;
+        }
+        toProbe.push({ key, healthUrl: existing.healthUrl, prev: existing });
+      }
+
+      const settled = await Promise.allSettled(
+        toProbe.map(async ({ key, healthUrl, prev }) => {
+          const outcome = await probeFn(healthUrl);
+          return { key, prev, outcome: { key, ...outcome } as DeploymentProbeOutcome };
+        }),
+      );
+
+      const patches: UpsertDeploymentEnvironmentInput[] = [];
+      const guards: Partial<
+        Record<
+          DeploymentStageKey,
+          { expectedUpdatedAt: string | null; expectedHealthUrl: string | null; requireNewerCheckedAt: boolean }
+        >
+      > = {};
+      for (let i = 0; i < settled.length; i += 1) {
+        const entry = settled[i]!;
+        const target = toProbe[i]!;
+        const outcome: DeploymentProbeOutcome =
+          entry.status === 'fulfilled'
+            ? entry.value.outcome
+            : {
+                key: target.key,
+                healthUrl: target.healthUrl,
+                ok: false,
+                status: 'down',
+                note: 'Health check failed unexpectedly',
+                checkedAt: new Date().toISOString(),
+              };
+        const prev = target.prev;
+        results.push(outcome);
+
+        const versionChangedWithoutSha =
+          Boolean(outcome.version) &&
+          outcome.version !== prev.version &&
+          !outcome.commitSha &&
+          Boolean(prev.commitSha);
+        const shaChangedWithoutVersion =
+          Boolean(outcome.commitSha) &&
+          !areCommitShasEquivalent(outcome.commitSha, prev.commitSha) &&
+          !outcome.version &&
+          Boolean(prev.version);
+
+        patches.push({
+          key: target.key,
+          status: outcome.status,
+          ...(outcome.version
+            ? { version: outcome.version }
+            : shaChangedWithoutVersion
+              ? { version: null }
+              : {}),
+          ...(outcome.commitSha
+            ? { commitSha: outcome.commitSha }
+            : versionChangedWithoutSha
+              ? { commitSha: null }
+              : {}),
+          // Always store probe diagnostics in probeNote (capped <= 280 chars) — never touch owner note
+          probeNote: capProbeNote(outcome.note) ?? null,
+          checkedAt: outcome.checkedAt,
+          updatedBy: 'health-probe',
+        });
+        guards[target.key] = {
+          expectedUpdatedAt: prev.updatedAt ?? null,
+          expectedHealthUrl: prev.healthUrl ?? null,
+          requireNewerCheckedAt: true,
+        };
+      }
+
+      let deployments = currentDeps;
+      if (patches.length > 0) {
+        const updated = await store.upsertProjectDeployments(snapshot.project.id, patches, {
+          defaultUpdatedBy: 'health-probe',
+          guards,
+        });
+        deployments = updated.deployments;
+        const skippedSet = new Set(updated.skippedKeys ?? []);
+        if (skippedSet.size > 0) {
+          for (let i = 0; i < results.length; i += 1) {
+            const r = results[i]!;
+            if (skippedSet.has(r.key)) {
+              results[i] = {
+                ...r,
+                ok: false,
+                skipped: true,
+                note: 'Superseded by a newer update',
+              };
+            }
+          }
+        }
+        if (skippedSet.size < patches.length) {
+          sseHub.broadcast('project_deployments_updated', {
+            projectId: updated.projectId,
+            entityId: updated.projectId,
+          });
+        }
+      }
+
+      sendJson(res, 200, {
+        projectId: snapshot.project.id,
+        deployments,
+        results,
+      });
       return;
     }
 

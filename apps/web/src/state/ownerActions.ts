@@ -1,8 +1,13 @@
 import { useCallback, useRef } from 'react';
 import {
+  areCommitShasEquivalent,
   inferFileLocationType,
+  normalizeProjectDeployments,
   validateFileLocation,
   type AttachedFile,
+  type DeploymentEnvironment,
+  type DeploymentStageKey,
+  type UpsertDeploymentEnvironmentInput,
   type WorkspaceData,
 } from '@pharos/schema';
 import { sidebarLayer } from './sidebarLayer';
@@ -56,6 +61,26 @@ async function sendJsonStatus<T>(
 export interface ForceReleaseOutcome {
   outcome: 'released' | 'already_released' | 'conflict' | 'error';
   previousClaimedBy?: string | null;
+}
+
+export interface DeploymentProbeResultItem {
+  key: DeploymentStageKey;
+  healthUrl?: string;
+  ok: boolean;
+  skipped?: boolean;
+  status: DeploymentEnvironment['status'];
+  httpStatus?: number;
+  version?: string;
+  commitSha?: string;
+  note?: string;
+  checkedAt: string;
+}
+
+export interface ProbeDeploymentsOutcome {
+  ok: boolean;
+  deployments: DeploymentEnvironment[];
+  results: DeploymentProbeResultItem[];
+  error?: string;
 }
 
 function renamed(data: WorkspaceData, kind: OwnerThing, id: string, title: string): WorkspaceData {
@@ -689,6 +714,214 @@ export function useOwnerActions() {
     [editWorkspace, pushToast, refreshWorkspace, server],
   );
 
+  const updateProjectDeployments = useCallback(
+    async (
+      projectId: string,
+      updates: readonly UpsertDeploymentEnvironmentInput[],
+    ): Promise<boolean> => {
+      if (updates.length === 0) return true;
+      const now = new Date().toISOString();
+      const affectedKeys = new Set<DeploymentStageKey>(updates.map((u) => u.key));
+      const prevProject = dataRef.current.projects.find((p) => p.id === projectId);
+      const prevByKey = new Map<DeploymentStageKey, DeploymentEnvironment | undefined>();
+      for (const key of affectedKeys) {
+        prevByKey.set(key, prevProject?.deployments?.find((e) => e.key === key));
+      }
+
+      const applyLocal = (d: WorkspaceData): WorkspaceData => ({
+        ...d,
+        projects: d.projects.map((p) => {
+          if (p.id !== projectId) return p;
+          const byKey = new Map<DeploymentStageKey, DeploymentEnvironment>(
+            (p.deployments ?? []).map((e) => [e.key, e]),
+          );
+          const pick = (inc: string | null | undefined, prev: string | undefined) =>
+            inc === null ? undefined : inc !== undefined ? inc : prev;
+          for (const u of updates) {
+            const prev = byKey.get(u.key);
+            const version = pick(u.version, prev?.version);
+            const commitSha = pick(u.commitSha, prev?.commitSha);
+            const commitChanged =
+              commitSha !== undefined &&
+              (!prev?.commitSha || !areCommitShasEquivalent(prev.commitSha, commitSha));
+            const versionChanged =
+              (version !== undefined && version !== prev?.version) || commitChanged;
+            const label = pick(u.label, prev?.label);
+            const branch = pick(u.branch, prev?.branch);
+            const url = pick(u.url, prev?.url);
+            const healthUrl = pick(u.healthUrl, prev?.healthUrl);
+            const note = pick(u.note, prev?.note);
+            const probeNote = pick(u.probeNote, prev?.probeNote);
+            const deployedAt =
+              u.deployedAt === null
+                ? undefined
+                : u.deployedAt !== undefined
+                  ? u.deployedAt
+                  : versionChanged
+                    ? now
+                    : prev?.deployedAt;
+            const checkedAt = pick(u.checkedAt, prev?.checkedAt);
+            const updatedBy = u.updatedBy ?? 'owner';
+            byKey.set(u.key, {
+              key: u.key,
+              ...(label ? { label } : {}),
+              status: u.status ?? prev?.status ?? 'unknown',
+              ...(version ? { version } : {}),
+              ...(commitSha ? { commitSha } : {}),
+              ...(branch ? { branch } : {}),
+              ...(url ? { url } : {}),
+              ...(healthUrl ? { healthUrl } : {}),
+              ...(note ? { note } : {}),
+              ...(probeNote ? { probeNote } : {}),
+              ...(updatedBy ? { updatedBy } : {}),
+              ...(deployedAt ? { deployedAt } : {}),
+              ...(checkedAt ? { checkedAt } : {}),
+              updatedAt: now,
+            });
+          }
+          return { ...p, deployments: normalizeProjectDeployments([...byKey.values()]) };
+        }),
+      });
+
+      const rollbackAffected = () => {
+        editWorkspace((d) => ({
+          ...d,
+          projects: d.projects.map((p) => {
+            if (p.id !== projectId) return p;
+            const byKey = new Map<DeploymentStageKey, DeploymentEnvironment>(
+              (p.deployments ?? []).map((e) => [e.key, e]),
+            );
+            for (const key of affectedKeys) {
+              // Only roll back keys whose current record still belongs to our pending optimistic write
+              const cur = byKey.get(key);
+              if (cur && cur.updatedAt !== now) continue;
+              const prev = prevByKey.get(key);
+              if (prev) byKey.set(key, prev);
+              else byKey.delete(key);
+            }
+            return { ...p, deployments: normalizeProjectDeployments([...byKey.values()]) };
+          }),
+        }));
+      };
+
+      const reconcileServer = (saved: readonly DeploymentEnvironment[]) => {
+        editWorkspace((d) => ({
+          ...d,
+          projects: d.projects.map((p) => {
+            if (p.id !== projectId) return p;
+            const byKey = new Map<DeploymentStageKey, DeploymentEnvironment>(
+              (p.deployments ?? []).map((e) => [e.key, e]),
+            );
+            for (const incoming of saved) {
+              const cur = byKey.get(incoming.key);
+              // Always accept authoritative server records for mutated keys if ours is still the optimistic write,
+              // or for any key where incoming is at least as fresh as current state.
+              if (
+                !cur ||
+                (affectedKeys.has(incoming.key) && cur.updatedAt === now) ||
+                incoming.updatedAt >= cur.updatedAt
+              ) {
+                byKey.set(incoming.key, incoming);
+              }
+            }
+            return { ...p, deployments: normalizeProjectDeployments([...byKey.values()]) };
+          }),
+        }));
+      };
+
+      editWorkspace(applyLocal);
+      if (!server) return true;
+
+      try {
+        const res = await sendJsonStatus<{
+          projectId?: string;
+          deployments?: DeploymentEnvironment[];
+        }>('PATCH', `/api/projects/${encodeURIComponent(projectId)}/deployments`, {
+          deployments: updates,
+        });
+        if (!res.ok || !res.data || !Array.isArray(res.data.deployments)) {
+          rollbackAffected();
+          void Promise.resolve(refreshWorkspace()).catch(() => undefined);
+          pushToast('Could not save deployment stage', 'info');
+          return false;
+        }
+        reconcileServer(res.data.deployments);
+        void Promise.resolve(refreshWorkspace()).catch(() => undefined);
+        return true;
+      } catch {
+        rollbackAffected();
+        void Promise.resolve(refreshWorkspace()).catch(() => undefined);
+        pushToast('Could not save deployment stage', 'info');
+        return false;
+      }
+    },
+    [editWorkspace, pushToast, refreshWorkspace, server],
+  );
+
+  const probeProjectDeployments = useCallback(
+    async (
+      projectId: string,
+      keys?: readonly DeploymentStageKey[],
+    ): Promise<ProbeDeploymentsOutcome> => {
+      if (!server) {
+        return {
+          ok: false,
+          deployments: dataRef.current.projects.find((p) => p.id === projectId)?.deployments ?? [],
+          results: [],
+          error: 'Connect to the Pharos server to probe remote health URLs',
+        };
+      }
+      try {
+        const res = await sendJsonStatus<{
+          deployments?: DeploymentEnvironment[];
+          results?: DeploymentProbeResultItem[];
+          error?: string;
+        }>(
+          'POST',
+          `/api/projects/${encodeURIComponent(projectId)}/deployments/probe`,
+          keys && keys.length > 0 ? { keys: [...keys] } : {},
+        );
+        if (!res.ok || !res.data || !Array.isArray(res.data.deployments)) {
+          return {
+            ok: false,
+            deployments:
+              dataRef.current.projects.find((p) => p.id === projectId)?.deployments ?? [],
+            results: [],
+            error: res.data?.error ?? `Probe failed (HTTP ${res.status})`,
+          };
+        }
+        const deployments = res.data.deployments;
+        const results = Array.isArray(res.data.results) ? res.data.results : [];
+        editWorkspace((d) => ({
+          ...d,
+          projects: d.projects.map((p) => {
+            if (p.id !== projectId) return p;
+            const byKey = new Map<DeploymentStageKey, DeploymentEnvironment>(
+              (p.deployments ?? []).map((e) => [e.key, e]),
+            );
+            for (const incoming of deployments) {
+              const cur = byKey.get(incoming.key);
+              if (!cur || incoming.updatedAt >= cur.updatedAt) {
+                byKey.set(incoming.key, incoming);
+              }
+            }
+            return { ...p, deployments: normalizeProjectDeployments([...byKey.values()]) };
+          }),
+        }));
+        void Promise.resolve(refreshWorkspace()).catch(() => undefined);
+        return { ok: true, deployments, results };
+      } catch {
+        return {
+          ok: false,
+          deployments: dataRef.current.projects.find((p) => p.id === projectId)?.deployments ?? [],
+          results: [],
+          error: 'Could not reach Pharos server to run health checks',
+        };
+      }
+    },
+    [editWorkspace, refreshWorkspace, server],
+  );
+
   return {
     rename,
     remove,
@@ -696,6 +929,8 @@ export function useOwnerActions() {
     addBookmark,
     updateBookmark,
     forceReleaseClaim,
+    updateProjectDeployments,
+    probeProjectDeployments,
     setArchived,
     setArchivedMany,
     renameTopic,

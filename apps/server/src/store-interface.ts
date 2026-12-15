@@ -12,6 +12,8 @@ import type {
   DecisionComment,
   DeclineDecisionInput,
   DeferDecisionInput,
+  DeploymentEnvironment,
+  DeploymentStageKey,
   DocumentComment,
   DocumentDiffResponse,
   DocumentFieldValuesMap,
@@ -44,6 +46,7 @@ import type {
   UpdateProjectAppearanceInput,
   UpdateProjectInput,
   UpdateProjectParentInput,
+  UpsertDeploymentEnvironmentInput,
   UpsertProgressInput,
   WorkspaceData,
 } from '@pharos/schema';
@@ -388,6 +391,27 @@ export interface DeleteFileResult {
   projectId: string;
 }
 
+export interface DeploymentUpdateGuard {
+  /** Reject/skip the write if the environment's current `updatedAt` (or null) changed since snapshot. */
+  expectedUpdatedAt?: string | null;
+  /** Reject/skip the write if the environment's `healthUrl` (or null) changed since snapshot. */
+  expectedHealthUrl?: string | null;
+  /** Skip the write if the incoming `checkedAt` is older than the stored `checkedAt`. */
+  requireNewerCheckedAt?: boolean;
+}
+
+export interface UpsertProjectDeploymentsOptions {
+  defaultUpdatedBy?: string;
+  guards?: Partial<Record<DeploymentStageKey, DeploymentUpdateGuard>>;
+}
+
+export interface UpsertProjectDeploymentsResult {
+  projectId: string;
+  deployments: DeploymentEnvironment[];
+  /** Stage keys whose updates were skipped due to optimistic concurrency guards (e.g. stale probe). */
+  skippedKeys?: DeploymentStageKey[];
+}
+
 export interface SetArchivedResult {
   id: string;
   projectId: string;
@@ -619,4 +643,16 @@ export interface PharosStorePort {
     docId: string,
     opts?: GetDocumentRevisionDiffOptions,
   ): MaybePromise<DocumentDiffResponse>;
+
+  /**
+   * Optional deployment-environment upsert seam (merged by canonical stage key:
+   * local_dev, local_stage, remote_dev, remote_stage, remote_production).
+   * Adapters that omit this method return HTTP `501 Not Implemented` on
+   * `PATCH /api/projects/:id/deployments` and `POST /api/projects/:id/deployments/probe`.
+   */
+  upsertProjectDeployments?(
+    projectId: string,
+    deployments: readonly UpsertDeploymentEnvironmentInput[],
+    options?: string | UpsertProjectDeploymentsOptions,
+  ): MaybePromise<UpsertProjectDeploymentsResult>;
 }

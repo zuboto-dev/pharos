@@ -95,5 +95,8 @@ export {
   type StoredFileContent,
   type StoredFileDescriptor,
   type UpdateDocumentFieldsResult,
+  type DeploymentUpdateGuard,
   type UpsertProgressResult,
+  type UpsertProjectDeploymentsOptions,
+  type UpsertProjectDeploymentsResult,
 } from './store-interface.js';

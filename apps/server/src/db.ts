@@ -34,7 +34,10 @@ import {
   DEFAULT_SEARCH_LIMIT,
   DeclineDecisionInputSchema,
   DeferDecisionInputSchema,
+  areCommitShasEquivalent,
+  DeploymentEnvironmentSchema,
   MAX_DOCUMENT_FIELD_KEYS,
+  PatchProjectDeploymentsInputSchema,
   PublishDocumentInputSchema,
   RenameSectionInputSchema,
   RenameTitleInputSchema,
@@ -58,6 +61,7 @@ import {
   extractBoardBlockFromHtml,
   extractReportReferences,
   extractReportSectionTitles,
+  normalizeProjectDeployments,
   findNextDeadline,
   hashReportHtml,
   inferFileLocationType,
@@ -83,6 +87,8 @@ import {
   type DecisionOption,
   type DeclineDecisionInput,
   type DeferDecisionInput,
+  type DeploymentStageKey,
+  type DeploymentEnvironment,
   type DocumentComment,
   type DocumentDiffResponse,
   type DocumentFieldPrimitive,
@@ -119,6 +125,7 @@ import {
   type UpdateProjectAppearanceInput,
   type UpdateProjectInput,
   type UpdateProjectParentInput,
+  type UpsertDeploymentEnvironmentInput,
   type UpsertProgressInput,
   type WorkspaceData,
   type WorkspaceDataInput,
@@ -156,6 +163,8 @@ import {
   type ReviewTaskRow,
   type StoredFileContent,
   type StoredFileDescriptor,
+  type UpsertProjectDeploymentsOptions,
+  type UpsertProjectDeploymentsResult,
 } from './store-interface.js';
 import {
   DocumentTextCache,
@@ -205,6 +214,8 @@ export {
   type StoredFileContent,
   type UpdateDocumentFieldsResult,
   type UpsertProgressResult,
+  type UpsertProjectDeploymentsOptions,
+  type UpsertProjectDeploymentsResult,
 } from './store-interface.js';
 
 const MAX_ATTACH_FILE_BYTES = 25 * 1024 * 1024; // 25 MB cap for in-memory base64/text MCP payloads
@@ -384,6 +395,7 @@ interface RawProjectRow {
   sort_order: number;
   section_name: string | null;
   current_stage_id: string | null;
+  deployments_json: string | null;
   is_sample: number;
   last_viewed_at: string | null;
   updated_at: string;
@@ -589,6 +601,7 @@ export class PharosStore implements PharosStorePort {
         sort_order INTEGER NOT NULL DEFAULT 0,
         section_name TEXT,
         current_stage_id TEXT,
+        deployments_json TEXT,
         is_sample INTEGER NOT NULL DEFAULT 0,
         last_viewed_at TEXT,
         updated_at TEXT NOT NULL
@@ -769,6 +782,7 @@ export class PharosStore implements PharosStorePort {
     ensureColumn('projects', 'archived_at', 'TEXT');
     ensureColumn('projects', 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('projects', 'section_name', 'TEXT');
+    ensureColumn('projects', 'deployments_json', 'TEXT');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_projects_parent ON projects(parent_project_id)');
     ensureColumn('stages', 'version', 'TEXT');
     ensureColumn('items', 'done_when', 'TEXT');
@@ -895,7 +909,97 @@ export class PharosStore implements PharosStorePort {
 
   // ── Row mappers ────────────────────────────────────────────────────────────
 
+  private parseDeploymentsJson(raw: string | null | undefined): DeploymentEnvironment[] {
+    if (!raw) return [];
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      const valid: DeploymentEnvironment[] = [];
+      for (const entry of parsed) {
+        const res = DeploymentEnvironmentSchema.safeParse(entry);
+        if (res.success) valid.push(res.data);
+      }
+      return normalizeProjectDeployments(valid);
+    } catch {
+      return [];
+    }
+  }
+
+  private mergeDeploymentsList(
+    existing: readonly DeploymentEnvironment[],
+    updates: readonly UpsertDeploymentEnvironmentInput[],
+    now: string,
+    defaultUpdatedBy?: string,
+  ): DeploymentEnvironment[] {
+    const byKey = new Map<DeploymentEnvironment['key'], DeploymentEnvironment>(
+      existing.map((e) => [e.key, e]),
+    );
+    const pickOpt = (
+      incoming: string | null | undefined,
+      prev: string | undefined,
+    ): string | undefined => {
+      if (incoming === null) return undefined;
+      if (incoming !== undefined) return incoming;
+      return prev;
+    };
+
+    for (const u of updates) {
+      const prev = byKey.get(u.key);
+      const nextVersion = pickOpt(u.version, prev?.version);
+      const nextCommit = pickOpt(u.commitSha, prev?.commitSha);
+      const commitChanged =
+        nextCommit !== undefined &&
+        (!prev?.commitSha || !areCommitShasEquivalent(prev.commitSha, nextCommit));
+      const versionChanged =
+        (nextVersion !== undefined && nextVersion !== prev?.version) || commitChanged;
+      const nextLabel = pickOpt(u.label, prev?.label);
+      const nextBranch = pickOpt(u.branch, prev?.branch);
+      const nextUrl = pickOpt(u.url, prev?.url);
+      const nextHealthUrl = pickOpt(u.healthUrl, prev?.healthUrl);
+      const nextNote = pickOpt(u.note, prev?.note);
+      const nextProbeNote = pickOpt(u.probeNote, prev?.probeNote);
+      const nextDeployedAt =
+        u.deployedAt === null
+          ? undefined
+          : u.deployedAt !== undefined
+            ? u.deployedAt
+            : versionChanged
+              ? now
+              : prev?.deployedAt;
+      const nextCheckedAt = pickOpt(u.checkedAt, prev?.checkedAt);
+      const nextUpdatedBy = u.updatedBy ?? defaultUpdatedBy ?? prev?.updatedBy;
+
+      // Guarantee strictly increasing per-key updatedAt even across same-millisecond writes so CAS guards never collide
+      const prevMs = prev?.updatedAt ? Date.parse(prev.updatedAt) : Number.NaN;
+      const nowMs = Date.parse(now);
+      const nextUpdatedAt =
+        !Number.isNaN(prevMs) && !Number.isNaN(nowMs) && nowMs <= prevMs
+          ? new Date(prevMs + 1).toISOString()
+          : now;
+
+      const merged: DeploymentEnvironment = {
+        key: u.key,
+        ...(nextLabel ? { label: nextLabel } : {}),
+        status: u.status ?? prev?.status ?? 'unknown',
+        ...(nextVersion ? { version: nextVersion } : {}),
+        ...(nextCommit ? { commitSha: nextCommit } : {}),
+        ...(nextBranch ? { branch: nextBranch } : {}),
+        ...(nextUrl ? { url: nextUrl } : {}),
+        ...(nextHealthUrl ? { healthUrl: nextHealthUrl } : {}),
+        ...(nextNote ? { note: nextNote } : {}),
+        ...(nextProbeNote ? { probeNote: nextProbeNote } : {}),
+        ...(nextUpdatedBy ? { updatedBy: nextUpdatedBy } : {}),
+        ...(nextDeployedAt ? { deployedAt: nextDeployedAt } : {}),
+        ...(nextCheckedAt ? { checkedAt: nextCheckedAt } : {}),
+        updatedAt: nextUpdatedAt,
+      };
+      byKey.set(u.key, merged);
+    }
+    return normalizeProjectDeployments([...byKey.values()]);
+  }
+
   private mapProject(row: RawProjectRow): Project {
+    const deployments = this.parseDeploymentsJson(row.deployments_json);
     return {
       id: row.id,
       name: row.name,
@@ -912,6 +1016,7 @@ export class PharosStore implements PharosStorePort {
       sortOrder: Number(row.sort_order ?? 0),
       ...(row.section_name ? { sectionName: row.section_name } : {}),
       currentStageId: row.current_stage_id,
+      ...(deployments.length > 0 ? { deployments } : {}),
       isSample: row.is_sample === 1,
       ...(row.last_viewed_at ? { lastViewedAt: row.last_viewed_at } : {}),
       updatedAt: row.updated_at,
@@ -1389,10 +1494,11 @@ export class PharosStore implements PharosStorePort {
       ];
 
       const insProj = this.db.prepare(`
-        INSERT INTO projects (id, name, slug, category, summary, goal, status, accent, icon, parent_project_id, pinned, archived_at, sort_order, section_name, current_stage_id, is_sample, last_viewed_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO projects (id, name, slug, category, summary, goal, status, accent, icon, parent_project_id, pinned, archived_at, sort_order, section_name, current_stage_id, deployments_json, is_sample, last_viewed_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const [idx, p] of orderedProjects.entries()) {
+        const normalizedDeps = normalizeProjectDeployments(p.deployments);
         insProj.run(
           p.id,
           p.name,
@@ -1409,6 +1515,7 @@ export class PharosStore implements PharosStorePort {
           p.sortOrder ?? idx,
           p.sectionName ?? null,
           p.currentStageId,
+          normalizedDeps.length > 0 ? JSON.stringify(normalizedDeps) : null,
           p.isSample ? 1 : 0,
           p.lastViewedAt ?? null,
           p.updatedAt,
@@ -2522,6 +2629,14 @@ export class PharosStore implements PharosStorePort {
           isSample,
           now,
         );
+
+      if (input.deployments && input.deployments.length > 0) {
+        const prevDeps = this.parseDeploymentsJson(existing?.deployments_json);
+        const mergedDeps = this.mergeDeploymentsList(prevDeps, input.deployments, now);
+        this.db
+          .prepare('UPDATE projects SET deployments_json = ?, updated_at = ? WHERE id = ?')
+          .run(mergedDeps.length > 0 ? JSON.stringify(mergedDeps) : null, now, projectId);
+      }
 
       const upsertedStageIds: string[] = [];
       let autoActiveStageId: string | null = null;
@@ -4618,6 +4733,76 @@ export class PharosStore implements PharosStorePort {
       .prepare('UPDATE projects SET icon = ?, accent = ? WHERE id = ?')
       .run(nextIcon, nextAccent, existing.id);
     return this.resolveProject(existing.id);
+  }
+
+  upsertProjectDeployments(
+    idOrSlug: string,
+    rawDeployments: readonly UpsertDeploymentEnvironmentInput[],
+    options: string | UpsertProjectDeploymentsOptions = 'owner',
+  ): UpsertProjectDeploymentsResult {
+    const { deployments } = PatchProjectDeploymentsInputSchema.parse({
+      deployments: [...rawDeployments],
+    });
+    const opts: UpsertProjectDeploymentsOptions =
+      typeof options === 'string' ? { defaultUpdatedBy: options } : options;
+    const defaultUpdatedBy = opts.defaultUpdatedBy ?? 'owner';
+    const guards = opts.guards;
+    const now = nowIso();
+    return this.withTransaction(() => {
+      const existing = this.resolveProject(idOrSlug);
+      const currentList = existing.deployments ?? [];
+      const currentByKey = new Map(currentList.map((e) => [e.key, e]));
+      const applicable: UpsertDeploymentEnvironmentInput[] = [];
+      const skippedKeys: DeploymentStageKey[] = [];
+
+      for (const u of deployments) {
+        const guard = guards?.[u.key];
+        if (guard) {
+          const cur = currentByKey.get(u.key);
+          const curUpdatedAt = cur?.updatedAt ?? null;
+          const curHealthUrl = cur?.healthUrl ?? null;
+          if (guard.expectedUpdatedAt !== undefined && curUpdatedAt !== guard.expectedUpdatedAt) {
+            skippedKeys.push(u.key);
+            continue;
+          }
+          if (guard.expectedHealthUrl !== undefined && curHealthUrl !== guard.expectedHealthUrl) {
+            skippedKeys.push(u.key);
+            continue;
+          }
+          if (guard.requireNewerCheckedAt && cur?.checkedAt && typeof u.checkedAt === 'string') {
+            const incomingMs = Date.parse(u.checkedAt);
+            const curMs = Date.parse(cur.checkedAt);
+            const isOlder =
+              !Number.isNaN(incomingMs) && !Number.isNaN(curMs)
+                ? incomingMs < curMs
+                : u.checkedAt < cur.checkedAt;
+            if (isOlder) {
+              skippedKeys.push(u.key);
+              continue;
+            }
+          }
+        }
+        applicable.push(u);
+      }
+
+      if (applicable.length === 0) {
+        return {
+          projectId: existing.id,
+          deployments: currentList,
+          ...(skippedKeys.length > 0 ? { skippedKeys } : {}),
+        };
+      }
+
+      const merged = this.mergeDeploymentsList(currentList, applicable, now, defaultUpdatedBy);
+      this.db
+        .prepare('UPDATE projects SET deployments_json = ?, updated_at = ? WHERE id = ?')
+        .run(merged.length > 0 ? JSON.stringify(merged) : null, now, existing.id);
+      return {
+        projectId: existing.id,
+        deployments: merged,
+        ...(skippedKeys.length > 0 ? { skippedKeys } : {}),
+      };
+    });
   }
 
   updateProjectParent(idOrSlug: string, rawInput: UpdateProjectParentInput): Project {

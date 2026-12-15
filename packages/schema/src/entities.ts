@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DeploymentEnvironmentSchema } from './deployments.js';
 
 export const AccentColorSchema = z.enum(['blue', 'amber', 'teal', 'rose', 'violet', 'emerald']);
 export type AccentColor = z.infer<typeof AccentColorSchema>;
@@ -102,6 +103,7 @@ export const ProjectSchema = z.object({
   sortOrder: z.number().int().optional(),
   sectionName: z.string().min(1).max(80).optional(),
   currentStageId: z.string().nullable(),
+  deployments: z.array(DeploymentEnvironmentSchema).optional(),
   isSample: z.boolean().default(false),
   lastViewedAt: z.string().optional(),
   updatedAt: z.string().min(1),

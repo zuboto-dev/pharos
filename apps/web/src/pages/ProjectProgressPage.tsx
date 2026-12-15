@@ -102,11 +102,15 @@ export function ProjectProgressPage() {
   const files = data.files.filter((f) => f.projectId === project.id);
   const decisions = data.decisions.filter((d) => d.projectId === project.id);
   // A parent project shows its sub-projects above instead, so it keeps the map as before.
+  // Projects with recorded deployment stages (or direct ?view=deployments navigation) also open the map.
   // Reports alone are not drawn on the map (they sit under phases), so they don't keep it either.
+  const hasRecordedDeployments = (project.deployments?.length ?? 0) > 0;
   const nothingOnMap =
     stages.length === 0 &&
     items.length === 0 &&
     decisions.length === 0 &&
+    !hasRecordedDeployments &&
+    view !== 'deployments' &&
     !data.projects.some((p) => p.parentProjectId === project.id && p.id !== project.id);
 
   // What changed since the last visit stays marked for the whole visit: the last-viewed

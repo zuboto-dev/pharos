@@ -59,6 +59,10 @@ export const isMergeDecision = (d: { title: string }) => MERGE_DECISION.test(d.t
 /** A merge review report ("Ready to merge", "Merge review", "Merged"), the Workflow view's step 6. */
 export const isMergeReport = (d: { title: string }) => MERGE_REPORT.test(d.title.trim());
 
+/** Deployments: software projects or any project with recorded deployment stages. */
+export const hasDeploymentsView = (d: Pick<MapData, 'project' | 'documents' | 'decisions'>): boolean =>
+  Boolean(d.project.deployments && d.project.deployments.length > 0) || isSoftwareProject(d);
+
 /** People: a task (not archived) is for someone, or has a note on it. */
 export const hasPeopleOrNotes = (d: Pick<MapData, 'items'>) =>
   d.items.some((i) => !i.archivedAt && (Boolean(i.assignee && i.assignee.trim()) || (i.comments ?? []).length > 0));

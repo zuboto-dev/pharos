@@ -169,6 +169,16 @@ export function createPharosMcpServer(
     },
     async (args) => {
       try {
+        if (
+          args.deployments &&
+          args.deployments.length > 0 &&
+          typeof store.upsertProjectDeployments !== 'function'
+        ) {
+          throw new PharosStoreError(
+            'Project deployments are not supported by this storage adapter',
+            501,
+          );
+        }
         const res = await store.upsertProgress(args);
         onMutation?.('mcp:upsert_progress', { projectId: res.project.id });
         return okJson(res);

@@ -1,9 +1,12 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -16,9 +19,14 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CliUsageError, parseCliArgs } from './cli.js';
 import {
+  formatShellNodeCommand,
   hasUnmanagedCodexPharosEntry,
   inspectLocalAgentSetup,
+  isCaseFoldedAlias,
+  resolveBundledSkillDir,
   runSetupCommand,
+  syncClaudeSessionHook,
+  validateWorkspaceProjectId,
 } from './setup.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -611,19 +619,21 @@ describe('runSetupCommand', () => {
     ).toThrow(/symlink/i);
   });
 
-  it('inspectLocalAgentSetup reports detected vs configured local clients read-only without following symlinks', () => {
+  it('inspectLocalAgentSetup reports detected clients, MCP configuration, and per-client hook health read-only without following symlinks', () => {
     const fakeHome = makeTempDir('pharos-inspect-local-');
     mkdirSync(join(fakeHome, '.gemini', 'config'), { recursive: true });
     mkdirSync(join(fakeHome, '.claude'), { recursive: true });
     mkdirSync(join(fakeHome, '.codex'), { recursive: true });
 
-    // Initially detected, none configured
-    expect(inspectLocalAgentSetup(fakeHome)).toEqual({
-      detected: ['antigravity', 'claude', 'codex'],
-      configured: [],
-    });
+    // Initially detected, none configured, hooks disabled
+    const initial = inspectLocalAgentSetup(fakeHome);
+    expect(initial.detected).toEqual(['antigravity', 'claude', 'codex']);
+    expect(initial.configured).toEqual([]);
+    expect(initial.hooks.antigravity?.status).toBe('disabled');
+    expect(initial.hooks.claude?.status).toBe('disabled');
+    expect(initial.hooks.codex).toBeUndefined();
 
-    // After setup runs for antigravity + codex, only those two report configured
+    // After setup runs for antigravity + codex, antigravity hook is installed
     runSetupCommand({
       userHome: fakeHome,
       agents: ['antigravity', 'codex'],
@@ -631,9 +641,2072 @@ describe('runSetupCommand', () => {
       skillSourceDir: skillDir,
       writeOut: () => undefined,
     });
-    expect(inspectLocalAgentSetup(fakeHome)).toEqual({
-      detected: ['antigravity', 'claude', 'codex'],
-      configured: ['antigravity', 'codex'],
+    const afterInstall = inspectLocalAgentSetup(fakeHome);
+    expect(afterInstall.detected).toEqual(['antigravity', 'claude', 'codex']);
+    expect(afterInstall.configured).toEqual(['antigravity', 'codex']);
+    expect(afterInstall.hooks.antigravity?.status).toBe('installed');
+    expect(afterInstall.hooks.claude?.status).toBe('disabled');
+
+    // Missing script behind a live registration reports missing_script
+    rmSync(join(fakeHome, '.gemini', 'config', 'plugins', 'pharos', 'hooks', 'session-orient.mjs'));
+    expect(inspectLocalAgentSetup(fakeHome).hooks.antigravity?.status).toBe('missing_script');
+
+    // Intentional --no-hook reports disabled (not broken)
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['antigravity', 'claude'],
+      skillSourceDir: skillDir,
+      includeHook: false,
     });
+    expect(inspectLocalAgentSetup(fakeHome).hooks.antigravity?.status).toBe('disabled');
+    expect(inspectLocalAgentSetup(fakeHome).hooks.claude?.status).toBe('disabled');
+
+    // Managed Claude script without settings.json registration reports unregistered
+    mkdirSync(join(fakeHome, '.claude', 'hooks'), { recursive: true });
+    const claudeScript = join(fakeHome, '.claude', 'hooks', 'pharos-session-orient.mjs');
+    writeFileSync(claudeScript, '#!/usr/bin/env node\n// pharos-managed-hook\n');
+    expect(inspectLocalAgentSetup(fakeHome).hooks.claude?.status).toBe('unregistered');
+
+    // Unmanaged Claude script reports custom
+    writeFileSync(claudeScript, '#!/usr/bin/env node\nconsole.log("custom");\n');
+    expect(inspectLocalAgentSetup(fakeHome).hooks.claude?.status).toBe('custom');
+
+    // Corrupt Claude settings.json reports invalid_config without throwing
+    writeFileSync(join(fakeHome, '.claude', 'settings.json'), '{not-json');
+    expect(inspectLocalAgentSetup(fakeHome).hooks.claude?.status).toBe('invalid_config');
+  });
+
+  it('formatShellNodeCommand and validateWorkspaceProjectId enforce portable quoting and strict IDs', () => {
+    // POSIX single-quoting prevents expansion of spaces, quotes, $VARS, backticks, and Unicode
+    expect(
+      formatShellNodeCommand("/Users/Alice O'Connor/$HOME `id`/café/pharos-session-orient.mjs", 'darwin'),
+    ).toBe("node '/Users/Alice O'\\''Connor/$HOME `id`/café/pharos-session-orient.mjs'");
+    expect(
+      formatShellNodeCommand('/home/user with spaces/(test)/pharos-session-orient.mjs', 'linux'),
+    ).toBe("node '/home/user with spaces/(test)/pharos-session-orient.mjs'");
+    // Windows double-quoting preserves spaces, backslashes, and Unicode
+    expect(
+      formatShellNodeCommand('C:\\Users\\Alice Smith\\café\\.claude\\hooks\\pharos-session-orient.mjs', 'win32'),
+    ).toBe('node "C:\\Users\\Alice Smith\\café\\.claude\\hooks\\pharos-session-orient.mjs"');
+    expect(() => formatShellNodeCommand('/tmp/bad\npath.mjs', 'linux')).toThrow(/control characters/i);
+    expect(() => formatShellNodeCommand('C:\\bad"path.mjs', 'win32')).toThrow(/quote/i);
+
+    // Project ID validation shared between install and SessionStart detection
+    expect(validateWorkspaceProjectId('  prj_proactive-01  ')).toBe('prj_proactive-01');
+    expect(() => validateWorkspaceProjectId('prj_demo!bad')).toThrow(/Invalid Pharos project ID/);
+    expect(() => validateWorkspaceProjectId('prj demo')).toThrow(/Invalid Pharos project ID/);
+    expect(() => validateWorkspaceProjectId('-leading-dash')).toThrow(/Invalid Pharos project ID/);
+    expect(() => validateWorkspaceProjectId('prj_demo\nInjected')).toThrow(/Invalid Pharos project ID/);
+  });
+
+  it('installs Antigravity SessionStart hook with exact handler & injectSteps contract and parses only managed project blocks', () => {
+    const fakeHome = makeTempDir('pharos-agy-orient-');
+    const anchoredWs = makeTempDir('pharos-agy-anchored-');
+    const plainWs = makeTempDir('pharos-agy-plain-');
+    mkdirSync(join(fakeHome, '.gemini', 'config'), { recursive: true });
+
+    // Pre-populate AGENTS.md with an example BEFORE the managed block to verify example text is ignored
+    writeFileSync(
+      join(anchoredWs, 'AGENTS.md'),
+      [
+        '# Workspace Notes',
+        '',
+        'Example mapping docs: `- **Pharos Project ID:** \`prj_fake_doc_example\``',
+        '',
+      ].join('\n'),
+    );
+
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+      projectId: 'prj_real_workspace',
+      projectDir: anchoredWs,
+    });
+
+    const agyPluginDir = join(fakeHome, '.gemini', 'config', 'plugins', 'pharos');
+    const agyHooksJson = JSON.parse(readFileSync(join(agyPluginDir, 'hooks.json'), 'utf8'));
+    expect(agyHooksJson).toEqual({
+      'pharos-session-orient': {
+        SessionStart: [
+          {
+            type: 'command',
+            command: 'node ./hooks/session-orient.mjs',
+            timeout: 5,
+          },
+        ],
+      },
+      'pharos-report-nudge': {
+        PostToolUse: [
+          {
+            matcher: 'write_file',
+            hooks: [
+              {
+                type: 'command',
+                command: 'node ./hooks/report-nudge.mjs',
+                timeout: 5,
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const agyOrientScript = join(agyPluginDir, 'hooks', 'session-orient.mjs');
+
+    // Anchored workspace resolves the managed block ID (NOT the earlier doc example)
+    const anchoredOut = JSON.parse(
+      execFileSync(process.execPath, [agyOrientScript], {
+        input: JSON.stringify({ cwd: anchoredWs }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(Object.keys(anchoredOut)).toEqual(['injectSteps']);
+    expect(anchoredOut.injectSteps).toHaveLength(1);
+    const anchoredMsg = anchoredOut.injectSteps[0].systemMessage.systemMessage;
+    expect(anchoredMsg).toContain('"prj_real_workspace"');
+    expect(anchoredMsg).not.toContain('prj_fake_doc_example');
+    expect(anchoredMsg).toContain('pharos:project_snapshot');
+
+    // workspacePaths fallback works when cwd is absent
+    const wsPathsOut = JSON.parse(
+      execFileSync(process.execPath, [agyOrientScript], {
+        input: JSON.stringify({ workspacePaths: [anchoredWs] }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(wsPathsOut.injectSteps[0].systemMessage.systemMessage).toContain('"prj_real_workspace"');
+
+    // Plain workspace falls back to list_projects discovery
+    const plainOut = JSON.parse(
+      execFileSync(process.execPath, [agyOrientScript], {
+        input: JSON.stringify({ cwd: plainWs }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(plainOut.injectSteps[0].systemMessage.systemMessage).toContain('pharos:list_projects');
+
+    // Partial/corrupt ID inside managed block falls back cleanly to discovery (never partial match)
+    const badIdWs = makeTempDir('pharos-bad-id-ws-');
+    writeFileSync(
+      join(badIdWs, 'AGENTS.md'),
+      '<!-- pharos:project:begin -->\n- **Pharos Project ID:** `prj_demo!bad`\n<!-- pharos:project:end -->\n',
+    );
+    const badIdOut = JSON.parse(
+      execFileSync(process.execPath, [agyOrientScript], {
+        input: JSON.stringify({ cwd: badIdWs }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(badIdOut.injectSteps[0].systemMessage.systemMessage).not.toContain('prj_demo');
+    expect(badIdOut.injectSteps[0].systemMessage.systemMessage).toContain('pharos:list_projects');
+
+    // Symlinked AGENTS.md is never followed
+    const symlinkWs = makeTempDir('pharos-agy-symlink-ws-');
+    symlinkSync(join(anchoredWs, 'AGENTS.md'), join(symlinkWs, 'AGENTS.md'));
+    const symlinkOut = JSON.parse(
+      execFileSync(process.execPath, [agyOrientScript], {
+        input: JSON.stringify({ cwd: symlinkWs }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(symlinkOut.injectSteps[0].systemMessage.systemMessage).not.toContain('prj_real_workspace');
+    expect(symlinkOut.injectSteps[0].systemMessage.systemMessage).toContain('pharos:list_projects');
+
+    // Orphan closing marker preceding a valid block falls back to discovery
+    const orphanEndWs = makeTempDir('pharos-orphan-end-ws-');
+    writeFileSync(
+      join(orphanEndWs, 'AGENTS.md'),
+      '<!-- pharos:project:end -->\n<!-- pharos:project:begin -->\n- **Pharos Project ID:** `prj_orphan`\n<!-- pharos:project:end -->\n',
+    );
+    const orphanOut = JSON.parse(
+      execFileSync(process.execPath, [agyOrientScript], {
+        input: JSON.stringify({ cwd: orphanEndWs }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(orphanOut.injectSteps[0].systemMessage.systemMessage).not.toContain('prj_orphan');
+    expect(orphanOut.injectSteps[0].systemMessage.systemMessage).toContain('pharos:list_projects');
+
+    // Oversized AGENTS.md (>32 KiB) with a second block beyond 32 KiB fails closed to discovery
+    const hugeWs = makeTempDir('pharos-huge-agents-ws-');
+    writeFileSync(
+      join(hugeWs, 'AGENTS.md'),
+      [
+        '<!-- pharos:project:begin -->',
+        '- **Pharos Project ID:** `prj_first_block`',
+        '<!-- pharos:project:end -->',
+        'x'.repeat(35000),
+        '<!-- pharos:project:begin -->',
+        '- **Pharos Project ID:** `prj_second_block`',
+        '<!-- pharos:project:end -->',
+      ].join('\n'),
+    );
+    const hugeOut = JSON.parse(
+      execFileSync(process.execPath, [agyOrientScript], {
+        input: JSON.stringify({ cwd: hugeWs }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(hugeOut.injectSteps[0].systemMessage.systemMessage).not.toContain('prj_first_block');
+    expect(hugeOut.injectSteps[0].systemMessage.systemMessage).toContain('pharos:list_projects');
+
+    // Duplicate balanced blocks are rejected by both setup and uninstall
+    const dupWs = makeTempDir('pharos-dup-block-ws-');
+    writeFileSync(
+      join(dupWs, 'AGENTS.md'),
+      [
+        '<!-- pharos:project:begin -->',
+        '- **Pharos Project ID:** `prj_one`',
+        '<!-- pharos:project:end -->',
+        '<!-- pharos:project:begin -->',
+        '- **Pharos Project ID:** `prj_two`',
+        '<!-- pharos:project:end -->',
+      ].join('\n'),
+    );
+    expect(() =>
+      runSetupCommand({
+        userHome: fakeHome,
+        agents: [],
+        skillSourceDir: skillDir,
+        projectId: 'prj_one',
+        projectDir: dupWs,
+      }),
+    ).toThrow(/Duplicate Pharos managed markers/);
+    expect(() =>
+      runSetupCommand({
+        userHome: fakeHome,
+        agents: [],
+        projectId: 'prj_one',
+        projectDir: dupWs,
+        uninstall: true,
+      }),
+    ).toThrow(/Duplicate Pharos managed markers/);
+  });
+
+  it('preserves user-owned Antigravity plugins, shared handlers under Pharos keys, custom hooks.json entries, and unrelated scripts across install, --no-hook, and --uninstall', () => {
+    // 1. Unmanaged existing Antigravity plugin (no .pharos-managed marker) is completely untouched
+    const customHome = makeTempDir('pharos-agy-unmanaged-');
+    const customPluginDir = join(customHome, '.gemini', 'config', 'plugins', 'pharos');
+    mkdirSync(join(customPluginDir, 'hooks'), { recursive: true });
+    writeFileSync(join(customPluginDir, 'plugin.json'), '{"name":"custom-user-plugin"}\n');
+    writeFileSync(join(customPluginDir, 'hooks.json'), '{"user-hook":{"SessionStart":[]}}\n');
+    writeFileSync(join(customPluginDir, 'hooks', 'user.mjs'), '// user hook\n');
+
+    const res = runSetupCommand({
+      userHome: customHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(res.actions.find((a) => a.path === customPluginDir)?.action).toBe('preserve');
+    expect(existsSync(join(customPluginDir, '.pharos-managed'))).toBe(false);
+    expect(readFileSync(join(customPluginDir, 'plugin.json'), 'utf8')).toBe('{"name":"custom-user-plugin"}\n');
+    expect(readFileSync(join(customPluginDir, 'hooks.json'), 'utf8')).toBe('{"user-hook":{"SessionStart":[]}}\n');
+    expect(existsSync(join(customPluginDir, 'hooks', 'user.mjs'))).toBe(true);
+
+    // --uninstall also preserves unmanaged plugin
+    runSetupCommand({
+      userHome: customHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(existsSync(join(customPluginDir, 'hooks', 'user.mjs'))).toBe(true);
+
+    // 2. Managed plugin with:
+    //    - custom handler INSIDE pharos-session-orient.SessionStart
+    //    - custom sibling handler INSIDE pharos-report-nudge.PostToolUse
+    //    - extra user hook key in hooks.json & extra script in hooks/
+    const managedHome = makeTempDir('pharos-agy-managed-custom-');
+    mkdirSync(join(managedHome, '.gemini', 'config'), { recursive: true });
+    runSetupCommand({
+      userHome: managedHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    const managedPluginDir = join(managedHome, '.gemini', 'config', 'plugins', 'pharos');
+    const hooksJsonPath = join(managedPluginDir, 'hooks.json');
+    const customSessionHandler = { type: 'command', command: 'node ./hooks/custom-orient.mjs' };
+    const customNudgeHandler = { type: 'command', command: 'node ./hooks/custom-nudge.mjs' };
+    const customTopLevelHook = { SessionStart: [{ type: 'command', command: 'node ./hooks/custom.mjs' }] };
+    const hooksDoc = JSON.parse(readFileSync(hooksJsonPath, 'utf8'));
+    hooksDoc['pharos-session-orient'].SessionStart.unshift(customSessionHandler);
+    hooksDoc['pharos-report-nudge'].PostToolUse[0].hooks.unshift(customNudgeHandler);
+    hooksDoc['my-custom-hook'] = customTopLevelHook;
+    writeFileSync(hooksJsonPath, `${JSON.stringify(hooksDoc, null, 2)}\n`);
+    writeFileSync(join(managedPluginDir, 'hooks', 'custom.mjs'), '// keep me\n');
+
+    // Re-running setup merges managed handlers WITHOUT overwriting custom handlers under Pharos keys
+    runSetupCommand({
+      userHome: managedHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    const afterReinstall = JSON.parse(readFileSync(hooksJsonPath, 'utf8'));
+    expect(afterReinstall['pharos-session-orient'].SessionStart).toContainEqual(customSessionHandler);
+    expect(afterReinstall['pharos-session-orient'].SessionStart).toContainEqual({
+      type: 'command',
+      command: 'node ./hooks/session-orient.mjs',
+      timeout: 5,
+    });
+    expect(afterReinstall['pharos-report-nudge'].PostToolUse).toContainEqual({
+      matcher: 'write_file',
+      hooks: [customNudgeHandler],
+    });
+    expect(afterReinstall['my-custom-hook']).toEqual(customTopLevelHook);
+    expect(existsSync(join(managedPluginDir, 'hooks', 'custom.mjs'))).toBe(true);
+
+    // --no-hook strips ONLY Pharos handlers and managed scripts, preserving sibling handlers, custom key, and custom.mjs
+    runSetupCommand({
+      userHome: managedHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+      includeHook: false,
+    });
+    const afterNoHook = JSON.parse(readFileSync(hooksJsonPath, 'utf8'));
+    expect(afterNoHook).toEqual({
+      'pharos-session-orient': { SessionStart: [customSessionHandler] },
+      'pharos-report-nudge': { PostToolUse: [{ matcher: 'write_file', hooks: [customNudgeHandler] }] },
+      'my-custom-hook': customTopLevelHook,
+    });
+    expect(existsSync(join(managedPluginDir, 'hooks', 'session-orient.mjs'))).toBe(false);
+    expect(existsSync(join(managedPluginDir, 'hooks', 'report-nudge.mjs'))).toBe(false);
+    expect(existsSync(join(managedPluginDir, 'hooks', 'custom.mjs'))).toBe(true);
+    expect(existsSync(`${hooksJsonPath}.pre-pharos.bak`)).toBe(true);
+
+    // Real --uninstall removes Pharos-managed files WITHOUT deleting user-added custom.mjs, custom hooks.json entries, or backups
+    const customUninstallRes = runSetupCommand({
+      userHome: managedHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(customUninstallRes.actions.find((a) => a.path === managedPluginDir)?.action).toBe('preserve');
+    expect(existsSync(join(managedPluginDir, 'plugin.json'))).toBe(false);
+    expect(existsSync(join(managedPluginDir, 'rules', 'AGENTS.md'))).toBe(false);
+    expect(existsSync(join(managedPluginDir, 'skills', 'pharos-reporter'))).toBe(false);
+    expect(existsSync(join(managedPluginDir, '.pharos-managed'))).toBe(false);
+    expect(existsSync(join(managedPluginDir, 'hooks', 'custom.mjs'))).toBe(true);
+    expect(existsSync(`${hooksJsonPath}.pre-pharos.bak`)).toBe(true);
+    expect(JSON.parse(readFileSync(hooksJsonPath, 'utf8'))).toEqual(afterNoHook);
+
+    // 3. Clean managed plugin (no user-added files) uninstalls cleanly removing the whole folder
+    const cleanHome = makeTempDir('pharos-agy-clean-uninstall-');
+    mkdirSync(join(cleanHome, '.gemini', 'config'), { recursive: true });
+    runSetupCommand({
+      userHome: cleanHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    const cleanPluginDir = join(cleanHome, '.gemini', 'config', 'plugins', 'pharos');
+    expect(existsSync(cleanPluginDir)).toBe(true);
+    runSetupCommand({
+      userHome: cleanHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(existsSync(cleanPluginDir)).toBe(false);
+  });
+
+  it('manages Claude Code SessionStart hook safely across shared groups, duplicates, unmanaged scripts, successful output, rollback, dry-run, --no-hook, and --uninstall', () => {
+    const fakeHome = makeTempDir('pharos-claude-lifecycle-');
+    const anchoredWs = makeTempDir('pharos-claude-anchored-');
+    const plainWs = makeTempDir('pharos-claude-plain-');
+    const claudeDir = join(fakeHome, '.claude');
+    const hooksDir = join(claudeDir, 'hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    const hookScriptPath = join(hooksDir, 'pharos-session-orient.mjs');
+    const settingsPath = join(claudeDir, 'settings.json');
+    const canonicalCommand = formatShellNodeCommand(hookScriptPath);
+
+    // 1. Unmanaged user script at the exact target path: preserved AND settings.json untouched on install, --no-hook, AND --uninstall
+    writeFileSync(hookScriptPath, '#!/usr/bin/env node\nconsole.log("user-owned");\n');
+    const untouchedSettings = {
+      permissions: { allow: ['Bash(git status)'] },
+      hooks: {
+        SessionStart: [
+          {
+            matcher: 'startup',
+            hooks: [{ type: 'command', command: canonicalCommand }],
+          },
+        ],
+      },
+    };
+    writeFileSync(settingsPath, `${JSON.stringify(untouchedSettings, null, 2)}\n`);
+    const unmanagedInstall = runSetupCommand({
+      userHome: fakeHome,
+      agents: ['claude'],
+      skillSourceDir: skillDir,
+    });
+    expect(unmanagedInstall.actions.find((a) => a.path === hookScriptPath)?.action).toBe('preserve');
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual(untouchedSettings);
+
+    const unmanagedNoHook = runSetupCommand({
+      userHome: fakeHome,
+      agents: ['claude'],
+      skillSourceDir: skillDir,
+      includeHook: false,
+    });
+    expect(unmanagedNoHook.actions.find((a) => a.path === hookScriptPath)?.action).toBe('preserve');
+    expect(existsSync(hookScriptPath)).toBe(true);
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual(untouchedSettings);
+
+    const unmanagedUninstall = runSetupCommand({
+      userHome: fakeHome,
+      agents: ['claude'],
+      uninstall: true,
+    });
+    expect(unmanagedUninstall.actions.find((a) => a.path === hookScriptPath)?.action).toBe('preserve');
+    expect(existsSync(hookScriptPath)).toBe(true);
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual(untouchedSettings);
+
+    // Remove unmanaged script so we can exercise full managed lifecycle
+    rmSync(hookScriptPath);
+
+    // 2. Pre-existing settings with:
+    //    - an unrelated user hook that ALSO mentions "pharos-session-orient.mjs" in a wrapper command
+    //    - a shared group containing BOTH a user hook and a duplicate Pharos hook
+    //    - a canonical Pharos group (testing deduplication when group count stays identical)
+    const wrapperHook = {
+      type: 'command',
+      command: 'my-wrapper /custom/dir/pharos-session-orient.mjs',
+    };
+    const siblingUserHook = {
+      type: 'command',
+      command: 'echo sibling-user-hook',
+    };
+    const canonicalPharosHook = {
+      type: 'command',
+      command: canonicalCommand,
+      timeout: 5,
+    };
+    const initialSettings = {
+      permissions: { allow: ['Bash(git status)'] },
+      hooks: {
+        SessionStart: [
+          {
+            matcher: 'startup',
+            hooks: [wrapperHook],
+          },
+          {
+            matcher: 'startup',
+            hooks: [siblingUserHook, canonicalPharosHook],
+          },
+          {
+            matcher: 'startup',
+            hooks: [canonicalPharosHook],
+          },
+        ],
+      },
+    };
+    writeFileSync(settingsPath, `${JSON.stringify(initialSettings, null, 2)}\n`);
+
+    // Dry-run mutates nothing on disk
+    const dryRes = runSetupCommand({
+      userHome: fakeHome,
+      agents: ['claude'],
+      skillSourceDir: skillDir,
+      dryRun: true,
+    });
+    expect(dryRes.dryRun).toBe(true);
+    expect(existsSync(hookScriptPath)).toBe(false);
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual(initialSettings);
+
+    // Live install deduplicates shared-group Pharos hook while preserving wrapperHook and siblingUserHook
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['claude'],
+      skillSourceDir: skillDir,
+      projectId: 'prj_claude_demo',
+      projectDir: anchoredWs,
+    });
+    expect(existsSync(hookScriptPath)).toBe(true);
+    expect(existsSync(`${settingsPath}.pre-pharos.bak`)).toBe(true);
+    const afterInstall = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    expect(afterInstall).toEqual({
+      permissions: { allow: ['Bash(git status)'] },
+      hooks: {
+        SessionStart: [
+          {
+            matcher: 'startup',
+            hooks: [wrapperHook],
+          },
+          {
+            matcher: 'startup',
+            hooks: [siblingUserHook],
+          },
+          {
+            matcher: 'startup',
+            hooks: [canonicalPharosHook],
+          },
+        ],
+      },
+    });
+
+    // Execute managed Claude SessionStart hook against anchored and plain workspaces
+    const anchoredOut = execFileSync(process.execPath, [hookScriptPath], {
+      input: JSON.stringify({ cwd: anchoredWs }),
+      encoding: 'utf8',
+    });
+    expect(anchoredOut).toContain('"prj_claude_demo"');
+    expect(anchoredOut).toContain('pharos:project_snapshot');
+    expect(anchoredOut).toContain('pharos:upsert_progress');
+
+    const plainOut = execFileSync(process.execPath, [hookScriptPath], {
+      input: JSON.stringify({ cwd: plainWs }),
+      encoding: 'utf8',
+    });
+    expect(plainOut).toContain('pharos:list_projects');
+    expect(plainOut).not.toContain('prj_claude_demo');
+
+    // Repeat setup is idempotent
+    const repeatRes = runSetupCommand({
+      userHome: fakeHome,
+      agents: ['claude'],
+      skillSourceDir: skillDir,
+    });
+    expect(repeatRes.actions.find((a) => a.path === settingsPath)?.action).toBe('preserve');
+    expect(repeatRes.actions.find((a) => a.path === hookScriptPath)?.action).toBe('preserve');
+
+    // Cleanup rollback preserves original settings.json content AND POSIX 0600 permissions if script deletion fails
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      chmodSync(settingsPath, 0o600);
+      const beforeRollbackRaw = readFileSync(settingsPath, 'utf8');
+      chmodSync(hooksDir, 0o500);
+      try {
+        expect(() =>
+          syncClaudeSessionHook(fakeHome, { includeHook: false, dryRun: false }, []),
+        ).toThrow();
+      } finally {
+        chmodSync(hooksDir, 0o700);
+      }
+      expect(readFileSync(settingsPath, 'utf8')).toBe(beforeRollbackRaw);
+      expect(statSync(settingsPath).mode & 0o777).toBe(0o600);
+      expect(existsSync(hookScriptPath)).toBe(true);
+    }
+
+    // --no-hook removes ONLY the exact managed Pharos hook and script, preserving wrapperHook & siblingUserHook
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['claude'],
+      skillSourceDir: skillDir,
+      includeHook: false,
+    });
+    expect(existsSync(hookScriptPath)).toBe(false);
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual({
+      permissions: { allow: ['Bash(git status)'] },
+      hooks: {
+        SessionStart: [
+          {
+            matcher: 'startup',
+            hooks: [wrapperHook],
+          },
+          {
+            matcher: 'startup',
+            hooks: [siblingUserHook],
+          },
+        ],
+      },
+    });
+
+    // Re-install and verify real --uninstall removes managed script, registration, rules, and skill while keeping user hooks & backup
+    rmSync(`${settingsPath}.pre-pharos.bak`);
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['claude'],
+      skillSourceDir: skillDir,
+    });
+    rmSync(`${settingsPath}.pre-pharos.bak`);
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['claude'],
+      uninstall: true,
+    });
+    expect(existsSync(hookScriptPath)).toBe(false);
+    expect(existsSync(`${settingsPath}.pre-pharos.bak`)).toBe(true);
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual({
+      permissions: { allow: ['Bash(git status)'] },
+      hooks: {
+        SessionStart: [
+          {
+            matcher: 'startup',
+            hooks: [wrapperHook],
+          },
+          {
+            matcher: 'startup',
+            hooks: [siblingUserHook],
+          },
+        ],
+      },
+    });
+    expect(existsSync(join(claudeDir, 'skills', 'pharos-reporter'))).toBe(false);
+  });
+
+  it('SessionStart hooks emit neutral fallbacks on empty, malformed, non-object, and oversized UTF-8 byte stdin', () => {
+    const fakeHome = makeTempDir('pharos-hook-stdin-');
+    mkdirSync(join(fakeHome, '.gemini', 'config'), { recursive: true });
+    mkdirSync(join(fakeHome, '.claude'), { recursive: true });
+
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['antigravity', 'claude'],
+      skillSourceDir: skillDir,
+    });
+
+    const agyScript = join(fakeHome, '.gemini', 'config', 'plugins', 'pharos', 'hooks', 'session-orient.mjs');
+    const claudeScript = join(fakeHome, '.claude', 'hooks', 'pharos-session-orient.mjs');
+
+    // Multi-byte UTF-8 payload whose JS char length (< 30k) is under 65536 but byte length (> 80 KB) exceeds 65536
+    const multiByteOversized = JSON.stringify({ cwd: '한'.repeat(28000) });
+    expect(multiByteOversized.length).toBeLessThan(65536);
+    expect(Buffer.byteLength(multiByteOversized, 'utf8')).toBeGreaterThan(65536);
+
+    const invalidInputs = ['', '   \n', '{bad json', 'null', '123', '"hello"', '[]', multiByteOversized];
+    for (const input of invalidInputs) {
+      const agyOut = execFileSync(process.execPath, [agyScript], { input, encoding: 'utf8' });
+      expect(JSON.parse(agyOut)).toEqual({});
+      const claudeOut = execFileSync(process.execPath, [claudeScript], { input, encoding: 'utf8' });
+      expect(claudeOut).toBe('');
+    }
+  });
+
+  it('prevalidation and hook inspection reject malformed nested groups, non-regular script destinations, symlinked Cursor/Claude backups, and broken Antigravity hooks.json atomically', () => {
+    // 1. Claude group missing hooks array or command object missing command aborts upfront & reports invalid_config
+    const badGroupHome = makeTempDir('pharos-bad-group-');
+    mkdirSync(join(badGroupHome, '.gemini'), { recursive: true });
+    mkdirSync(join(badGroupHome, '.claude'), { recursive: true });
+    const badSettingsPath = join(badGroupHome, '.claude', 'settings.json');
+    writeFileSync(badSettingsPath, JSON.stringify({ hooks: { SessionStart: [{ matcher: 'startup' }] } }));
+    expect(inspectLocalAgentSetup(badGroupHome).hooks.claude?.status).toBe('invalid_config');
+    expect(() =>
+      runSetupCommand({
+        userHome: badGroupHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/hooks\.SessionStart\[0\]\.hooks/);
+    expect(existsSync(join(badGroupHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+
+    writeFileSync(
+      badSettingsPath,
+      JSON.stringify({ hooks: { SessionStart: [{ matcher: 'startup', hooks: [{ type: 'command' }] }] } }),
+    );
+    expect(inspectLocalAgentSetup(badGroupHome).hooks.claude?.status).toBe('invalid_config');
+    expect(() =>
+      runSetupCommand({
+        userHome: badGroupHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/hooks\.SessionStart\[0\]\.hooks\[0\]\.command/);
+
+    // 2. Directory occupying Claude script path aborts upfront before mutating Antigravity
+    const dirCollisionHome = makeTempDir('pharos-dir-collision-');
+    mkdirSync(join(dirCollisionHome, '.gemini'), { recursive: true });
+    mkdirSync(join(dirCollisionHome, '.claude', 'hooks', 'pharos-session-orient.mjs'), { recursive: true });
+    expect(inspectLocalAgentSetup(dirCollisionHome).hooks.claude?.status).toBe('invalid_config');
+    expect(() =>
+      runSetupCommand({
+        userHome: dirCollisionHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/non-regular file/i);
+    expect(existsSync(join(dirCollisionHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+
+    // 3. Directory occupying Antigravity script path aborts upfront (never silently treated as custom)
+    const agyDirCollisionHome = makeTempDir('pharos-agy-dir-collision-');
+    const agyPluginDir = join(agyDirCollisionHome, '.gemini', 'config', 'plugins', 'pharos');
+    mkdirSync(join(agyPluginDir, 'hooks', 'session-orient.mjs'), { recursive: true });
+    writeFileSync(join(agyPluginDir, '.pharos-managed'), 'managed\n');
+    expect(inspectLocalAgentSetup(agyDirCollisionHome).hooks.antigravity?.status).toBe('invalid_config');
+    expect(() =>
+      runSetupCommand({
+        userHome: agyDirCollisionHome,
+        agents: ['antigravity'],
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/non-regular file/i);
+
+    // 4. Malformed Antigravity pharos-session-orient.SessionStart aborts upfront & reports invalid_config
+    const badAgyShapeHome = makeTempDir('pharos-bad-agy-shape-');
+    const badAgyPlugin = join(badAgyShapeHome, '.gemini', 'config', 'plugins', 'pharos');
+    mkdirSync(badAgyPlugin, { recursive: true });
+    writeFileSync(join(badAgyPlugin, '.pharos-managed'), 'managed\n');
+    writeFileSync(
+      join(badAgyPlugin, 'hooks.json'),
+      JSON.stringify({ 'pharos-session-orient': { SessionStart: [{ type: 'command' }] } }),
+    );
+    expect(inspectLocalAgentSetup(badAgyShapeHome).hooks.antigravity?.status).toBe('invalid_config');
+    expect(() =>
+      runSetupCommand({
+        userHome: badAgyShapeHome,
+        agents: ['antigravity'],
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/pharos-session-orient\.SessionStart\[0\]\.command/);
+
+    // 5. Symlinked backup destinations (Claude settings & Cursor rule) fail even on --dry-run
+    const badBakHome = makeTempDir('pharos-bad-bak-');
+    const outsideTarget = makeTempDir('pharos-outside-bak-');
+    const secretFile = join(outsideTarget, 'secret.txt');
+    writeFileSync(secretFile, 'do-not-touch');
+    mkdirSync(join(badBakHome, '.claude'), { recursive: true });
+    writeFileSync(join(badBakHome, '.claude', 'settings.json'), '{"permissions":{}}');
+    symlinkSync(secretFile, join(badBakHome, '.claude', 'settings.json.pre-pharos.bak'));
+    expect(() =>
+      runSetupCommand({
+        userHome: badBakHome,
+        agents: ['claude'],
+        skillSourceDir: skillDir,
+        dryRun: true,
+      }),
+    ).toThrow(/symlink/i);
+
+    const badCursorBakHome = makeTempDir('pharos-bad-cursor-bak-');
+    mkdirSync(join(badCursorBakHome, '.cursor', 'rules'), { recursive: true });
+    symlinkSync(secretFile, join(badCursorBakHome, '.cursor', 'rules', 'pharos.mdc.pre-pharos.bak'));
+    expect(() =>
+      runSetupCommand({
+        userHome: badCursorBakHome,
+        agents: ['cursor'],
+        skillSourceDir: skillDir,
+        dryRun: true,
+      }),
+    ).toThrow(/symlink/i);
+
+    // 6. Invalid --project ID aborts upfront before mutating any client
+    const badProjectHome = makeTempDir('pharos-bad-project-');
+    mkdirSync(join(badProjectHome, '.gemini'), { recursive: true });
+    expect(() =>
+      runSetupCommand({
+        userHome: badProjectHome,
+        agents: ['antigravity'],
+        skillSourceDir: skillDir,
+        projectId: 'prj_bad!id',
+      }),
+    ).toThrow(/Invalid Pharos project ID/);
+    expect(existsSync(join(badProjectHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+
+    // 7. Symlinked nested .pharos-managed inside a skill directory fails upfront on BOTH install and uninstall
+    const badMarkerHome = makeTempDir('pharos-bad-skill-marker-');
+    mkdirSync(join(badMarkerHome, '.gemini', 'config'), { recursive: true });
+    const claudeSkillDir = join(badMarkerHome, '.claude', 'skills', 'pharos-reporter');
+    mkdirSync(claudeSkillDir, { recursive: true });
+    symlinkSync(secretFile, join(claudeSkillDir, '.pharos-managed'));
+    expect(() =>
+      runSetupCommand({
+        userHome: badMarkerHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/symlink/i);
+    expect(existsSync(join(badMarkerHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+    expect(() =>
+      runSetupCommand({
+        userHome: badMarkerHome,
+        agents: ['claude'],
+        uninstall: true,
+      }),
+    ).toThrow(/symlink/i);
+  });
+
+  it('preserves user files in managed skill dirs, protects customized legacy hooks, preserves distinct backups, allows reinstall after backup-only uninstall, and restores exact POSIX modes on script rollback', () => {
+    // 1. User-added files inside a managed skill dir survive reinstall AND --uninstall
+    const skillHome = makeTempDir('pharos-skill-user-files-');
+    mkdirSync(join(skillHome, '.gemini', 'config'), { recursive: true });
+    runSetupCommand({
+      userHome: skillHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    const agyPluginDir = join(skillHome, '.gemini', 'config', 'plugins', 'pharos');
+    const agySkillDir = join(agyPluginDir, 'skills', 'pharos-reporter');
+    const customSkillNote = join(agySkillDir, 'my-notes.md');
+    writeFileSync(customSkillNote, '# User custom note\n');
+    runSetupCommand({
+      userHome: skillHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(readFileSync(customSkillNote, 'utf8')).toBe('# User custom note\n');
+
+    runSetupCommand({
+      userHome: skillHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(readFileSync(customSkillNote, 'utf8')).toBe('# User custom note\n');
+    expect(existsSync(join(agySkillDir, 'SKILL.md'))).toBe(false);
+    expect(existsSync(join(agySkillDir, '.pharos-managed'))).toBe(false);
+
+    // 2. Customized legacy report-nudge.mjs (retaining legacy header + pharos:publish_document) is preserved (NOT overwritten or deleted)
+    const legacyHome = makeTempDir('pharos-legacy-custom-nudge-');
+    mkdirSync(join(legacyHome, '.gemini', 'config'), { recursive: true });
+    runSetupCommand({
+      userHome: legacyHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    const legacyNudgePath = join(
+      legacyHome,
+      '.gemini',
+      'config',
+      'plugins',
+      'pharos',
+      'hooks',
+      'report-nudge.mjs',
+    );
+    const customLegacyBody =
+      '#!/usr/bin/env node\n// Lightweight PostToolUse hook for Antigravity:\n// user edited pharos:publish_document\n';
+    writeFileSync(legacyNudgePath, customLegacyBody);
+    const legacyInstall = runSetupCommand({
+      userHome: legacyHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(legacyInstall.actions.find((a) => a.path === legacyNudgePath)?.action).toBe('preserve');
+    expect(readFileSync(legacyNudgePath, 'utf8')).toBe(customLegacyBody);
+    runSetupCommand({
+      userHome: legacyHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+      includeHook: false,
+    });
+    expect(readFileSync(legacyNudgePath, 'utf8')).toBe(customLegacyBody);
+
+    // 3. Upgrade creating hooks.json.pre-pharos.bak -> uninstall (preserving backup) -> reinstall succeeds AND preserves backup
+    //    Also deleting customized hooks.json when an older backup already exists saves a distinct backup of current contents!
+    const upgradeHome = makeTempDir('pharos-agy-upgrade-reinstall-');
+    const upgPluginDir = join(upgradeHome, '.gemini', 'config', 'plugins', 'pharos');
+    const upgHooksJson = join(upgPluginDir, 'hooks.json');
+    mkdirSync(join(upgPluginDir, 'hooks'), { recursive: true });
+    writeFileSync(join(upgPluginDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    const oldStockV1 = '{"pharos-report-nudge":{"PostToolUse":[]}}\n';
+    writeFileSync(upgHooksJson, oldStockV1);
+
+    // Upgrade creates hooks.json.pre-pharos.bak with oldStockV1
+    runSetupCommand({
+      userHome: upgradeHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(readFileSync(`${upgHooksJson}.pre-pharos.bak`, 'utf8')).toBe(oldStockV1);
+
+    // Customize hooks.json with a modified timeout on pharos-session-orient only, then uninstall
+    const customizedEmptyAfterStrip = JSON.stringify(
+      {
+        'pharos-session-orient': {
+          SessionStart: [{ type: 'command', command: 'node ./hooks/session-orient.mjs', timeout: 30 }],
+        },
+      },
+      null,
+      2,
+    );
+    writeFileSync(upgHooksJson, `${customizedEmptyAfterStrip}\n`);
+    runSetupCommand({
+      userHome: upgradeHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(existsSync(upgHooksJson)).toBe(false);
+    // Original primary backup AND distinct removed backup holding current customized content BOTH exist!
+    expect(readFileSync(`${upgHooksJson}.pre-pharos.bak`, 'utf8')).toBe(oldStockV1);
+    const removedBaks = readdirSync(upgPluginDir).filter((f) =>
+      /^hooks\.json\.pre-pharos-removed-[a-f0-9]+\.bak$/.test(f),
+    );
+    expect(removedBaks).toHaveLength(1);
+    const [removedBak] = removedBaks;
+    expect(removedBak).toBeDefined();
+    if (!removedBak) throw new Error('Expected distinct removed backup file');
+    expect(readFileSync(join(upgPluginDir, removedBak), 'utf8')).toBe(
+      `${customizedEmptyAfterStrip}\n`,
+    );
+    // Hook health reports disabled (NOT custom) when only backups remain
+    expect(inspectLocalAgentSetup(upgradeHome).hooks.antigravity?.status).toBe('disabled');
+
+    // Subsequent reinstall succeeds despite leftover backup files and keeps backups intact!
+    runSetupCommand({
+      userHome: upgradeHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(existsSync(join(upgPluginDir, '.pharos-managed'))).toBe(true);
+    expect(existsSync(join(upgPluginDir, 'plugin.json'))).toBe(true);
+    expect(existsSync(upgHooksJson)).toBe(true);
+    expect(readFileSync(`${upgHooksJson}.pre-pharos.bak`, 'utf8')).toBe(oldStockV1);
+    expect(inspectLocalAgentSetup(upgradeHome).hooks.antigravity?.status).toBe('installed');
+
+    // 3b. Rewriting hooks.json during --no-hook when an older backup already exists AND unrelated handlers survive
+    //     preserves BOTH the original .pre-pharos.bak AND a distinct backup of the pre-rewrite customized hooks.json
+    const customizedWithUserHook = `${JSON.stringify(
+      {
+        'pharos-session-orient': {
+          SessionStart: [{ type: 'command', command: 'node ./hooks/session-orient.mjs', timeout: 45 }],
+        },
+        'my-extra': { SessionStart: [{ type: 'command', command: 'node ./hooks/extra.mjs' }] },
+      },
+      null,
+      2,
+    )}\n`;
+    writeFileSync(upgHooksJson, customizedWithUserHook);
+    runSetupCommand({
+      userHome: upgradeHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+      includeHook: false,
+    });
+    expect(readFileSync(`${upgHooksJson}.pre-pharos.bak`, 'utf8')).toBe(oldStockV1);
+    const allDistinctBaks = readdirSync(upgPluginDir).filter((f) =>
+      /^hooks\.json\.pre-pharos-removed-[a-f0-9]+\.bak$/.test(f),
+    );
+    expect(
+      allDistinctBaks.some((f) => readFileSync(join(upgPluginDir, f), 'utf8') === customizedWithUserHook),
+    ).toBe(true);
+
+    // 4. Skill upgrade preserves untracked user file colliding with a newly added bundle filename,
+    //    nested backup-only skill reinstalls SKILL.md, symlinked skill file fails upfront on dry-run,
+    //    and marker substring spoof ("// pharos-managed-hook-disabled") is treated as unmanaged!
+    const collisionHome = makeTempDir('pharos-skill-collision-');
+    const customBundle = makeTempDir('pharos-skill-bundle-v2-');
+    writeFileSync(join(customBundle, 'SKILL.md'), '# Skill v1\n');
+    mkdirSync(join(collisionHome, '.gemini', 'config'), { recursive: true });
+    runSetupCommand({
+      userHome: collisionHome,
+      agents: ['antigravity'],
+      skillSourceDir: customBundle,
+    });
+    const colSkillDir = join(
+      collisionHome,
+      '.gemini',
+      'config',
+      'plugins',
+      'pharos',
+      'skills',
+      'pharos-reporter',
+    );
+    // User adds extra-guide.md AND a backup inside the skill dir; v2 bundle introduces extra-guide.md
+    writeFileSync(join(colSkillDir, 'extra-guide.md'), '# User-authored guide\n');
+    writeFileSync(join(colSkillDir, 'notes.pre-pharos.bak'), 'backup-only\n');
+    writeFileSync(join(customBundle, 'extra-guide.md'), '# Bundled v2 guide\n');
+    const colRes = runSetupCommand({
+      userHome: collisionHome,
+      agents: ['antigravity'],
+      skillSourceDir: customBundle,
+    });
+    expect(colRes.actions.find((a) => a.path === join(colSkillDir, 'extra-guide.md'))?.action).toBe(
+      'preserve',
+    );
+    expect(readFileSync(join(colSkillDir, 'extra-guide.md'), 'utf8')).toBe('# User-authored guide\n');
+    // Uninstall preserves user's extra-guide.md and notes.pre-pharos.bak while removing SKILL.md
+    runSetupCommand({
+      userHome: collisionHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(readFileSync(join(colSkillDir, 'extra-guide.md'), 'utf8')).toBe('# User-authored guide\n');
+    expect(existsSync(join(colSkillDir, 'SKILL.md'))).toBe(false);
+
+    // Remove extra-guide.md so ONLY notes.pre-pharos.bak remains inside nested skill dir -> reinstall restores SKILL.md!
+    rmSync(join(colSkillDir, 'extra-guide.md'));
+    runSetupCommand({
+      userHome: collisionHome,
+      agents: ['antigravity'],
+      skillSourceDir: customBundle,
+    });
+    expect(readFileSync(join(colSkillDir, 'SKILL.md'), 'utf8')).toBe('# Skill v1\n');
+    expect(existsSync(join(colSkillDir, 'notes.pre-pharos.bak'))).toBe(true);
+
+    // Symlink occupying a managed skill file fails upfront BEFORE mutating earlier clients even on --dry-run
+    const symSkillHome = makeTempDir('pharos-symlink-skill-file-');
+    const outsideTarget = makeTempDir('pharos-outside-skill-');
+    const outsideFile = join(outsideTarget, 'outside.md');
+    writeFileSync(outsideFile, 'secret');
+    mkdirSync(join(symSkillHome, '.gemini', 'config'), { recursive: true });
+    const claudeSymSkill = join(symSkillHome, '.claude', 'skills', 'pharos-reporter');
+    mkdirSync(claudeSymSkill, { recursive: true });
+    writeFileSync(
+      join(claudeSymSkill, '.pharos-managed'),
+      'Managed by `pharos setup`.\nmanaged-file: SKILL.md\n',
+    );
+    symlinkSync(outsideFile, join(claudeSymSkill, 'SKILL.md'));
+    expect(() =>
+      runSetupCommand({
+        userHome: symSkillHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: customBundle,
+        dryRun: true,
+      }),
+    ).toThrow(/symlink/i);
+    expect(existsSync(join(symSkillHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+
+    // Marker substring spoof ("// pharos-managed-hook-disabled") is treated as user-customized (NOT managed)
+    const spoofHome = makeTempDir('pharos-marker-spoof-');
+    mkdirSync(join(spoofHome, '.claude', 'hooks'), { recursive: true });
+    const spoofScript = join(spoofHome, '.claude', 'hooks', 'pharos-session-orient.mjs');
+    const spoofBody = '#!/usr/bin/env node\n// pharos-managed-hook-disabled\nconsole.log("custom");\n';
+    writeFileSync(spoofScript, spoofBody);
+    expect(inspectLocalAgentSetup(spoofHome).hooks.claude?.status).toBe('custom');
+    const spoofInstall = runSetupCommand({
+      userHome: spoofHome,
+      agents: ['claude'],
+      skillSourceDir: skillDir,
+    });
+    expect(spoofInstall.actions.find((a) => a.path === spoofScript)?.action).toBe('preserve');
+    expect(readFileSync(spoofScript, 'utf8')).toBe(spoofBody);
+    runSetupCommand({
+      userHome: spoofHome,
+      agents: ['claude'],
+      uninstall: true,
+    });
+    expect(readFileSync(spoofScript, 'utf8')).toBe(spoofBody);
+
+    // 5. Script update rollback restores the EXACT captured POSIX mode (e.g. 0775, NOT intersected 0755)
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const modeHome = makeTempDir('pharos-exact-mode-rollback-');
+      const claudeDir = join(modeHome, '.claude');
+      const hooksDir = join(claudeDir, 'hooks');
+      const scriptPath = join(hooksDir, 'pharos-session-orient.mjs');
+      mkdirSync(claudeDir, { recursive: true });
+      // First install so skill and CLAUDE.md are already up to date (no writes in ~/.claude before settings.json)
+      runSetupCommand({
+        userHome: modeHome,
+        agents: ['claude'],
+        skillSourceDir: skillDir,
+      });
+      // Replace managed script with older managed content at 0775 and clear settings.json registration so install must write both
+      const oldManagedScript = '#!/usr/bin/env node\n// pharos-managed-hook\n// v0\n';
+      writeFileSync(scriptPath, oldManagedScript);
+      chmodSync(scriptPath, 0o775);
+      expect(statSync(scriptPath).mode & 0o777).toBe(0o775);
+      rmSync(join(claudeDir, 'settings.json'));
+
+      // Make ~/.claude read-only (0500) while ~/.claude/hooks stays writable (0700):
+      // hookScriptPath updates to 0755, then settings.json creation fails -> rollback must restore exact 0775!
+      chmodSync(claudeDir, 0o500);
+      try {
+        expect(() =>
+          syncClaudeSessionHook(modeHome, { includeHook: true, dryRun: false }, []),
+        ).toThrow();
+      } finally {
+        chmodSync(claudeDir, 0o700);
+      }
+      expect(readFileSync(scriptPath, 'utf8')).toBe(oldManagedScript);
+      expect(statSync(scriptPath).mode & 0o777).toBe(0o775);
+    }
+  });
+
+  it('upgrades untouched main legacy skill installations cleanly, validates source bundles & distinct backup slots upfront, and checks Claude startup matcher applicability', () => {
+    // 1. Untouched `main` installation (1-line .pharos-managed + exact main SKILL.md) upgrades, uninstalls, and reinstalls cleanly
+    const mainHome = makeTempDir('pharos-main-upgrade-');
+    const mainPluginDir = join(mainHome, '.gemini', 'config', 'plugins', 'pharos');
+    const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
+    mkdirSync(mainSkillDir, { recursive: true });
+    const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
+    const mainSkillMd = currentSkillMd
+      .replace(
+        'description: Proactively orient sessions, track project milestones and blockers, publish calm visual HTML/SVG reports, attach reference files, and surface owner decisions in Pharos via its 7-tool MCP server. Use automatically once Pharos is connected whenever doing substantive multi-step work, completing research/audits/plans/milestones, or facing a choice that needs owner input.',
+        'description: Publish visual progress updates, bespoke self-contained HTML/SVG reports, attached local reference files, and structured decision cards to a local Pharos v2 workspace via its 7-tool MCP server. Use when checking Pharos report requests, updating project milestones/blockers, publishing visual briefs, or posting owner decisions.',
+      )
+      .replace(/## 0\. Proactive Session Rhythm \(Once Connected\)[\s\S]*?(?=## 1\. Connecting to Pharos v2 MCP)/, '');
+    expect(createHash('sha256').update(mainSkillMd, 'utf8').digest('hex')).toBe(
+      '3ad66032215a836b8e317ece44bca6de1d31738202e426ea088057e8518d0d21',
+    );
+    writeFileSync(join(mainPluginDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(mainSkillDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(mainSkillDir, 'SKILL.md'), mainSkillMd);
+
+    // Upgrade replaces legacy main SKILL.md with the new proactive SKILL.md and records manifest
+    runSetupCommand({
+      userHome: mainHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(readFileSync(join(mainSkillDir, 'SKILL.md'), 'utf8')).toContain(
+      '## 0. Proactive Session Rhythm',
+    );
+    expect(readFileSync(join(mainSkillDir, '.pharos-managed'), 'utf8')).toContain(
+      'managed-file: SKILL.md',
+    );
+
+    // Uninstall removes upgraded skill and clean plugin dir completely; reinstall succeeds cleanly
+    runSetupCommand({
+      userHome: mainHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(existsSync(mainPluginDir)).toBe(false);
+    runSetupCommand({
+      userHome: mainHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(readFileSync(join(mainSkillDir, 'SKILL.md'), 'utf8')).toContain(
+      '## 0. Proactive Session Rhythm',
+    );
+
+    // 2. Source bundle validation rejects a directory named SKILL.md and broken nested bundle entries BEFORE any client mutation
+    const dirSkillMdBundle = makeTempDir('pharos-dir-skillmd-');
+    mkdirSync(join(dirSkillMdBundle, 'SKILL.md'), { recursive: true });
+    expect(() => resolveBundledSkillDir(dirSkillMdBundle)).toThrow(/regular SKILL\.md/i);
+
+    const brokenBundle = makeTempDir('pharos-broken-bundle-');
+    writeFileSync(join(brokenBundle, 'SKILL.md'), '# Skill\n');
+    symlinkSync(join(brokenBundle, 'does-not-exist.md'), join(brokenBundle, 'dangling.md'));
+    const untouchedHome = makeTempDir('pharos-untouched-bundle-fail-');
+    mkdirSync(join(untouchedHome, '.gemini', 'config'), { recursive: true });
+    expect(() =>
+      runSetupCommand({
+        userHome: untouchedHome,
+        agents: ['antigravity'],
+        skillSourceDir: brokenBundle,
+      }),
+    ).toThrow();
+    expect(existsSync(join(untouchedHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+
+    // 3. Distinct backup destination validation catches non-regular target slots on BOTH --dry-run and live runs before mutating earlier clients
+    const badDistinctHome = makeTempDir('pharos-bad-distinct-bak-');
+    mkdirSync(join(badDistinctHome, '.gemini', 'config'), { recursive: true });
+    mkdirSync(join(badDistinctHome, '.claude'), { recursive: true });
+    const claudeSettingsPath = join(badDistinctHome, '.claude', 'settings.json');
+    const currentSettingsRaw = '{"permissions":{"allow":["Bash(git status)"]}}\n';
+    writeFileSync(claudeSettingsPath, currentSettingsRaw);
+    writeFileSync(`${claudeSettingsPath}.pre-pharos.bak`, '{"permissions":{}}\n');
+    const expectedDigest = createHash('sha256')
+      .update(Buffer.from(currentSettingsRaw, 'utf8'))
+      .digest('hex')
+      .slice(0, 8);
+    // Occupy the exact distinct backup slot with a directory
+    mkdirSync(`${claudeSettingsPath}.pre-pharos-removed-${expectedDigest}.bak`, { recursive: true });
+    expect(() =>
+      runSetupCommand({
+        userHome: badDistinctHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: skillDir,
+        dryRun: true,
+      }),
+    ).toThrow(/non-regular backup file/i);
+    expect(() =>
+      runSetupCommand({
+        userHome: badDistinctHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: skillDir,
+      }),
+    ).toThrow(/non-regular backup file/i);
+    expect(existsSync(join(badDistinctHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+
+    // 4. Claude hook health distinguishes startup applicability (including anchored regexes) from non-startup matchers
+    const matcherHome = makeTempDir('pharos-claude-matcher-health-');
+    const hooksDir = join(matcherHome, '.claude', 'hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    const scriptPath = join(hooksDir, 'pharos-session-orient.mjs');
+    const settingsPath = join(matcherHome, '.claude', 'settings.json');
+    writeFileSync(scriptPath, '#!/usr/bin/env node\n// pharos-managed-hook\n');
+
+    for (const nonStartupMatcher of ['resume', '^resume$', 'compact|clear']) {
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({
+          hooks: {
+            SessionStart: [
+              {
+                matcher: nonStartupMatcher,
+                hooks: [{ type: 'command', command: formatShellNodeCommand(scriptPath), timeout: 5 }],
+              },
+            ],
+          },
+        }),
+      );
+      expect(inspectLocalAgentSetup(matcherHome).hooks.claude?.status).toBe('unregistered');
+    }
+
+    for (const startupMatcher of ['startup', 'startup|resume', '^startup$', '^(startup|resume)$', '.*', '*']) {
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({
+          hooks: {
+            SessionStart: [
+              {
+                matcher: startupMatcher,
+                hooks: [{ type: 'command', command: formatShellNodeCommand(scriptPath), timeout: 5 }],
+              },
+            ],
+          },
+        }),
+      );
+      expect(inspectLocalAgentSetup(matcherHome).hooks.claude?.status).toBe('installed');
+    }
+
+    // 5. Unreadable source file fails upfront BEFORE any client mutation (including --dry-run)
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const unreadableBundle = makeTempDir('pharos-unreadable-bundle-');
+      writeFileSync(join(unreadableBundle, 'SKILL.md'), '# Skill\n');
+      const secretAsset = join(unreadableBundle, 'unreadable.md');
+      writeFileSync(secretAsset, '# Locked\n');
+      chmodSync(secretAsset, 0o000);
+      const unreadHome = makeTempDir('pharos-unreadable-home-');
+      mkdirSync(join(unreadHome, '.gemini', 'config'), { recursive: true });
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: unreadHome,
+            agents: ['antigravity'],
+            skillSourceDir: unreadableBundle,
+            dryRun: true,
+          }),
+        ).toThrow();
+        expect(() =>
+          runSetupCommand({
+            userHome: unreadHome,
+            agents: ['antigravity'],
+            skillSourceDir: unreadableBundle,
+          }),
+        ).toThrow();
+        expect(existsSync(join(unreadHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+      } finally {
+        chmodSync(secretAsset, 0o600);
+      }
+    }
+
+    // 6. Failed legacy inventory resolution preserves BOTH nested AND parent Antigravity .pharos-managed markers
+    //    so a subsequent uninstall with a valid bundle cleans up completely!
+    const legacyBrokenHome = makeTempDir('pharos-legacy-broken-inv-');
+    const legacyAgyPlugin = join(legacyBrokenHome, '.gemini', 'config', 'plugins', 'pharos');
+    const legacyAgySkill = join(legacyAgyPlugin, 'skills', 'pharos-reporter');
+    mkdirSync(legacyAgySkill, { recursive: true });
+    writeFileSync(join(legacyAgyPlugin, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(legacyAgySkill, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(legacyAgySkill, 'SKILL.md'), mainSkillMd);
+    const legacyUnRes = runSetupCommand({
+      userHome: legacyBrokenHome,
+      agents: ['antigravity'],
+      skillSourceDir: join(legacyBrokenHome, 'missing-bundle-dir'),
+      uninstall: true,
+    });
+    expect(legacyUnRes.actions.find((a) => a.path === legacyAgySkill)?.action).toBe('preserve');
+    expect(legacyUnRes.actions.find((a) => a.path === legacyAgyPlugin)?.action).toBe('preserve');
+    expect(existsSync(join(legacyAgyPlugin, '.pharos-managed'))).toBe(true);
+    expect(existsSync(join(legacyAgySkill, '.pharos-managed'))).toBe(true);
+    expect(existsSync(join(legacyAgySkill, 'SKILL.md'))).toBe(true);
+
+    // Retry uninstall once bundle is available removes both skill and plugin cleanly
+    runSetupCommand({
+      userHome: legacyBrokenHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+      uninstall: true,
+    });
+    expect(existsSync(legacyAgyPlugin)).toBe(false);
+
+    // 7. Uninstall --dry-run predicts exact directory retention (including untracked empty user dirs) identically to live uninstall
+    const dryParityHome = makeTempDir('pharos-uninstall-dry-parity-');
+    mkdirSync(join(dryParityHome, '.gemini', 'config'), { recursive: true });
+    runSetupCommand({
+      userHome: dryParityHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    const dryPluginDir = join(dryParityHome, '.gemini', 'config', 'plugins', 'pharos');
+    const drySkillDir = join(dryPluginDir, 'skills', 'pharos-reporter');
+
+    // Clean install: --dry-run predicts 'remove' for both skill and plugin dir
+    const cleanDry = runSetupCommand({
+      userHome: dryParityHome,
+      agents: ['antigravity'],
+      uninstall: true,
+      dryRun: true,
+    });
+    expect(cleanDry.actions.find((a) => a.path === drySkillDir)?.action).toBe('remove');
+    expect(cleanDry.actions.find((a) => a.path === dryPluginDir)?.action).toBe('remove');
+
+    // Empty untracked user-folder/ inside skill dir: BOTH --dry-run AND live uninstall report 'preserve'!
+    mkdirSync(join(drySkillDir, 'user-folder'), { recursive: true });
+    const emptyUserDirDry = runSetupCommand({
+      userHome: dryParityHome,
+      agents: ['antigravity'],
+      uninstall: true,
+      dryRun: true,
+    });
+    expect(emptyUserDirDry.actions.find((a) => a.path === drySkillDir)?.action).toBe('preserve');
+    expect(emptyUserDirDry.actions.find((a) => a.path === dryPluginDir)?.action).toBe('preserve');
+    expect(existsSync(join(drySkillDir, 'SKILL.md'))).toBe(true);
+
+    const emptyUserDirLive = runSetupCommand({
+      userHome: dryParityHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(emptyUserDirLive.actions.find((a) => a.path === drySkillDir)?.action).toBe('preserve');
+    expect(emptyUserDirLive.actions.find((a) => a.path === dryPluginDir)?.action).toBe('preserve');
+    expect(existsSync(join(drySkillDir, 'user-folder'))).toBe(true);
+    expect(existsSync(join(drySkillDir, 'SKILL.md'))).toBe(false);
+
+    // 8. Joint Codex + Cursor --uninstall --dry-run emits ZERO contradictory preserve action for the shared skill
+    const jointHome = makeTempDir('pharos-joint-codex-cursor-');
+    mkdirSync(join(jointHome, '.codex'), { recursive: true });
+    mkdirSync(join(jointHome, '.cursor'), { recursive: true });
+    runSetupCommand({
+      userHome: jointHome,
+      agents: ['codex', 'cursor'],
+      skillSourceDir: skillDir,
+    });
+    const sharedSkillPath = join(jointHome, '.agents', 'skills', 'pharos-reporter');
+    const jointDry = runSetupCommand({
+      userHome: jointHome,
+      agents: ['codex', 'cursor'],
+      uninstall: true,
+      dryRun: true,
+    });
+    const sharedDryActions = jointDry.actions.filter((a) => a.path === sharedSkillPath);
+    expect(sharedDryActions).toHaveLength(1);
+    expect(sharedDryActions[0]?.action).toBe('remove');
+
+    const jointLive = runSetupCommand({
+      userHome: jointHome,
+      agents: ['codex', 'cursor'],
+      uninstall: true,
+    });
+    const sharedLiveActions = jointLive.actions.filter((a) => a.path === sharedSkillPath);
+    expect(sharedLiveActions).toHaveLength(1);
+    expect(sharedLiveActions[0]?.action).toBe('remove');
+    expect(existsSync(sharedSkillPath)).toBe(false);
+
+    // 9. Unreadable existing Claude hook script & unreadable legacy SKILL.md fail upfront BEFORE mutating earlier clients
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const unreadableHookHome = makeTempDir('pharos-unreadable-hook-');
+      mkdirSync(join(unreadableHookHome, '.gemini', 'config'), { recursive: true });
+      const claudeHooksDir = join(unreadableHookHome, '.claude', 'hooks');
+      mkdirSync(claudeHooksDir, { recursive: true });
+      const lockedHook = join(claudeHooksDir, 'pharos-session-orient.mjs');
+      writeFileSync(lockedHook, '#!/usr/bin/env node\n// pharos-managed-hook\n');
+      chmodSync(lockedHook, 0o000);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: unreadableHookHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: skillDir,
+            dryRun: true,
+          }),
+        ).toThrow();
+        expect(() =>
+          runSetupCommand({
+            userHome: unreadableHookHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: skillDir,
+          }),
+        ).toThrow();
+        expect(
+          existsSync(join(unreadableHookHome, '.gemini', 'config', 'plugins', 'pharos')),
+        ).toBe(false);
+      } finally {
+        chmodSync(lockedHook, 0o600);
+      }
+
+      // Unreadable legacy SKILL.md (including override-only bundle files) aborts upfront on BOTH install and uninstall
+      // BEFORE mutating or removing an already-installed Antigravity plugin!
+      const lockedLegacyHome = makeTempDir('pharos-locked-legacy-skill-');
+      const overrideBundle = makeTempDir('pharos-override-bundle-');
+      writeFileSync(join(overrideBundle, 'SKILL.md'), '# Override Skill\n');
+      writeFileSync(join(overrideBundle, 'override-only.md'), '# Override Only\n');
+      mkdirSync(join(lockedLegacyHome, '.gemini', 'config'), { recursive: true });
+      const lockedSkillDir = join(lockedLegacyHome, '.claude', 'skills', 'pharos-reporter');
+      mkdirSync(lockedSkillDir, { recursive: true });
+      writeFileSync(join(lockedSkillDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+      const lockedOverrideFile = join(lockedSkillDir, 'override-only.md');
+      writeFileSync(lockedOverrideFile, '# Override Only\n');
+      chmodSync(lockedOverrideFile, 0o000);
+      try {
+        // Install fails upfront before mutating Antigravity
+        expect(() =>
+          runSetupCommand({
+            userHome: lockedLegacyHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: overrideBundle,
+          }),
+        ).toThrow();
+        expect(
+          existsSync(join(lockedLegacyHome, '.gemini', 'config', 'plugins', 'pharos')),
+        ).toBe(false);
+
+        // Install Antigravity alone, then multi-client uninstall must fail upfront WITHOUT removing Antigravity!
+        runSetupCommand({
+          userHome: lockedLegacyHome,
+          agents: ['antigravity'],
+          skillSourceDir: overrideBundle,
+        });
+        expect(() =>
+          runSetupCommand({
+            userHome: lockedLegacyHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: overrideBundle,
+            uninstall: true,
+          }),
+        ).toThrow();
+        expect(
+          existsSync(join(lockedLegacyHome, '.gemini', 'config', 'plugins', 'pharos', 'plugin.json')),
+        ).toBe(true);
+      } finally {
+        chmodSync(lockedOverrideFile, 0o600);
+      }
+
+      // Unreadable Cursor pharos.mdc aborts upfront BEFORE mutating earlier clients
+      const lockedCursorHome = makeTempDir('pharos-locked-cursor-rule-');
+      mkdirSync(join(lockedCursorHome, '.gemini', 'config'), { recursive: true });
+      mkdirSync(join(lockedCursorHome, '.cursor', 'rules'), { recursive: true });
+      const lockedRule = join(lockedCursorHome, '.cursor', 'rules', 'pharos.mdc');
+      writeFileSync(lockedRule, '# locked\n');
+      chmodSync(lockedRule, 0o000);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: lockedCursorHome,
+            agents: ['antigravity', 'cursor'],
+            skillSourceDir: skillDir,
+          }),
+        ).toThrow();
+        expect(
+          existsSync(join(lockedCursorHome, '.gemini', 'config', 'plugins', 'pharos')),
+        ).toBe(false);
+      } finally {
+        chmodSync(lockedRule, 0o600);
+      }
+
+      // Read-only (0444) tracked managed SKILL.md updates cleanly via atomic replacement
+      const roSkillHome = makeTempDir('pharos-ro-skill-update-');
+      mkdirSync(join(roSkillHome, '.claude'), { recursive: true });
+      runSetupCommand({
+        userHome: roSkillHome,
+        agents: ['claude'],
+        skillSourceDir: overrideBundle,
+      });
+      const roSkillMd = join(roSkillHome, '.claude', 'skills', 'pharos-reporter', 'SKILL.md');
+      chmodSync(roSkillMd, 0o444);
+      writeFileSync(join(overrideBundle, 'SKILL.md'), '# Override Skill v2\n');
+      runSetupCommand({
+        userHome: roSkillHome,
+        agents: ['claude'],
+        skillSourceDir: overrideBundle,
+      });
+      expect(readFileSync(roSkillMd, 'utf8')).toBe('# Override Skill v2\n');
+
+      // Read-only (0555) managed skill directory fails upfront on BOTH dry-run and live install/uninstall BEFORE mutating Antigravity!
+      const roDirHome = makeTempDir('pharos-ro-skill-dir-');
+      mkdirSync(join(roDirHome, '.gemini', 'config'), { recursive: true });
+      mkdirSync(join(roDirHome, '.claude'), { recursive: true });
+      runSetupCommand({
+        userHome: roDirHome,
+        agents: ['claude'],
+        skillSourceDir: overrideBundle,
+      });
+      const lockedClaudeSkillDir = join(roDirHome, '.claude', 'skills', 'pharos-reporter');
+      chmodSync(lockedClaudeSkillDir, 0o555);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: roDirHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: overrideBundle,
+            dryRun: true,
+          }),
+        ).toThrow();
+        expect(() =>
+          runSetupCommand({
+            userHome: roDirHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: overrideBundle,
+          }),
+        ).toThrow();
+        expect(existsSync(join(roDirHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+
+        // Install Antigravity alone, then multi-client uninstall aborts upfront WITHOUT removing Antigravity!
+        runSetupCommand({
+          userHome: roDirHome,
+          agents: ['antigravity'],
+          skillSourceDir: overrideBundle,
+        });
+        expect(() =>
+          runSetupCommand({
+            userHome: roDirHome,
+            agents: ['antigravity', 'claude'],
+            uninstall: true,
+            dryRun: true,
+          }),
+        ).toThrow();
+        expect(() =>
+          runSetupCommand({
+            userHome: roDirHome,
+            agents: ['antigravity', 'claude'],
+            uninstall: true,
+          }),
+        ).toThrow();
+        expect(
+          existsSync(join(roDirHome, '.gemini', 'config', 'plugins', 'pharos', 'plugin.json')),
+        ).toBe(true);
+      } finally {
+        chmodSync(lockedClaudeSkillDir, 0o700);
+      }
+
+      // 0555 Claude hooks directory with missing script fails upfront BEFORE mutating Antigravity!
+      const roHooksHome = makeTempDir('pharos-ro-hooks-dir-');
+      mkdirSync(join(roHooksHome, '.gemini', 'config'), { recursive: true });
+      const lockedHooksDir = join(roHooksHome, '.claude', 'hooks');
+      mkdirSync(lockedHooksDir, { recursive: true });
+      chmodSync(lockedHooksDir, 0o555);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: roHooksHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: overrideBundle,
+            dryRun: true,
+          }),
+        ).toThrow();
+        expect(() =>
+          runSetupCommand({
+            userHome: roHooksHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: overrideBundle,
+          }),
+        ).toThrow();
+        expect(existsSync(join(roHooksHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+      } finally {
+        chmodSync(lockedHooksDir, 0o700);
+      }
+
+      // 0300 (write+search without read) managed skill dir fails upfront BEFORE deleting files or markers on uninstall!
+      const noReadSkillHome = makeTempDir('pharos-noread-skill-dir-');
+      mkdirSync(join(noReadSkillHome, '.claude'), { recursive: true });
+      runSetupCommand({
+        userHome: noReadSkillHome,
+        agents: ['claude'],
+        skillSourceDir: overrideBundle,
+      });
+      const noReadSkillDir = join(noReadSkillHome, '.claude', 'skills', 'pharos-reporter');
+      chmodSync(noReadSkillDir, 0o300);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: noReadSkillHome,
+            agents: ['claude'],
+            uninstall: true,
+          }),
+        ).toThrow();
+      } finally {
+        chmodSync(noReadSkillDir, 0o700);
+      }
+      expect(existsSync(join(noReadSkillDir, 'SKILL.md'))).toBe(true);
+      expect(existsSync(join(noReadSkillDir, '.pharos-managed'))).toBe(true);
+
+      // Uninstalling ONLY Codex while Cursor still uses the shared skill succeeds even if the retained shared skill dir is 0555!
+      const retainedSharedHome = makeTempDir('pharos-retained-shared-ro-');
+      mkdirSync(join(retainedSharedHome, '.codex'), { recursive: true });
+      mkdirSync(join(retainedSharedHome, '.cursor'), { recursive: true });
+      runSetupCommand({
+        userHome: retainedSharedHome,
+        agents: ['codex', 'cursor'],
+        skillSourceDir: overrideBundle,
+      });
+      const retainedSharedDir = join(retainedSharedHome, '.agents', 'skills', 'pharos-reporter');
+      chmodSync(retainedSharedDir, 0o555);
+      try {
+        const codexOnlyUn = runSetupCommand({
+          userHome: retainedSharedHome,
+          agents: ['codex'],
+          uninstall: true,
+        });
+        expect(codexOnlyUn.actions.find((a) => a.path === retainedSharedDir)?.action).toBe('preserve');
+      } finally {
+        chmodSync(retainedSharedDir, 0o700);
+      }
+    }
+
+    // 11. Manifest round-trips filenames with leading/trailing spaces verbatim AND atomic copy succeeds on 240-byte filenames
+    const spaceNameHome = makeTempDir('pharos-manifest-space-');
+    const spaceBundle = makeTempDir('pharos-space-bundle-');
+    const longFilename = `${'a'.repeat(237)}.md`;
+    expect(Buffer.byteLength(longFilename, 'utf8')).toBe(240);
+    writeFileSync(join(spaceBundle, 'SKILL.md'), '# Space Skill\n');
+    writeFileSync(join(spaceBundle, ' notes.md'), '# Bundled leading-space file\n');
+    writeFileSync(join(spaceBundle, longFilename), '# Long filename skill asset\n');
+    mkdirSync(join(spaceNameHome, '.claude'), { recursive: true });
+    runSetupCommand({
+      userHome: spaceNameHome,
+      agents: ['claude'],
+      skillSourceDir: spaceBundle,
+    });
+    const spaceSkillDir = join(spaceNameHome, '.claude', 'skills', 'pharos-reporter');
+    expect(readFileSync(join(spaceSkillDir, longFilename), 'utf8')).toBe(
+      '# Long filename skill asset\n',
+    );
+    writeFileSync(join(spaceSkillDir, 'notes.md'), '# User untracked file\n');
+    runSetupCommand({
+      userHome: spaceNameHome,
+      agents: ['claude'],
+      uninstall: true,
+    });
+    expect(existsSync(join(spaceSkillDir, ' notes.md'))).toBe(false);
+    expect(existsSync(join(spaceSkillDir, longFilename))).toBe(false);
+    expect(readFileSync(join(spaceSkillDir, 'notes.md'), 'utf8')).toBe('# User untracked file\n');
+
+    // 10. Antigravity hook repair (dry-run + live create + outdated update + nudge script),
+    //     untracked user symlink uninstall parity + clean reinstall preservation,
+    //     and Claude disableAllHooks: true health!
+    const parityExtrasHome = makeTempDir('pharos-parity-extras-');
+    const externalNoteDir = makeTempDir('pharos-ext-note-');
+    const externalNote = join(externalNoteDir, 'note.md');
+    writeFileSync(externalNote, '# linked note\n');
+    mkdirSync(join(parityExtrasHome, '.gemini', 'config'), { recursive: true });
+    runSetupCommand({
+      userHome: parityExtrasHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    const extraPluginDir = join(parityExtrasHome, '.gemini', 'config', 'plugins', 'pharos');
+    const extraSkillDir = join(extraPluginDir, 'skills', 'pharos-reporter');
+    const extraSessionScript = join(extraPluginDir, 'hooks', 'session-orient.mjs');
+    const extraNudgeScript = join(extraPluginDir, 'hooks', 'report-nudge.mjs');
+
+    // Delete managed session script & downgrade managed nudge script while hooks.json stays canonical
+    rmSync(extraSessionScript);
+    writeFileSync(extraNudgeScript, '#!/usr/bin/env node\n// pharos-managed-hook\n// outdated\n');
+    const repairDry = runSetupCommand({
+      userHome: parityExtrasHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+      dryRun: true,
+    });
+    expect(repairDry.actions.find((a) => a.path === extraSessionScript)?.action).toBe('create');
+    expect(repairDry.actions.find((a) => a.path === extraNudgeScript)?.action).toBe('update');
+    expect(existsSync(extraSessionScript)).toBe(false);
+
+    const repairLive = runSetupCommand({
+      userHome: parityExtrasHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(repairLive.actions.find((a) => a.path === extraSessionScript)?.action).toBe('create');
+    expect(repairLive.actions.find((a) => a.path === extraNudgeScript)?.action).toBe('update');
+    expect(existsSync(extraSessionScript)).toBe(true);
+    expect(readFileSync(extraNudgeScript, 'utf8')).toContain('pharos:publish_document');
+
+    // Add an untracked user symlink inside skill dir -> BOTH --dry-run and live uninstall preserve dirs,
+    // AND subsequent reinstall preserves the user-owned folder without throwing on the symlink!
+    symlinkSync(externalNote, join(extraSkillDir, 'my-link.md'));
+    const symDry = runSetupCommand({
+      userHome: parityExtrasHome,
+      agents: ['antigravity'],
+      uninstall: true,
+      dryRun: true,
+    });
+    expect(symDry.actions.find((a) => a.path === extraSkillDir)?.action).toBe('preserve');
+    expect(symDry.actions.find((a) => a.path === extraPluginDir)?.action).toBe('preserve');
+    const symLive = runSetupCommand({
+      userHome: parityExtrasHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(symLive.actions.find((a) => a.path === extraSkillDir)?.action).toBe('preserve');
+    expect(symLive.actions.find((a) => a.path === extraPluginDir)?.action).toBe('preserve');
+
+    const symReinstall = runSetupCommand({
+      userHome: parityExtrasHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(symReinstall.actions.find((a) => a.path === extraPluginDir)?.action).toBe('preserve');
+    expect(existsSync(join(extraSkillDir, 'my-link.md'))).toBe(true);
+
+    // Claude settings.json with disableAllHooks: true reports 'disabled' even when startup hook & script are present
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        disableAllHooks: true,
+        hooks: {
+          SessionStart: [
+            {
+              matcher: 'startup',
+              hooks: [{ type: 'command', command: formatShellNodeCommand(scriptPath), timeout: 5 }],
+            },
+          ],
+        },
+      }),
+    );
+    expect(inspectLocalAgentSetup(matcherHome).hooks.claude?.status).toBe('disabled');
+  });
+
+  it('prevalidates hook/config/rule dir writability conditionally and handles case-only skill asset renames cleanly', () => {
+    // 1. Case-only skill asset rename (guide.md -> Guide.md) upgrades cleanly without untracked collision or stale deletion
+    const bundleV1 = makeTempDir('pharos-case-v1-');
+    writeFileSync(join(bundleV1, 'SKILL.md'), '# Skill v1\n');
+    writeFileSync(join(bundleV1, 'guide.md'), '# Lowercase guide v1\n');
+
+    const bundleV2 = makeTempDir('pharos-case-v2-');
+    writeFileSync(join(bundleV2, 'SKILL.md'), '# Skill v2\n');
+    writeFileSync(join(bundleV2, 'Guide.md'), '# Uppercase Guide v2\n');
+
+    const caseHome = makeTempDir('pharos-case-home-');
+    mkdirSync(join(caseHome, '.claude'), { recursive: true });
+    runSetupCommand({
+      userHome: caseHome,
+      agents: ['claude'],
+      skillSourceDir: bundleV1,
+    });
+    const caseSkillDir = join(caseHome, '.claude', 'skills', 'pharos-reporter');
+    expect(readFileSync(join(caseSkillDir, 'guide.md'), 'utf8')).toBe('# Lowercase guide v1\n');
+    // Untracked user file must remain untouched across the case-only rename upgrade
+    writeFileSync(join(caseSkillDir, 'user-note.md'), '# Keep me\n');
+
+    // Dry-run upgrade must NOT misreport Guide.md as an untracked collision
+    const caseDry = runSetupCommand({
+      userHome: caseHome,
+      agents: ['claude'],
+      skillSourceDir: bundleV2,
+      dryRun: true,
+    });
+    expect(
+      caseDry.actions.some(
+        (a) => a.action === 'preserve' && a.detail.includes('untracked user file'),
+      ),
+    ).toBe(false);
+
+    // Live upgrade writes Guide.md with new content, skips deleting it during stale cleanup, and records Guide.md in manifest
+    const caseLive = runSetupCommand({
+      userHome: caseHome,
+      agents: ['claude'],
+      skillSourceDir: bundleV2,
+    });
+    expect(
+      caseLive.actions.some(
+        (a) => a.action === 'preserve' && a.detail.includes('untracked user file'),
+      ),
+    ).toBe(false);
+    expect(readdirSync(caseSkillDir)).toContain('Guide.md');
+    expect(readFileSync(join(caseSkillDir, 'Guide.md'), 'utf8')).toBe('# Uppercase Guide v2\n');
+    expect(readFileSync(join(caseSkillDir, 'user-note.md'), 'utf8')).toBe('# Keep me\n');
+    const updatedManifest = readFileSync(join(caseSkillDir, '.pharos-managed'), 'utf8');
+    expect(updatedManifest).toContain('managed-file: Guide.md');
+    expect(updatedManifest).not.toContain('managed-file: guide.md');
+
+    // Uninstall removes Guide.md cleanly while keeping user-note.md
+    runSetupCommand({
+      userHome: caseHome,
+      agents: ['claude'],
+      uninstall: true,
+    });
+    expect(readdirSync(caseSkillDir)).toEqual(['user-note.md']);
+
+    // 1b. Hard-linked distinct filenames on case-sensitive filesystems are NOT treated as case-folded aliases
+    const aliasProbeDir = makeTempDir('pharos-alias-probe-');
+    writeFileSync(join(aliasProbeDir, 'guide.md'), '# original\n');
+    const isCaseInsensitiveFs = existsSync(join(aliasProbeDir, 'GUIDE.MD'));
+    if (!isCaseInsensitiveFs) {
+      linkSync(join(aliasProbeDir, 'guide.md'), join(aliasProbeDir, 'Guide.md'));
+      expect(
+        isCaseFoldedAlias(
+          aliasProbeDir,
+          'Guide.md',
+          'guide.md',
+          join(aliasProbeDir, 'Guide.md'),
+          join(aliasProbeDir, 'guide.md'),
+        ),
+      ).toBe(false);
+    } else {
+      expect(
+        isCaseFoldedAlias(
+          aliasProbeDir,
+          'Guide.md',
+          'guide.md',
+          join(aliasProbeDir, 'Guide.md'),
+          join(aliasProbeDir, 'guide.md'),
+        ),
+      ).toBe(true);
+    }
+    linkSync(join(aliasProbeDir, 'guide.md'), join(aliasProbeDir, 'other.md'));
+    expect(
+      isCaseFoldedAlias(
+        aliasProbeDir,
+        'other.md',
+        'guide.md',
+        join(aliasProbeDir, 'other.md'),
+        join(aliasProbeDir, 'guide.md'),
+      ),
+    ).toBe(false);
+    // On case-insensitive FS, incoming Other.md resolves to untracked hardlink other.md, NEVER managed guide.md,
+    // while GUIDE.md (physical) still aliases guide.md <-> Guide.md even alongside hardlink other.md!
+    expect(
+      isCaseFoldedAlias(
+        aliasProbeDir,
+        'Other.md',
+        'guide.md',
+        join(aliasProbeDir, 'Other.md'),
+        join(aliasProbeDir, 'guide.md'),
+      ),
+    ).toBe(false);
+    if (isCaseInsensitiveFs) {
+      const upperProbeDir = makeTempDir('pharos-upper-hardlink-probe-');
+      writeFileSync(join(upperProbeDir, 'GUIDE.md'), '# upper disk spelling\n');
+      linkSync(join(upperProbeDir, 'GUIDE.md'), join(upperProbeDir, 'other.md'));
+      expect(
+        isCaseFoldedAlias(
+          upperProbeDir,
+          'Guide.md',
+          'guide.md',
+          join(upperProbeDir, 'Guide.md'),
+          join(upperProbeDir, 'guide.md'),
+        ),
+      ).toBe(true);
+      expect(
+        isCaseFoldedAlias(
+          upperProbeDir,
+          'Other.md',
+          'guide.md',
+          join(upperProbeDir, 'Other.md'),
+          join(upperProbeDir, 'guide.md'),
+        ),
+      ).toBe(false);
+      // Fullwidth compatibility lookalike hardlink ('ｇuide.md') must NOT collide with 'guide.md' <-> 'Guide.md'
+      linkSync(join(upperProbeDir, 'GUIDE.md'), join(upperProbeDir, '\uff47uide.md'));
+      expect(
+        isCaseFoldedAlias(
+          upperProbeDir,
+          'Guide.md',
+          'guide.md',
+          join(upperProbeDir, 'Guide.md'),
+          join(upperProbeDir, 'guide.md'),
+        ),
+      ).toBe(true);
+      expect(
+        isCaseFoldedAlias(
+          upperProbeDir,
+          '\uff47uide.md',
+          'guide.md',
+          join(upperProbeDir, '\uff47uide.md'),
+          join(upperProbeDir, 'guide.md'),
+        ),
+      ).toBe(false);
+    }
+
+    // 1c. Directory-only case rename round-trip (docs/a.md -> Docs/a.md -> docs/a.md) AND uninstall
+    //     when manifest casing (Docs/a.md) differs from on-disk casing (docs/a.md)
+    const dirCaseV1 = makeTempDir('pharos-dircase-v1-');
+    mkdirSync(join(dirCaseV1, 'docs'), { recursive: true });
+    writeFileSync(join(dirCaseV1, 'SKILL.md'), '# Skill v1\n');
+    writeFileSync(join(dirCaseV1, 'docs', 'a.md'), '# v1\n');
+    writeFileSync(join(dirCaseV1, '..notes.md'), '# double-dot prefix asset\n');
+
+    const dirCaseV2 = makeTempDir('pharos-dircase-v2-');
+    mkdirSync(join(dirCaseV2, 'Docs'), { recursive: true });
+    writeFileSync(join(dirCaseV2, 'SKILL.md'), '# Skill v2\n');
+    writeFileSync(join(dirCaseV2, 'Docs', 'a.md'), '# v2\n');
+    writeFileSync(join(dirCaseV2, '..notes.md'), '# double-dot prefix asset v2\n');
+
+    const dirCaseV3 = makeTempDir('pharos-dircase-v3-');
+    mkdirSync(join(dirCaseV3, 'docs'), { recursive: true });
+    writeFileSync(join(dirCaseV3, 'SKILL.md'), '# Skill v3\n');
+    writeFileSync(join(dirCaseV3, 'docs', 'a.md'), '# v3\n');
+    writeFileSync(join(dirCaseV3, '..notes.md'), '# double-dot prefix asset v3\n');
+
+    const dirCaseHome = makeTempDir('pharos-dircase-home-');
+    mkdirSync(join(dirCaseHome, '.claude'), { recursive: true });
+    runSetupCommand({ userHome: dirCaseHome, agents: ['claude'], skillSourceDir: dirCaseV1 });
+    // Upgrade 1: docs/a.md -> Docs/a.md (manifest now says Docs/a.md while disk may still be docs/)
+    runSetupCommand({ userHome: dirCaseHome, agents: ['claude'], skillSourceDir: dirCaseV2 });
+    const dirCaseSkillDir = join(dirCaseHome, '.claude', 'skills', 'pharos-reporter');
+    expect(readFileSync(join(dirCaseSkillDir, 'Docs', 'a.md'), 'utf8')).toBe('# v2\n');
+
+    // Dry-run uninstall when manifest says Docs/a.md must still predict 'remove' (exact on-disk canonical match)
+    const dirCaseDryUn = runSetupCommand({
+      userHome: dirCaseHome,
+      agents: ['claude'],
+      uninstall: true,
+      dryRun: true,
+    });
+    expect(dirCaseDryUn.actions.find((a) => a.path === dirCaseSkillDir)?.action).toBe('remove');
+
+    // Read-only parent (~/.claude/skills) must be rejected upfront BEFORE deleting managed files even when manifest casing differs from disk
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const skillsParent = join(dirCaseHome, '.claude', 'skills');
+      chmodSync(skillsParent, 0o555);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: dirCaseHome,
+            agents: ['claude'],
+            uninstall: true,
+          }),
+        ).toThrow(/EACCES|permission denied/i);
+        expect(existsSync(join(dirCaseSkillDir, 'Docs', 'a.md'))).toBe(true);
+        expect(existsSync(join(dirCaseSkillDir, '.pharos-managed'))).toBe(true);
+      } finally {
+        chmodSync(skillsParent, 0o755);
+      }
+    }
+
+    // Upgrade 2: Docs/a.md -> docs/a.md must update cleanly without skipping or deleting a.md during stale cleanup!
+    const roundTripRes = runSetupCommand({
+      userHome: dirCaseHome,
+      agents: ['claude'],
+      skillSourceDir: dirCaseV3,
+    });
+    expect(
+      roundTripRes.actions.some(
+        (a) => a.action === 'preserve' && a.detail.includes('untracked user file'),
+      ),
+    ).toBe(false);
+    expect(readFileSync(join(dirCaseSkillDir, 'docs', 'a.md'), 'utf8')).toBe('# v3\n');
+
+    // Live uninstall cleans up completely
+    runSetupCommand({ userHome: dirCaseHome, agents: ['claude'], uninstall: true });
+    expect(existsSync(dirCaseSkillDir)).toBe(false);
+
+    // POSIX permission prevalidation regressions (non-root only)
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      // 2. Read-only (0555) Claude hooks/ fails upfront on --no-hook AND --uninstall (dry-run & live) before mutating earlier clients
+      const permHome = makeTempDir('pharos-perm-preval-');
+      mkdirSync(join(permHome, '.gemini', 'config'), { recursive: true });
+      mkdirSync(join(permHome, '.claude'), { recursive: true });
+      runSetupCommand({
+        userHome: permHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: skillDir,
+      });
+      const agyPluginDir = join(permHome, '.gemini', 'config', 'plugins', 'pharos');
+      const agyHooksDir = join(agyPluginDir, 'hooks');
+      const agyRulesDir = join(agyPluginDir, 'rules');
+      const claudeDir = join(permHome, '.claude');
+      const claudeHooksDir = join(claudeDir, 'hooks');
+      const claudeSkillDir = join(claudeDir, 'skills', 'pharos-reporter');
+
+      // 2a. Reinstalling Antigravity when both hook scripts are already up to date and hooks/ is 0555 SUCCEEDS cleanly!
+      chmodSync(agyHooksDir, 0o555);
+      try {
+        const roAgyHookInstall = runSetupCommand({
+          userHome: permHome,
+          agents: ['antigravity'],
+          skillSourceDir: skillDir,
+        });
+        expect(
+          roAgyHookInstall.actions.find((a) => a.path === join(agyPluginDir, 'hooks.json'))
+            ?.action,
+        ).toBe('preserve');
+        expect(existsSync(join(agyHooksDir, 'session-orient.mjs'))).toBe(true);
+      } finally {
+        chmodSync(agyHooksDir, 0o755);
+      }
+
+      // 2b. 0555 Claude hooks/ rejects BOTH --no-hook AND --uninstall (dry-run & live) upfront before mutating Antigravity or Claude skill!
+      chmodSync(claudeHooksDir, 0o555);
+      try {
+        for (const dryRun of [true, false]) {
+          expect(() =>
+            runSetupCommand({
+              userHome: permHome,
+              agents: ['antigravity', 'claude'],
+              skillSourceDir: skillDir,
+              includeHook: false,
+              dryRun,
+            }),
+          ).toThrow(/EACCES|permission denied/i);
+          expect(() =>
+            runSetupCommand({
+              userHome: permHome,
+              agents: ['antigravity', 'claude'],
+              uninstall: true,
+              dryRun,
+            }),
+          ).toThrow(/EACCES|permission denied/i);
+        }
+        // Neither Antigravity nor Claude skill was touched
+        expect(existsSync(join(agyHooksDir, 'session-orient.mjs'))).toBe(true);
+        expect(existsSync(join(claudeSkillDir, 'SKILL.md'))).toBe(true);
+      } finally {
+        chmodSync(claudeHooksDir, 0o755);
+      }
+
+      // 2c. 0555 Antigravity rules/ rejects --uninstall (dry-run & live) upfront before deleting hooks or skill!
+      chmodSync(agyRulesDir, 0o555);
+      try {
+        for (const dryRun of [true, false]) {
+          expect(() =>
+            runSetupCommand({
+              userHome: permHome,
+              agents: ['antigravity'],
+              uninstall: true,
+              dryRun,
+            }),
+          ).toThrow(/EACCES|permission denied/i);
+        }
+        expect(existsSync(join(agyHooksDir, 'session-orient.mjs'))).toBe(true);
+        expect(existsSync(join(agyPluginDir, 'skills', 'pharos-reporter', 'SKILL.md'))).toBe(true);
+      } finally {
+        chmodSync(agyRulesDir, 0o755);
+      }
+
+      // 2d. 0555 ~/.claude rejects install upfront when settings.json needs creating (dry-run & live) before mutating Antigravity!
+      rmSync(join(claudeDir, 'settings.json'));
+      chmodSync(claudeDir, 0o555);
+      try {
+        // First wipe Antigravity plugin dir so we can confirm it stays uncreated when claude prevalidation fails
+        rmSync(agyPluginDir, { recursive: true, force: true });
+        for (const dryRun of [true, false]) {
+          expect(() =>
+            runSetupCommand({
+              userHome: permHome,
+              agents: ['antigravity', 'claude'],
+              skillSourceDir: skillDir,
+              dryRun,
+            }),
+          ).toThrow(/EACCES|permission denied/i);
+        }
+        expect(existsSync(agyPluginDir)).toBe(false);
+      } finally {
+        chmodSync(claudeDir, 0o755);
+      }
+
+      // 2e. 0555 plugins/ parent allows Antigravity uninstall when user files keep pharos/ intact,
+      //     and still rejects upfront when pharos/ is clean stock and would be removed!
+      const roParentHome = makeTempDir('pharos-ro-parent-uninstall-');
+      mkdirSync(join(roParentHome, '.gemini', 'config'), { recursive: true });
+      runSetupCommand({
+        userHome: roParentHome,
+        agents: ['antigravity'],
+        skillSourceDir: skillDir,
+      });
+      const roPluginsParent = join(roParentHome, '.gemini', 'config', 'plugins');
+      const roPluginDir = join(roPluginsParent, 'pharos');
+
+      // Clean stock install: 0555 plugins/ rejects uninstall (dry-run & live) upfront without deleting managed files
+      chmodSync(roPluginsParent, 0o555);
+      try {
+        for (const dryRun of [true, false]) {
+          expect(() =>
+            runSetupCommand({
+              userHome: roParentHome,
+              agents: ['antigravity'],
+              uninstall: true,
+              dryRun,
+            }),
+          ).toThrow(/EACCES|permission denied/i);
+        }
+        expect(existsSync(join(roPluginDir, 'plugin.json'))).toBe(true);
+      } finally {
+        chmodSync(roPluginsParent, 0o755);
+      }
+
+      // With a user-owned file keeping pharos/ alive: 0555 plugins/ SUCCEEDS and preserves user-keep.txt!
+      writeFileSync(join(roPluginDir, 'user-keep.txt'), 'keep me\n');
+      chmodSync(roPluginsParent, 0o555);
+      try {
+        const preservedRes = runSetupCommand({
+          userHome: roParentHome,
+          agents: ['antigravity'],
+          uninstall: true,
+        });
+        expect(preservedRes.actions.find((a) => a.path === roPluginDir)?.action).toBe('preserve');
+        expect(existsSync(join(roPluginDir, 'plugin.json'))).toBe(false);
+        expect(readFileSync(join(roPluginDir, 'user-keep.txt'), 'utf8')).toBe('keep me\n');
+      } finally {
+        chmodSync(roPluginsParent, 0o755);
+      }
+    }
   });
 });

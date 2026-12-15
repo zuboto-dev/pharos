@@ -1,11 +1,19 @@
 ---
 name: pharos-reporter
-description: Publish visual progress updates, bespoke self-contained HTML/SVG reports, attached local reference files, and structured decision cards to a local Pharos v2 workspace via its 7-tool MCP server. Use when checking Pharos report requests, updating project milestones/blockers, publishing visual briefs, or posting owner decisions.
+description: Proactively orient sessions, track project milestones and blockers, publish calm visual HTML/SVG reports, attach reference files, and surface owner decisions in Pharos via its 7-tool MCP server. Use automatically once Pharos is connected whenever doing substantive multi-step work, completing research/audits/plans/milestones, or facing a choice that needs owner input.
 ---
 
 # Pharos v2 Reporter Skill
 
 Pharos v2 is a calm, desktop-first progress viewer and organized report library for non-technical builders. Agents communicate with Pharos **exclusively** through its local 7-tool MCP server — never via rendered Markdown walls or developer jargon.
+
+## 0. Proactive Session Rhythm (Once Connected)
+
+Do not wait for the owner to remind you to use Pharos once the `pharos` MCP server is connected:
+
+- **Orient at session start:** When beginning substantive multi-step work (feature, audit, research, plan, or project check-in), call `list_projects` and `list_inbox` once to map to the right project and catch owner answers, open requests, or ready tasks.
+- **Keep milestones live:** Claim active tasks with `upsert_progress`, update blockers or new phases as work evolves, and mark completed milestones `done` with concise `outcomes`.
+- **Deliver outcomes & choices in Pharos:** Publish research, audits, plans, scorecards, and milestone recaps via `publish_document`, attach key source artifacts via `attach_file`, and post owner trade-offs via `ask_decision` instead of burying them in chat. Skip Pharos noise for trivial one-off Q&A or tiny single-line edits.
 
 ## 1. Connecting to Pharos v2 MCP
 

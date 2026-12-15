@@ -415,7 +415,7 @@ export function formatCliHelp(version = readServerPackageVersion()): string {
     '      --token <secret>            For `setup`: optional Bearer token header (never printed)',
     '      --project <id>              For `setup`: anchor a workspace AGENTS.md to a Pharos project ID',
     '      --dir <path>                For `setup`: workspace directory for --project (default: cwd)',
-    '      --no-hook                   For `setup`: skip Antigravity local-report reminder hook',
+    '      --no-hook                   For `setup`: skip Antigravity and Claude Code proactive hooks',
     '      --dry-run                   For `setup`: print planned changes without modifying files',
     '      --uninstall                 For `setup`: remove Pharos-managed rules, skills, and plugins',
     '  -v, --version                   Print the Pharos version',

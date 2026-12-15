@@ -104,25 +104,38 @@ export const PHAROS_MOTION_STYLE = `<style ${PHAROS_MOTION_STYLE_MARKER}>
 :where(.pharos-mo-img-wrap){margin-top:4px;border:1px solid var(--mo-rule);background:var(--mo-surface);max-height:220px;overflow:hidden}
 :where(.pharos-mo-img-wrap img){display:block;width:100%;max-height:220px;object-fit:contain}
 :where(.pharos-mo-caption){margin-top:auto;padding-top:10px;border-top:1px solid var(--mo-rule);font-size:12.5px;line-height:1.45;color:var(--mo-mute);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-:where(.pharos-mo-progress){height:3px;width:100%;background:var(--mo-rule);position:relative;overflow:hidden}
+:where(.pharos-mo-progress){height:2px;width:100%;background:var(--mo-rule);position:relative;overflow:hidden}
 :where(.pharos-mo-progress-fill){height:100%;width:0;background:var(--mo-accent);transition:width .12s linear}
-:where(.pharos-mo-ctrl){display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--mo-rule);background:var(--mo-surface)}
-:where(.pharos-mo-btn){appearance:none;display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 10px;font-family:var(--mo-sans);font-size:12px;font-weight:600;color:var(--mo-ink);background:var(--mo-bg);border:1px solid var(--mo-border);border-radius:2px;cursor:pointer}
-:where(.pharos-mo-btn:hover){border-color:var(--mo-ink)}
+:where(.pharos-mo-ctrl){display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:8px 14px;border-top:1px solid var(--mo-rule);background:var(--mo-surface)}
+:where(.pharos-mo-btn){appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:5px;height:28px;padding:0 10px;font-family:var(--mo-sans);font-size:12px;font-weight:400;color:var(--mo-mute);background:transparent;border:1px solid transparent;border-radius:2px;cursor:pointer;transition:color .12s ease,border-color .12s ease,background-color .12s ease}
+:where(.pharos-mo-btn:hover){color:var(--mo-ink);border-color:var(--mo-border);background:var(--mo-bg)}
 :where(.pharos-mo-btn:focus-visible){outline:2px solid var(--mo-accent);outline-offset:1px}
-:where(.pharos-mo-btn[data-mo-playing="1"]){background:var(--mo-ink);color:var(--mo-bg);border-color:var(--mo-ink)}
+:where(.pharos-mo-btn[data-mo-toggle="1"]){min-width:64px;margin-right:4px;font-weight:600;color:var(--mo-bg);background:var(--mo-ink);border-color:var(--mo-ink)}
+:where(.pharos-mo-btn[data-mo-toggle="1"]:hover){opacity:.88;color:var(--mo-bg);background:var(--mo-ink);border-color:var(--mo-ink)}
+:where(.pharos-mo-btn[data-mo-toggle="1"][data-mo-playing="1"]){color:var(--mo-ink);background:var(--mo-bg);border-color:var(--mo-ink)}
 :where(.pharos-mo-time){font-size:12px;color:var(--mo-faint);font-variant-numeric:tabular-nums;margin-left:auto}
-:where(.pharos-mo-chapters){display:flex;flex-wrap:wrap;gap:6px;padding:8px 14px 10px;border-top:1px solid var(--mo-rule);background:var(--mo-bg)}
-:where(.pharos-mo-ch){appearance:none;display:inline-flex;align-items:center;gap:6px;padding:4px 9px;font-family:var(--mo-sans);font-size:12px;font-weight:600;color:var(--mo-mute);background:transparent;border:1px solid var(--mo-rule);border-radius:2px;cursor:pointer}
-:where(.pharos-mo-ch:hover){color:var(--mo-ink);border-color:var(--mo-border)}
-:where(.pharos-mo-ch[aria-current="step"]){color:var(--mo-bg);background:var(--mo-ink);border-color:var(--mo-ink)}
-:where(.pharos-mo-ch-t){font-weight:400;opacity:.75;font-variant-numeric:tabular-nums}
+:where(.pharos-mo-chapters){display:grid;grid-template-columns:minmax(0,1fr);gap:0;padding:0;border-top:1px solid var(--mo-rule);background:var(--mo-bg)}
+:where(.pharos-mo-chapters[data-mo-cols="2"]){grid-template-columns:repeat(2,minmax(0,1fr))}
+:where(.pharos-mo-ch){appearance:none;display:grid;grid-template-columns:24px minmax(0,1fr) auto;align-items:baseline;gap:8px;width:100%;padding:8px 14px;font-family:var(--mo-sans);font-size:13px;font-weight:400;line-height:1.4;text-align:left;color:var(--mo-mute);background:transparent;border:0;border-bottom:1px solid var(--mo-rule);border-radius:0;cursor:pointer;transition:background-color .12s ease,color .12s ease,box-shadow .12s ease}
+:where(.pharos-mo-chapters:not([data-mo-cols="2"]) .pharos-mo-ch:last-child){border-bottom:0}
+:where(.pharos-mo-chapters[data-mo-cols="2"] .pharos-mo-ch:nth-child(even)){border-left:1px solid var(--mo-rule)}
+:where(.pharos-mo-chapters[data-mo-cols="2"] .pharos-mo-ch:last-child),:where(.pharos-mo-chapters[data-mo-cols="2"] .pharos-mo-ch:nth-child(odd):nth-last-child(2)){border-bottom:0}
+:where(.pharos-mo-ch:hover){color:var(--mo-ink);background:var(--mo-surface)}
+:where(.pharos-mo-ch:focus-visible){outline:2px solid var(--mo-accent);outline-offset:-2px}
+:where(.pharos-mo-ch[aria-current="step"]){color:var(--mo-ink);font-weight:600;background:var(--mo-subtle);box-shadow:inset 2px 0 0 var(--mo-accent)}
+:where(.pharos-mo-ch-idx){font-size:11.5px;font-weight:600;color:var(--mo-faint);font-variant-numeric:tabular-nums}
+:where(.pharos-mo-ch[aria-current="step"] .pharos-mo-ch-idx){color:var(--mo-accent)}
+:where(.pharos-mo-ch-lab){min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:where(.pharos-mo-ch-t){font-size:12px;font-weight:400;color:var(--mo-faint);font-variant-numeric:tabular-nums;white-space:nowrap}
 :where(.pharos-mo-audio){display:none}
 @media (max-width:640px){
   :where(.pharos-mo-stage){padding:18px 16px;aspect-ratio:auto!important;min-height:240px}
   :where(.pharos-mo-compare){grid-template-columns:minmax(0,1fr)}
   :where(.pharos-mo-col){padding:10px 0;border-left:0;border-top:1px solid var(--mo-rule)}
   :where(.pharos-mo-col:first-child){border-top:0}
+  :where(.pharos-mo-chapters[data-mo-cols="2"]){grid-template-columns:minmax(0,1fr)}
+  :where(.pharos-mo-chapters[data-mo-cols="2"] .pharos-mo-ch:nth-child(even)){border-left:0}
+  :where(.pharos-mo-chapters[data-mo-cols="2"] .pharos-mo-ch:nth-child(odd):nth-last-child(2)){border-bottom:1px solid var(--mo-rule)}
 }
 @media (prefers-reduced-motion:reduce){
   :where(.pharos-mo-scene[data-mo-active="1"]){animation:none}
@@ -250,10 +263,12 @@ export function renderMotionBrief(typed: TypedMotionSpec, opts?: RenderMotionOpt
   const chaptersHtml = spec.scenes
     .map((sc, idx) => {
       const t = timings[idx]!;
+      const num = String(idx + 1).padStart(2, '0');
       const currentAttr = idx === 0 ? ' aria-current="step"' : '';
-      return `<button type="button" class="pharos-mo-ch" data-mo-jump="${idx}"${currentAttr}><span>${escapeXml(sc.label)}</span><span class="pharos-mo-ch-t">${formatClock(t.start)}</span></button>`;
+      return `<button type="button" class="pharos-mo-ch" data-mo-jump="${idx}"${currentAttr} title="${escapeXml(sc.label)}"><span class="pharos-mo-ch-idx">${num}</span><span class="pharos-mo-ch-lab">${escapeXml(sc.label)}</span><span class="pharos-mo-ch-t">${formatClock(t.start)}</span></button>`;
     })
     .join('');
+  const colsAttr = totalCount >= 6 ? ' data-mo-cols="2"' : '';
 
   const posterAttr = spec.posterFileId
     ? ` data-mo-poster="${escapeXml(`/api/files/${encodeURIComponent(spec.posterFileId)}/content`)}"`
@@ -279,7 +294,7 @@ export function renderMotionBrief(typed: TypedMotionSpec, opts?: RenderMotionOpt
     `<button type="button" class="pharos-mo-btn" data-mo-restart="1" aria-label="Restart motion brief">Restart</button>`,
     `<span class="pharos-mo-time" data-mo-time="1">0:00 / ${formatClock(totalSec)}</span>`,
     `</div>`,
-    `<div class="pharos-mo-chapters" role="group" aria-label="Motion scenes">${chaptersHtml}</div>`,
+    `<div class="pharos-mo-chapters"${colsAttr} role="group" aria-label="Motion scenes">${chaptersHtml}</div>`,
     audioHtml,
     `</div>`,
   ]

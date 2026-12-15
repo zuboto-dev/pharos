@@ -1,6 +1,6 @@
 # Pharos Report Style Guide
 
-A report is one self-contained HTML page that Pharos shows below its own top bar. The owner reads it the way you read a short magazine article: the point first, then one chart per point. Example to copy for the look: `examples/07-swiss-base-kit-report.html`; for a project check: `examples/03-project-check-report.html`.
+A report is one self-contained HTML page that Pharos shows below its own top bar. The owner reads it the way you read a short magazine article: the point first, then one chart per point — never a chronological "what I did" work log (see `references/WRITING-CRAFT.md` for executive writing craft and before/after rewrites). Example to copy for the look: `examples/07-swiss-base-kit-report.html`; for a project check: `examples/03-project-check-report.html`.
 
 ## 1. The first screen is a short abstract
 
@@ -55,6 +55,7 @@ Pharos injects a zero-specificity (`:where(.pharos-editorial ...)`) Swiss Base K
   - `<ol class="steps">` — clean `01`, `02`, `03` tabular numbered steps separated by hairline rules (no step-circle cards).
   - `.callout` — clean 1 px hairline bordered note on `--tint` with 2 px corners (optional `.warn`/`.slip` for owner action or `.danger` for blockers — never a thick left stripe).
   - `.honesty` — explicit evidence-limits box (`1px solid var(--ink)` top rule, hairline sides, muted body copy) for stating scope boundaries, assumptions, or what was not verified.
+  - `.refs` + `.refs-label` — compact, single-line-aligned flex strip for grouping 2+ clickable `button[data-file-id]` / `button[data-item-id]` references directly under a section or finding without jagged double-line wrapping.
 
 ### Small-Model Zero-CSS Fast Path
 
@@ -106,7 +107,7 @@ Pharos already shows the project, folder, certainty and date above every report.
 
 ## 9. Links back to Pharos
 
-- **Open a source file:** `<button type="button" data-file-id="file_x">Ledger.csv</button>` or `window.pharos.openFile('file_x')`. Place `data-file-id` citations inline beside the claims or figures they support rather than adding a redundant trailing "Sources" section at the bottom of the report.
+- **Open a source file:** `<button type="button" data-file-id="file_x">Ledger.csv</button>` or `window.pharos.openFile('file_x')`. Place single citations inline beside the claims or figures they support; when citing 2+ files together, group them in a compact `.refs` strip (`<div class="refs"><span class="refs-label">References</span><button type="button" data-file-id="file_a">Terms of Service</button><button type="button" data-file-id="file_b">Privacy Policy</button></div>`) so every chip stays single-line, baseline-aligned, and hover-titled rather than adding a redundant trailing "Sources" section at the bottom of the report.
 - **Explain a term in place (Pillar 3):** add `data-tip="Plain explanation"` and a short `data-explain="term"` (under 60 characters) to any unfamiliar word or phrase (for example, `<span data-tip="Your share of shared building costs" data-explain="Pro-Rata Share">Pro-Rata Share</span>`). Pharos automatically adds keyboard focus, a subtle dotted underline, and an in-place light/dark explanation popover on click or Enter. Prefer `<span data-tip="..." data-explain="...">` over `<abbr title="...">` so native browser `title` tooltips never compete with Pharos's popover. Never stuff the full explanation sentence into `data-explain`. For a full domain-learning report, copy `examples/04-domain-primer-report.html`.
 - Keep scripts small and plain (`querySelectorAll`, `dataset`). No frameworks.
 
@@ -298,6 +299,7 @@ Pharos integrates with the companion **Impulse** engine dynamically without pinn
 - Build via `pharos impulse build --input topic.json --out ./dist/video ...` (all flags pass through verbatim to the active Impulse version).
 - Upload `narration.mp3` (and optional `desktop_3up.jpg` poster plus any `media-spotlight` images) via `attach_file` + `PUT /api/files/<id>/content`, then run `pharos impulse embed --dir ./dist/video --audio-file-id <audioId> --poster-file-id <posterId> --asset-file-id hero_ui=<imgId> --title "..."` (repeatable `--asset-file-id key=<id>`, or pass `--audio-src` / `--asset-url key=/api/files/<id>/content` directly to `pharos impulse build`) or wrap `pharos_embed.json` in `<section class="sec" data-section="Video Walkthrough" data-pharos-impulse="1" data-pharos-poster="/api/files/<posterId>/content">`.
 - Pharos auto-links `DATA.audioSrc`, `DATA.assets`, and `data-pharos-poster` into `sourceFileIds`, signs all same-project media URLs inside the opaque report sandbox, passes `lintVisualReportHtml` with `0` warnings, and renders the poster + `Video` badge in Library.
+- **Unified Swiss player chrome (automatic):** Pharos automatically skins Impulse embeds (and optional semantic `data-pharos-player="impulse"` / `data-pharos-player-slot="stage|controls|play|rate|scrub|time|chapters|toolbar|meta|hud"` hooks) to match Motion Brief and Video Brief — flush hairline stage + transport rail (`Play`, hairline scrubber, tabular time, quiet `1x` speed + `Options` toggle), developer viewport/SFX/X-Ray/QA controls tucked inside a collapsed `Options` drawer by default, and a crisp hairline numbered section index (`01 Title`, switching to 2 columns at 6+ scenes on desktop) with layout bracket tags stripped from visible labels.
 
 ## 11d. Bespoke hand-coded interactive diagrams
 
@@ -355,7 +357,8 @@ It **warns** (still publishes, and returns `revisionNeeded: true` + `revisionGui
 - dark mode uses `[data-theme="dark"]` without `html.dark`;
 - `data-section` uses bare numbers (`"1"`, `"2"`) instead of readable titles;
 - `data-explain` holds a long sentence (> 60 chars) instead of putting the explanation in `data-tip`;
-- the layout has card soup (`5+` `.card` boxes), thick left-stripe rounded boxes, an `.eyebrow`/`.kicker` above `<h1>`, `5+` `.pill` badges, a rainbow chart palette (`5+` series vars, `5+` saturated colors with a legend, or `6+` saturated colors), numbered `.step-num` circle cards, a KPI ratio repeated inside `<h1>`, or an unbroken `<p>` paragraph over 180 words outside `<details>`.
+- the layout has card soup (`5+` `.card` boxes), thick left-stripe rounded boxes, an `.eyebrow`/`.kicker` above `<h1>`, `5+` `.pill` badges, a rainbow chart palette (`5+` series vars, `5+` saturated colors with a legend, or `6+` saturated colors), numbered `.step-num` circle cards, a KPI ratio repeated inside `<h1>`, or an unbroken `<p>` paragraph over 180 words outside `<details>`;
+- the report reads like a chronological activity log (`"Summary of work completed"` / `"What I did"` headline, `2+` diary sections like `"Files changed"` / `"Actions taken"`, or `4+` first-person `"I updated…"` / `"We edited…"` work-log bullets outside `<details>`) instead of a reader-first executive brief (see `references/WRITING-CRAFT.md`).
 
 ## 14. Boards on the map
 

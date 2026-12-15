@@ -569,4 +569,39 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
       args: ['build', '--input', 'topic.json', '--critic', 'agy', '--future-flag'],
     });
   });
+
+  it('normalizes Impulse v1.4 spaced-capitals vbadge CSS so wrapped embeds pass report linter with zero warnings', () => {
+    const v14Payload = {
+      mountId: 'impv14dm',
+      css: [
+        '.impv14dm-wrap { margin: 14px 0; }',
+        '.impv14dm-vbadge { font-size: 0.72rem; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; padding: 3px 8px; }',
+      ].join('\n'),
+      markup:
+        '<div id="impv14dm_wrap" class="impv14dm-wrap"><div class="impv14dm-tb"><span class="impv14dm-vbadge">Vibe: doomscroll</span></div><div id="impv14dm_frame" class="impv14dm-frame desktop"><div id="impv14dm_stage"></div></div></div>',
+      script: 'const DATA = {"audioSrc":"./narration.mp3","assets":{}};',
+    };
+    const wrapped = buildImpulseEmbedFragment(v14Payload, {
+      audioFileId: 'file_v14_audio',
+      posterFileId: 'file_v14_poster',
+      sectionTitle: 'Interactive Explainer',
+    });
+    expect(wrapped.css).not.toMatch(/letter-spacing\s*:\s*0\.06em/i);
+    expect(wrapped.css).not.toMatch(/text-transform\s*:\s*uppercase/i);
+    expect(wrapped.css).toContain('letter-spacing:0');
+    expect(wrapped.css).toContain('text-transform:none');
+
+    const fullReport = wrapImpulseEmbedAsReport(v14Payload, {
+      title: 'KV-Cache memory wall explained in 72 seconds',
+      lead: 'Attention cache growth saturates GPU memory long before compute peaks.',
+      audioFileId: 'file_v14_audio',
+      posterFileId: 'file_v14_poster',
+      sectionTitle: 'Interactive Explainer',
+    });
+    const lint = lintVisualReportHtml(fullReport, {
+      takeaway: 'KV-cache memory growth saturates GPU capacity before compute bottlenecks appear.',
+      sourceFileIds: ['file_v14_audio', 'file_v14_poster'],
+    });
+    expect(lint.warnings).toEqual([]);
+  });
 });

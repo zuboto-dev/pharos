@@ -1701,7 +1701,19 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
-    const mainSkillMd = currentSkillMd
+    const priorImpulseSkillMd = currentSkillMd
+      .replace(
+        '6. Author a bespoke, reader-first Swiss-style HTML/CSS/SVG report following `references/WRITING-CRAFT.md` (conclusion-first executive writing, zero "what I did" activity-log narration; also apply any installed writing/editorial skills in your environment alongside Pharos\'s visual grammar) and `references/VISUAL-REPORT-STYLE-GUIDE.md`. Take the look from `examples/07-swiss-base-kit-report.html`, which uses only the kit; examples 03 to 06 show features (a project check, explained terms, fill-in fields, an interactive diagram) and carry their own older styles, so copy their markup, not their CSS. Build every new report on the Swiss Base Kit: put `class="page pharos-editorial"` on `<main>` (or `class="pharos-editorial"` on `<body>`) and use its classes (`.lead`, `.kpis`/`.kpi`, `section.sec`, `.sec-grid`, `aside.side`, `.compare`, `<ol class="steps">`, `.callout`, `.honesty`, `.refs`/`.refs-label`, open `table` with `.num`, `.st`/`.dot`, `details`, `button[data-file-id]`).',
+        '6. Author a bespoke, self-contained Swiss-style HTML/CSS/SVG report following `references/VISUAL-REPORT-STYLE-GUIDE.md`. Take the look from `examples/07-swiss-base-kit-report.html`, which uses only the kit; examples 03 to 06 show features (a project check, explained terms, fill-in fields, an interactive diagram) and carry their own older styles, so copy their markup, not their CSS. Build every new report on the Swiss Base Kit: put `class="page pharos-editorial"` on `<main>` (or `class="pharos-editorial"` on `<body>`) and use its classes (`.lead`, `.kpis`/`.kpi`, `section.sec`, `.sec-grid`, `aside.side`, `.compare`, `<ol class="steps">`, `.callout`, `.honesty`, open `table` with `.num`, `.st`/`.dot`, `details`, `button[data-file-id]`).',
+      )
+      .replace(
+        '2. **Cite every attached source cleanly:** If `sourceFileIds` is non-empty, include at least one `<button type="button" data-file-id="...">` in the HTML body. Place single citations inline beside claims, or group 2+ related files inside `<div class="refs"><span class="refs-label">References</span><button type="button" data-file-id="...">…</button></div>` rather than adding a redundant trailing "Sources" section at the bottom of the report.\n3. **Executive brief, never an activity log:** Follow `references/WRITING-CRAFT.md` (and any installed editorial/writing skills) — state conclusions, business/product impact, risks, and trade-offs in `<h1>`, `takeaway`, and `data-section` titles. Put "what I did" checklists, file lists, and test commands in `upsert_progress` `outcomes` or a collapsed `<details>` block rather than main report sections.\n4. **Dark-mode tokens only:** Wrap in `<main class="page pharos-editorial">` and use `html.dark` + CSS variables (`var(--ink)`, `var(--tint)`, `var(--accent)`). Never write `[data-theme="dark"]` or fixed `#fff`/`white`/`#f5f5f5` SVG backgrounds.\n5. **Readable sections & short terms:** Use short conclusion titles on `data-section="..."` (never bare numbers like `"1"`), and keep `data-explain` under 60 chars with the full meaning in `data-tip`. Prefer `<span data-tip="..." data-explain="...">` over `<abbr title="...">` so native browser `title` tooltips never compete with Pharos\'s popover.\n6. **No raw IDs or duplicate ratios:** Never print internal Pharos IDs (`prj_…`, `itm_…`, `doc_…`, `file_…`, `dec_…`) in visible prose or `takeaway`, and never repeat a KPI ratio (`N/M`) inside `<h1>`.',
+        '2. **Cite every attached source:** If `sourceFileIds` is non-empty, include at least one `<button type="button" data-file-id="...">` in the HTML body. Place `data-file-id` citations inline beside the claims or figures they support rather than adding a redundant trailing "Sources" section at the bottom of the report.\n3. **Dark-mode tokens only:** Wrap in `<main class="page pharos-editorial">` and use `html.dark` + CSS variables (`var(--ink)`, `var(--tint)`, `var(--accent)`). Never write `[data-theme="dark"]` or fixed `#fff`/`white`/`#f5f5f5` SVG backgrounds.\n4. **Readable sections & short terms:** Use short conclusion titles on `data-section="..."` (never bare numbers like `"1"`), and keep `data-explain` under 60 chars with the full meaning in `data-tip`. Prefer `<span data-tip="..." data-explain="...">` over `<abbr title="...">` so native browser `title` tooltips never compete with Pharos\'s popover.\n5. **No raw IDs or duplicate ratios:** Never print internal Pharos IDs (`prj_…`, `itm_…`, `doc_…`, `file_…`, `dec_…`) in visible prose or `takeaway`, and never repeat a KPI ratio (`N/M`) inside `<h1>`.',
+      );
+    expect(createHash('sha256').update(priorImpulseSkillMd, 'utf8').digest('hex')).toBe(
+      '5d70d46e80ece6f0e1005a3f67f0afe21a879a481596989e28d2c7d637e4a0df',
+    );
+    const mainSkillMd = priorImpulseSkillMd
       .replace(
         'description: Proactively orient sessions, track project milestones and blockers, publish calm visual HTML/SVG reports, attach reference files, and surface owner decisions in Pharos via its 7-tool MCP server. Use automatically once Pharos is connected whenever doing substantive multi-step work, completing research/audits/plans/milestones, or facing a choice that needs owner input.',
         'description: Publish visual progress updates, bespoke self-contained HTML/SVG reports, attached local reference files, and structured decision cards to a local Pharos v2 workspace via its 7-tool MCP server. Use when checking Pharos report requests, updating project milestones/blockers, publishing visual briefs, or posting owner decisions.',
@@ -1734,9 +1746,12 @@ describe('runSetupCommand', () => {
     expect(readFileSync(join(mainSkillDir, '.pharos-managed'), 'utf8')).toContain(
       'managed-file: SKILL.md',
     );
+    expect(readFileSync(join(mainSkillDir, '.pharos-managed'), 'utf8')).toContain(
+      'managed-file: references/WRITING-CRAFT.md',
+    );
 
     // Also verify upgrading an untouched pre-video-kit proactive SKILL.md (digest 8c4a6dc2...)
-    const preVideoSkillMd = currentSkillMd
+    const preVideoSkillMd = priorImpulseSkillMd
       .replace(
         '- **Supported motion presets (`data-pharos-motion`):** `brief`, `walkthrough`, `compare` (timed multi-scene kinetic player with optional synchronized narration audio and poster thumbnail; §11c).\n',
         '',

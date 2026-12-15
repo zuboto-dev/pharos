@@ -370,4 +370,24 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
       }).metrics.hasSourceLinks,
     ).toBe(false);
   });
+
+  it('renders hairline numbered chapter index and switches to 2-column grid for 6+ scenes', () => {
+    const threeScenes = compileReportMotions(wrapMotionHtml(SAMPLE_BRIEF_SPEC, 'brief'));
+    expect(threeScenes).toContain('class="pharos-mo-ch-idx">01</span>');
+    expect(threeScenes).toContain('class="pharos-mo-ch-lab">Problem</span>');
+    expect(threeScenes).not.toContain('class="pharos-mo-chapters" data-mo-cols="2"');
+
+    const sixSceneSpec = {
+      title: 'Six-Scene Walkthrough',
+      scenes: Array.from({ length: 6 }, (_, i) => ({
+        label: `Stage ${i + 1}`,
+        headline: `Headline for scene ${i + 1}`,
+        durationSec: 4,
+      })),
+    };
+    const sixScenes = compileReportMotions(wrapMotionHtml(sixSceneSpec, 'walkthrough'));
+    expect(sixScenes).toContain('class="pharos-mo-chapters" data-mo-cols="2"');
+    expect(sixScenes).toContain('class="pharos-mo-ch-idx">06</span>');
+    expect(sixScenes).toContain('title="Stage 6"');
+  });
 });

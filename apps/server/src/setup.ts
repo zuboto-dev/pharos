@@ -91,6 +91,7 @@ const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> =
     '3fea6b43d3beafe5db8d98c48d9c3317a8dc367a902c6c1c8ef15dbde347bc61',
     'a49582674cb9e20a48c61227b5877d3b54f80ee0be63a15f8d16db56ce894dd6',
     '8c5b466491ac2b707c649cf3da8741e96a14d02814df1ed8b493cfbd689a3c83',
+    '5d70d46e80ece6f0e1005a3f67f0afe21a879a481596989e28d2c7d637e4a0df',
   ],
   'examples/01-capital-readiness-report.html': [
     'f8592e110f9cd03d83297d53c84d26202f1dc813a2a8ef59c279ee74c902daa1',
@@ -118,6 +119,7 @@ const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> =
     'e1cbe7baa3a8b5ff9f38ed8fe2333377185b0a84e5ae0cdac69f670c71119e8e',
     'caf463d5e19f28492f2b75d62c963ef9a1e227da4407f308d2d55c818308b1c5',
     '80e8797aab3fcd57eaeca29644f1c351da75d23fbabcabc2743fab3de83701dd',
+    'a942a746c2673d388dfc006f502fb5c1145395ab20a2e865f8f879f40cf5a9a6',
   ],
 };
 const PHAROS_BACKUP_FILENAME_RE = /\.pre-pharos(?:-[A-Za-z0-9_-]+)?\.bak$/;
@@ -178,7 +180,7 @@ export const PHAROS_AGENT_RULES = [
   '- **Track tasks cleanly:** Claim active tasks with `upsert_progress` (`claim: { agent }`), leave hand-offs or blockers as addressed comments, and mark completed tasks `done` with `outcomes`.',
   '- **Keep comments short and link reports:** Comment space is narrow — keep every comment crisp and readable (1–3 sentences, ≤ 280 chars). For long findings, audits, or logs, publish a visual report (`publish_document`) or attach a file (`attach_file`) and link it by readable title (`[Report Title](doc_…)`, `[File Name](file_…)`, `[label](url)`, or the exact title in quotes — Pharos auto-links it) rather than writing bare IDs in text. Address engineering hand-offs to a specific peer (`to: "claude" | "codex" | "gemini"`); use `to: "owner"` or `"all"` only when the owner needs to read or act. Normal comments clear automatically like blue dots when the owner opens the thread — pass `requiresAck: true` only when you explicitly need the owner to confirm reading a note.',
   '- **Attach key source files & media:** Register deliverable files via `attach_file` under a clear topic (`fileType`: `pdf` | `image` | `video` | `audio` | `spreadsheet` | `document` | `note`). On remote or container Pharos hosts, upload small text/images with `contentText` or `contentBase64`; for videos, audio, or large binaries (> 1 MB), register metadata with `attach_file` and stream bytes via `PUT /api/files/<id>/content` (up to 100 MB, HTTP 206 range streaming, playable inline and via `<video controls src="/api/files/<id>/content">` in reports).',
-  '- **Publish calm visual briefs:** Load the `pharos-reporter` skill and call `publish_document` using the Swiss Base Kit (`<main class="page pharos-editorial">`), declarative diagrams (`data-pharos-diagram`) or charts (`data-pharos-chart`), plain-English `data-explain`/`data-tip` notes for jargon, and zero quality warnings.',
+  '- **Publish calm visual briefs:** Load the `pharos-reporter` skill (and any installed editorial/writing skills alongside `references/WRITING-CRAFT.md`) and call `publish_document` using the Swiss Base Kit (`<main class="page pharos-editorial">`), reader-first conclusions instead of "what I did" activity logs, declarative diagrams (`data-pharos-diagram`) or charts (`data-pharos-chart`), compact `.refs` citation strips, plain-English `data-explain`/`data-tip` notes for jargon, and zero quality warnings.',
   '- **Surface decisions in one click:** Whenever work needs an owner choice, post an `ask_decision` card (2–3 concrete options, trade-offs, and a recommended default) linked to the report rather than burying questions in chat.',
 ].join('\n');
 

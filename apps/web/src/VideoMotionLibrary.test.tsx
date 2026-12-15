@@ -460,4 +460,157 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       host.remove();
     }
   });
+
+  it('skins Impulse v1.4 players into Swiss chrome, collapses developer options, formats chapters, and retrofits button-only reference strips', async () => {
+    const sampleHtml = `<!doctype html><html><body><main class="page pharos-editorial">
+      <h1>Impulse &amp; Citation Test</h1>
+      <section class="sec" data-section="Explainer" data-pharos-impulse="1">
+        <div class="impv14dm-wrap" id="impv14dm_wrap" tabindex="0">
+          <div class="impv14dm-tb">
+            <button type="button" class="impv14dm-btn" data-impv14dm-vp="auto">Auto</button>
+            <button type="button" class="impv14dm-btn active" data-impv14dm-vp="desktop">Desktop 16:9</button>
+            <button type="button" class="impv14dm-btn active" id="impv14dm_sfxBtn">SFX: On</button>
+            <button type="button" class="impv14dm-btn" id="impv14dm_xrayBtn">Toggle Live DOM X-Ray</button>
+            <span class="impv14dm-vbadge hot">Vibe: doomscroll</span>
+          </div>
+          <div id="impv14dm_frame" class="impv14dm-frame desktop">
+            <div id="impv14dm_stage"></div>
+            <svg id="impv14dm_xray" class="impv14dm-xray"></svg>
+            <div id="impv14dm_hud" class="impv14dm-hud">Impulse · Desktop 16:9 · Beat 1/6</div>
+          </div>
+          <div class="impv14dm-ctrl">
+            <button type="button" class="impv14dm-btn active" id="impv14dm_play">Play</button>
+            <button type="button" class="impv14dm-btn" id="impv14dm_rate">1x</button>
+            <input type="range" id="impv14dm_scrub" class="impv14dm-scrub" min="0" max="60" value="0" />
+            <span class="impv14dm-time" id="impv14dm_time">0:00 / 1:00</span>
+          </div>
+          <div class="impv14dm-scenes" id="impv14dm_scenes"></div>
+          <div class="impv14dm-meta">Impulse v1.4.0 · Leaks: 0/12</div>
+        </div>
+      </section>
+      <p id="ref-only">
+        <button type="button" data-file-id="f1">Pharos Cloud Terms of Service (Draft).md</button>
+        <button type="button" data-file-id="f2">Pharos Cloud Hosted Privacy Policy (Draft).md</button>
+        <button type="button" data-file-id="f3">AI-Connector (MCP) &amp; Subprocessor Disclosure (Draft).md</button>
+      </p>
+      <p id="ref-labeled">
+        <strong>Sources:</strong>
+        <button type="button" data-file-id="f1">Terms.md</button>
+        <button type="button" data-item-id="itm_1">Launch Gate</button>
+      </p>
+      <p id="prose-inline">
+        Compare <button type="button" data-file-id="f1">Terms.md</button> with <button type="button" data-file-id="f2">Privacy.md</button> before signing.
+      </p>
+    </main></body></html>`;
+
+    const normalized = normalizeVisualReportHtml(sampleHtml, 'Impulse & Citation Test');
+    const runtimeMatch = normalized.match(/<script[^>]*data-pharos-bridge="1"[^>]*>([\s\S]*?)<\/script>/i);
+    expect(runtimeMatch).toBeTruthy();
+
+    const host = document.createElement('div');
+    const bodyMatch = normalized.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+    host.innerHTML = bodyMatch![1]!.replace(/<script\b[\s\S]*?<\/script>/gi, '');
+    document.body.appendChild(host);
+
+    try {
+      // Simulate Impulse populating chapter buttons and wiring click handlers before bridge runs
+      const scenesEl = host.querySelector('#impv14dm_scenes') as HTMLElement;
+      const xrayBtn = host.querySelector('#impv14dm_xrayBtn') as HTMLButtonElement;
+      const playBtn = host.querySelector('#impv14dm_play') as HTMLButtonElement;
+      const clickedChapters: number[] = [];
+      const rawLabels = [
+        '1. Memory Wall [editorial-poster]',
+        '02 · 128K Context Growth [depth-cutaway]',
+        'PagedAttention Blocks [canvas-sim]',
+        '4: Before vs After [before-after]',
+        '5) Throughput Gain [spatial-atlas]',
+      ];
+      rawLabels.forEach((lbl, idx) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = idx === 0 ? 'impv14dm-sc active' : 'impv14dm-sc';
+        b.textContent = lbl;
+        b.onclick = () => clickedChapters.push(idx);
+        scenesEl.appendChild(b);
+      });
+      xrayBtn.onclick = () => xrayBtn.classList.toggle('active');
+      playBtn.onclick = () => {
+        playBtn.textContent = playBtn.textContent === 'Play' ? 'Pause' : 'Play';
+      };
+
+      // Reset bridge guard in shared JSDOM window before executing
+      delete (window as unknown as Record<string, unknown>).__pharosBridgeReady;
+      new Function(runtimeMatch![1]!)();
+
+      const wrap = host.querySelector('#impv14dm_wrap') as HTMLElement;
+      expect(wrap.getAttribute('data-pharos-player-skinned')).toBe('1');
+      expect(wrap.querySelector('[data-pharos-player-slot="stage"]')?.id).toBe('impv14dm_frame');
+      expect(wrap.querySelector('[data-pharos-player-slot="hud"]')?.id).toBe('impv14dm_hud');
+
+      // Developer toolbar & QA meta moved into collapsed Options drawer
+      const drawer = wrap.querySelector('[data-pharos-player-slot="drawer"]') as HTMLElement;
+      expect(drawer).toBeTruthy();
+      expect(drawer.hidden).toBe(true);
+      expect(drawer.querySelector('[data-pharos-player-slot="toolbar"]')).toBeTruthy();
+      expect(drawer.querySelector('[data-pharos-player-slot="meta"]')).toBeTruthy();
+      expect(drawer.querySelector('[data-pharos-player-vibe="1"]')).toBeTruthy();
+
+      const optBtn = wrap.querySelector('[data-pharos-player-slot="options"]') as HTMLButtonElement;
+      expect(optBtn).toBeTruthy();
+      expect(optBtn.getAttribute('aria-expanded')).toBe('false');
+      optBtn.click();
+      expect(drawer.hidden).toBe(false);
+      expect(optBtn.getAttribute('aria-expanded')).toBe('true');
+
+      // X-Ray button toggles data-pharos-player-xray="1" on wrap (HUD hidden by default)
+      expect(wrap.hasAttribute('data-pharos-player-xray')).toBe(false);
+      xrayBtn.click();
+      await Promise.resolve();
+      expect(wrap.getAttribute('data-pharos-player-xray')).toBe('1');
+
+      // Play/Pause state mirrors to data-pharos-playing
+      expect(playBtn.getAttribute('data-pharos-playing')).toBe('0');
+      playBtn.click();
+      await Promise.resolve();
+      expect(playBtn.getAttribute('data-pharos-playing')).toBe('1');
+
+      // Chapter buttons stripped of [layout] and redundant numbering while preserving "128K" & click handlers
+      const chBtns = Array.from(scenesEl.querySelectorAll('button')) as HTMLButtonElement[];
+      expect(chBtns).toHaveLength(5);
+      expect(scenesEl.hasAttribute('data-pharos-pl-cols')).toBe(false);
+      expect(chBtns[0]?.getAttribute('data-pharos-layout')).toBe('editorial-poster');
+      expect(chBtns[0]?.getAttribute('aria-current')).toBe('step');
+      expect(chBtns[0]?.querySelector('.pharos-pl-ch-idx')?.textContent).toBe('01');
+      expect(chBtns[0]?.querySelector('.pharos-pl-ch-lab')?.textContent).toBe('Memory Wall');
+      expect(chBtns[1]?.querySelector('.pharos-pl-ch-lab')?.textContent).toBe('128K Context Growth');
+      chBtns[2]?.click();
+      expect(clickedChapters).toEqual([2]);
+
+      // Appending a 6th chapter dynamically triggers MutationObserver -> formatted + 2-column grid
+      const lateBtn = document.createElement('button');
+      lateBtn.type = 'button';
+      lateBtn.className = 'impv14dm-sc';
+      lateBtn.textContent = '6. Takeaways [editorial-poster]';
+      scenesEl.appendChild(lateBtn);
+      await Promise.resolve();
+      expect(scenesEl.getAttribute('data-pharos-pl-cols')).toBe('2');
+      expect(lateBtn.querySelector('.pharos-pl-ch-idx')?.textContent).toBe('06');
+      expect(lateBtn.querySelector('.pharos-pl-ch-lab')?.textContent).toBe('Takeaways');
+
+      // Button-only reference rows get data-pharos-ref-row="1", while prose sentences with inline buttons do NOT
+      const refOnly = host.querySelector('#ref-only') as HTMLElement;
+      expect(refOnly.getAttribute('data-pharos-ref-row')).toBe('1');
+      expect(refOnly.querySelector('button[data-file-id="f1"]')?.getAttribute('title')).toBe(
+        'Pharos Cloud Terms of Service (Draft).md',
+      );
+      const refLabeled = host.querySelector('#ref-labeled') as HTMLElement;
+      expect(refLabeled.getAttribute('data-pharos-ref-row')).toBe('1');
+      expect(refLabeled.querySelector('strong')?.getAttribute('data-pharos-ref-label')).toBe('1');
+      const proseInline = host.querySelector('#prose-inline') as HTMLElement;
+      expect(proseInline.hasAttribute('data-pharos-ref-row')).toBe(false);
+    } finally {
+      host.remove();
+      delete (window as unknown as Record<string, unknown>).__pharosBridgeReady;
+    }
+  });
 });

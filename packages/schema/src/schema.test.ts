@@ -1722,6 +1722,90 @@ describe('@pharos/schema', () => {
     expect(hints.some((h) => h.includes('human-readable titles'))).toBe(true);
   });
 
+  it('flags activity-log work diaries without false positives on reader-first briefs or collapsed details', () => {
+    // 1. Activity-log headline
+    const headlineLog = lintVisualReportHtml(
+      '<main class="page pharos-editorial"><h1>Summary of work completed today</h1><div class="kpis"><div class="kpi"><div class="val">4</div><div class="lab">Files edited</div></div></div></main>',
+      { takeaway: 'Completed player edits and updated tests.' },
+    );
+    expect(headlineLog.warnings.some((w) => /activity log/i.test(w))).toBe(true);
+    expect(
+      buildReportLintHints(headlineLog.warnings).some((h) => h.includes('WRITING-CRAFT.md')),
+    ).toBe(true);
+
+    // 2. Two diary/changelog section titles
+    const sectionLog = lintVisualReportHtml(
+      `<main class="page pharos-editorial">
+        <h1>Release Update</h1>
+        <div class="kpis"><div class="kpi"><div class="val">3</div><div class="lab">Changes</div></div></div>
+        <section class="sec" data-section="What I did"><h2>What I did</h2><p>Updated styles.</p></section>
+        <section class="sec" data-section="Files changed"><h2>Files changed</h2><p>Two files.</p></section>
+      </main>`,
+      { takeaway: 'Updated report styles and stylesheets for this sprint.' },
+    );
+    expect(sectionLog.warnings.some((w) => /activity log/i.test(w))).toBe(true);
+
+    // 3. Four first-person implementation bullets outside <details>
+    const proseLog = lintVisualReportHtml(
+      `<main class="page pharos-editorial">
+        <h1>Player Refresh</h1>
+        <div class="kpis"><div class="kpi"><div class="val">1</div><div class="lab">Player</div></div></div>
+        <section class="sec" data-section="Delivery">
+          <h2>Delivery</h2>
+          <ul>
+            <li>I updated the player CSS variables for dark mode contrast.</li>
+            <li>I edited the bridge script to move buttons into a drawer.</li>
+            <li>I added unit tests for the new reference chip layout.</li>
+            <li>I ran the build and verified all workspace test suites.</li>
+          </ul>
+        </section>
+      </main>`,
+      { takeaway: 'Player chrome now follows Swiss guidelines.' },
+    );
+    expect(proseLog.warnings.some((w) => /activity log/i.test(w))).toBe(true);
+
+    // 4. Clean reader-first executive brief with technical appendix tucked inside <details> -> 0 warnings!
+    const executiveBrief = lintVisualReportHtml(
+      `<main class="page pharos-editorial">
+        <h1>Embedded videos now match Pharos's Swiss editorial frame</h1>
+        <p class="lead">Developer controls tuck cleanly into an Options drawer while chapters follow a calm hairline index.</p>
+        <div class="kpis">
+          <div class="kpi"><div class="val">3</div><div class="lab">Player types unified</div></div>
+          <div class="kpi"><div class="val">0</div><div class="lab">Dark-mode contrast breaks</div></div>
+        </div>
+        <section class="sec" data-section="Why the previous controls broke Swiss rules">
+          <h2><span class="sec-num">1</span>Why the previous controls broke Swiss rules</h2>
+          <p>Toolbar rows and wrapping layout chips competed with the stage and broke dark mode.</p>
+        </section>
+        <section class="sec" data-section="Verification log">
+          <h2><span class="sec-num">2</span>Verification log</h2>
+          <p>All visual regression checks pass across light and dark modes.</p>
+          <details>
+            <summary>Implementation trail</summary>
+            <ul>
+              <li>I updated the player stylesheets for consistent dark mode tokens.</li>
+              <li>I edited the runtime enhancer to format scene buttons cleanly.</li>
+              <li>I added JSDOM verification for drawer and chapter behavior.</li>
+              <li>I ran the full four-package test suite after building.</li>
+            </ul>
+          </details>
+        </section>
+      </main>`,
+      { takeaway: 'Embedded video players now share one calm Swiss frame and hairline chapter index.' },
+    );
+    expect(executiveBrief.warnings).toEqual([]);
+  });
+
+  it('includes Swiss player skin and compact reference strip rules in frame and editorial styles', () => {
+    const wrapped = withPharosFrameStyle(
+      '<main class="page pharos-editorial"><h1>Check</h1><div class="refs"><span class="refs-label">References</span><button type="button" data-file-id="file_1">Terms.md</button></div></main>',
+    );
+    expect(wrapped).toContain('.pharos-editorial .refs');
+    expect(wrapped).toContain('[data-pharos-ref-row="1"]');
+    expect(wrapped).toContain('[data-pharos-player-skinned="1"]');
+    expect(wrapped).toContain('--ph-pl-ink');
+  });
+
   it('strictly rejects any PII or unexpected keys on FrictionEventInputSchema', () => {
     expect(
       FrictionEventInputSchema.safeParse({

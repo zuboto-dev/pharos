@@ -1694,6 +1694,21 @@ function patchImpulseScriptMediaUrls(
   return script;
 }
 
+function normalizeImpulseEmbedCss(css: string): string {
+  // Keep Impulse stage/caption styles intact while neutralizing spaced-caps badge rules
+  // (e.g. Impulse v1.4 `.imp*-vbadge`) that conflict with Pharos's sentence-case Swiss policy.
+  return css
+    .replace(/<\/style/gi, '<\\/style')
+    .replace(
+      /(\.[A-Za-z0-9_-]*vbadge\b[^{]*\{[^}]*)\bletter-spacing\s*:\s*[^;}]+/gi,
+      '$1letter-spacing:0',
+    )
+    .replace(
+      /(\.[A-Za-z0-9_-]*vbadge\b[^{]*\{[^}]*)\btext-transform\s*:\s*uppercase\b/gi,
+      '$1text-transform:none',
+    );
+}
+
 /**
  * Builds a version-agnostic Swiss Base Kit section fragment from an Impulse `pharos_embed.json`
  * bundle (`{ css, markup, script }`). Preserves all Impulse styles and behavior across versions
@@ -1724,7 +1739,7 @@ export function buildImpulseEmbedFragment(
     ...(options.assetFileIds !== undefined ? { assetFileIds: options.assetFileIds } : {}),
   });
 
-  const safeCss = embed.css.replace(/<\/style/gi, '<\\/style');
+  const safeCss = normalizeImpulseEmbedCss(embed.css);
   const safeScript = patchedScript.replace(/<\/script/gi, '<\\/script');
   const sectionHtml = [
     `<section class="sec" data-section="${escapeHtml(sectionTitle)}" data-pharos-impulse="1"${posterAttr}>`,

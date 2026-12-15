@@ -282,13 +282,21 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
       <pre><code>const FAKE = "/api/files/file_doc_example/content";</code></pre>
       <template><img src="/api/files/file_tpl_example/content" /></template>
       <script>
+        // Commented-out URL must NOT create a phantom source link: "/api/files/file_line_comment/content"
+        /* Block comment must NOT link: '/api/files/file_block_comment/content' */
         const DATA = {"audioSrc":"/api/files/file_imp_audio/content","assets":{"hero":"/api/files/file_imp_shot/content"}};
+        const SINGLE_QUOTED = { audioSrc: '/api/files/file_sq_audio/content' };
         const HTML_IN_JS = "<pre><code>ok</code></pre>";
       </script>
     </main></body></html>`;
 
     const refs = extractReportReferences(html);
-    expect(refs.fileIds).toEqual(['file_imp_poster', 'file_imp_audio', 'file_imp_shot']);
+    expect(refs.fileIds).toEqual([
+      'file_imp_poster',
+      'file_imp_audio',
+      'file_imp_shot',
+      'file_sq_audio',
+    ]);
 
     const lint = lintVisualReportHtml(html, {
       takeaway: 'Impulse explainer streams narration and spotlight assets cleanly inside sandboxed reports.',
@@ -297,5 +305,21 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
     expect(lint.metrics.hasMedia).toBe(true);
     expect(lint.metrics.hasSourceLinks).toBe(true);
     expect(lint.warnings).toEqual([]);
+
+    // Single-quoted-only script embed must agree between extractor and linter (0 false missing-source warnings)
+    const sqOnly = `<!doctype html><html><body><main class="page pharos-editorial">
+      <h1>Single Quoted Audio</h1>
+      <p class="lead">Uses single quotes in custom player script.</p>
+      <section class="sec" data-section="Player" data-pharos-impulse="1"><div id="imp_wrap"></div></section>
+      <script>const AUDIO = '/api/files/file_sq_only/content';</script>
+    </main></body></html>`;
+    const sqRefs = extractReportReferences(sqOnly);
+    expect(sqRefs.fileIds).toEqual(['file_sq_only']);
+    expect(
+      lintVisualReportHtml(sqOnly, {
+        takeaway: 'Single-quoted media URLs lint identically to double-quoted embeds.',
+        sourceFileIds: sqRefs.fileIds,
+      }).warnings,
+    ).toEqual([]);
   });
 });

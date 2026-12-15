@@ -89,8 +89,8 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     });
     expect(v13.source).toBe('sibling');
     expect(v13.version).toBe('1.3.0');
-    expect(v13.rootDir).toBe(realpathSync(fakeImpulseRoot));
-    expect(v13.skillDir).toBe(realpathSync(join(fakeImpulseRoot, 'skills', 'impulse-pharos-video')));
+    expect(v13.rootDir).toBe(fakeImpulseRoot);
+    expect(v13.skillDir).toBe(join(fakeImpulseRoot, 'skills', 'impulse-pharos-video'));
 
     // When Impulse upgrades in place to v1.4.2, Pharos picks it up immediately with zero Pharos changes
     createFakeImpulseRepo(fakeImpulseRoot, '1.4.2');
@@ -101,11 +101,11 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     });
     expect(v14.version).toBe('1.4.2');
 
-    // Transparent passthrough forwards arbitrary future subcommands and flags verbatim
+    // Transparent passthrough forwards arbitrary future subcommands and flags verbatim, preserving args after --
     const out: string[] = [];
     const err: string[] = [];
     const exitCode = runImpulseCli(
-      ['future-export', '--format', 'mp4', '--critic', 'agy', '--quality', 'high'],
+      ['future-export', '--format', 'mp4', '--critic', 'agy', '--', '--impulse-dir', '/literal-arg'],
       {
         pharosRoot: fakePharosRoot,
         cwd: fakePharosRoot,
@@ -120,7 +120,7 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     const parsedOut = JSON.parse(out.join('\n')) as { version: string; argv: string[] };
     expect(parsedOut).toEqual({
       version: '1.4.2',
-      argv: ['future-export', '--format', 'mp4', '--critic', 'agy', '--quality', 'high'],
+      argv: ['future-export', '--format', 'mp4', '--critic', 'agy', '--', '--impulse-dir', '/literal-arg'],
     });
 
     // PHAROS_IMPULSE_DIR overrides sibling checkout, and missing local install falls back to npx
@@ -143,6 +143,66 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(npxFallback.source).toBe('npx');
     expect(npxFallback.version).toBeNull();
     expect(npxFallback.prefixArgs).toEqual(['--yes', 'impulse-video']);
+
+    // Global npm prefix shim layout (<binDir>/impulse + <binDir>/node_modules/impulse-video) is discovered on PATH
+    const shimPrefix = makeTempDir('pharos-npm-prefix-');
+    writeFileSync(join(shimPrefix, 'impulse'), '#!/bin/sh\n', 'utf8');
+    createFakeImpulseRepo(join(shimPrefix, 'node_modules', 'impulse-video'), '1.5.0');
+    const viaShim = resolveImpulseInstallation({
+      pharosRoot: isolatedRoot,
+      cwd: isolatedRoot,
+      env: { PATH: shimPrefix },
+    });
+    expect(viaShim.source).toBe('path');
+    expect(viaShim.version).toBe('1.5.0');
+  });
+
+  it('follows symlinked package-manager upgrades without re-syncing and allows uninstall with stale PHAROS_IMPULSE_DIR', () => {
+    const ws = makeTempDir('pharos-pkg-swap-');
+    const fakeHome = makeTempDir('pharos-pkg-home-');
+    mkdirSync(join(fakeHome, '.agents', 'skills'), { recursive: true });
+    mkdirSync(join(ws, 'node_modules'), { recursive: true });
+
+    const storeV13 = join(ws, 'store', 'impulse-1.3.0');
+    const storeV14 = join(ws, 'store', 'impulse-1.4.0');
+    createFakeImpulseRepo(storeV13, '1.3.0', '# Impulse v1.3.0 Store\n');
+    createFakeImpulseRepo(storeV14, '1.4.0', '# Impulse v1.4.0 Store\n');
+
+    const pkgLink = join(ws, 'node_modules', 'impulse-video');
+    symlinkSync(storeV13, pkgLink, 'dir');
+
+    const synced = syncImpulseSkill({
+      cwd: ws,
+      pharosRoot: ws,
+      env: {},
+      userHome: fakeHome,
+      mode: 'link',
+    });
+    expect(synced.installation.source).toBe('node_modules');
+    expect(synced.installation.version).toBe('1.3.0');
+    const installedLink = join(fakeHome, '.agents', 'skills', 'impulse-pharos-video');
+    expect(readFileSync(join(installedLink, 'SKILL.md'), 'utf8')).toContain('v1.3.0 Store');
+
+    // Simulate pnpm/npm upgrading node_modules/impulse-video by replacing the symlink with v1.4.0
+    rmSync(pkgLink, { force: true });
+    symlinkSync(storeV14, pkgLink, 'dir');
+
+    // Without re-running sync-skill, BOTH live resolution AND the existing agent skill link now read v1.4.0!
+    const upgraded = resolveImpulseInstallation({ cwd: ws, pharosRoot: ws, env: {} });
+    expect(upgraded.version).toBe('1.4.0');
+    expect(readFileSync(join(installedLink, 'SKILL.md'), 'utf8')).toContain('v1.4.0 Store');
+
+    // Even if Impulse is deleted and PHAROS_IMPULSE_DIR points to a dead path, --uninstall still cleans up cleanly
+    rmSync(pkgLink, { force: true });
+    const cleaned = syncImpulseSkill({
+      env: { PHAROS_IMPULSE_DIR: join(ws, 'deleted-impulse') },
+      cwd: ws,
+      pharosRoot: ws,
+      userHome: fakeHome,
+      uninstall: true,
+    });
+    expect(cleaned.actions.find((a) => a.path === installedLink)?.action).toBe('remove');
+    expect(existsSync(installedLink)).toBe(false);
   });
 
   it('live-links impulse-pharos-video skill so edits in Impulse appear instantly, preserves unmanaged dirs, and uninstalls cleanly', () => {
@@ -255,6 +315,28 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(lint.metrics.hasMedia).toBe(true);
     expect(lint.metrics.hasSourceLinks).toBe(true);
     expect(lint.warnings).toEqual([]);
+
+    // Invalid assetFileIds and unrewritable future scripts fail loudly instead of silently dropping mappings
+    expect(() =>
+      buildImpulseEmbedFragment(loaded, {
+        audioFileId: 'file_imp_audio',
+        assetFileIds: { hero_ui: '../bad/id!' },
+      }),
+    ).toThrow(/Invalid assetFileIds\.hero_ui/i);
+
+    expect(() =>
+      buildImpulseEmbedFragment(
+        { css: '.x{}', markup: '<div></div>', script: 'console.log("new engine shape");' },
+        { assetFileIds: { hero_ui: 'file_imp_hero' } },
+      ),
+    ).toThrow(/Unable to rewrite --asset-file-id/i);
+
+    expect(() =>
+      buildImpulseEmbedFragment(
+        { css: '.x{}', markup: '<div></div>', script: 'console.log("no audio field");' },
+        { audioFileId: 'file_imp_audio' },
+      ),
+    ).toThrow(/Unable to rewrite --audio-file-id/i);
 
     // CLI parser forwards arbitrary Impulse flags without rejecting unknown options
     expect(

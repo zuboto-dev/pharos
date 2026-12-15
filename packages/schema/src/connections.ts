@@ -67,6 +67,54 @@ function extractFileIdFromMediaUrl(rawUrl: string): string | null {
 }
 
 /**
+ * Removes JS `//` line comments and `/* ... *\/` block comments while preserving string literals
+ * (`"..."`, `'...'`, and simple `` `...` ``) so commented-out `/api/files/...` paths never create
+ * phantom source links.
+ */
+function stripJsCommentsPreservingStrings(code: string): string {
+  let out = '';
+  const len = code.length;
+  let i = 0;
+  while (i < len) {
+    const ch = code[i]!;
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < len) {
+        const c = code[i]!;
+        out += c;
+        if (c === '\\' && i + 1 < len) {
+          out += code[i + 1]!;
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === quote) break;
+      }
+      continue;
+    }
+    if (ch === '/' && i + 1 < len) {
+      const next = code[i + 1]!;
+      if (next === '/') {
+        i += 2;
+        while (i < len && code[i] !== '\n' && code[i] !== '\r') i += 1;
+        continue;
+      }
+      if (next === '*') {
+        const close = code.indexOf('*/', i + 2);
+        if (close === -1) break;
+        i = close + 2;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/**
  * Extracts explicit `data-file-id`, `data-item-id`, embedded `/api/files/<id>/content` media/image
  * attributes (`src`, `poster`, `data-mo-poster`, `data-pharos-poster`, `data-impulse-poster`),
  * embedded executable-script media URL literals (e.g. Impulse `DATA.audioSrc` & `DATA.assets`),
@@ -112,9 +160,11 @@ export function extractReportReferences(html: string): ExtractedReportReferences
       ) {
         continue;
       }
+      const codeWithoutComments = stripJsCommentsPreservingStrings(body);
+      if (!codeWithoutComments.includes('/api/files/')) continue;
       SCRIPT_MEDIA_LITERAL_RE.lastIndex = 0;
       let lm: RegExpExecArray | null;
-      while ((lm = SCRIPT_MEDIA_LITERAL_RE.exec(body)) !== null) {
+      while ((lm = SCRIPT_MEDIA_LITERAL_RE.exec(codeWithoutComments)) !== null) {
         const fid = extractFileIdFromMediaUrl(lm[1] ?? lm[2] ?? '');
         if (fid) addFile(fid);
       }

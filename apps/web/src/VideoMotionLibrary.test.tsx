@@ -200,13 +200,25 @@ describe('Library video poster thumbnails and declarative motion previews', () =
 
     const inertCodeDoc = `<!doctype html><html><body><main class="page pharos-editorial">
       <h1>Docs</h1>
-      <pre><code>&lt;button data-imp-vp="desktop"&gt;&lt;/button&gt;</code></pre>
-      <template><div data-pharos-poster="/api/files/file_tpl/content"></div></template>
+      <pre><code><section data-pharos-impulse="1"></section>&lt;button data-imp-vp="desktop"&gt;&lt;/button&gt;</code></pre>
+      <template><div data-pharos-impulse="1" data-pharos-poster="/api/files/file_tpl/content"></div></template>
+      <button type="button" data-preview-vp="desktop">Generic Responsive Demo</button>
     </main></body></html>`;
     expect(inspectReportMediaPreview(inertCodeDoc)).toEqual({
       posterSrc: null,
       videoSrc: null,
       hasVideo: false,
+      hasMotion: false,
+    });
+
+    // Poster-less Impulse DOM player (wrap + desktop vp button + stage + audio) is still recognized as video
+    const posterlessImpulse = `<!doctype html><html><body><main class="page pharos-editorial">
+      <div id="custom1_wrap"><button type="button" data-custom1-vp="desktop">Desktop</button><div id="custom1_stage"></div><audio id="custom1_audio"></audio></div>
+    </main></body></html>`;
+    expect(inspectReportMediaPreview(posterlessImpulse)).toEqual({
+      posterSrc: null,
+      videoSrc: null,
+      hasVideo: true,
       hasMotion: false,
     });
   });

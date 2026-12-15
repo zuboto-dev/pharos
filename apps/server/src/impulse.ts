@@ -165,7 +165,10 @@ function inspectImpulseRoot(
   candidateDir: string,
   source: Exclude<ImpulseInstallSource, 'npx'>,
 ): ImpulseInstallation | null {
-  const realRoot = safeRealpath(candidateDir);
+  // Preserve stable non-dereferenced root/skill paths (e.g. node_modules/impulse-video or /opt/impulse)
+  // while using realpathSync strictly for confinement verification so live symlinks follow package upgrades.
+  const stableRoot = resolve(candidateDir);
+  const realRoot = safeRealpath(stableRoot);
   if (!realRoot) return null;
   try {
     if (!statSync(realRoot).isDirectory()) return null;
@@ -188,8 +191,8 @@ function inspectImpulseRoot(
 
   const version =
     typeof pkg['version'] === 'string' && pkg['version'].trim() ? pkg['version'].trim() : null;
-  const skillCandidate = join(realRoot, IMPULSE_SKILL_REL);
-  const realSkill = safeRealpath(skillCandidate);
+  const stableSkillDir = join(stableRoot, IMPULSE_SKILL_REL);
+  const realSkill = safeRealpath(stableSkillDir);
   const hasSkill =
     realSkill !== null &&
     (realSkill === realRoot || realSkill.startsWith(`${realRoot}${sep}`)) &&
@@ -200,9 +203,9 @@ function inspectImpulseRoot(
     source,
     packageName: pkgName || IMPULSE_PACKAGE_NAME,
     version,
-    rootDir: realRoot,
+    rootDir: stableRoot,
     binPath,
-    skillDir: hasSkill ? realSkill : null,
+    skillDir: hasSkill ? stableSkillDir : null,
     command: process.execPath,
     prefixArgs: [binPath],
   };
@@ -228,8 +231,18 @@ function findImpulseOnPath(env: NodeJS.ProcessEnv): ImpulseInstallation | null {
     for (const binName of binNames) {
       const candidate = join(dir, binName);
       if (!existsSync(candidate)) continue;
+      // Check global npm prefix layout first (<prefix>/impulse.cmd + <prefix>/node_modules/impulse-video)
+      const fromShimPrefix = inspectImpulseRoot(join(dir, 'node_modules', IMPULSE_PACKAGE_NAME), 'path');
+      if (fromShimPrefix) return fromShimPrefix;
+
       const realBin = safeRealpath(candidate);
       if (!realBin) continue;
+      const fromRealPrefix = inspectImpulseRoot(
+        join(dirname(realBin), 'node_modules', IMPULSE_PACKAGE_NAME),
+        'path',
+      );
+      if (fromRealPrefix) return fromRealPrefix;
+
       // Walk up at most 3 levels from the resolved binary to locate Impulse's package root
       let cur = dirname(realBin);
       for (let up = 0; up < 3; up += 1) {
@@ -242,6 +255,27 @@ function findImpulseOnPath(env: NodeJS.ProcessEnv): ImpulseInstallation | null {
     }
   }
   return null;
+}
+
+function resolveNpxFallback(env: NodeJS.ProcessEnv): { command: string; prefixArgs: string[] } {
+  if (process.platform === 'win32') {
+    // Invoke npm's npx-cli.js directly via node.exe (shell: false) instead of spawning npx.cmd
+    const nodeDir = dirname(process.execPath);
+    const candidates = [
+      join(nodeDir, 'node_modules', 'npm', 'bin', 'npx-cli.js'),
+      join(nodeDir, '..', 'node_modules', 'npm', 'bin', 'npx-cli.js'),
+    ];
+    const rawPath = env['PATH'] ?? env['Path'] ?? '';
+    for (const dir of rawPath.split(delimiter).filter(Boolean)) {
+      candidates.push(join(dir, 'node_modules', 'npm', 'bin', 'npx-cli.js'));
+    }
+    for (const cliJs of candidates) {
+      if (existsSync(cliJs)) {
+        return { command: process.execPath, prefixArgs: [cliJs, '--yes', IMPULSE_PACKAGE_NAME] };
+      }
+    }
+  }
+  return { command: 'npx', prefixArgs: ['--yes', IMPULSE_PACKAGE_NAME] };
 }
 
 /**
@@ -303,6 +337,7 @@ export function resolveImpulseInstallation(
   const fromPath = findImpulseOnPath(env);
   if (fromPath) return fromPath;
 
+  const npxFallback = resolveNpxFallback(env);
   return {
     source: 'npx',
     packageName: IMPULSE_PACKAGE_NAME,
@@ -310,8 +345,8 @@ export function resolveImpulseInstallation(
     rootDir: null,
     binPath: null,
     skillDir: null,
-    command: process.platform === 'win32' ? 'npx.cmd' : 'npx',
-    prefixArgs: ['--yes', IMPULSE_PACKAGE_NAME],
+    command: npxFallback.command,
+    prefixArgs: npxFallback.prefixArgs,
   };
 }
 
@@ -436,12 +471,29 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
   const requestedMode: 'link' | 'copy' =
     options.mode ?? (process.platform === 'win32' ? 'copy' : 'link');
 
-  const installation = resolveImpulseInstallation({
-    ...(options.impulseDir !== undefined ? { impulseDir: options.impulseDir } : {}),
-    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-    ...(options.env !== undefined ? { env: options.env } : {}),
-    ...(options.pharosRoot !== undefined ? { pharosRoot: options.pharosRoot } : {}),
-  });
+  let installation: ImpulseInstallation;
+  try {
+    installation = resolveImpulseInstallation({
+      ...(options.impulseDir !== undefined ? { impulseDir: options.impulseDir } : {}),
+      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(options.pharosRoot !== undefined ? { pharosRoot: options.pharosRoot } : {}),
+    });
+  } catch (err) {
+    // Allow --uninstall to clean up stale symlinks/copies even after Impulse has been moved or removed.
+    if (!uninstall) throw err;
+    const npxFallback = resolveNpxFallback(options.env ?? process.env);
+    installation = {
+      source: 'npx',
+      packageName: IMPULSE_PACKAGE_NAME,
+      version: null,
+      rootDir: null,
+      binPath: null,
+      skillDir: null,
+      command: npxFallback.command,
+      prefixArgs: npxFallback.prefixArgs,
+    };
+  }
 
   const targets = resolveSkillTargets(userHome, options.agents);
   const actions: ImpulseSkillAction[] = [];
@@ -498,7 +550,8 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
     );
   }
 
-  const canonicalSkillDir = safeRealpath(installation.skillDir) ?? resolve(installation.skillDir);
+  // Link to the stable (non-dereferenced) skill path so package-manager upgrades via symlink swap are followed automatically.
+  const targetSkillDir = resolve(installation.skillDir);
   const versionLabel = installation.version ? `v${installation.version}` : 'local';
 
   for (const target of targets) {
@@ -529,12 +582,18 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         });
         continue;
       }
-      if (requestedMode === 'link' && linkInfo.isLink && safeRealpath(target.path) === canonicalSkillDir) {
+      const existingRawTarget = linkInfo.isLink
+        ? (() => {
+            const raw = readlinkSync(target.path);
+            return isAbsolute(raw) ? resolve(raw) : resolve(dirname(target.path), raw);
+          })()
+        : null;
+      if (requestedMode === 'link' && linkInfo.isLink && existingRawTarget === targetSkillDir) {
         actions.push({
           client: target.client,
           action: 'preserve',
           path: target.path,
-          target: canonicalSkillDir,
+          target: targetSkillDir,
           detail: `already live-linked to Impulse ${versionLabel}`,
         });
         continue;
@@ -553,7 +612,7 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
     if (requestedMode === 'link') {
       if (!dryRun) {
         try {
-          symlinkSync(canonicalSkillDir, target.path, process.platform === 'win32' ? 'junction' : 'dir');
+          symlinkSync(targetSkillDir, target.path, process.platform === 'win32' ? 'junction' : 'dir');
         } catch (err) {
           const code = (err as NodeJS.ErrnoException | undefined)?.code;
           if (code === 'EPERM' || code === 'EACCES' || code === 'ENOTSUP') {
@@ -566,12 +625,12 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
     }
 
     if (usedMode === 'copy' && !dryRun) {
-      cpSync(canonicalSkillDir, target.path, { recursive: true });
+      cpSync(targetSkillDir, target.path, { recursive: true });
       writeFileSync(
         join(target.path, IMPULSE_MANAGED_MARKER),
         JSON.stringify(
           {
-            source: canonicalSkillDir,
+            source: targetSkillDir,
             version: installation.version,
             syncedAt: new Date().toISOString(),
           },
@@ -586,7 +645,7 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
       client: target.client,
       action: exists ? 'update' : usedMode,
       path: target.path,
-      target: canonicalSkillDir,
+      target: targetSkillDir,
       detail:
         usedMode === 'link'
           ? `live-linked to Impulse ${versionLabel} (tracks future updates automatically)`
@@ -617,14 +676,27 @@ function assertSafeFileId(fileId: string, label: string): string {
 
 /**
  * Safely patches `DATA.audioSrc` and/or `DATA.assets[key]` inside an Impulse player script without
- * disturbing any Impulse engine logic (version-tolerant across v1.0–v2.x).
+ * disturbing any Impulse engine logic. Validates all requested file IDs upfront and fails loudly
+ * whenever any requested media rewrite cannot be applied (never silently drops asset mappings).
  */
 function patchImpulseScriptMediaUrls(
   script: string,
   options: { audioFileId?: string; assetFileIds?: Record<string, string> },
 ): string {
-  const { audioFileId, assetFileIds } = options;
-  if (!audioFileId && (!assetFileIds || Object.keys(assetFileIds).length === 0)) {
+  const safeAudioId = options.audioFileId
+    ? assertSafeFileId(options.audioFileId, 'audioFileId')
+    : undefined;
+  const validatedAssets: Array<[string, string]> = [];
+  if (options.assetFileIds) {
+    for (const [key, fid] of Object.entries(options.assetFileIds)) {
+      const cleanKey = key.trim();
+      if (!cleanKey) {
+        throw new Error('Invalid assetFileIds key: asset key must be non-empty.');
+      }
+      validatedAssets.push([cleanKey, assertSafeFileId(fid, `assetFileIds.${cleanKey}`)]);
+    }
+  }
+  if (!safeAudioId && validatedAssets.length === 0) {
     return script;
   }
 
@@ -663,39 +735,53 @@ function patchImpulseScriptMediaUrls(
       }
 
       if (jsonEnd > jsonStart) {
+        let parsed: unknown = null;
         try {
-          const parsed = JSON.parse(script.slice(jsonStart, jsonEnd)) as Record<string, unknown>;
-          if (audioFileId) {
-            const safeId = assertSafeFileId(audioFileId, 'audioFileId');
-            parsed['audioSrc'] = `/api/files/${encodeURIComponent(safeId)}/content`;
+          parsed = JSON.parse(script.slice(jsonStart, jsonEnd));
+        } catch {
+          parsed = null;
+        }
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const dataObj = parsed as Record<string, unknown>;
+          if (safeAudioId) {
+            dataObj['audioSrc'] = `/api/files/${encodeURIComponent(safeAudioId)}/content`;
           }
-          if (assetFileIds && Object.keys(assetFileIds).length > 0) {
+          if (validatedAssets.length > 0) {
             const existingAssets =
-              parsed['assets'] && typeof parsed['assets'] === 'object' && !Array.isArray(parsed['assets'])
-                ? { ...(parsed['assets'] as Record<string, unknown>) }
+              dataObj['assets'] &&
+              typeof dataObj['assets'] === 'object' &&
+              !Array.isArray(dataObj['assets'])
+                ? { ...(dataObj['assets'] as Record<string, unknown>) }
                 : {};
-            for (const [key, fid] of Object.entries(assetFileIds)) {
-              const safeId = assertSafeFileId(fid, `assetFileIds.${key}`);
+            for (const [key, safeId] of validatedAssets) {
               existingAssets[key] = `/api/files/${encodeURIComponent(safeId)}/content`;
             }
-            parsed['assets'] = existingAssets;
+            dataObj['assets'] = existingAssets;
           }
-          const serialized = JSON.stringify(parsed).replace(/<\/script/gi, '<\\/script');
+          const serialized = JSON.stringify(dataObj).replace(/<\/script/gi, '<\\/script');
           return `${script.slice(0, jsonStart)}${serialized}${script.slice(jsonEnd)}`;
-        } catch {
-          // Fall through to targeted regex fallback below
         }
       }
     }
   }
 
-  let out = script;
-  if (audioFileId) {
-    const safeId = assertSafeFileId(audioFileId, 'audioFileId');
-    const targetUrl = `/api/files/${encodeURIComponent(safeId)}/content`;
-    out = out.replace(/"audioSrc"\s*:\s*"[^"]*"/, () => `"audioSrc":${JSON.stringify(targetUrl)}`);
+  // Only fall back to targeted audioSrc replacement when no assetFileIds rewrite was requested.
+  if (validatedAssets.length > 0) {
+    throw new Error(
+      'Unable to rewrite --asset-file-id mappings: Impulse embed script does not contain a parseable `const DATA = {...}` JSON payload. Pass `--asset-url key=/api/files/<id>/content` directly to `pharos impulse build` instead.',
+    );
   }
-  return out;
+  if (safeAudioId) {
+    const targetUrl = `/api/files/${encodeURIComponent(safeAudioId)}/content`;
+    const audioRe = /"audioSrc"\s*:\s*"[^"]*"/;
+    if (!audioRe.test(script)) {
+      throw new Error(
+        'Unable to rewrite --audio-file-id: Impulse embed script does not contain an `"audioSrc": "..."` entry. Pass `--audio-src /api/files/<id>/content` directly to `pharos impulse build` instead.',
+      );
+    }
+    return script.replace(audioRe, () => `"audioSrc":${JSON.stringify(targetUrl)}`);
+  }
+  return script;
 }
 
 /**
@@ -817,8 +903,18 @@ function parseImpulseFlag(
 ): { value: string | undefined; rest: string[] } {
   const rest: string[] = [];
   let value: string | undefined;
+  let afterDoubleDash = false;
   for (let i = 0; i < args.length; i += 1) {
     const tok = args[i]!;
+    if (afterDoubleDash) {
+      rest.push(tok);
+      continue;
+    }
+    if (tok === '--') {
+      afterDoubleDash = true;
+      rest.push(tok);
+      continue;
+    }
     if (tok === flag) {
       const next = args[i + 1];
       if (!next || next.startsWith('-')) {

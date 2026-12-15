@@ -56,16 +56,27 @@ export function inspectReportMediaPreview(html: string): ReportMediaPreviewInfo 
     return { posterSrc: null, videoSrc: null, hasVideo: false, hasMotion: false };
   }
 
-  const videos = [...parsed.body.querySelectorAll('video')];
-  const hasImpulsePlayer =
-    parsed.body.querySelector('[data-pharos-impulse]') !== null ||
-    [...parsed.body.querySelectorAll('button')].some(
-      (btn) =>
-        !btn.closest('pre, code, template, textarea') &&
-        [...btn.attributes].some(
-          (a) => /^data-[a-z0-9_-]*vp$/i.test(a.name) && a.value.trim().toLowerCase() === 'desktop',
-        ),
+  const videos = [...parsed.body.querySelectorAll('video')].filter(
+    (v) => !v.closest('pre, code, template, textarea'),
+  );
+  const hasExplicitImpulse = [...parsed.body.querySelectorAll('[data-pharos-impulse]')].some(
+    (el) => !el.closest('pre, code, template, textarea'),
+  );
+  const hasImpulsePlayerDom = [...parsed.body.querySelectorAll('button')].some((btn) => {
+    if (btn.closest('pre, code, template, textarea')) return false;
+    const vpAttr = [...btn.attributes].find(
+      (a) => /^data-([a-z0-9_-]+)-vp$/i.test(a.name) && a.value.trim().toLowerCase() === 'desktop',
     );
+    if (!vpAttr) return false;
+    const mountId = vpAttr.name.slice('data-'.length, -'-vp'.length);
+    const wrap = btn.closest(`[id="${mountId}_wrap"]`);
+    if (!wrap || wrap.closest('pre, code, template, textarea')) return false;
+    return (
+      wrap.querySelector(`[id="${mountId}_stage"]`) !== null &&
+      wrap.querySelector(`[id="${mountId}_audio"], audio`) !== null
+    );
+  });
+  const hasImpulsePlayer = hasExplicitImpulse || hasImpulsePlayerDom;
   const hasVideo = videos.length > 0 || hasImpulsePlayer;
   const hasMotion =
     parsed.body.querySelector('[data-pharos-mo="1"], figure[data-pharos-motion]') !== null;

@@ -3,6 +3,7 @@ import {
   hasDeclarativeCharts,
   stripDeclarativeChartPayloads,
 } from './charts/html.js';
+import { extractReportReferences } from './connections.js';
 import {
   compileReportDiagrams,
   hasDeclarativeDiagrams,
@@ -10,7 +11,6 @@ import {
 } from './diagrams/html.js';
 import {
   compileReportMotions,
-  extractDeclarativeMotionFileIds,
   hasDeclarativeMotions,
   stripDeclarativeMotionPayloads,
 } from './motion/html.js';
@@ -686,7 +686,6 @@ export function lintVisualReportHtml(
   const hasDeclarativeDiagram = hasDeclarativeDiagrams(rawBody);
   const hasDeclarativeChart = hasDeclarativeCharts(rawBody);
   const hasDeclarativeMotion = hasDeclarativeMotions(rawBody);
-  const motionFileRefs = extractDeclarativeMotionFileIds(withoutInjected);
   const body = stripDeclarativeMotionPayloads(
     stripDeclarativeChartPayloads(stripDeclarativeDiagramPayloads(rawBody)),
   );
@@ -700,19 +699,11 @@ export function lintVisualReportHtml(
     hasDeclarativeMotion;
   const hasVisual =
     hasSvg || hasTable || hasKpi || hasMedia || /<(?:figure|canvas)\b/i.test(body);
-  const hasEmbeddedApiFiles =
-    /\b(?:src|poster|data-mo-poster|data-pharos-poster|data-impulse-poster|data-audio-src|data-poster-src)\s*=\s*(?:"\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^"]*)?"|'\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^']*)?')/i.test(
-      body,
-    ) ||
-    /"(?:audioSrc|posterSrc|src)"\s*:\s*"\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^"]*)?"/i.test(
-      withoutInjected,
-    ) ||
-    /"assets"\s*:\s*\{[^}]*"\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^"]*)?"/i.test(
-      withoutInjected,
-    ) ||
-    motionFileRefs.length > 0;
+  // Reuse extractReportReferences as the single source of truth so linter and auto-linker never disagree
+  // on double/single-quoted script media URLs, posters, data-file-id buttons, or commented-out code.
+  const extractedRefs = extractReportReferences(withoutInjected);
   const hasSourceLinks =
-    /data-file-id\s*=|pharos\.openFile\s*\(/i.test(withoutInjected) || hasEmbeddedApiFiles;
+    extractedRefs.fileIds.length > 0 || /pharos\.openFile\s*\(/i.test(withoutInjected);
 
   const firstVisualIdx = body.search(
     /<(?:svg|table|figure|canvas|video|audio)\b|\bdata-pharos-impulse\b|class\s*=\s*["'][^"']*\b(?:kpi|kpis|meter|bar|metric|signal)\b/i,

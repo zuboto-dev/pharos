@@ -576,6 +576,41 @@ function parseReportMediaFilePath(
 }
 
 /**
+ * Single-pass HTML token scanner shared by report media collection, signing, and CORS patching:
+ * - Preserves HTML comments intact.
+ * - Matches raw-text / RCDATA elements (`<script>`, `<style>`, `<textarea>`) to their exact own
+ *   closing tag via backreference `\1`.
+ * - Tokenizes individual HTML open/close tags so nestable inert containers (`<template>`, `<pre>`,
+ *   `<code>`) are tracked via depth counters rather than cross-matching regex alternations.
+ */
+function createReportHtmlTokenRegex(): RegExp {
+  return /<!--[\s\S]*?-->|<(script|style|textarea)(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>|<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>/gi;
+}
+
+interface InertContainerDepths {
+  template: number;
+  pre: number;
+  code: number;
+}
+
+function trackInertContainer(tok: string, depths: InertContainerDepths): boolean {
+  const openMatch = /^<(template|pre|code)(?=[\s/>])/i.exec(tok);
+  if (openMatch) {
+    if (!tok.endsWith('/>')) {
+      depths[openMatch[1]!.toLowerCase() as keyof InertContainerDepths] += 1;
+    }
+    return true;
+  }
+  const closeMatch = /^<\/(template|pre|code)\s*>$/i.exec(tok);
+  if (closeMatch) {
+    const key = closeMatch[1]!.toLowerCase() as keyof InertContainerDepths;
+    if (depths[key] > 0) depths[key] -= 1;
+    return true;
+  }
+  return depths.template > 0 || depths.pre > 0 || depths.code > 0;
+}
+
+/**
  * Rewrites verified same-project safe media URLs (`/api/files/<id>/content`) in HTML media
  * attributes (`src`, `poster`, `data-mo-poster`, `data-audio-src`, `data-poster-src`, `data-src`)
  * and non-bridge `<script>` string literals to attach short-lived HMAC-signed grants (`?mt=`),
@@ -602,9 +637,7 @@ function rewriteReportHtmlMediaGrants(
     return isHtmlAttr ? signed.replace(/&/g, '&amp;') : signed;
   };
 
-  // Single-pass quote-aware scan over HTML preserving comments, style, pre, code, textarea, template, and bridge/data scripts untouched
-  const SEGMENT_RE =
-    /(<!--[\s\S]*?-->|<script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/script>|<(?:style|pre|code|textarea|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/(?:style|pre|code|textarea|template)>|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>)/gi;
+  const tokenRe = createReportHtmlTokenRegex();
   const ATTR_RE =
     /\b(src|poster|data-mo-poster|data-audio-src|data-poster-src|data-src)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi;
   const SCRIPT_LITERAL_RE =
@@ -612,125 +645,116 @@ function rewriteReportHtmlMediaGrants(
   const NON_EXEC_SCRIPT_TYPE_RE =
     /\btype\s*=\s*(?:"(?!text\/javascript\b|application\/javascript\b|module\b)[^"]+"|'(?!text\/javascript\b|application\/javascript\b|module\b)[^']+')/i;
 
-  let rewritten = html.replace(SEGMENT_RE, (segment) => {
-    if (segment.startsWith('<!--')) return segment;
-    const lower = segment.slice(0, 12).toLowerCase();
-    if (
-      lower.startsWith('<style') ||
-      lower.startsWith('<pre') ||
-      lower.startsWith('<code') ||
-      lower.startsWith('<textarea') ||
-      lower.startsWith('<template')
-    ) {
-      return segment;
-    }
+  const parts: string[] = [];
+  const depths: InertContainerDepths = { template: 0, pre: 0, code: 0 };
+  const mediaStack: Array<{
+    tag: 'video' | 'audio';
+    partIdx: number;
+    hasTrack: boolean;
+    hasCrossorigin: boolean;
+  }> = [];
+  const mediaCounts: Record<'video' | 'audio', number> = { video: 0, audio: 0 };
+  const patchCrossorigin = (frame: {
+    partIdx: number;
+    hasTrack: boolean;
+    hasCrossorigin: boolean;
+  }) => {
+    if (!frame.hasTrack || frame.hasCrossorigin) return;
+    const orig = parts[frame.partIdx]!;
+    parts[frame.partIdx] = `${orig.slice(0, -1)} crossorigin="anonymous">`;
+  };
+
+  let cursor = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(html)) !== null) {
+    if (m.index > cursor) parts.push(html.slice(cursor, m.index));
+    const tok = m[0];
+    const partIdx = parts.length;
+    parts.push(tok);
+    cursor = m.index + tok.length;
+
+    if (tok.startsWith('<!--')) continue;
+    const lower = tok.slice(0, 12).toLowerCase();
+    if (lower.startsWith('<style') || lower.startsWith('<textarea')) continue;
+
     if (lower.startsWith('<script')) {
-      const openEnd = segment.indexOf('>');
-      if (openEnd === -1) return segment;
-      const openTag = segment.slice(0, openEnd + 1);
+      if (depths.template > 0 || depths.pre > 0 || depths.code > 0) continue;
+      const openEnd = tok.indexOf('>');
+      if (openEnd === -1) continue;
+      const openTag = tok.slice(0, openEnd + 1);
       if (
         /data-pharos-(?:bridge|media-runtime)\s*=\s*["']?1["']?/i.test(openTag) ||
         NON_EXEC_SCRIPT_TYPE_RE.test(openTag)
       ) {
-        return segment;
+        continue;
       }
-      const closeStart = segment.lastIndexOf('</');
-      if (closeStart <= openEnd) return segment;
-      const body = segment.slice(openEnd + 1, closeStart);
-      if (!body.includes('/api/files/')) return segment;
+      const closeStart = tok.lastIndexOf('</');
+      if (closeStart <= openEnd) continue;
+      const body = tok.slice(openEnd + 1, closeStart);
+      if (!body.includes('/api/files/')) continue;
       const nextBody = body.replace(SCRIPT_LITERAL_RE, (lit) => {
         const quote = lit[0]!;
         const inner = lit.slice(1, -1);
         const signed = signUrl(inner, false);
         return signed ? `${quote}${signed}${quote}` : lit;
       });
-      return `${openTag}${nextBody}${segment.slice(closeStart)}`;
+      parts[partIdx] = `${openTag}${nextBody}${tok.slice(closeStart)}`;
+      continue;
     }
-    if (!segment.includes('/api/files/')) return segment;
-    return segment.replace(
-      ATTR_RE,
-      (full, attrName: string, eq: string, dq: string | undefined, sq: string | undefined) => {
-        const val = dq !== undefined ? dq : (sq ?? '');
-        const quote = dq !== undefined ? '"' : "'";
-        const signed = signUrl(val, true);
-        return signed ? `${attrName}${eq}${quote}${signed}${quote}` : full;
-      },
-    );
-  });
 
-  // Ensure real HTML <video> / <audio> elements that contain <track> carry crossorigin="anonymous" so
-  // WebVTT subtitles load cleanly from the opaque sandboxed iframe origin via CORS.
-  // Use a linear token scan with a media-tag stack so comments, <script>, <style>, <pre>, <code>,
-  // <textarea>, and <template> (including any literal "</video>" inside scripts) are never parsed or mutated.
-  if (/<track\b/i.test(rewritten)) {
-    const TAG_TOKEN_RE =
-      /<!--[\s\S]*?-->|<script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/script>|<(?:style|pre|code|textarea|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/(?:style|pre|code|textarea|template)>|<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>/gi;
-    const parts: string[] = [];
-    const stack: Array<{ tag: 'video' | 'audio'; partIdx: number; hasTrack: boolean; hasCrossorigin: boolean }> = [];
-    let cursor = 0;
-    let m: RegExpExecArray | null;
-    while ((m = TAG_TOKEN_RE.exec(rewritten)) !== null) {
-      if (m.index > cursor) parts.push(rewritten.slice(cursor, m.index));
-      const tok = m[0];
-      const partIdx = parts.length;
-      parts.push(tok);
-      cursor = m.index + tok.length;
+    if (trackInertContainer(tok, depths)) continue;
 
-      if (tok.startsWith('<!--')) continue;
-      const lower = tok.slice(0, 12).toLowerCase();
-      if (
-        lower.startsWith('<script') ||
-        lower.startsWith('<style') ||
-        lower.startsWith('<pre') ||
-        lower.startsWith('<code') ||
-        lower.startsWith('<textarea') ||
-        lower.startsWith('<template')
-      ) {
-        continue;
-      }
+    if (!tok.startsWith('</') && tok.includes('/api/files/')) {
+      parts[partIdx] = tok.replace(
+        ATTR_RE,
+        (full, attrName: string, eq: string, dq: string | undefined, sq: string | undefined) => {
+          const val = dq !== undefined ? dq : (sq ?? '');
+          const quote = dq !== undefined ? '"' : "'";
+          const signed = signUrl(val, true);
+          return signed ? `${attrName}${eq}${quote}${signed}${quote}` : full;
+        },
+      );
+    }
 
-      const openMatch = /^<(video|audio)(?=[\s/>])/i.exec(tok);
-      if (openMatch && !tok.endsWith('/>')) {
-        stack.push({
-          tag: openMatch[1]!.toLowerCase() as 'video' | 'audio',
-          partIdx,
-          hasTrack: false,
-          hasCrossorigin: /\bcrossorigin\b/i.test(tok),
-        });
-        continue;
-      }
+    const openMedia = /^<(video|audio)(?=[\s/>])/i.exec(tok);
+    if (openMedia && !tok.endsWith('/>')) {
+      const tag = openMedia[1]!.toLowerCase() as 'video' | 'audio';
+      mediaStack.push({
+        tag,
+        partIdx,
+        hasTrack: false,
+        hasCrossorigin: /\bcrossorigin\b/i.test(tok),
+      });
+      mediaCounts[tag] += 1;
+      continue;
+    }
 
-      if (stack.length > 0 && /^<track(?=[\s/>])/i.test(tok)) {
-        stack[stack.length - 1]!.hasTrack = true;
-        continue;
-      }
+    if (mediaStack.length > 0 && /^<track(?=[\s/>])/i.test(tok)) {
+      mediaStack[mediaStack.length - 1]!.hasTrack = true;
+      continue;
+    }
 
-      const closeMatch = /^<\/(video|audio)\s*>$/i.exec(tok);
-      if (closeMatch && stack.length > 0) {
-        const closeTag = closeMatch[1]!.toLowerCase();
-        for (let i = stack.length - 1; i >= 0; i -= 1) {
-          if (stack[i]!.tag === closeTag) {
-            const frame = stack.splice(i, 1)[0]!;
-            if (frame.hasTrack && !frame.hasCrossorigin) {
-              const orig = parts[frame.partIdx]!;
-              parts[frame.partIdx] = `${orig.slice(0, -1)} crossorigin="anonymous">`;
-            }
-            break;
-          }
+    const closeMedia = /^<\/(video|audio)\s*>$/i.exec(tok);
+    if (closeMedia) {
+      const closeTag = closeMedia[1]!.toLowerCase() as 'video' | 'audio';
+      if (mediaCounts[closeTag] > 0) {
+        // Amortized O(1): every pushed frame is popped at most once across the entire document.
+        while (mediaStack.length > 0) {
+          const frame = mediaStack.pop()!;
+          mediaCounts[frame.tag] -= 1;
+          patchCrossorigin(frame);
+          if (frame.tag === closeTag) break;
         }
       }
     }
-    if (cursor < rewritten.length) parts.push(rewritten.slice(cursor));
-    for (const frame of stack) {
-      if (frame.hasTrack && !frame.hasCrossorigin) {
-        const orig = parts[frame.partIdx]!;
-        parts[frame.partIdx] = `${orig.slice(0, -1)} crossorigin="anonymous">`;
-      }
-    }
-    rewritten = parts.join('');
   }
 
-  return rewritten;
+  if (cursor < html.length) parts.push(html.slice(cursor));
+  while (mediaStack.length > 0) {
+    patchCrossorigin(mediaStack.pop()!);
+  }
+
+  return parts.join('');
 }
 
 function collectCandidateReportMediaFileIds(html: string): string[] {
@@ -745,8 +769,8 @@ function collectCandidateReportMediaFileIds(html: string): string[] {
     out.push(parsed.fileId);
   };
 
-  const SEGMENT_RE =
-    /(<!--[\s\S]*?-->|<script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/script>|<(?:style|pre|code|textarea|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/(?:style|pre|code|textarea|template)>|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>)/gi;
+  const tokenRe = createReportHtmlTokenRegex();
+  const depths: InertContainerDepths = { template: 0, pre: 0, code: 0 };
   const ATTR_RE =
     /\b(?:src|poster|data-mo-poster|data-audio-src|data-poster-src|data-src)\s*=\s*(?:"([^"]*\/api\/files\/[^"]*)"|'([^']*\/api\/files\/[^']*)')/gi;
   const SCRIPT_LITERAL_RE =
@@ -755,20 +779,14 @@ function collectCandidateReportMediaFileIds(html: string): string[] {
     /\btype\s*=\s*(?:"(?!text\/javascript\b|application\/javascript\b|module\b)[^"]+"|'(?!text\/javascript\b|application\/javascript\b|module\b)[^']+')/i;
 
   let segMatch: RegExpExecArray | null;
-  while ((segMatch = SEGMENT_RE.exec(html)) !== null) {
+  while ((segMatch = tokenRe.exec(html)) !== null) {
     const segment = segMatch[0];
     if (segment.startsWith('<!--')) continue;
     const lower = segment.slice(0, 12).toLowerCase();
-    if (
-      lower.startsWith('<style') ||
-      lower.startsWith('<pre') ||
-      lower.startsWith('<code') ||
-      lower.startsWith('<textarea') ||
-      lower.startsWith('<template')
-    ) {
-      continue;
-    }
+    if (lower.startsWith('<style') || lower.startsWith('<textarea')) continue;
+
     if (lower.startsWith('<script')) {
+      if (depths.template > 0 || depths.pre > 0 || depths.code > 0) continue;
       const openEnd = segment.indexOf('>');
       if (openEnd === -1) continue;
       const openTag = segment.slice(0, openEnd + 1);
@@ -786,7 +804,9 @@ function collectCandidateReportMediaFileIds(html: string): string[] {
       }
       continue;
     }
-    if (!segment.includes('/api/files/')) continue;
+
+    if (trackInertContainer(segment, depths)) continue;
+    if (segment.startsWith('</') || !segment.includes('/api/files/')) continue;
     ATTR_RE.lastIndex = 0;
     let am: RegExpExecArray | null;
     while ((am = ATTR_RE.exec(segment)) !== null) {

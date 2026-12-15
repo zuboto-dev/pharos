@@ -277,6 +277,11 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
   </figure>
   <img src="/api/files/file_a_svg/content" alt="Active svg must not be signed" />
   <video src="/api/files/file_b_secret/content"></video>
+  <template id="inert-tpl">
+    <style>.unused { color: red; }</style>
+    <template><p>nested</p></template>
+    <video data-inert="1"><source src="/api/files/file_a_video/content" /><track src="/api/files/file_a_subs/content" /></video>
+  </template>
   <script>
     const IMPULSE_DATA = { audioSrc: "/api/files/file_a_audio/content?v=1&lang=en", other: "/api/files/file_b_secret/content" };
     const CUSTOM_TEMPLATE = "<video controls><track src='/captions.vtt'></video>";
@@ -311,6 +316,10 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
     // Custom script strings containing </video> or <video><track> (even nested inside <video>) must stay valid JS
     expect(html).toContain(`const CUSTOM_TEMPLATE = "<video controls><track src='/captions.vtt'></video>";`);
     expect(html).toContain(`const NESTED_TRAP = "</video><video controls><track src='/nested.vtt'></video>";`);
+    // Inert <template> containing <style> + nested <template> + <video><track> must stay completely untouched
+    expect(html).toContain(
+      `<video data-inert="1"><source src="/api/files/file_a_video/content" /><track src="/api/files/file_a_subs/content" /></video>`,
+    );
 
     // Extract signed URLs: HTML attribute preserves decoded & re-escaped &amp; query params; JS literal keeps raw &
     const videoMatch = html.match(

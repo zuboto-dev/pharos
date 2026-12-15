@@ -264,6 +264,7 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
 <main class="page pharos-editorial">
   <h1>Signed Video &amp; Motion Report</h1>
   <p class="lead">Plays authenticated video, WebVTT subtitles, and kinetic motion briefs.</p>
+  <svg width="16" height="16"><title/></svg>
   <figure class="video-brief">
     <video controls playsinline poster="/api/files/file_a_poster/content">
       <source src="/api/files/file_a_video/content?v=2&amp;mode=hd#t=2" type="video/mp4" />
@@ -275,6 +276,7 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
   <figure data-pharos-motion="brief">
     <script type="application/json">${JSON.stringify(motionSpec)}</script>
   </figure>
+  <svg width="16" height="16"><title>Trailing SVG title</title></svg>
   <img src="/api/files/file_a_svg/content" alt="Active svg must not be signed" />
   <video src="/api/files/file_b_secret/content"></video>
   <template id="inert-tpl" data-base=/clips/>

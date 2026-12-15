@@ -584,7 +584,7 @@ function parseReportMediaFilePath(
  *   `<code>`) are tracked via depth counters rather than cross-matching regex alternations.
  */
 function createReportHtmlTokenRegex(): RegExp {
-  return /<!--[\s\S]*?-->|<(script|style|textarea|title)(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>|<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>/gi;
+  return /<!--[\s\S]*?-->|<(script|style|textarea|title)(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?(?<!\/)>[\s\S]*?<\/\1\s*>|<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?\/?>/gi;
 }
 
 const RAW_NON_SCRIPT_TAG_RE = /^<(?:style|textarea|title)(?=[\s/>])/i;

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -21,6 +22,7 @@ import {
   formatShellNodeCommand,
   hasUnmanagedCodexPharosEntry,
   inspectLocalAgentSetup,
+  isCaseFoldedAlias,
   resolveBundledSkillDir,
   runSetupCommand,
   syncClaudeSessionHook,
@@ -2392,6 +2394,43 @@ describe('runSetupCommand', () => {
     });
     expect(readdirSync(caseSkillDir)).toEqual(['user-note.md']);
 
+    // 1b. Hard-linked distinct filenames on case-sensitive filesystems are NOT treated as case-folded aliases
+    const aliasProbeDir = makeTempDir('pharos-alias-probe-');
+    writeFileSync(join(aliasProbeDir, 'guide.md'), '# original\n');
+    const isCaseInsensitiveFs = existsSync(join(aliasProbeDir, 'GUIDE.MD'));
+    if (!isCaseInsensitiveFs) {
+      linkSync(join(aliasProbeDir, 'guide.md'), join(aliasProbeDir, 'Guide.md'));
+      expect(
+        isCaseFoldedAlias(
+          aliasProbeDir,
+          'Guide.md',
+          'guide.md',
+          join(aliasProbeDir, 'Guide.md'),
+          join(aliasProbeDir, 'guide.md'),
+        ),
+      ).toBe(false);
+    } else {
+      expect(
+        isCaseFoldedAlias(
+          aliasProbeDir,
+          'Guide.md',
+          'guide.md',
+          join(aliasProbeDir, 'Guide.md'),
+          join(aliasProbeDir, 'guide.md'),
+        ),
+      ).toBe(true);
+    }
+    linkSync(join(aliasProbeDir, 'guide.md'), join(aliasProbeDir, 'other.md'));
+    expect(
+      isCaseFoldedAlias(
+        aliasProbeDir,
+        'other.md',
+        'guide.md',
+        join(aliasProbeDir, 'other.md'),
+        join(aliasProbeDir, 'guide.md'),
+      ),
+    ).toBe(false);
+
     // POSIX permission prevalidation regressions (non-root only)
     if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
       // 2. Read-only (0555) Claude hooks/ fails upfront on --no-hook AND --uninstall (dry-run & live) before mutating earlier clients
@@ -2494,6 +2533,52 @@ describe('runSetupCommand', () => {
         expect(existsSync(agyPluginDir)).toBe(false);
       } finally {
         chmodSync(claudeDir, 0o755);
+      }
+
+      // 2e. 0555 plugins/ parent allows Antigravity uninstall when user files keep pharos/ intact,
+      //     and still rejects upfront when pharos/ is clean stock and would be removed!
+      const roParentHome = makeTempDir('pharos-ro-parent-uninstall-');
+      mkdirSync(join(roParentHome, '.gemini', 'config'), { recursive: true });
+      runSetupCommand({
+        userHome: roParentHome,
+        agents: ['antigravity'],
+        skillSourceDir: skillDir,
+      });
+      const roPluginsParent = join(roParentHome, '.gemini', 'config', 'plugins');
+      const roPluginDir = join(roPluginsParent, 'pharos');
+
+      // Clean stock install: 0555 plugins/ rejects uninstall (dry-run & live) upfront without deleting managed files
+      chmodSync(roPluginsParent, 0o555);
+      try {
+        for (const dryRun of [true, false]) {
+          expect(() =>
+            runSetupCommand({
+              userHome: roParentHome,
+              agents: ['antigravity'],
+              uninstall: true,
+              dryRun,
+            }),
+          ).toThrow(/EACCES|permission denied/i);
+        }
+        expect(existsSync(join(roPluginDir, 'plugin.json'))).toBe(true);
+      } finally {
+        chmodSync(roPluginsParent, 0o755);
+      }
+
+      // With a user-owned file keeping pharos/ alive: 0555 plugins/ SUCCEEDS and preserves user-keep.txt!
+      writeFileSync(join(roPluginDir, 'user-keep.txt'), 'keep me\n');
+      chmodSync(roPluginsParent, 0o555);
+      try {
+        const preservedRes = runSetupCommand({
+          userHome: roParentHome,
+          agents: ['antigravity'],
+          uninstall: true,
+        });
+        expect(preservedRes.actions.find((a) => a.path === roPluginDir)?.action).toBe('preserve');
+        expect(existsSync(join(roPluginDir, 'plugin.json'))).toBe(false);
+        expect(readFileSync(join(roPluginDir, 'user-keep.txt'), 'utf8')).toBe('keep me\n');
+      } finally {
+        chmodSync(roPluginsParent, 0o755);
       }
     }
   });

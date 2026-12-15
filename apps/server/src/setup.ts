@@ -1309,17 +1309,41 @@ function copyFileAtomic(
     dirname(targetPath),
     `.pharos-tmp-${process.pid}-${randomBytes(8).toString('hex')}`,
   );
+  let oldBackupPath: string | null = null;
+  let renamedNew = false;
   try {
     writeFileSync(tmpPath, data, { flag: 'wx' });
     assertNotSymlink(targetPath, boundaryDir);
     if (replaceCasePath !== undefined) {
-      // Remove the old cased entry only after staging tmpPath so the new casing is recorded on case-insensitive filesystems.
+      // Rename old cased entry to a sibling backup instead of unlinking so rollback restores it if renameSync fails.
       const oldTarget = resolve(replaceCasePath);
       assertRegularFileOrAbsent(oldTarget, boundaryDir);
-      if (pathExistsNoFollow(oldTarget)) rmSync(oldTarget, { force: true });
+      if (pathExistsNoFollow(oldTarget)) {
+        oldBackupPath = join(
+          dirname(oldTarget),
+          `.pharos-old-${process.pid}-${randomBytes(8).toString('hex')}`,
+        );
+        renameSync(oldTarget, oldBackupPath);
+      }
     }
     renameSync(tmpPath, targetPath);
+    renamedNew = true;
+    if (oldBackupPath !== null && pathExistsNoFollow(oldBackupPath)) {
+      rmSync(oldBackupPath, { force: true });
+    }
   } catch (err) {
+    if (
+      !renamedNew &&
+      oldBackupPath !== null &&
+      pathExistsNoFollow(oldBackupPath) &&
+      replaceCasePath !== undefined
+    ) {
+      try {
+        renameSync(oldBackupPath, resolve(replaceCasePath));
+      } catch {
+        /* ignore rollback failure */
+      }
+    }
     try {
       if (pathExistsNoFollow(tmpPath)) rmSync(tmpPath, { force: true });
     } catch {
@@ -1358,20 +1382,128 @@ function assertSkillRelativePathsPrevalidated(
   }
 }
 
+interface ManagedSkillRemovalPlan {
+  existed: boolean;
+  isManaged: boolean;
+  inventoryFailed: boolean;
+  filesToDelete: string[];
+  plannedDeletedPaths: string[];
+  dirsToPrune: Set<string>;
+  willRemoveDir: boolean;
+}
+
+function planManagedSkillRemoval(
+  targetDir: string,
+  boundaryDir?: string,
+  skillSourceOverride?: string,
+): ManagedSkillRemovalPlan {
+  if (!pathExistsNoFollow(targetDir)) {
+    return {
+      existed: false,
+      isManaged: false,
+      inventoryFailed: false,
+      filesToDelete: [],
+      plannedDeletedPaths: [],
+      dirsToPrune: new Set(),
+      willRemoveDir: true,
+    };
+  }
+  if (!isPharosManagedDir(targetDir, boundaryDir)) {
+    return {
+      existed: true,
+      isManaged: false,
+      inventoryFailed: false,
+      filesToDelete: [],
+      plannedDeletedPaths: [],
+      dirsToPrune: new Set(),
+      willRemoveDir: false,
+    };
+  }
+  const markerPath = join(targetDir, MANAGED_SKILL_MARKER);
+  const manifestFiles = parseManagedSkillManifest(markerPath, boundaryDir);
+  let fallbackBundledDir: string | null = null;
+  let managedFiles: string[];
+  if (manifestFiles !== null) {
+    managedFiles = manifestFiles;
+  } else {
+    try {
+      fallbackBundledDir = resolveBundledSkillDir(skillSourceOverride);
+      managedFiles = listRelativeSkillFiles(fallbackBundledDir);
+    } catch {
+      return {
+        existed: true,
+        isManaged: true,
+        inventoryFailed: true,
+        filesToDelete: [],
+        plannedDeletedPaths: [],
+        dirsToPrune: new Set(),
+        willRemoveDir: false,
+      };
+    }
+  }
+
+  const resolvedTarget = resolve(targetDir);
+  const filesToDelete: string[] = [];
+  const dirsToPrune = new Set<string>();
+  for (const rel of managedFiles) {
+    if (!isSafeRelativePosixPath(rel)) continue;
+    const filePath = resolve(targetDir, ...rel.split('/'));
+    if (!filePath.startsWith(`${resolvedTarget}${sep}`)) continue;
+    assertNotSymlink(filePath, boundaryDir);
+    if (pathExistsNoFollow(filePath) && lstatSync(filePath).isFile()) {
+      // Without a manifest (legacy 1-line marker), only remove files matching current bundled
+      // bytes or an exact previous-release bundled digest so user-edited files are never deleted.
+      if (fallbackBundledDir !== null) {
+        const bundledFile = join(fallbackBundledDir, ...rel.split('/'));
+        if (!matchesBundledOrLegacySkillFile(rel, filePath, bundledFile)) {
+          continue;
+        }
+      }
+      filesToDelete.push(filePath);
+    }
+    let cur = dirname(filePath);
+    while (cur !== resolvedTarget && cur.startsWith(`${resolvedTarget}${sep}`)) {
+      dirsToPrune.add(cur);
+      cur = dirname(cur);
+    }
+  }
+
+  const plannedDeletedPaths = [
+    ...filesToDelete,
+    ...(pathExistsNoFollow(markerPath) ? [resolve(markerPath)] : []),
+  ];
+  const willRemoveDir = dirWouldBeEmptyAfterDeleting(
+    targetDir,
+    new Set(plannedDeletedPaths),
+    dirsToPrune,
+    boundaryDir,
+  );
+  return {
+    existed: true,
+    isManaged: true,
+    inventoryFailed: false,
+    filesToDelete,
+    plannedDeletedPaths,
+    dirsToPrune,
+    willRemoveDir,
+  };
+}
+
 function assertSkillDirPrevalidated(
   skillDir: string,
   boundaryDir?: string,
   sourceDir?: string,
   legacySourceOverride?: string,
-): void {
+): ManagedSkillRemovalPlan | null {
   // Always validate the complete source bundle inventory upfront even when target skillDir does not exist yet.
   const sourceFiles = sourceDir !== undefined ? listRelativeSkillFiles(sourceDir) : [];
   assertDirectoryOrAbsent(skillDir, boundaryDir);
   if (!pathExistsNoFollow(skillDir)) {
     if (sourceDir !== undefined) {
       assertDeepestExistingAncestorWritable(dirname(skillDir), boundaryDir);
+      return null;
     }
-    return;
+    return planManagedSkillRemoval(skillDir, boundaryDir, legacySourceOverride);
   }
   const markerPath = join(skillDir, MANAGED_SKILL_MARKER);
   assertReadableRegularFileOrAbsent(markerPath, boundaryDir);
@@ -1380,13 +1512,14 @@ function assertSkillDirPrevalidated(
     sourceDir !== undefined
       ? isManaged || containsOnlyPharosBackups(skillDir, boundaryDir)
       : isManaged;
-  if (!willManage) return;
-
-  // Verify the managed skill directory itself (and parent on uninstall) permits replacement/deletion.
-  assertWritableDirectory(skillDir, boundaryDir);
-  if (sourceDir === undefined) {
-    assertWritableDirectory(dirname(skillDir), boundaryDir);
+  if (!willManage) {
+    return sourceDir === undefined
+      ? planManagedSkillRemoval(skillDir, boundaryDir, legacySourceOverride)
+      : null;
   }
+
+  // Verify the managed skill directory itself permits replacement/deletion.
+  assertWritableDirectory(skillDir, boundaryDir);
 
   const pathsToCheck = new Set<string>();
   const manifest = parseManagedSkillManifest(markerPath, boundaryDir);
@@ -1402,6 +1535,16 @@ function assertSkillDirPrevalidated(
   }
   // When no manifest exists (legacy 1-line marker), existing files are read to compare digests/bytes.
   assertSkillRelativePathsPrevalidated(skillDir, [...pathsToCheck], boundaryDir, manifest === null);
+
+  if (sourceDir === undefined) {
+    const plan = planManagedSkillRemoval(skillDir, boundaryDir, legacySourceOverride);
+    // Only require a writable parent directory when uninstall will actually remove skillDir itself.
+    if (plan.willRemoveDir) {
+      assertWritableDirectory(dirname(skillDir), boundaryDir);
+    }
+    return plan;
+  }
+  return null;
 }
 
 function sameFilesystemEntry(pathA: string, pathB: string): boolean {
@@ -1412,6 +1555,38 @@ function sameFilesystemEntry(pathA: string, pathB: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function isCaseFoldedAlias(
+  targetDir: string,
+  rel: string,
+  prevRel: string,
+  destFile: string,
+  prevPath: string,
+): boolean {
+  if (rel === prevRel || rel.toLowerCase() !== prevRel.toLowerCase()) return false;
+  if (!sameFilesystemEntry(destFile, prevPath)) return false;
+  const relParts = rel.split('/');
+  const prevParts = prevRel.split('/');
+  if (relParts.length !== prevParts.length) return false;
+  let curDir = targetDir;
+  let sawDifference = false;
+  for (let i = 0; i < relParts.length; i += 1) {
+    const relSeg = relParts[i]!;
+    const prevSeg = prevParts[i]!;
+    if (relSeg !== prevSeg) {
+      if (relSeg.toLowerCase() !== prevSeg.toLowerCase()) return false;
+      const entries = readdirSync(curDir);
+      // Distinct directory entries on case-sensitive filesystems (e.g. a user hardlink Guide.md -> guide.md)
+      // list BOTH names in readdirSync; a true case-folded alias lists only the existing prevSeg.
+      if (!entries.includes(prevSeg) || entries.includes(relSeg)) {
+        return false;
+      }
+      sawDifference = true;
+    }
+    curDir = join(curDir, prevSeg);
+  }
+  return sawDifference;
 }
 
 function findCaseRenamedPrevEntry(
@@ -1425,7 +1600,7 @@ function findCaseRenamedPrevEntry(
   for (const prevRel of prevManifest) {
     if (prevRel === rel || prevRel.toLowerCase() !== lower) continue;
     const prevPath = join(targetDir, ...prevRel.split('/'));
-    if (pathExistsNoFollow(prevPath) && sameFilesystemEntry(destFile, prevPath)) {
+    if (pathExistsNoFollow(prevPath) && isCaseFoldedAlias(targetDir, rel, prevRel, destFile, prevPath)) {
       return prevRel;
     }
   }
@@ -1557,11 +1732,11 @@ function removeManagedSkillDir(
   removedDir: boolean;
   inventoryFailed: boolean;
 } {
-  assertSkillDirPrevalidated(targetDir, boundaryDir, undefined, skillSourceOverride);
-  if (!pathExistsNoFollow(targetDir)) {
+  const plan = assertSkillDirPrevalidated(targetDir, boundaryDir, undefined, skillSourceOverride)!;
+  if (!plan.existed) {
     return { plannedDeletedPaths: [], prunedDirs: [], removedDir: true, inventoryFailed: false };
   }
-  if (!isPharosManagedDir(targetDir, boundaryDir)) {
+  if (!plan.isManaged) {
     actions.push({
       client,
       action: 'preserve',
@@ -1570,68 +1745,24 @@ function removeManagedSkillDir(
     });
     return { plannedDeletedPaths: [], prunedDirs: [], removedDir: false, inventoryFailed: false };
   }
+  if (plan.inventoryFailed) {
+    // Never delete .pharos-managed if legacy inventory resolution fails — keep management state intact.
+    actions.push({
+      client,
+      action: 'preserve',
+      path: targetDir,
+      detail: `kept ${label} (unable to verify legacy managed files; .pharos-managed preserved)`,
+    });
+    return { plannedDeletedPaths: [], prunedDirs: [], removedDir: false, inventoryFailed: true };
+  }
+
   const markerPath = join(targetDir, MANAGED_SKILL_MARKER);
-  const manifestFiles = parseManagedSkillManifest(markerPath, boundaryDir);
-  let fallbackBundledDir: string | null = null;
-  let managedFiles: string[];
-  if (manifestFiles !== null) {
-    managedFiles = manifestFiles;
-  } else {
-    try {
-      fallbackBundledDir = resolveBundledSkillDir(skillSourceOverride);
-      managedFiles = listRelativeSkillFiles(fallbackBundledDir);
-    } catch {
-      // Never delete .pharos-managed if legacy inventory resolution fails — keep management state intact.
-      actions.push({
-        client,
-        action: 'preserve',
-        path: targetDir,
-        detail: `kept ${label} (unable to verify legacy managed files; .pharos-managed preserved)`,
-      });
-      return { plannedDeletedPaths: [], prunedDirs: [], removedDir: false, inventoryFailed: true };
-    }
-  }
-
-  const resolvedTarget = resolve(targetDir);
-  const filesToDelete: string[] = [];
-  const dirsToPrune = new Set<string>();
-  for (const rel of managedFiles) {
-    if (!isSafeRelativePosixPath(rel)) continue;
-    const filePath = resolve(targetDir, ...rel.split('/'));
-    if (!filePath.startsWith(`${resolvedTarget}${sep}`)) continue;
-    assertNotSymlink(filePath, boundaryDir);
-    if (pathExistsNoFollow(filePath) && lstatSync(filePath).isFile()) {
-      // Without a manifest (legacy 1-line marker), only remove files matching current bundled
-      // bytes or an exact previous-release bundled digest so user-edited files are never deleted.
-      if (fallbackBundledDir !== null) {
-        const bundledFile = join(fallbackBundledDir, ...rel.split('/'));
-        if (!matchesBundledOrLegacySkillFile(rel, filePath, bundledFile)) {
-          continue;
-        }
-      }
-      filesToDelete.push(filePath);
-    }
-    let cur = dirname(filePath);
-    while (cur !== resolvedTarget && cur.startsWith(`${resolvedTarget}${sep}`)) {
-      dirsToPrune.add(cur);
-      cur = dirname(cur);
-    }
-  }
-
-  const plannedDeletedPaths = [
-    ...filesToDelete,
-    ...(pathExistsNoFollow(markerPath) ? [resolve(markerPath)] : []),
-  ];
+  const { filesToDelete, plannedDeletedPaths, dirsToPrune } = plan;
   const prunedDirsList = [...dirsToPrune];
 
   let removedDir: boolean;
   if (dryRun) {
-    removedDir = dirWouldBeEmptyAfterDeleting(
-      targetDir,
-      new Set(plannedDeletedPaths),
-      dirsToPrune,
-      boundaryDir,
-    );
+    removedDir = plan.willRemoveDir;
   } else {
     for (const filePath of filesToDelete) {
       rmSync(filePath, { force: true });
@@ -2302,7 +2433,6 @@ function prevalidateTargets(
         assertDirectoryOrAbsent(pluginDir, userHome);
         if (pathExistsNoFollow(pluginDir) && isPharosManagedDir(pluginDir, userHome)) {
           assertWritableDirectory(pluginDir, userHome);
-          assertWritableDirectory(dirname(pluginDir), userHome);
           assertRegularFileOrAbsent(join(pluginDir, 'plugin.json'), userHome);
           const rulesDir = join(pluginDir, 'rules');
           const rulesFile = join(rulesDir, 'AGENTS.md');
@@ -2312,7 +2442,7 @@ function prevalidateTargets(
             assertWritableDirectory(rulesDir, userHome);
           }
           assertDirectoryOrAbsent(join(pluginDir, 'skills'), userHome);
-          assertSkillDirPrevalidated(
+          const skillPlan = assertSkillDirPrevalidated(
             join(pluginDir, 'skills', 'pharos-reporter'),
             userHome,
             undefined,
@@ -2337,6 +2467,37 @@ function prevalidateTargets(
           const hooksDoc = safeParseJsonConfig(hooksJsonPath, userHome);
           validateAntigravityHooksDoc(hooksDoc, hooksJsonPath);
           assertValidPreservingBackupTarget(hooksJsonPath, userHome);
+
+          // Only require a writable plugins/ parent directory when uninstall will actually remove pharos/.
+          const hookDryPlan = syncAntigravityHooks(
+            pluginDir,
+            userHome,
+            { includeHook: false, dryRun: true, uninstall: true },
+            [],
+          );
+          const keepParentMarker = skillPlan?.inventoryFailed ?? false;
+          const plannedPluginDeleted = new Set<string>([
+            ...hookDryPlan.plannedDeletedPaths,
+            ...(skillPlan?.plannedDeletedPaths ?? []),
+            resolve(rulesFile),
+            resolve(join(pluginDir, 'plugin.json')),
+            ...(!keepParentMarker ? [resolve(join(pluginDir, MANAGED_SKILL_MARKER))] : []),
+          ]);
+          const prunablePluginDirs = new Set<string>([
+            ...(skillPlan?.dirsToPrune ?? []),
+            resolve(join(pluginDir, 'skills', 'pharos-reporter')),
+            resolve(join(pluginDir, 'skills')),
+            resolve(rulesDir),
+            resolve(agyHooksDir),
+          ]);
+          const willRemovePluginDir =
+            !keepParentMarker &&
+            !hookDryPlan.keepsNonEmptyFiles &&
+            (skillPlan?.willRemoveDir ?? true) &&
+            dirWouldBeEmptyAfterDeleting(pluginDir, plannedPluginDeleted, prunablePluginDirs, userHome);
+          if (willRemovePluginDir) {
+            assertWritableDirectory(dirname(pluginDir), userHome);
+          }
         }
       } else if (client === 'claude') {
         assertSkillDirPrevalidated(

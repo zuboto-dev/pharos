@@ -575,20 +575,208 @@ function parseReportMediaFilePath(
   }
 }
 
-/**
- * Single-pass HTML token scanner shared by report media collection, signing, and CORS patching:
- * - Preserves HTML comments intact.
- * - Matches HTML5 raw-text / RCDATA elements (`<script>`, `<style>`, `<textarea>`, `<title>`) to
- *   their exact own closing tag via backreference `\1`.
- * - Tokenizes individual HTML open/close tags so nestable inert containers (`<template>`, `<pre>`,
- *   `<code>`) are tracked via depth counters rather than cross-matching regex alternations.
- */
-function createReportHtmlTokenRegex(): RegExp {
-  return /<!--[\s\S]*?-->|<(script|style|textarea|title)(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?(?<!\/)>[\s\S]*?<\/\1\s*>|<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?\/?>/gi;
+type RawReportHtmlTag = 'script' | 'style' | 'textarea' | 'title';
+
+type ReportHtmlToken =
+  | { kind: 'comment'; start: number; end: number }
+  | {
+      kind: 'raw';
+      tagName: RawReportHtmlTag;
+      start: number;
+      openEnd: number;
+      closeStart: number;
+      end: number;
+    }
+  | { kind: 'open'; tagName: string; start: number; end: number; selfClosing: boolean }
+  | { kind: 'close'; tagName: string; start: number; end: number };
+
+const RAW_TAG_CLOSE_RE: Record<RawReportHtmlTag, RegExp> = {
+  script: /<\/script(?=[\t\n\f\r />])[^>]*>/gi,
+  style: /<\/style(?=[\t\n\f\r />])[^>]*>/gi,
+  textarea: /<\/textarea(?=[\t\n\f\r />])[^>]*>/gi,
+  title: /<\/title(?=[\t\n\f\r />])[^>]*>/gi,
+};
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
 }
 
-const RAW_NON_SCRIPT_TAG_RE = /^<(?:style|textarea|title)(?=[\s/>])/i;
-const SCRIPT_TAG_START_RE = /^<script(?=[\s/>])/i;
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagNameChar(code: number): boolean {
+  return (
+    isAsciiAlpha(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 || // '-'
+    code === 58 // ':'
+  );
+}
+
+/**
+ * Character-level HTML5 open-tag scanner that parses quoted and unquoted attributes accurately,
+ * distinguishing genuine standalone self-closing `/>` from an unquoted attribute ending in `/`
+ * such as `<script data-base=/clips/>` or `<template data-base=/clips/>`.
+ */
+function scanHtmlOpenTag(
+  html: string,
+  start: number,
+): { tagName: string; end: number; selfClosing: boolean } | null {
+  const len = html.length;
+  let i = start + 1;
+  if (i >= len || !isAsciiAlpha(html.charCodeAt(i))) return null;
+  const nameStart = i;
+  i += 1;
+  while (i < len && isTagNameChar(html.charCodeAt(i))) i += 1;
+  const tagName = html.slice(nameStart, i).toLowerCase();
+
+  while (i < len) {
+    while (i < len && isAsciiWhitespace(html.charCodeAt(i))) i += 1;
+    if (i >= len) return null;
+    const ch = html[i]!;
+    if (ch === '>') return { tagName, end: i + 1, selfClosing: false };
+    if (ch === '/') {
+      if (i + 1 < len && html[i + 1] === '>') {
+        return { tagName, end: i + 2, selfClosing: true };
+      }
+      i += 1;
+      continue;
+    }
+    // Attribute name
+    while (i < len) {
+      const c = html.charCodeAt(i);
+      if (isAsciiWhitespace(c) || c === 61 || c === 62 || c === 47) break; // '=', '>', '/'
+      i += 1;
+    }
+    while (i < len && isAsciiWhitespace(html.charCodeAt(i))) i += 1;
+    if (i < len && html[i] === '=') {
+      i += 1;
+      while (i < len && isAsciiWhitespace(html.charCodeAt(i))) i += 1;
+      if (i < len && (html[i] === '"' || html[i] === "'")) {
+        const quote = html[i]!;
+        i += 1;
+        const closeQuote = html.indexOf(quote, i);
+        if (closeQuote === -1) return null;
+        i = closeQuote + 1;
+      } else {
+        // Unquoted attribute value ends only at ASCII whitespace or '>' (never '/').
+        while (i < len) {
+          const c = html.charCodeAt(i);
+          if (isAsciiWhitespace(c) || c === 62) break;
+          i += 1;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Linear O(n) HTML5 + foreign-content (`<svg>`/`<math>`) token iterator shared by report media
+ * collection, URL grant signing, and WebVTT CORS patching.
+ */
+function forEachReportHtmlToken(html: string, visit: (token: ReportHtmlToken) => void): void {
+  const len = html.length;
+  let pos = 0;
+  let foreignDepth = 0;
+
+  while (pos < len) {
+    const lt = html.indexOf('<', pos);
+    if (lt === -1) break;
+    if (lt + 1 >= len) break;
+
+    const next = html[lt + 1]!;
+    if (next === '!') {
+      if (html.startsWith('<!--', lt)) {
+        const endIdx = html.indexOf('-->', lt + 4);
+        const end = endIdx === -1 ? len : endIdx + 3;
+        visit({ kind: 'comment', start: lt, end });
+        pos = end;
+        continue;
+      }
+      if (html.startsWith('<![CDATA[', lt)) {
+        const endIdx = html.indexOf(']]>', lt + 9);
+        const end = endIdx === -1 ? len : endIdx + 3;
+        visit({ kind: 'comment', start: lt, end });
+        pos = end;
+        continue;
+      }
+      const gt = html.indexOf('>', lt + 2);
+      const end = gt === -1 ? len : gt + 1;
+      visit({ kind: 'comment', start: lt, end });
+      pos = end;
+      continue;
+    }
+
+    if (next === '?') {
+      const gt = html.indexOf('>', lt + 2);
+      const end = gt === -1 ? len : gt + 1;
+      visit({ kind: 'comment', start: lt, end });
+      pos = end;
+      continue;
+    }
+
+    if (next === '/') {
+      let i = lt + 2;
+      if (i < len && isAsciiAlpha(html.charCodeAt(i))) {
+        const nameStart = i;
+        i += 1;
+        while (i < len && isTagNameChar(html.charCodeAt(i))) i += 1;
+        const tagName = html.slice(nameStart, i).toLowerCase();
+        const gt = html.indexOf('>', i);
+        if (gt !== -1) {
+          if ((tagName === 'svg' || tagName === 'math') && foreignDepth > 0) {
+            foreignDepth -= 1;
+          }
+          visit({ kind: 'close', tagName, start: lt, end: gt + 1 });
+          pos = gt + 1;
+          continue;
+        }
+      }
+      pos = lt + 1;
+      continue;
+    }
+
+    const open = scanHtmlOpenTag(html, lt);
+    if (!open) {
+      pos = lt + 1;
+      continue;
+    }
+
+    const { tagName, end, selfClosing } = open;
+    if (tagName === 'svg' || tagName === 'math') {
+      if (!selfClosing) foreignDepth += 1;
+      visit({ kind: 'open', tagName, start: lt, end, selfClosing });
+      pos = end;
+      continue;
+    }
+
+    if (
+      tagName === 'script' ||
+      tagName === 'style' ||
+      tagName === 'textarea' ||
+      tagName === 'title'
+    ) {
+      if (foreignDepth > 0 && selfClosing) {
+        visit({ kind: 'open', tagName, start: lt, end, selfClosing: true });
+        pos = end;
+        continue;
+      }
+      const closeRe = RAW_TAG_CLOSE_RE[tagName];
+      closeRe.lastIndex = end;
+      const cm = closeRe.exec(html);
+      const closeStart = cm ? cm.index : len;
+      const blockEnd = cm ? cm.index + cm[0].length : len;
+      visit({ kind: 'raw', tagName, start: lt, openEnd: end, closeStart, end: blockEnd });
+      pos = blockEnd;
+      continue;
+    }
+
+    visit({ kind: 'open', tagName, start: lt, end, selfClosing });
+    pos = end;
+  }
+}
 
 interface InertContainerDepths {
   template: number;
@@ -596,18 +784,18 @@ interface InertContainerDepths {
   code: number;
 }
 
-function trackInertContainer(tok: string, depths: InertContainerDepths): boolean {
-  // HTML5 non-void elements (`template`, `pre`, `code`) are never self-closing; a trailing `/`
-  // can legitimately terminate an unquoted attribute value like `<template data-base=/clips/>`.
-  const openMatch = /^<(template|pre|code)(?=[\s/>])/i.exec(tok);
-  if (openMatch) {
-    depths[openMatch[1]!.toLowerCase() as keyof InertContainerDepths] += 1;
-    return true;
-  }
-  const closeMatch = /^<\/(template|pre|code)\s*>$/i.exec(tok);
-  if (closeMatch) {
-    const key = closeMatch[1]!.toLowerCase() as keyof InertContainerDepths;
-    if (depths[key] > 0) depths[key] -= 1;
+function trackInertContainer(
+  kind: 'open' | 'close',
+  tagName: string,
+  depths: InertContainerDepths,
+): boolean {
+  // HTML5 non-void elements (`template`, `pre`, `code`) are never self-closing.
+  if (tagName === 'template' || tagName === 'pre' || tagName === 'code') {
+    if (kind === 'open') {
+      depths[tagName] += 1;
+    } else if (depths[tagName] > 0) {
+      depths[tagName] -= 1;
+    }
     return true;
   }
   return depths.template > 0 || depths.pre > 0 || depths.code > 0;
@@ -640,7 +828,6 @@ function rewriteReportHtmlMediaGrants(
     return isHtmlAttr ? signed.replace(/&/g, '&amp;') : signed;
   };
 
-  const tokenRe = createReportHtmlTokenRegex();
   const ATTR_RE =
     /\b(src|poster|data-mo-poster|data-audio-src|data-poster-src|data-src)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi;
   const SCRIPT_LITERAL_RE =
@@ -668,87 +855,82 @@ function rewriteReportHtmlMediaGrants(
   };
 
   let cursor = 0;
-  let m: RegExpExecArray | null;
-  while ((m = tokenRe.exec(html)) !== null) {
-    if (m.index > cursor) parts.push(html.slice(cursor, m.index));
-    const tok = m[0];
+  forEachReportHtmlToken(html, (token) => {
+    if (token.start > cursor) parts.push(html.slice(cursor, token.start));
+    const tok = html.slice(token.start, token.end);
     const partIdx = parts.length;
     parts.push(tok);
-    cursor = m.index + tok.length;
+    cursor = token.end;
 
-    if (tok.startsWith('<!--') || RAW_NON_SCRIPT_TAG_RE.test(tok)) continue;
+    if (token.kind === 'comment') return;
 
-    if (SCRIPT_TAG_START_RE.test(tok)) {
-      if (depths.template > 0 || depths.pre > 0 || depths.code > 0) continue;
-      const openEnd = tok.indexOf('>');
-      if (openEnd === -1) continue;
-      const openTag = tok.slice(0, openEnd + 1);
+    if (token.kind === 'raw') {
+      if (token.tagName !== 'script') return;
+      if (depths.template > 0 || depths.pre > 0 || depths.code > 0) return;
+      const openTag = html.slice(token.start, token.openEnd);
       if (
         /data-pharos-(?:bridge|media-runtime)\s*=\s*["']?1["']?/i.test(openTag) ||
         NON_EXEC_SCRIPT_TYPE_RE.test(openTag)
       ) {
-        continue;
+        return;
       }
-      const closeStart = tok.lastIndexOf('</');
-      if (closeStart <= openEnd) continue;
-      const body = tok.slice(openEnd + 1, closeStart);
-      if (!body.includes('/api/files/')) continue;
+      if (token.closeStart <= token.openEnd) return;
+      const body = html.slice(token.openEnd, token.closeStart);
+      if (!body.includes('/api/files/')) return;
       const nextBody = body.replace(SCRIPT_LITERAL_RE, (lit) => {
         const quote = lit[0]!;
         const inner = lit.slice(1, -1);
         const signed = signUrl(inner, false);
         return signed ? `${quote}${signed}${quote}` : lit;
       });
-      parts[partIdx] = `${openTag}${nextBody}${tok.slice(closeStart)}`;
-      continue;
+      parts[partIdx] = `${openTag}${nextBody}${html.slice(token.closeStart, token.end)}`;
+      return;
     }
 
-    if (trackInertContainer(tok, depths)) continue;
+    if (trackInertContainer(token.kind, token.tagName, depths)) return;
 
-    if (!tok.startsWith('</') && tok.includes('/api/files/')) {
-      parts[partIdx] = tok.replace(
-        ATTR_RE,
-        (full, attrName: string, eq: string, dq: string | undefined, sq: string | undefined) => {
-          const val = dq !== undefined ? dq : (sq ?? '');
-          const quote = dq !== undefined ? '"' : "'";
-          const signed = signUrl(val, true);
-          return signed ? `${attrName}${eq}${quote}${signed}${quote}` : full;
-        },
-      );
+    if (token.kind === 'open') {
+      if (tok.includes('/api/files/')) {
+        parts[partIdx] = tok.replace(
+          ATTR_RE,
+          (full, attrName: string, eq: string, dq: string | undefined, sq: string | undefined) => {
+            const val = dq !== undefined ? dq : (sq ?? '');
+            const quote = dq !== undefined ? '"' : "'";
+            const signed = signUrl(val, true);
+            return signed ? `${attrName}${eq}${quote}${signed}${quote}` : full;
+          },
+        );
+      }
+
+      if (token.tagName === 'video' || token.tagName === 'audio') {
+        mediaStack.push({
+          tag: token.tagName,
+          partIdx,
+          hasTrack: false,
+          hasCrossorigin: /\bcrossorigin\b/i.test(tok),
+        });
+        mediaCounts[token.tagName] += 1;
+        return;
+      }
+
+      if (mediaStack.length > 0 && token.tagName === 'track') {
+        mediaStack[mediaStack.length - 1]!.hasTrack = true;
+      }
+      return;
     }
 
-    const openMedia = /^<(video|audio)(?=[\s/>])/i.exec(tok);
-    if (openMedia) {
-      const tag = openMedia[1]!.toLowerCase() as 'video' | 'audio';
-      mediaStack.push({
-        tag,
-        partIdx,
-        hasTrack: false,
-        hasCrossorigin: /\bcrossorigin\b/i.test(tok),
-      });
-      mediaCounts[tag] += 1;
-      continue;
-    }
-
-    if (mediaStack.length > 0 && /^<track(?=[\s/>])/i.test(tok)) {
-      mediaStack[mediaStack.length - 1]!.hasTrack = true;
-      continue;
-    }
-
-    const closeMedia = /^<\/(video|audio)\s*>$/i.exec(tok);
-    if (closeMedia) {
-      const closeTag = closeMedia[1]!.toLowerCase() as 'video' | 'audio';
-      if (mediaCounts[closeTag] > 0) {
+    if (token.tagName === 'video' || token.tagName === 'audio') {
+      if (mediaCounts[token.tagName] > 0) {
         // Amortized O(1): every pushed frame is popped at most once across the entire document.
         while (mediaStack.length > 0) {
           const frame = mediaStack.pop()!;
           mediaCounts[frame.tag] -= 1;
           patchCrossorigin(frame);
-          if (frame.tag === closeTag) break;
+          if (frame.tag === token.tagName) break;
         }
       }
     }
-  }
+  });
 
   if (cursor < html.length) parts.push(html.slice(cursor));
   while (mediaStack.length > 0) {
@@ -770,7 +952,6 @@ function collectCandidateReportMediaFileIds(html: string): string[] {
     out.push(parsed.fileId);
   };
 
-  const tokenRe = createReportHtmlTokenRegex();
   const depths: InertContainerDepths = { template: 0, pre: 0, code: 0 };
   const ATTR_RE =
     /\b(?:src|poster|data-mo-poster|data-audio-src|data-poster-src|data-src)\s*=\s*(?:"([^"]*\/api\/files\/[^"]*)"|'([^']*\/api\/files\/[^']*)')/gi;
@@ -779,39 +960,41 @@ function collectCandidateReportMediaFileIds(html: string): string[] {
   const NON_EXEC_SCRIPT_TYPE_RE =
     /\btype\s*=\s*(?:"(?!text\/javascript\b|application\/javascript\b|module\b)[^"]+"|'(?!text\/javascript\b|application\/javascript\b|module\b)[^']+')/i;
 
-  let segMatch: RegExpExecArray | null;
-  while ((segMatch = tokenRe.exec(html)) !== null) {
-    const segment = segMatch[0];
-    if (segment.startsWith('<!--') || RAW_NON_SCRIPT_TAG_RE.test(segment)) continue;
+  forEachReportHtmlToken(html, (token) => {
+    if (token.kind === 'comment') return;
 
-    if (SCRIPT_TAG_START_RE.test(segment)) {
-      if (depths.template > 0 || depths.pre > 0 || depths.code > 0) continue;
-      const openEnd = segment.indexOf('>');
-      if (openEnd === -1) continue;
-      const openTag = segment.slice(0, openEnd + 1);
+    if (token.kind === 'raw') {
+      if (token.tagName !== 'script') return;
+      if (depths.template > 0 || depths.pre > 0 || depths.code > 0) return;
+      const openTag = html.slice(token.start, token.openEnd);
       if (
         /data-pharos-(?:bridge|media-runtime)\s*=\s*["']?1["']?/i.test(openTag) ||
         NON_EXEC_SCRIPT_TYPE_RE.test(openTag)
       ) {
-        continue;
+        return;
       }
-      if (!segment.includes('/api/files/')) continue;
+      if (token.closeStart <= token.openEnd) return;
+      const body = html.slice(token.openEnd, token.closeStart);
+      if (!body.includes('/api/files/')) return;
       SCRIPT_LITERAL_RE.lastIndex = 0;
       let sm: RegExpExecArray | null;
-      while ((sm = SCRIPT_LITERAL_RE.exec(segment)) !== null) {
+      while ((sm = SCRIPT_LITERAL_RE.exec(body)) !== null) {
         add(sm[1] ?? sm[2] ?? '', false);
       }
-      continue;
+      return;
     }
 
-    if (trackInertContainer(segment, depths)) continue;
-    if (segment.startsWith('</') || !segment.includes('/api/files/')) continue;
+    if (trackInertContainer(token.kind, token.tagName, depths)) return;
+    if (token.kind !== 'open') return;
+    const segment = html.slice(token.start, token.end);
+    if (!segment.includes('/api/files/')) return;
     ATTR_RE.lastIndex = 0;
     let am: RegExpExecArray | null;
     while ((am = ATTR_RE.exec(segment)) !== null) {
       add(am[1] ?? am[2] ?? '', true);
     }
-  }
+  });
+
   return out;
 }
 

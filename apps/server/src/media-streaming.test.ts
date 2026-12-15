@@ -284,7 +284,7 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
     <template><p>nested</p></template>
     <video data-inert="1"><source src="/api/files/file_a_video/content" /><track src="/api/files/file_a_subs/content" /></video>
   </template>
-  <script>
+  <script data-base=/clips/>
     const IMPULSE_DATA = { audioSrc: "/api/files/file_a_audio/content?v=1&lang=en", other: "/api/files/file_b_secret/content" };
     const CUSTOM_TEMPLATE = "<video controls><track src='/captions.vtt'></video>";
   </script>

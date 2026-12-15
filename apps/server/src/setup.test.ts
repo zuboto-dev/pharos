@@ -23,6 +23,7 @@ import {
   inspectLocalAgentSetup,
   resolveBundledSkillDir,
   runSetupCommand,
+  syncClaudeSessionHook,
   validateWorkspaceProjectId,
 } from './setup.js';
 
@@ -1170,12 +1171,7 @@ describe('runSetupCommand', () => {
       chmodSync(hooksDir, 0o500);
       try {
         expect(() =>
-          runSetupCommand({
-            userHome: fakeHome,
-            agents: ['claude'],
-            skillSourceDir: skillDir,
-            includeHook: false,
-          }),
+          syncClaudeSessionHook(fakeHome, { includeHook: false, dryRun: false }, []),
         ).toThrow();
       } finally {
         chmodSync(hooksDir, 0o700);
@@ -1686,11 +1682,7 @@ describe('runSetupCommand', () => {
       chmodSync(claudeDir, 0o500);
       try {
         expect(() =>
-          runSetupCommand({
-            userHome: modeHome,
-            agents: ['claude'],
-            skillSourceDir: skillDir,
-          }),
+          syncClaudeSessionHook(modeHome, { includeHook: true, dryRun: false }, []),
         ).toThrow();
       } finally {
         chmodSync(claudeDir, 0o700);
@@ -2337,5 +2329,172 @@ describe('runSetupCommand', () => {
       }),
     );
     expect(inspectLocalAgentSetup(matcherHome).hooks.claude?.status).toBe('disabled');
+  });
+
+  it('prevalidates hook/config/rule dir writability conditionally and handles case-only skill asset renames cleanly', () => {
+    // 1. Case-only skill asset rename (guide.md -> Guide.md) upgrades cleanly without untracked collision or stale deletion
+    const bundleV1 = makeTempDir('pharos-case-v1-');
+    writeFileSync(join(bundleV1, 'SKILL.md'), '# Skill v1\n');
+    writeFileSync(join(bundleV1, 'guide.md'), '# Lowercase guide v1\n');
+
+    const bundleV2 = makeTempDir('pharos-case-v2-');
+    writeFileSync(join(bundleV2, 'SKILL.md'), '# Skill v2\n');
+    writeFileSync(join(bundleV2, 'Guide.md'), '# Uppercase Guide v2\n');
+
+    const caseHome = makeTempDir('pharos-case-home-');
+    mkdirSync(join(caseHome, '.claude'), { recursive: true });
+    runSetupCommand({
+      userHome: caseHome,
+      agents: ['claude'],
+      skillSourceDir: bundleV1,
+    });
+    const caseSkillDir = join(caseHome, '.claude', 'skills', 'pharos-reporter');
+    expect(readFileSync(join(caseSkillDir, 'guide.md'), 'utf8')).toBe('# Lowercase guide v1\n');
+    // Untracked user file must remain untouched across the case-only rename upgrade
+    writeFileSync(join(caseSkillDir, 'user-note.md'), '# Keep me\n');
+
+    // Dry-run upgrade must NOT misreport Guide.md as an untracked collision
+    const caseDry = runSetupCommand({
+      userHome: caseHome,
+      agents: ['claude'],
+      skillSourceDir: bundleV2,
+      dryRun: true,
+    });
+    expect(
+      caseDry.actions.some(
+        (a) => a.action === 'preserve' && a.detail.includes('untracked user file'),
+      ),
+    ).toBe(false);
+
+    // Live upgrade writes Guide.md with new content, skips deleting it during stale cleanup, and records Guide.md in manifest
+    const caseLive = runSetupCommand({
+      userHome: caseHome,
+      agents: ['claude'],
+      skillSourceDir: bundleV2,
+    });
+    expect(
+      caseLive.actions.some(
+        (a) => a.action === 'preserve' && a.detail.includes('untracked user file'),
+      ),
+    ).toBe(false);
+    expect(readdirSync(caseSkillDir)).toContain('Guide.md');
+    expect(readFileSync(join(caseSkillDir, 'Guide.md'), 'utf8')).toBe('# Uppercase Guide v2\n');
+    expect(readFileSync(join(caseSkillDir, 'user-note.md'), 'utf8')).toBe('# Keep me\n');
+    const updatedManifest = readFileSync(join(caseSkillDir, '.pharos-managed'), 'utf8');
+    expect(updatedManifest).toContain('managed-file: Guide.md');
+    expect(updatedManifest).not.toContain('managed-file: guide.md');
+
+    // Uninstall removes Guide.md cleanly while keeping user-note.md
+    runSetupCommand({
+      userHome: caseHome,
+      agents: ['claude'],
+      uninstall: true,
+    });
+    expect(readdirSync(caseSkillDir)).toEqual(['user-note.md']);
+
+    // POSIX permission prevalidation regressions (non-root only)
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      // 2. Read-only (0555) Claude hooks/ fails upfront on --no-hook AND --uninstall (dry-run & live) before mutating earlier clients
+      const permHome = makeTempDir('pharos-perm-preval-');
+      mkdirSync(join(permHome, '.gemini', 'config'), { recursive: true });
+      mkdirSync(join(permHome, '.claude'), { recursive: true });
+      runSetupCommand({
+        userHome: permHome,
+        agents: ['antigravity', 'claude'],
+        skillSourceDir: skillDir,
+      });
+      const agyPluginDir = join(permHome, '.gemini', 'config', 'plugins', 'pharos');
+      const agyHooksDir = join(agyPluginDir, 'hooks');
+      const agyRulesDir = join(agyPluginDir, 'rules');
+      const claudeDir = join(permHome, '.claude');
+      const claudeHooksDir = join(claudeDir, 'hooks');
+      const claudeSkillDir = join(claudeDir, 'skills', 'pharos-reporter');
+
+      // 2a. Reinstalling Antigravity when both hook scripts are already up to date and hooks/ is 0555 SUCCEEDS cleanly!
+      chmodSync(agyHooksDir, 0o555);
+      try {
+        const roAgyHookInstall = runSetupCommand({
+          userHome: permHome,
+          agents: ['antigravity'],
+          skillSourceDir: skillDir,
+        });
+        expect(
+          roAgyHookInstall.actions.find((a) => a.path === join(agyPluginDir, 'hooks.json'))
+            ?.action,
+        ).toBe('preserve');
+        expect(existsSync(join(agyHooksDir, 'session-orient.mjs'))).toBe(true);
+      } finally {
+        chmodSync(agyHooksDir, 0o755);
+      }
+
+      // 2b. 0555 Claude hooks/ rejects BOTH --no-hook AND --uninstall (dry-run & live) upfront before mutating Antigravity or Claude skill!
+      chmodSync(claudeHooksDir, 0o555);
+      try {
+        for (const dryRun of [true, false]) {
+          expect(() =>
+            runSetupCommand({
+              userHome: permHome,
+              agents: ['antigravity', 'claude'],
+              skillSourceDir: skillDir,
+              includeHook: false,
+              dryRun,
+            }),
+          ).toThrow(/EACCES|permission denied/i);
+          expect(() =>
+            runSetupCommand({
+              userHome: permHome,
+              agents: ['antigravity', 'claude'],
+              uninstall: true,
+              dryRun,
+            }),
+          ).toThrow(/EACCES|permission denied/i);
+        }
+        // Neither Antigravity nor Claude skill was touched
+        expect(existsSync(join(agyHooksDir, 'session-orient.mjs'))).toBe(true);
+        expect(existsSync(join(claudeSkillDir, 'SKILL.md'))).toBe(true);
+      } finally {
+        chmodSync(claudeHooksDir, 0o755);
+      }
+
+      // 2c. 0555 Antigravity rules/ rejects --uninstall (dry-run & live) upfront before deleting hooks or skill!
+      chmodSync(agyRulesDir, 0o555);
+      try {
+        for (const dryRun of [true, false]) {
+          expect(() =>
+            runSetupCommand({
+              userHome: permHome,
+              agents: ['antigravity'],
+              uninstall: true,
+              dryRun,
+            }),
+          ).toThrow(/EACCES|permission denied/i);
+        }
+        expect(existsSync(join(agyHooksDir, 'session-orient.mjs'))).toBe(true);
+        expect(existsSync(join(agyPluginDir, 'skills', 'pharos-reporter', 'SKILL.md'))).toBe(true);
+      } finally {
+        chmodSync(agyRulesDir, 0o755);
+      }
+
+      // 2d. 0555 ~/.claude rejects install upfront when settings.json needs creating (dry-run & live) before mutating Antigravity!
+      rmSync(join(claudeDir, 'settings.json'));
+      chmodSync(claudeDir, 0o555);
+      try {
+        // First wipe Antigravity plugin dir so we can confirm it stays uncreated when claude prevalidation fails
+        rmSync(agyPluginDir, { recursive: true, force: true });
+        for (const dryRun of [true, false]) {
+          expect(() =>
+            runSetupCommand({
+              userHome: permHome,
+              agents: ['antigravity', 'claude'],
+              skillSourceDir: skillDir,
+              dryRun,
+            }),
+          ).toThrow(/EACCES|permission denied/i);
+        }
+        expect(existsSync(agyPluginDir)).toBe(false);
+      } finally {
+        chmodSync(claudeDir, 0o755);
+      }
+    }
   });
 });

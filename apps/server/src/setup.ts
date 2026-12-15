@@ -1295,7 +1295,12 @@ function resolveFallbackManagedSkillFiles(skillSourceOverride?: string): string[
   }
 }
 
-function copyFileAtomic(srcFile: string, destFile: string, boundaryDir?: string): void {
+function copyFileAtomic(
+  srcFile: string,
+  destFile: string,
+  boundaryDir?: string,
+  replaceCasePath?: string,
+): void {
   const targetPath = resolve(destFile);
   assertRegularFileOrAbsent(targetPath, boundaryDir);
   const data = readFileSync(srcFile);
@@ -1307,6 +1312,12 @@ function copyFileAtomic(srcFile: string, destFile: string, boundaryDir?: string)
   try {
     writeFileSync(tmpPath, data, { flag: 'wx' });
     assertNotSymlink(targetPath, boundaryDir);
+    if (replaceCasePath !== undefined) {
+      // Remove the old cased entry only after staging tmpPath so the new casing is recorded on case-insensitive filesystems.
+      const oldTarget = resolve(replaceCasePath);
+      assertRegularFileOrAbsent(oldTarget, boundaryDir);
+      if (pathExistsNoFollow(oldTarget)) rmSync(oldTarget, { force: true });
+    }
     renameSync(tmpPath, targetPath);
   } catch (err) {
     try {
@@ -1393,6 +1404,34 @@ function assertSkillDirPrevalidated(
   assertSkillRelativePathsPrevalidated(skillDir, [...pathsToCheck], boundaryDir, manifest === null);
 }
 
+function sameFilesystemEntry(pathA: string, pathB: string): boolean {
+  try {
+    const a = lstatSync(pathA);
+    const b = lstatSync(pathB);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
+
+function findCaseRenamedPrevEntry(
+  rel: string,
+  destFile: string,
+  prevManifest: readonly string[] | null,
+  targetDir: string,
+): string | null {
+  if (!prevManifest) return null;
+  const lower = rel.toLowerCase();
+  for (const prevRel of prevManifest) {
+    if (prevRel === rel || prevRel.toLowerCase() !== lower) continue;
+    const prevPath = join(targetDir, ...prevRel.split('/'));
+    if (pathExistsNoFollow(prevPath) && sameFilesystemEntry(destFile, prevPath)) {
+      return prevRel;
+    }
+  }
+  return null;
+}
+
 function syncManagedSkillCopy(
   sourceDir: string,
   targetDir: string,
@@ -1424,6 +1463,7 @@ function syncManagedSkillCopy(
   const trackedPrevSet = prevManifest ? new Set(prevManifest) : null;
 
   const managedFilesWritten: string[] = [];
+  const caseRenamedPrevSet = new Set<string>();
   const nextSet = new Set(nextFiles);
 
   if (!dryRun) {
@@ -1435,11 +1475,13 @@ function syncManagedSkillCopy(
   for (const rel of nextFiles) {
     const srcFile = join(sourceDir, ...rel.split('/'));
     const destFile = join(targetDir, ...rel.split('/'));
+    let caseRenamedPrev: string | null = null;
     if (existed && pathExistsNoFollow(destFile)) {
       assertRegularFileOrAbsent(destFile, boundaryDir);
+      caseRenamedPrev = findCaseRenamedPrevEntry(rel, destFile, prevManifest, targetDir);
       const isTrackedCollision =
         trackedPrevSet !== null
-          ? trackedPrevSet.has(rel)
+          ? trackedPrevSet.has(rel) || caseRenamedPrev !== null
           : matchesBundledOrLegacySkillFile(rel, destFile, srcFile);
       if (!isTrackedCollision) {
         actions.push({
@@ -1450,20 +1492,26 @@ function syncManagedSkillCopy(
         });
         continue;
       }
+      if (caseRenamedPrev !== null) {
+        caseRenamedPrevSet.add(caseRenamedPrev);
+      }
     }
     if (!dryRun) {
       ensureDir(dirname(destFile), false, boundaryDir);
-      copyFileAtomic(srcFile, destFile, boundaryDir);
+      const replaceCasePath =
+        caseRenamedPrev !== null ? join(targetDir, ...caseRenamedPrev.split('/')) : undefined;
+      copyFileAtomic(srcFile, destFile, boundaryDir, replaceCasePath);
     }
     managedFilesWritten.push(rel);
   }
 
   if (!dryRun) {
-    // Remove only stale previously-managed files no longer in sourceDir (preserve user-added files).
+    // Remove only stale previously-managed files no longer in sourceDir (preserve user-added files
+    // and skip case-only renamed entries already replaced under their new casing).
     const dirsToPrune = new Set<string>();
     const resolvedTarget = resolve(targetDir);
     for (const rel of prevManifest ?? []) {
-      if (nextSet.has(rel) || !isSafeRelativePosixPath(rel)) continue;
+      if (nextSet.has(rel) || caseRenamedPrevSet.has(rel) || !isSafeRelativePosixPath(rel)) continue;
       const staleFile = resolve(targetDir, ...rel.split('/'));
       if (!staleFile.startsWith(`${resolvedTarget}${sep}`)) continue;
       assertNotSymlink(staleFile, boundaryDir);
@@ -2051,21 +2099,45 @@ function prevalidateTargets(
           isPharosManagedDir(pluginDir, userHome) ||
           containsOnlyPharosBackups(pluginDir, userHome);
         if (willManagePlugin) {
+          assertDeepestExistingAncestorWritable(pluginDir, userHome);
           assertRegularFileOrAbsent(join(pluginDir, MANAGED_SKILL_MARKER), userHome);
           assertRegularFileOrAbsent(join(pluginDir, 'plugin.json'), userHome);
-          assertDirectoryOrAbsent(join(pluginDir, 'rules'), userHome);
-          assertRegularFileOrAbsent(join(pluginDir, 'rules', 'AGENTS.md'), userHome);
+          const rulesDir = join(pluginDir, 'rules');
+          assertDirectoryOrAbsent(rulesDir, userHome);
+          assertDeepestExistingAncestorWritable(rulesDir, userHome);
+          assertRegularFileOrAbsent(join(rulesDir, 'AGENTS.md'), userHome);
           assertDirectoryOrAbsent(join(pluginDir, 'skills'), userHome);
           assertSkillDirPrevalidated(
             join(pluginDir, 'skills', 'pharos-reporter'),
             userHome,
             options.skillSourceDir,
           );
-          assertDirectoryOrAbsent(join(pluginDir, 'hooks'), userHome);
-          assertReadableRegularFileOrAbsent(join(pluginDir, 'hooks', 'session-orient.mjs'), userHome);
-          assertReadableRegularFileOrAbsent(join(pluginDir, 'hooks', 'report-nudge.mjs'), userHome);
+          const agyHooksDir = join(pluginDir, 'hooks');
+          const agySessionPath = join(agyHooksDir, 'session-orient.mjs');
+          const agyNudgePath = join(agyHooksDir, 'report-nudge.mjs');
+          assertDirectoryOrAbsent(agyHooksDir, userHome);
+          assertReadableRegularFileOrAbsent(agySessionPath, userHome);
+          assertReadableRegularFileOrAbsent(agyNudgePath, userHome);
+          const sessionExists = pathExistsNoFollow(agySessionPath);
+          const nudgeExists = pathExistsNoFollow(agyNudgePath);
+          const sessionManaged =
+            !sessionExists || isManagedAntigravityHookScript(agySessionPath, userHome, 'session');
+          const nudgeManaged =
+            !nudgeExists || isManagedAntigravityHookScript(agyNudgePath, userHome, 'nudge');
           if (options.includeHook) {
-            assertDeepestExistingAncestorWritable(join(pluginDir, 'hooks'), userHome);
+            const needsSessionWrite =
+              !sessionExists ||
+              (sessionManaged &&
+                readNonSymlinkTextFile(agySessionPath, userHome) !== ANTIGRAVITY_SESSION_ORIENT_HOOK);
+            const needsNudgeWrite =
+              !nudgeExists ||
+              (nudgeManaged &&
+                readNonSymlinkTextFile(agyNudgePath, userHome) !== ANTIGRAVITY_REPORT_NUDGE_HOOK);
+            if (needsSessionWrite || needsNudgeWrite) {
+              assertDeepestExistingAncestorWritable(agyHooksDir, userHome);
+            }
+          } else if ((sessionExists && sessionManaged) || (nudgeExists && nudgeManaged)) {
+            assertWritableDirectory(agyHooksDir, userHome);
           }
           const hooksJsonPath = join(pluginDir, 'hooks.json');
           assertReadableRegularFileOrAbsent(hooksJsonPath, userHome);
@@ -2088,14 +2160,20 @@ function prevalidateTargets(
         const claudeHookScript = join(claudeHooksDir, CLAUDE_HOOK_FILENAME);
         assertDirectoryOrAbsent(claudeHooksDir, userHome);
         assertReadableRegularFileOrAbsent(claudeHookScript, userHome);
+        const claudeScriptExists = pathExistsNoFollow(claudeHookScript);
+        const claudeScriptManaged =
+          !claudeScriptExists ||
+          hasManagedHookMarker(readNonSymlinkTextFile(claudeHookScript, userHome));
         if (options.includeHook) {
           const needsHookWrite =
-            !pathExistsNoFollow(claudeHookScript) ||
-            (hasManagedHookMarker(readNonSymlinkTextFile(claudeHookScript, userHome)) &&
+            !claudeScriptExists ||
+            (claudeScriptManaged &&
               readNonSymlinkTextFile(claudeHookScript, userHome) !== CLAUDE_SESSION_ORIENT_HOOK);
           if (needsHookWrite) {
             assertDeepestExistingAncestorWritable(claudeHooksDir, userHome);
           }
+        } else if (claudeScriptExists && claudeScriptManaged) {
+          assertWritableDirectory(claudeHooksDir, userHome);
         }
         const claudeJson = join(userHome, '.claude.json');
         assertRegularFileOrAbsent(claudeJson, userHome);
@@ -2107,17 +2185,47 @@ function prevalidateTargets(
         const claudeSettings = safeParseJsonConfig(claudeSettingsPath, userHome);
         assertValidPreservingBackupTarget(claudeSettingsPath, userHome);
         validateClaudeSettingsHooks(claudeSettings, claudeSettingsPath);
+        // Prevalidate ~/.claude writability whenever settings.json or CLAUDE.md needs to be written.
+        const settingsSessionStart = (claudeSettings.hooks as Record<string, unknown> | undefined)
+          ?.SessionStart;
+        const existingSessionList = Array.isArray(settingsSessionStart) ? settingsSessionStart : [];
+        const desiredClaudeEntry = {
+          matcher: 'startup',
+          hooks: [
+            {
+              type: 'command',
+              command: formatShellNodeCommand(claudeHookScript),
+              timeout: 5,
+            },
+          ],
+        };
+        const claudeStrip = stripPharosClaudeSessionHooks(existingSessionList, claudeHookScript);
+        const settingsWillChange =
+          claudeScriptManaged &&
+          (options.includeHook
+            ? !(
+                claudeStrip.removedCount === 1 &&
+                existingSessionList.length === claudeStrip.entries.length + 1 &&
+                existingSessionList.some(
+                  (e) => JSON.stringify(e) === JSON.stringify(desiredClaudeEntry),
+                )
+              )
+            : claudeStrip.removedCount > 0);
         const claudeMd = join(userHome, '.claude', 'CLAUDE.md');
         assertRegularFileOrAbsent(claudeMd, userHome);
         assertValidBackupTarget(claudeMd, userHome);
-        if (pathExistsNoFollow(claudeMd)) {
-          upsertManagedBlock(
-            readNonSymlinkTextFile(claudeMd, userHome),
-            RULE_BEGIN,
-            RULE_END,
-            PHAROS_AGENT_RULES,
-            claudeMd,
-          );
+        const claudeMdRaw = pathExistsNoFollow(claudeMd)
+          ? readNonSymlinkTextFile(claudeMd, userHome)
+          : '';
+        const claudeMdMerged = upsertManagedBlock(
+          claudeMdRaw,
+          RULE_BEGIN,
+          RULE_END,
+          PHAROS_AGENT_RULES,
+          claudeMd,
+        );
+        if (settingsWillChange || claudeMdMerged.changed) {
+          assertDeepestExistingAncestorWritable(dirname(claudeSettingsPath), userHome);
         }
       } else if (client === 'codex') {
         assertSkillDirPrevalidated(
@@ -2128,14 +2236,18 @@ function prevalidateTargets(
         const agentsMd = join(userHome, '.codex', 'AGENTS.md');
         assertRegularFileOrAbsent(agentsMd, userHome);
         assertValidBackupTarget(agentsMd, userHome);
-        if (pathExistsNoFollow(agentsMd)) {
-          upsertManagedBlock(
-            readNonSymlinkTextFile(agentsMd, userHome),
-            RULE_BEGIN,
-            RULE_END,
-            PHAROS_AGENT_RULES,
-            agentsMd,
-          );
+        const codexAgentsRaw = pathExistsNoFollow(agentsMd)
+          ? readNonSymlinkTextFile(agentsMd, userHome)
+          : '';
+        const codexAgentsMerged = upsertManagedBlock(
+          codexAgentsRaw,
+          RULE_BEGIN,
+          RULE_END,
+          PHAROS_AGENT_RULES,
+          agentsMd,
+        );
+        if (codexAgentsMerged.changed) {
+          assertDeepestExistingAncestorWritable(dirname(agentsMd), userHome);
         }
         const tomlPath = join(userHome, '.codex', 'config.toml');
         assertRegularFileOrAbsent(tomlPath, userHome);
@@ -2173,6 +2285,9 @@ function prevalidateTargets(
         const rulePath = join(userHome, '.cursor', 'rules', 'pharos.mdc');
         assertReadableRegularFileOrAbsent(rulePath, userHome);
         assertValidBackupTarget(rulePath, userHome);
+        if (!pathExistsNoFollow(rulePath) || readNonSymlinkTextFile(rulePath, userHome) !== CURSOR_RULE_MDC) {
+          assertDeepestExistingAncestorWritable(dirname(rulePath), userHome);
+        }
         const mcpPath = join(userHome, '.cursor', 'mcp.json');
         assertReadableRegularFileOrAbsent(mcpPath, userHome);
         const doc = safeParseJsonConfig(mcpPath, userHome);
@@ -2186,9 +2301,16 @@ function prevalidateTargets(
         const pluginDir = join(userHome, '.gemini', 'config', 'plugins', 'pharos');
         assertDirectoryOrAbsent(pluginDir, userHome);
         if (pathExistsNoFollow(pluginDir) && isPharosManagedDir(pluginDir, userHome)) {
+          assertWritableDirectory(pluginDir, userHome);
+          assertWritableDirectory(dirname(pluginDir), userHome);
           assertRegularFileOrAbsent(join(pluginDir, 'plugin.json'), userHome);
-          assertDirectoryOrAbsent(join(pluginDir, 'rules'), userHome);
-          assertRegularFileOrAbsent(join(pluginDir, 'rules', 'AGENTS.md'), userHome);
+          const rulesDir = join(pluginDir, 'rules');
+          const rulesFile = join(rulesDir, 'AGENTS.md');
+          assertDirectoryOrAbsent(rulesDir, userHome);
+          assertRegularFileOrAbsent(rulesFile, userHome);
+          if (pathExistsNoFollow(rulesFile)) {
+            assertWritableDirectory(rulesDir, userHome);
+          }
           assertDirectoryOrAbsent(join(pluginDir, 'skills'), userHome);
           assertSkillDirPrevalidated(
             join(pluginDir, 'skills', 'pharos-reporter'),
@@ -2196,9 +2318,20 @@ function prevalidateTargets(
             undefined,
             options.skillSourceDir,
           );
-          assertDirectoryOrAbsent(join(pluginDir, 'hooks'), userHome);
-          assertReadableRegularFileOrAbsent(join(pluginDir, 'hooks', 'session-orient.mjs'), userHome);
-          assertReadableRegularFileOrAbsent(join(pluginDir, 'hooks', 'report-nudge.mjs'), userHome);
+          const agyHooksDir = join(pluginDir, 'hooks');
+          const agySessionPath = join(agyHooksDir, 'session-orient.mjs');
+          const agyNudgePath = join(agyHooksDir, 'report-nudge.mjs');
+          assertDirectoryOrAbsent(agyHooksDir, userHome);
+          assertReadableRegularFileOrAbsent(agySessionPath, userHome);
+          assertReadableRegularFileOrAbsent(agyNudgePath, userHome);
+          if (
+            (pathExistsNoFollow(agySessionPath) &&
+              isManagedAntigravityHookScript(agySessionPath, userHome, 'session')) ||
+            (pathExistsNoFollow(agyNudgePath) &&
+              isManagedAntigravityHookScript(agyNudgePath, userHome, 'nudge'))
+          ) {
+            assertWritableDirectory(agyHooksDir, userHome);
+          }
           const hooksJsonPath = join(pluginDir, 'hooks.json');
           assertReadableRegularFileOrAbsent(hooksJsonPath, userHome);
           const hooksDoc = safeParseJsonConfig(hooksJsonPath, userHome);
@@ -2212,25 +2345,40 @@ function prevalidateTargets(
           undefined,
           options.skillSourceDir,
         );
-        assertDirectoryOrAbsent(join(userHome, '.claude', 'hooks'), userHome);
-        assertReadableRegularFileOrAbsent(
-          join(userHome, '.claude', 'hooks', CLAUDE_HOOK_FILENAME),
-          userHome,
-        );
+        const claudeHooksDir = join(userHome, '.claude', 'hooks');
+        const claudeHookScript = join(claudeHooksDir, CLAUDE_HOOK_FILENAME);
+        assertDirectoryOrAbsent(claudeHooksDir, userHome);
+        assertReadableRegularFileOrAbsent(claudeHookScript, userHome);
+        const claudeScriptExists = pathExistsNoFollow(claudeHookScript);
+        const claudeScriptManaged =
+          !claudeScriptExists ||
+          hasManagedHookMarker(readNonSymlinkTextFile(claudeHookScript, userHome));
+        if (claudeScriptExists && claudeScriptManaged) {
+          assertWritableDirectory(claudeHooksDir, userHome);
+        }
         const claudeSettingsPath = join(userHome, '.claude', 'settings.json');
         assertRegularFileOrAbsent(claudeSettingsPath, userHome);
         const claudeSettings = safeParseJsonConfig(claudeSettingsPath, userHome);
         assertValidPreservingBackupTarget(claudeSettingsPath, userHome);
         validateClaudeSettingsHooks(claudeSettings, claudeSettingsPath);
+        const uninstallSessionStart = (claudeSettings.hooks as Record<string, unknown> | undefined)
+          ?.SessionStart;
+        const uninstallStrippedCount =
+          claudeScriptManaged && Array.isArray(uninstallSessionStart)
+            ? stripPharosClaudeSessionHooks(uninstallSessionStart, claudeHookScript).removedCount
+            : 0;
         const claudeMd = join(userHome, '.claude', 'CLAUDE.md');
         assertRegularFileOrAbsent(claudeMd, userHome);
-        if (pathExistsNoFollow(claudeMd)) {
-          removeManagedBlock(
-            readNonSymlinkTextFile(claudeMd, userHome),
-            RULE_BEGIN,
-            RULE_END,
-            claudeMd,
-          );
+        const claudeMdRemoved = pathExistsNoFollow(claudeMd)
+          ? removeManagedBlock(
+              readNonSymlinkTextFile(claudeMd, userHome),
+              RULE_BEGIN,
+              RULE_END,
+              claudeMd,
+            ).removed
+          : false;
+        if (uninstallStrippedCount > 0 || claudeMdRemoved) {
+          assertWritableDirectory(dirname(claudeSettingsPath), userHome);
         }
       } else if (client === 'codex') {
         if (options.removeSharedSkillOnUninstall) {
@@ -2244,17 +2392,21 @@ function prevalidateTargets(
         const agentsMd = join(userHome, '.codex', 'AGENTS.md');
         assertRegularFileOrAbsent(agentsMd, userHome);
         if (pathExistsNoFollow(agentsMd)) {
-          removeManagedBlock(
+          const removed = removeManagedBlock(
             readNonSymlinkTextFile(agentsMd, userHome),
             RULE_BEGIN,
             RULE_END,
             agentsMd,
-          );
+          ).removed;
+          if (removed) assertWritableDirectory(dirname(agentsMd), userHome);
         }
       } else if (client === 'cursor') {
         const rulePath = join(userHome, '.cursor', 'rules', 'pharos.mdc');
         assertRegularFileOrAbsent(rulePath, userHome);
         assertValidBackupTarget(rulePath, userHome);
+        if (pathExistsNoFollow(rulePath)) {
+          assertWritableDirectory(dirname(rulePath), userHome);
+        }
         if (options.removeSharedSkillOnUninstall) {
           assertSkillDirPrevalidated(
             join(userHome, '.agents', 'skills', 'pharos-reporter'),
@@ -2918,7 +3070,7 @@ function stripPharosClaudeSessionHooks(
   return { entries: out, removedCount };
 }
 
-function syncClaudeSessionHook(
+export function syncClaudeSessionHook(
   userHome: string,
   opts: { includeHook: boolean; dryRun: boolean; uninstall?: boolean },
   actions: SetupActionRecord[],
@@ -3343,6 +3495,16 @@ function uninstallCodex(
   }
 }
 
+const CURSOR_RULE_MDC = [
+  '---',
+  'description: Report deliverables, progress, visual briefs, and owner decisions to Pharos via MCP',
+  'alwaysApply: true',
+  '---',
+  '',
+  PHAROS_AGENT_RULES,
+  '',
+].join('\n');
+
 function setupCursor(
   userHome: string,
   skillSourceDir: string,
@@ -3352,15 +3514,7 @@ function setupCursor(
   const rulePath = join(userHome, '.cursor', 'rules', 'pharos.mdc');
   assertNotSymlink(rulePath, userHome);
   const existed = pathExistsNoFollow(rulePath);
-  const mdc = [
-    '---',
-    'description: Report deliverables, progress, visual briefs, and owner decisions to Pharos via MCP',
-    'alwaysApply: true',
-    '---',
-    '',
-    PHAROS_AGENT_RULES,
-    '',
-  ].join('\n');
+  const mdc = CURSOR_RULE_MDC;
   const existingRule = existed ? readNonSymlinkTextFile(rulePath, userHome) : '';
   if (existingRule !== mdc) {
     writeAtomicTextFile(rulePath, mdc, opts.dryRun, {

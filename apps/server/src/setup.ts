@@ -612,9 +612,11 @@ function inspectClaudeHookHealth(userHome: string): LocalAgentHookHealth {
     assertNotSymlink(settingsPath, userHome);
 
     let startupRegistered = false;
+    let allHooksDisabled = false;
     if (pathExistsNoFollow(settingsPath)) {
       const settingsDoc = safeParseJsonConfig(settingsPath, userHome);
       validateClaudeSettingsHooks(settingsDoc, settingsPath);
+      allHooksDisabled = settingsDoc.disableAllHooks === true;
       const sessionStart = (settingsDoc.hooks as Record<string, unknown> | undefined)?.SessionStart;
       if (Array.isArray(sessionStart)) {
         startupRegistered = hasStartupPharosClaudeHook(sessionStart, hookScriptPath);
@@ -636,6 +638,12 @@ function inspectClaudeHookHealth(userHome: string): LocalAgentHookHealth {
       return {
         status: 'custom',
         detail: 'User-customized Claude SessionStart hook (no managed marker)',
+      };
+    }
+    if (allHooksDisabled) {
+      return {
+        status: 'disabled',
+        detail: 'Claude Code hooks globally disabled (disableAllHooks: true in settings.json)',
       };
     }
     if (startupRegistered && hasScript && scriptManaged) {
@@ -1173,8 +1181,11 @@ function dirWouldBeEmptyAfterDeleting(
   if (!pathExistsNoFollow(dirPath) || !lstatSync(dirPath).isDirectory()) return true;
   for (const name of readdirSync(dirPath)) {
     const child = resolve(dirPath, name);
-    assertNotSymlink(child, boundaryDir);
     const st = lstatSync(child);
+    if (st.isSymbolicLink()) {
+      // Untracked user symlinks are never deleted by live uninstall, so the directory is retained.
+      return false;
+    }
     if (st.isDirectory()) {
       // Only recurse into directories that live uninstall will actually prune; untracked dirs stay.
       if (!prunableDirs.has(child)) return false;
@@ -1253,6 +1264,7 @@ function assertSkillRelativePathsPrevalidated(
   skillDir: string,
   relPaths: readonly string[],
   boundaryDir?: string,
+  requireReadable = false,
 ): void {
   const resolvedSkill = resolve(skillDir);
   const checkedDirs = new Set<string>();
@@ -1269,7 +1281,11 @@ function assertSkillRelativePathsPrevalidated(
     }
     const targetFile = resolve(skillDir, ...parts);
     if (!targetFile.startsWith(`${resolvedSkill}${sep}`)) continue;
-    assertRegularFileOrAbsent(targetFile, boundaryDir);
+    if (requireReadable) {
+      assertReadableRegularFileOrAbsent(targetFile, boundaryDir);
+    } else {
+      assertRegularFileOrAbsent(targetFile, boundaryDir);
+    }
   }
 }
 
@@ -1283,7 +1299,7 @@ function assertSkillDirPrevalidated(
   assertDirectoryOrAbsent(skillDir, boundaryDir);
   if (!pathExistsNoFollow(skillDir)) return;
   const markerPath = join(skillDir, MANAGED_SKILL_MARKER);
-  assertRegularFileOrAbsent(markerPath, boundaryDir);
+  assertReadableRegularFileOrAbsent(markerPath, boundaryDir);
   const isManaged = isPharosManagedDir(skillDir, boundaryDir);
   const willManage =
     sourceDir !== undefined
@@ -1303,7 +1319,8 @@ function assertSkillDirPrevalidated(
       pathsToCheck.add(rel);
     }
   }
-  assertSkillRelativePathsPrevalidated(skillDir, [...pathsToCheck], boundaryDir);
+  // When no manifest exists (legacy 1-line marker), existing files are read to compare digests/bytes.
+  assertSkillRelativePathsPrevalidated(skillDir, [...pathsToCheck], boundaryDir, manifest === null);
 }
 
 function syncManagedSkillCopy(
@@ -2285,6 +2302,15 @@ function syncAntigravityHooks(
           boundaryDir: userHome,
         });
         sessionWritten = true;
+        actions.push({
+          client: 'antigravity',
+          action: prevSession === null ? 'create' : 'update',
+          path: sessionHookPath,
+          detail:
+            prevSession === null
+              ? 'lightweight SessionStart hook to orient Antigravity toward Pharos'
+              : 'updated Antigravity SessionStart orientation hook',
+        });
       }
 
       if (!nudgeManaged) {
@@ -2300,6 +2326,15 @@ function syncAntigravityHooks(
           boundaryDir: userHome,
         });
         nudgeWritten = true;
+        actions.push({
+          client: 'antigravity',
+          action: prevNudge === null ? 'create' : 'update',
+          path: nudgeHookPath,
+          detail:
+            prevNudge === null
+              ? 'lightweight PostToolUse report-nudge hook for Antigravity'
+              : 'updated Antigravity PostToolUse report-nudge hook',
+        });
       }
 
       const hooksJsonExisted = pathExistsNoFollow(hooksJsonPath);

@@ -1975,7 +1975,7 @@ describe('runSetupCommand', () => {
     expect(sharedLiveActions[0]?.action).toBe('remove');
     expect(existsSync(sharedSkillPath)).toBe(false);
 
-    // 9. Unreadable existing Claude hook script fails upfront BEFORE mutating earlier clients (both dry-run and live)
+    // 9. Unreadable existing Claude hook script & unreadable legacy SKILL.md fail upfront BEFORE mutating earlier clients
     if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
       const unreadableHookHome = makeTempDir('pharos-unreadable-hook-');
       mkdirSync(join(unreadableHookHome, '.gemini', 'config'), { recursive: true });
@@ -2006,6 +2006,100 @@ describe('runSetupCommand', () => {
       } finally {
         chmodSync(lockedHook, 0o600);
       }
+
+      // Unreadable legacy SKILL.md (1-line marker) aborts upfront on BOTH install and uninstall before mutating Antigravity
+      const lockedLegacyHome = makeTempDir('pharos-locked-legacy-skill-');
+      mkdirSync(join(lockedLegacyHome, '.gemini', 'config'), { recursive: true });
+      const lockedSkillDir = join(lockedLegacyHome, '.claude', 'skills', 'pharos-reporter');
+      mkdirSync(lockedSkillDir, { recursive: true });
+      writeFileSync(join(lockedSkillDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+      const lockedSkillMd = join(lockedSkillDir, 'SKILL.md');
+      writeFileSync(lockedSkillMd, mainSkillMd);
+      chmodSync(lockedSkillMd, 0o000);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: lockedLegacyHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: skillDir,
+          }),
+        ).toThrow();
+        expect(
+          existsSync(join(lockedLegacyHome, '.gemini', 'config', 'plugins', 'pharos')),
+        ).toBe(false);
+        expect(() =>
+          runSetupCommand({
+            userHome: lockedLegacyHome,
+            agents: ['antigravity', 'claude'],
+            uninstall: true,
+          }),
+        ).toThrow();
+      } finally {
+        chmodSync(lockedSkillMd, 0o600);
+      }
     }
+
+    // 10. Untracked user symlink inside managed skill dir preserves directory identically on --dry-run and live uninstall,
+    //     Antigravity hook repair emits script action in --dry-run even when hooks.json is already canonical,
+    //     and Claude disableAllHooks: true reports 'disabled' instead of 'installed'!
+    const parityExtrasHome = makeTempDir('pharos-parity-extras-');
+    const externalNoteDir = makeTempDir('pharos-ext-note-');
+    const externalNote = join(externalNoteDir, 'note.md');
+    writeFileSync(externalNote, '# linked note\n');
+    mkdirSync(join(parityExtrasHome, '.gemini', 'config'), { recursive: true });
+    runSetupCommand({
+      userHome: parityExtrasHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    const extraPluginDir = join(parityExtrasHome, '.gemini', 'config', 'plugins', 'pharos');
+    const extraSkillDir = join(extraPluginDir, 'skills', 'pharos-reporter');
+    const extraSessionScript = join(extraPluginDir, 'hooks', 'session-orient.mjs');
+
+    // Delete managed session script while leaving canonical hooks.json intact -> --dry-run must report planned repair!
+    rmSync(extraSessionScript);
+    const repairDry = runSetupCommand({
+      userHome: parityExtrasHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+      dryRun: true,
+    });
+    expect(repairDry.actions.find((a) => a.path === extraSessionScript)?.action).toBe('create');
+    expect(existsSync(extraSessionScript)).toBe(false);
+
+    // Add an untracked user symlink inside skill dir -> BOTH --dry-run and live uninstall preserve skill & plugin dirs
+    symlinkSync(externalNote, join(extraSkillDir, 'my-link.md'));
+    const symDry = runSetupCommand({
+      userHome: parityExtrasHome,
+      agents: ['antigravity'],
+      uninstall: true,
+      dryRun: true,
+    });
+    expect(symDry.actions.find((a) => a.path === extraSkillDir)?.action).toBe('preserve');
+    expect(symDry.actions.find((a) => a.path === extraPluginDir)?.action).toBe('preserve');
+    const symLive = runSetupCommand({
+      userHome: parityExtrasHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(symLive.actions.find((a) => a.path === extraSkillDir)?.action).toBe('preserve');
+    expect(symLive.actions.find((a) => a.path === extraPluginDir)?.action).toBe('preserve');
+
+    // Claude settings.json with disableAllHooks: true reports 'disabled' even when startup hook & script are present
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        disableAllHooks: true,
+        hooks: {
+          SessionStart: [
+            {
+              matcher: 'startup',
+              hooks: [{ type: 'command', command: formatShellNodeCommand(scriptPath), timeout: 5 }],
+            },
+          ],
+        },
+      }),
+    );
+    expect(inspectLocalAgentSetup(matcherHome).hooks.claude?.status).toBe('disabled');
   });
 });

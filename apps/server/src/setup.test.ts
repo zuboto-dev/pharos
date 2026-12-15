@@ -2463,6 +2463,26 @@ describe('runSetupCommand', () => {
           join(upperProbeDir, 'guide.md'),
         ),
       ).toBe(false);
+      // Fullwidth compatibility lookalike hardlink ('ｇuide.md') must NOT collide with 'guide.md' <-> 'Guide.md'
+      linkSync(join(upperProbeDir, 'GUIDE.md'), join(upperProbeDir, '\uff47uide.md'));
+      expect(
+        isCaseFoldedAlias(
+          upperProbeDir,
+          'Guide.md',
+          'guide.md',
+          join(upperProbeDir, 'Guide.md'),
+          join(upperProbeDir, 'guide.md'),
+        ),
+      ).toBe(true);
+      expect(
+        isCaseFoldedAlias(
+          upperProbeDir,
+          '\uff47uide.md',
+          'guide.md',
+          join(upperProbeDir, '\uff47uide.md'),
+          join(upperProbeDir, 'guide.md'),
+        ),
+      ).toBe(false);
     }
 
     // 1c. Directory-only case rename round-trip (docs/a.md -> Docs/a.md -> docs/a.md) AND uninstall

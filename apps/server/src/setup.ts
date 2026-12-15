@@ -1231,11 +1231,12 @@ function resolvePhysicalRelativePath(rootDir: string, targetPath: string): strin
           matched = sameInodeEntries[0]!;
         } else if (sameInodeEntries.length > 1) {
           // Disambiguate when an unrelated hardlink in the same directory shares the inode.
-          const normalizedPart = part.normalize('NFC');
-          const foldedMatches = sameInodeEntries.filter(
-            (entry) =>
-              entry.normalize('NFC').localeCompare(normalizedPart, 'und', { sensitivity: 'accent' }) ===
-              0,
+          // Use Unicode Simple_Case_Folding (RegExp 'iu') over NFC strings instead of localeCompare
+          // so compatibility lookalikes (e.g. fullwidth 'ｇuide.md' vs 'guide.md') stay distinct.
+          const escapedPart = part.normalize('NFC').replace(/[.*+?^$|()[\]{}\\]/g, '\\$&');
+          const ciRegex = new RegExp(`^${escapedPart}$`, 'iu');
+          const foldedMatches = sameInodeEntries.filter((entry) =>
+            ciRegex.test(entry.normalize('NFC')),
           );
           if (foldedMatches.length === 1) {
             matched = foldedMatches[0]!;

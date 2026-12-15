@@ -289,6 +289,16 @@ Attach `.mp4`/`.webm` (`fileType: "video"`), poster `.webp`/`.png` (`fileType: "
 - Add `ratio-4x3` or `ratio-9x16` to `.video-brief` for non-16:9 recordings.
 - Pharos automatically signs same-project `/api/files/<id>/content` URLs inside sandboxed reports (including Impulse `pharos_embed.json` narration audio/images), injects `crossorigin="anonymous"` when `<track>` is present, auto-links embedded files into `sourceFileIds`, and displays the video poster in Library cards.
 
+### Impulse narrated explainer embed (version-following)
+
+Pharos integrates with the companion **Impulse** engine dynamically without pinning an Impulse version:
+
+- Run `pharos impulse status` and `pharos impulse formats` to inspect the active Impulse version and available native formats (`PHAROS_IMPULSE_DIR`, sibling `../impulse`, installed `impulse-video`, or `npx impulse-video`).
+- Run `pharos impulse sync-skill` once to live-link Impulse's `impulse-pharos-video` skill into local agent skill directories so every Impulse upgrade is picked up automatically.
+- Build via `pharos impulse build --input topic.json --out ./dist/video ...` (all flags pass through verbatim to the active Impulse version).
+- Upload `narration.mp3` (and optional `desktop_3up.jpg` poster plus any `media-spotlight` images) via `attach_file` + `PUT /api/files/<id>/content`, then run `pharos impulse embed --dir ./dist/video --audio-file-id <audioId> --poster-file-id <posterId> --asset-file-id hero_ui=<imgId> --title "..."` (repeatable `--asset-file-id key=<id>`, or pass `--audio-src` / `--asset-url key=/api/files/<id>/content` directly to `pharos impulse build`) or wrap `pharos_embed.json` in `<section class="sec" data-section="Video Walkthrough" data-pharos-impulse="1" data-pharos-poster="/api/files/<posterId>/content">`.
+- Pharos auto-links `DATA.audioSrc`, `DATA.assets`, and `data-pharos-poster` into `sourceFileIds`, signs all same-project media URLs inside the opaque report sandbox, passes `lintVisualReportHtml` with `0` warnings, and renders the poster + `Video` badge in Library.
+
 ## 11d. Bespoke hand-coded interactive diagrams
 
 Use an interactive diagram when a report explains a connected flow — a process with hand-offs, a dependency chain, a multi-team workflow, or a system map with roughly 5 to 12 boxes — where inspecting one box and its links makes the picture clearer than static labels. For simple counts, trends, or 2–3 linear steps, stick to a plain static `<svg>` chart instead. Full example to copy: `examples/06-interactive-diagram.html`.

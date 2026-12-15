@@ -4,13 +4,18 @@ import {
   stripDeclarativeChartPayloads,
 } from './charts/html.js';
 import {
+  extractExecutableScriptBodies,
+  extractReportReferences,
+  hasLiveOnclickOpenFile,
+  stripJsCommentsPreservingStrings,
+} from './connections.js';
+import {
   compileReportDiagrams,
   hasDeclarativeDiagrams,
   stripDeclarativeDiagramPayloads,
 } from './diagrams/html.js';
 import {
   compileReportMotions,
-  extractDeclarativeMotionFileIds,
   hasDeclarativeMotions,
   stripDeclarativeMotionPayloads,
 } from './motion/html.js';
@@ -686,7 +691,6 @@ export function lintVisualReportHtml(
   const hasDeclarativeDiagram = hasDeclarativeDiagrams(rawBody);
   const hasDeclarativeChart = hasDeclarativeCharts(rawBody);
   const hasDeclarativeMotion = hasDeclarativeMotions(rawBody);
-  const motionFileRefs = extractDeclarativeMotionFileIds(withoutInjected);
   const body = stripDeclarativeMotionPayloads(
     stripDeclarativeChartPayloads(stripDeclarativeDiagramPayloads(rawBody)),
   );
@@ -694,22 +698,23 @@ export function lintVisualReportHtml(
   const hasSvg = /<svg\b/i.test(body) || hasDeclarativeDiagram || hasDeclarativeChart;
   const hasTable = /<table\b/i.test(body);
   const hasKpi = /class\s*=\s*["'][^"']*\b(?:kpi|kpis|meter|bar|metric|signal)\b/i.test(body);
-  const hasMedia = /<(?:video|audio)\b/i.test(body) || hasDeclarativeMotion;
+  const hasMedia =
+    /<(?:video|audio)\b/i.test(body) ||
+    /\bdata-pharos-impulse\b/i.test(body) ||
+    hasDeclarativeMotion;
   const hasVisual =
     hasSvg || hasTable || hasKpi || hasMedia || /<(?:figure|canvas)\b/i.test(body);
-  const hasEmbeddedApiFiles =
-    /\b(?:src|poster|data-mo-poster|data-audio-src|data-poster-src)\s*=\s*(?:"\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^"]*)?"|'\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^']*)?')/i.test(
-      body,
-    ) ||
-    /"(?:audioSrc|posterSrc|src)"\s*:\s*"\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^"]*)?"/i.test(
-      withoutInjected,
-    ) ||
-    motionFileRefs.length > 0;
-  const hasSourceLinks =
-    /data-file-id\s*=|pharos\.openFile\s*\(/i.test(withoutInjected) || hasEmbeddedApiFiles;
+  // Reuse extractReportReferences as the single source of truth so linter and auto-linker never disagree
+  // on quoted/unquoted data-file-id buttons, script media URLs, posters, comments, or nested templates.
+  const extractedRefs = extractReportReferences(withoutInjected);
+  const hasOpenFileInScript = extractExecutableScriptBodies(withoutInjected).some((code) =>
+    /\bpharos\.openFile\s*\(/i.test(stripJsCommentsPreservingStrings(code)),
+  );
+  const hasOpenFileInAttr = hasLiveOnclickOpenFile(body);
+  const hasSourceLinks = extractedRefs.fileIds.length > 0 || hasOpenFileInScript || hasOpenFileInAttr;
 
   const firstVisualIdx = body.search(
-    /<(?:svg|table|figure|canvas|video|audio)\b|class\s*=\s*["'][^"']*\b(?:kpi|kpis|meter|bar|metric|signal)\b/i,
+    /<(?:svg|table|figure|canvas|video|audio)\b|\bdata-pharos-impulse\b|class\s*=\s*["'][^"']*\b(?:kpi|kpis|meter|bar|metric|signal)\b/i,
   );
   const beforeVisual = firstVisualIdx === -1 ? body : body.slice(0, firstVisualIdx);
   const wordsBeforeVisual = stripTagsToWords(beforeVisual);

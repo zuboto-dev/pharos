@@ -270,4 +270,104 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
     expect(() => buildReportCspMeta('https://evil.example/path')).toThrow();
     expect(() => buildReportCspMeta('javascript:alert(1)')).toThrow();
   });
+
+  it('extracts Impulse script DATA.audioSrc/assets and data-pharos-poster while ignoring inert pre/code/template examples', () => {
+    const html = `<!doctype html><html><body><main class="page pharos-editorial">
+      <h1>Impulse Explainer</h1>
+      <p class="lead">Narrated multi-aspect walkthrough.</p>
+      <section class="sec" data-section="Walkthrough" data-pharos-impulse="1" data-pharos-poster="/api/files/file_imp_poster/content">
+        <h2><span class="sec-num">1</span>Walkthrough</h2>
+        <div class="imp-wrap"><audio id="imp_audio"></audio></div>
+      </section>
+      <pre><code>const FAKE = "/api/files/file_doc_example/content";</code></pre>
+      <template><div><template>inner</template><img src="/api/files/file_tpl_example/content" /><button data-file-id="file_tpl_nested">Ghost</button></div></template>
+      <script>
+        // Commented-out URL must NOT create a phantom source link: "/api/files/file_line_comment/content"
+        /* Block comment must NOT link: '/api/files/file_block_comment/content' */
+        const QUOTE_RE = /'/g; // "/api/files/file_after_regex_comment/content"
+        if (QUOTE_RE) /'/.test("x"); // "/api/files/file_after_control_regex_comment/content"
+        if (QUOTE_RE) {} /'/.test("x"); // "/api/files/file_after_block_regex_comment/content"
+        const DATA = {"audioSrc":"/api/files/file_imp_audio/content","assets":{"hero":"/api/files/file_imp_shot/content"}};
+        const SINGLE_QUOTED = { audioSrc: '/api/files/file_sq_audio/content' };
+        const HTML_IN_JS = "<pre><code>ok</code></pre>";
+      </script>
+    </main></body></html>`;
+
+    const refs = extractReportReferences(html);
+    expect(refs.fileIds).toEqual([
+      'file_imp_poster',
+      'file_imp_audio',
+      'file_imp_shot',
+      'file_sq_audio',
+    ]);
+
+    const lint = lintVisualReportHtml(html, {
+      takeaway: 'Impulse explainer streams narration and spotlight assets cleanly inside sandboxed reports.',
+      sourceFileIds: refs.fileIds,
+    });
+    expect(lint.metrics.hasMedia).toBe(true);
+    expect(lint.metrics.hasSourceLinks).toBe(true);
+    expect(lint.warnings).toEqual([]);
+
+    // Single-quoted-only script embed must agree between extractor and linter (0 false missing-source warnings)
+    const sqOnly = `<!doctype html><html><body><main class="page pharos-editorial">
+      <h1>Single Quoted Audio</h1>
+      <p class="lead">Uses single quotes in custom player script.</p>
+      <section class="sec" data-section="Player" data-pharos-impulse="1"><div id="imp_wrap"></div></section>
+      <script>const AUDIO = '/api/files/file_sq_only/content';</script>
+    </main></body></html>`;
+    const sqRefs = extractReportReferences(sqOnly);
+    expect(sqRefs.fileIds).toEqual(['file_sq_only']);
+    expect(
+      lintVisualReportHtml(sqOnly, {
+        takeaway: 'Single-quoted media URLs lint identically to double-quoted embeds.',
+        sourceFileIds: sqRefs.fileIds,
+      }).warnings,
+    ).toEqual([]);
+
+    // Commented-out or template-contained pharos.openFile() must NOT satisfy source citation checks
+    const commentedOpenFile = `<!doctype html><html><body><main class="page pharos-editorial">
+      <h1>Uncited</h1>
+      <div class="kpis"><div class="kpi"><div class="val">1</div><div class="lab">Metric</div></div></div>
+      <!-- <button onclick="pharos.openFile('file_1')">Open</button> -->
+      <!-- <script>pharos.openFile('file_1');</script> -->
+      <template><div><template>inner</template><script>pharos.openFile('file_1');</script><button data-file-id="file_1">Ghost</button></div></template>
+      <script>// pharos.openFile('file_1');</script>
+    </main></body></html>`;
+    expect(
+      lintVisualReportHtml(commentedOpenFile, {
+        takeaway: 'Commented and template-contained openFile calls must not hide uncited sources.',
+        sourceFileIds: ['file_1'],
+      }).metrics.hasSourceLinks,
+    ).toBe(false);
+
+    // Valid unquoted HTML5 data-file-id=file_1 buttons MUST be recognized even after literal `<` or Unicode İ before <title>,
+    // while <img data-file-id=file_slash/> matches HTML5's trailing-slash attribute value (`file_slash/`).
+    const unquotedCitation = `<!doctype html><html><head><title>İstanbul <button data-file-id="file_title_phantom"></title></head><body><main class="page pharos-editorial">
+      <h1>Unquoted Citation</h1>
+      <div class="kpis"><div class="kpi"><div class="val">1</div><div class="lab">Metric</div></div></div>
+      <p>Latency a < b <span data-tip="Use data-file-id=file_attr_phantom and onclick=pharos.openFile('file_attr_phantom')" data-explain="Attr">Attr</span> <button type=button data-file-id=file_unquoted_1>Open evidence</button></p>
+    </main></body></html>`;
+    expect(extractReportReferences(unquotedCitation).fileIds).toEqual(['file_unquoted_1']);
+    expect(extractReportReferences('<img data-file-id=file_slash/>').fileIds).toEqual(['file_slash/']);
+    expect(
+      lintVisualReportHtml(unquotedCitation, {
+        takeaway: 'Unquoted HTML5 data-file-id attributes link and lint cleanly.',
+        sourceFileIds: ['file_unquoted_1'],
+      }).warnings,
+    ).toEqual([]);
+
+    const phantomOnlyAttr = `<!doctype html><html><head><title><button data-file-id="file_title_phantom"></title></head><body><main class="page pharos-editorial">
+      <h1>Phantom Only</h1>
+      <div class="kpis"><div class="kpi"><div class="val">1</div><div class="lab">Metric</div></div></div>
+      <p><span data-tip="Use data-file-id=file_1 and onclick=pharos.openFile('file_1')" data-explain="Tip">Tip</span></p>
+    </main></body></html>`;
+    expect(extractReportReferences(phantomOnlyAttr).fileIds).toEqual([]);
+    expect(
+      lintVisualReportHtml(phantomOnlyAttr, {
+        takeaway: 'Attribute documentation text must never satisfy source citation checks.',
+        sourceFileIds: ['file_1'],
+      }).metrics.hasSourceLinks,
+    ).toBe(false);
+  });
 });

@@ -1,14 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  closeSync,
-  constants as fsConstants,
   cpSync,
   existsSync,
   linkSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -434,6 +431,15 @@ function pathExistsNoFollow(p: string): boolean {
   }
 }
 
+function isEmptyPlainDir(dirPath: string): boolean {
+  try {
+    const st = lstatSync(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory() && readdirSync(dirPath).length === 0;
+  } catch {
+    return false;
+  }
+}
+
 function isImpulseSkillSymlink(
   linkPath: string,
   expectedSkillDir?: string | null,
@@ -854,6 +860,7 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
   for (const target of targets) {
     const parentDir = dirname(target.path);
     const exists = pathExistsNoFollow(target.path);
+    let reuseEmptyCopyDir = false;
 
     if (exists) {
       const linkInfo = isImpulseSkillSymlink(target.path, targetSkillDir);
@@ -870,14 +877,19 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         continue;
       }
       if (!linkInfo.isLink && managedInspection.state === 'not-managed') {
-        actions.push({
-          client: target.client,
-          action: 'preserve',
-          path: target.path,
-          target: null,
-          detail: 'preserved unmanaged existing skill directory',
-        });
-        continue;
+        if (requestedMode === 'copy' && isEmptyPlainDir(target.path)) {
+          // Self-heal an empty directory (e.g. from a prior interrupted copy install) without deleting it.
+          reuseEmptyCopyDir = true;
+        } else {
+          actions.push({
+            client: target.client,
+            action: 'preserve',
+            path: target.path,
+            target: null,
+            detail: 'preserved unmanaged existing skill directory',
+          });
+          continue;
+        }
       }
       if (!linkInfo.isLink && managedInspection.state === 'modified') {
         actions.push({
@@ -976,18 +988,14 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         } catch (linkErr) {
           const code = (linkErr as NodeJS.ErrnoException | undefined)?.code;
           if (code === 'EPERM' || code === 'ENOTSUP' || code === 'EXDEV') {
-            const mode = statSync(src).mode & 0o777;
-            const buf = readFileSync(src);
-            const fd = openSync(
-              dest,
-              fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
-              mode,
-            );
-            try {
-              writeFileSync(fd, buf);
-            } finally {
-              closeSync(fd);
+            // Non-hardlink FS fallback (e.g. FAT32/exFAT): refuse to overwrite and atomically move the
+            // already-flushed staging file so partial/truncated writes on ENOSPC are impossible.
+            if (pathExistsNoFollow(dest)) {
+              const existErr = new Error(`EEXIST: destination already exists: ${dest}`) as NodeJS.ErrnoException;
+              existErr.code = 'EEXIST';
+              throw existErr;
             }
+            renameSync(src, dest);
           } else {
             throw linkErr;
           }
@@ -1016,25 +1024,26 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           ) + '\n',
           'utf8',
         );
-        // Atomically claim target.path with mkdirSync (fails with EEXIST even if an empty dir was created concurrently).
-        try {
-          mkdirSync(target.path);
-        } catch (mkdirErr) {
-          if ((mkdirErr as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') {
-            actions.push({
-              client: target.client,
-              action: 'preserve',
-              path: target.path,
-              target: null,
-              detail: 'preserved concurrently created skill directory',
-            });
-            continue;
+        // Atomically claim target.path with mkdirSync unless reusing an already-verified empty directory.
+        if (!reuseEmptyCopyDir) {
+          try {
+            mkdirSync(target.path);
+          } catch (mkdirErr) {
+            if ((mkdirErr as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') {
+              actions.push({
+                client: target.client,
+                action: 'preserve',
+                path: target.path,
+                target: null,
+                detail: 'preserved concurrently created skill directory',
+              });
+              continue;
+            }
+            throw mkdirErr;
           }
-          throw mkdirErr;
         }
-        // Place the complete manifest ONCE FIRST via atomic linkSync (never overwrites, never truncates),
-        // then place subdirs and files exclusively — every placed entry is already tracked in the manifest,
-        // so any mid-install error stays cleanly repairable/uninstallable with zero destructive rollback.
+        // Place the complete manifest ONCE FIRST via atomic linkSync (or flushed-staging rename on FAT32),
+        // then place subdirs and files exclusively — every placed entry is already tracked in the manifest.
         placeFileExclusively(stagedMarker, join(target.path, IMPULSE_MANAGED_MARKER));
 
         const dirsShallowFirst = [...copiedTree.dirs].sort(

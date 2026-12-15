@@ -453,7 +453,18 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       expect(toggleBtn.getAttribute('data-mo-playing')).toBe('1');
       expect(scenes[2]?.getAttribute('data-mo-active')).toBe('1');
 
-      vi.advanceTimersByTime(6200);
+      // Speed dropdown opens, switches rate to 1.5x (accelerating visual timer), and closes cleanly
+      const menuBtn = host.querySelector('[data-mo-menu-btn="1"]') as HTMLButtonElement;
+      const menuEl = host.querySelector('[data-mo-menu="1"]') as HTMLElement;
+      expect(menuBtn).toBeTruthy();
+      expect(menuEl.hidden).toBe(true);
+      menuBtn.click();
+      expect(menuEl.hidden).toBe(false);
+      (menuEl.querySelector('[data-mo-rate="1.5"]') as HTMLButtonElement).click();
+      expect(menuEl.hidden).toBe(true);
+      expect(menuBtn.getAttribute('data-mo-has-custom')).toBe('1');
+
+      vi.advanceTimersByTime(4200);
       expect(toggleBtn.getAttribute('data-mo-playing')).toBe('0');
       expect(scenes[2]?.getAttribute('data-mo-active')).toBe('1');
     } finally {
@@ -527,7 +538,9 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       // Simulate Impulse populating chapter buttons and wiring click handlers before bridge runs
       const scenesEl = host.querySelector('#impv14dm_scenes') as HTMLElement;
       const xrayBtn = host.querySelector('#impv14dm_xrayBtn') as HTMLButtonElement;
+      const sfxBtn = host.querySelector('#impv14dm_sfxBtn') as HTMLButtonElement;
       const playBtn = host.querySelector('#impv14dm_play') as HTMLButtonElement;
+      const rateBtn = host.querySelector('#impv14dm_rate') as HTMLButtonElement;
       const clickedChapters: number[] = [];
       const rawLabels = [
         '1. Memory Wall [editorial-poster]',
@@ -545,6 +558,17 @@ describe('Library video poster thumbnails and declarative motion previews', () =
         scenesEl.appendChild(b);
       });
       xrayBtn.onclick = () => xrayBtn.classList.toggle('active');
+      sfxBtn.onclick = () => {
+        const next = !sfxBtn.classList.contains('active');
+        sfxBtn.classList.toggle('active', next);
+        sfxBtn.textContent = next ? 'SFX: On' : 'SFX: Off';
+      };
+      const rates = [1, 1.25, 1.5, 0.75];
+      let rateIdx = 0;
+      rateBtn.onclick = () => {
+        rateIdx = (rateIdx + 1) % rates.length;
+        rateBtn.textContent = `${rates[rateIdx]}x`;
+      };
       playBtn.onclick = () => {
         playBtn.textContent = playBtn.textContent === 'Play' ? 'Pause' : 'Play';
       };
@@ -570,17 +594,27 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       expect(wrap.querySelector('[data-pharos-player-slot="stage"]')?.id).toBe('impv14dm_frame');
       expect(wrap.querySelector('[data-pharos-player-slot="hud"]')?.id).toBe('impv14dm_hud');
 
-      // Developer toolbar & QA meta moved into collapsed Options drawer
+      // Developer toolbar, speed controls, & QA meta live inside the overlaid Settings dropdown menu
       const drawer = wrap.querySelector('[data-pharos-player-slot="drawer"]') as HTMLElement;
       expect(drawer).toBeTruthy();
       expect(drawer.hidden).toBe(true);
+      expect(drawer.parentElement?.getAttribute('data-pharos-player-slot')).toBe('controls');
+      expect(drawer.querySelector('[data-pharos-player-slot="speed-row"]')).toBeTruthy();
       expect(drawer.querySelector('[data-pharos-player-slot="toolbar"]')).toBeTruthy();
       expect(drawer.querySelector('[data-pharos-player-slot="meta"]')).toBeTruthy();
       expect(drawer.querySelector('[data-pharos-player-vibe="1"]')).toBeTruthy();
 
+      // Icon-first controls: settings trigger, viewport buttons, SFX, and X-Ray all carry crisp inline SVG symbols
       const optBtn = wrap.querySelector('[data-pharos-player-slot="options"]') as HTMLButtonElement;
       expect(optBtn).toBeTruthy();
+      expect(optBtn.querySelector('svg.pharos-pl-ic')).toBeTruthy();
+      expect(optBtn.getAttribute('aria-haspopup')).toBe('menu');
       expect(optBtn.getAttribute('aria-expanded')).toBe('false');
+      expect(wrap.querySelector('[data-impv14dm-vp="desktop"] svg.pharos-pl-ic')).toBeTruthy();
+      expect(wrap.querySelector('[data-impv14dm-vp="desktop"]')?.textContent).toBe('16:9');
+      expect(sfxBtn.querySelector('svg.pharos-pl-ic')).toBeTruthy();
+      expect(xrayBtn.querySelector('svg.pharos-pl-ic')).toBeTruthy();
+
       // Pressing Space on Options must NOT bubble to Impulse's wrapper Space playback toggle
       optBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
       expect(wrapSpaceCount).toBe(0);
@@ -588,17 +622,46 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       expect(drawer.hidden).toBe(false);
       expect(optBtn.getAttribute('aria-expanded')).toBe('true');
 
+      // Speed selector inside dropdown drives Impulse's live rateBtn and marks custom indicator on settings icon
+      const speed15Btn = drawer.querySelector('[data-pharos-rate-opt="1.5"]') as HTMLButtonElement;
+      expect(speed15Btn).toBeTruthy();
+      speed15Btn.click();
+      await Promise.resolve();
+      expect(rateBtn.textContent).toBe('1.5x');
+      expect(speed15Btn.getAttribute('aria-pressed')).toBe('true');
+      expect(optBtn.getAttribute('data-pharos-has-custom')).toBe('1');
+      expect(drawer.hidden).toBe(false);
+
+      // Toggling SFX preserves icon button and updates aria-pressed cleanly
+      expect(sfxBtn.getAttribute('aria-pressed')).toBe('true');
+      sfxBtn.click();
+      await Promise.resolve();
+      expect(sfxBtn.getAttribute('aria-pressed')).toBe('false');
+      expect(sfxBtn.querySelector('svg.pharos-pl-ic')).toBeTruthy();
+
+      // Pressing Escape inside dropdown closes it cleanly; clicking outside also closes it
+      drawer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      expect(drawer.hidden).toBe(true);
+      expect(optBtn.getAttribute('aria-expanded')).toBe('false');
+      optBtn.click();
+      expect(drawer.hidden).toBe(false);
+      document.body.click();
+      expect(drawer.hidden).toBe(true);
+
       // X-Ray button toggles data-pharos-player-xray="1" on wrap (HUD hidden by default)
       expect(wrap.hasAttribute('data-pharos-player-xray')).toBe(false);
       xrayBtn.click();
       await Promise.resolve();
       expect(wrap.getAttribute('data-pharos-player-xray')).toBe('1');
+      expect(xrayBtn.getAttribute('aria-pressed')).toBe('true');
 
-      // Play/Pause state mirrors to data-pharos-playing
+      // Play/Pause state mirrors to data-pharos-playing + accessible aria-label
       expect(playBtn.getAttribute('data-pharos-playing')).toBe('0');
+      expect(playBtn.getAttribute('aria-label')).toBe('Play');
       playBtn.click();
       await Promise.resolve();
       expect(playBtn.getAttribute('data-pharos-playing')).toBe('1');
+      expect(playBtn.getAttribute('aria-label')).toBe('Pause');
 
       // Chapter buttons strip only matching ordinal & Impulse layout tags while preserving "128K", "10 – 20 ms", "[USD]", & click handlers
       const chBtns = Array.from(scenesEl.querySelectorAll('button')) as HTMLButtonElement[];

@@ -54,8 +54,8 @@ export const PHAROS_MOTION_STYLE = `<style ${PHAROS_MOTION_STYLE_MARKER}>
   --mo-danger:var(--danger,#ff7070);
   --mo-ok:var(--ok,#d4d4d4);
 }
-:where(.pharos-mo-shell){border:1px solid var(--mo-border);border-radius:2px;background:var(--mo-bg);overflow:hidden;container-type:inline-size}
-:where(.pharos-mo-head){display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:10px 16px;border-bottom:1px solid var(--mo-rule);background:var(--mo-surface)}
+:where(.pharos-mo-shell){position:relative;border:1px solid var(--mo-border);border-radius:2px;background:var(--mo-bg);overflow:visible;container-type:inline-size}
+:where(.pharos-mo-head){display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:10px 16px;border-bottom:1px solid var(--mo-rule);border-radius:2px 2px 0 0;background:var(--mo-surface)}
 :where(.pharos-mo-title){font-size:13px;font-weight:600;color:var(--mo-ink);line-height:1.35}
 :where(.pharos-mo-sub){font-size:12px;color:var(--mo-mute);margin-left:8px}
 :where(.pharos-mo-counter){font-size:12px;font-weight:600;color:var(--mo-faint);font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -106,15 +106,32 @@ export const PHAROS_MOTION_STYLE = `<style ${PHAROS_MOTION_STYLE_MARKER}>
 :where(.pharos-mo-caption){margin-top:auto;padding-top:10px;border-top:1px solid var(--mo-rule);font-size:12.5px;line-height:1.45;color:var(--mo-mute);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 :where(.pharos-mo-progress){height:2px;width:100%;background:var(--mo-rule);position:relative;overflow:hidden}
 :where(.pharos-mo-progress-fill){height:100%;width:0;background:var(--mo-accent);transition:width .12s linear}
-:where(.pharos-mo-ctrl){display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:8px 14px;border-top:1px solid var(--mo-rule);background:var(--mo-surface)}
-:where(.pharos-mo-btn){appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:5px;height:28px;padding:0 10px;font-family:var(--mo-sans);font-size:12px;font-weight:400;color:var(--mo-mute);background:transparent;border:1px solid transparent;border-radius:2px;cursor:pointer;transition:color .12s ease,border-color .12s ease,background-color .12s ease}
+:where(.pharos-mo-ctrl){position:relative;display:flex;align-items:center;gap:4px;flex-wrap:nowrap;height:42px;padding:0 12px;border-top:1px solid var(--mo-rule);background:var(--mo-surface)}
+:where(.pharos-mo-btn){appearance:none;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:28px;height:28px;padding:0;font-family:var(--mo-sans);font-size:12px;font-weight:400;color:var(--mo-mute);background:transparent;border:1px solid transparent;border-radius:2px;cursor:pointer;transition:color .12s ease,border-color .12s ease,background-color .12s ease}
+:where(.pharos-mo-btn svg){display:block;width:14px;height:14px;pointer-events:none}
 :where(.pharos-mo-btn:hover){color:var(--mo-ink);border-color:var(--mo-border);background:var(--mo-bg)}
 :where(.pharos-mo-btn:focus-visible){outline:2px solid var(--mo-accent);outline-offset:1px}
-:where(.pharos-mo-btn[data-mo-toggle="1"]){min-width:64px;margin-right:4px;font-weight:600;color:var(--mo-bg);background:var(--mo-ink);border-color:var(--mo-ink)}
+:where(.pharos-mo-btn[data-mo-toggle="1"]){width:32px;margin-right:2px;font-weight:600;color:var(--mo-bg);background:var(--mo-ink);border-color:var(--mo-ink)}
 :where(.pharos-mo-btn[data-mo-toggle="1"]:hover){opacity:.88;color:var(--mo-bg);background:var(--mo-ink);border-color:var(--mo-ink)}
 :where(.pharos-mo-btn[data-mo-toggle="1"][data-mo-playing="1"]){color:var(--mo-ink);background:var(--mo-bg);border-color:var(--mo-ink)}
-:where(.pharos-mo-time){font-size:12px;color:var(--mo-faint);font-variant-numeric:tabular-nums;margin-left:auto}
-:where(.pharos-mo-chapters){display:grid;grid-template-columns:minmax(0,1fr);gap:0;padding:0;border-top:1px solid var(--mo-rule);background:var(--mo-bg)}
+:where(.pharos-mo-btn[data-mo-toggle="1"] .pharos-mo-ic-pause){display:none}
+:where(.pharos-mo-btn[data-mo-toggle="1"][data-mo-playing="1"] .pharos-mo-ic-play){display:none}
+:where(.pharos-mo-btn[data-mo-toggle="1"][data-mo-playing="1"] .pharos-mo-ic-pause){display:block}
+:where(.pharos-mo-btn[data-mo-menu-btn="1"]){position:relative;margin-left:4px}
+:where(.pharos-mo-btn[data-mo-menu-btn="1"][aria-expanded="true"]){color:var(--mo-ink);border-color:var(--mo-border);background:var(--mo-bg)}
+:where(.pharos-mo-btn[data-mo-menu-btn="1"][data-mo-has-custom="1"])::after{content:"";position:absolute;top:4px;right:4px;width:4px;height:4px;border-radius:0;background:var(--mo-accent)}
+:where(.pharos-mo-menu){position:absolute;right:12px;bottom:calc(100% + 6px);z-index:25;width:214px;max-width:calc(100% - 24px);padding:8px;border:1px solid var(--mo-border);border-radius:2px;background:var(--mo-bg);box-shadow:0 8px 24px rgba(0,0,0,.14);display:flex;flex-direction:column;gap:6px}
+:where(html.dark .pharos-mo-menu){box-shadow:0 10px 28px rgba(0,0,0,.55)}
+:where(.pharos-mo-menu[hidden]){display:none!important}
+:where(.pharos-mo-menu-head){display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:600;color:var(--mo-mute)}
+:where(.pharos-mo-menu-head svg){width:13px;height:13px;flex:0 0 auto}
+:where(.pharos-mo-rates){display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
+:where(.pharos-mo-rate){appearance:none;display:inline-flex;align-items:center;justify-content:center;height:24px;padding:0;font-family:var(--mo-sans);font-size:11.5px;font-weight:400;font-variant-numeric:tabular-nums;color:var(--mo-mute);background:transparent;border:1px solid var(--mo-rule);border-radius:2px;cursor:pointer;transition:color .12s ease,border-color .12s ease,background-color .12s ease}
+:where(.pharos-mo-rate:hover){color:var(--mo-ink);border-color:var(--mo-border);background:var(--mo-surface)}
+:where(.pharos-mo-rate[aria-pressed="true"]){color:var(--mo-ink);font-weight:600;background:var(--mo-subtle);border-color:var(--mo-ink)}
+:where(.pharos-mo-rate:focus-visible){outline:2px solid var(--mo-accent);outline-offset:1px}
+:where(.pharos-mo-time){font-size:12px;color:var(--mo-faint);font-variant-numeric:tabular-nums;margin-left:auto;white-space:nowrap}
+:where(.pharos-mo-chapters){display:grid;grid-template-columns:minmax(0,1fr);gap:0;padding:0;border-top:1px solid var(--mo-rule);border-radius:0 0 2px 2px;overflow:hidden;background:var(--mo-bg)}
 :where(.pharos-mo-chapters[data-mo-cols="2"]){grid-template-columns:repeat(2,minmax(0,1fr))}
 :where(.pharos-mo-ch){appearance:none;display:grid;grid-template-columns:24px minmax(0,1fr) auto;align-items:baseline;gap:8px;width:100%;padding:8px 14px;font-family:var(--mo-sans);font-size:13px;font-weight:400;line-height:1.4;text-align:left;color:var(--mo-mute);background:transparent;border:0;border-bottom:1px solid var(--mo-rule);border-radius:0;cursor:pointer;transition:background-color .12s ease,color .12s ease,box-shadow .12s ease}
 :where(.pharos-mo-chapters:not([data-mo-cols="2"]) .pharos-mo-ch:last-child){border-bottom:0}
@@ -293,11 +310,13 @@ export function renderMotionBrief(typed: TypedMotionSpec, opts?: RenderMotionOpt
     `</div>`,
     `<div class="pharos-mo-progress" aria-hidden="true"><div class="pharos-mo-progress-fill" data-mo-progress="1" style="width:${initialPct}%"></div></div>`,
     `<div class="pharos-mo-ctrl">`,
-    `<button type="button" class="pharos-mo-btn" data-mo-toggle="1" data-mo-playing="0" aria-label="Play motion brief">Play</button>`,
-    `<button type="button" class="pharos-mo-btn" data-mo-prev="1" aria-label="Previous scene">Prev</button>`,
-    `<button type="button" class="pharos-mo-btn" data-mo-next="1" aria-label="Next scene">Next</button>`,
-    `<button type="button" class="pharos-mo-btn" data-mo-restart="1" aria-label="Restart motion brief">Restart</button>`,
+    `<button type="button" class="pharos-mo-btn" data-mo-toggle="1" data-mo-playing="0" aria-label="Play motion brief" title="Play (Space)"><svg class="pharos-mo-ic-play" viewBox="0 0 16 16" aria-hidden="true"><polygon points="4,2.5 13.5,8 4,13.5" fill="currentColor"/></svg><svg class="pharos-mo-ic-pause" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="2.5" width="3" height="11" fill="currentColor"/><rect x="9.5" y="2.5" width="3" height="11" fill="currentColor"/></svg></button>`,
+    `<button type="button" class="pharos-mo-btn" data-mo-prev="1" aria-label="Previous scene" title="Previous scene"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="3" width="1.8" height="10" fill="currentColor"/><polygon points="13,3 5.8,8 13,13" fill="currentColor"/></svg></button>`,
+    `<button type="button" class="pharos-mo-btn" data-mo-next="1" aria-label="Next scene" title="Next scene"><svg viewBox="0 0 16 16" aria-hidden="true"><polygon points="3,3 10.2,8 3,13" fill="currentColor"/><rect x="11.2" y="3" width="1.8" height="10" fill="currentColor"/></svg></button>`,
+    `<button type="button" class="pharos-mo-btn" data-mo-restart="1" aria-label="Restart motion brief" title="Restart"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true"><path d="M3.5 8a4.5 4.5 0 1 0 1.4-3.2L3.2 6.4"/><polyline points="3.2 3.2 3.2 6.4 6.4 6.4"/></svg></button>`,
     `<span class="pharos-mo-time" data-mo-time="1">0:00 / ${formatClock(totalSec)}</span>`,
+    `<button type="button" class="pharos-mo-btn" data-mo-menu-btn="1" aria-haspopup="menu" aria-expanded="false" aria-label="Playback speed" title="Playback speed"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" aria-hidden="true"><line x1="2" y1="4" x2="14" y2="4"/><rect x="9" y="2.5" width="3" height="3" fill="var(--mo-bg)"/><line x1="2" y1="8" x2="14" y2="8"/><rect x="4" y="6.5" width="3" height="3" fill="var(--mo-bg)"/><line x1="2" y1="12" x2="14" y2="12"/><rect x="8" y="10.5" width="3" height="3" fill="var(--mo-bg)"/></svg></button>`,
+    `<div class="pharos-mo-menu" data-mo-menu="1" role="menu" aria-label="Playback speed" hidden><div class="pharos-mo-menu-head"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" aria-hidden="true"><path d="M2.5 11.5a5.5 5.5 0 1 1 11 0"/><line x1="8" y1="10.5" x2="11.2" y2="6.8"/><circle cx="8" cy="10.5" r="1" fill="currentColor"/></svg><span>Speed</span></div><div class="pharos-mo-rates"><button type="button" class="pharos-mo-rate" data-mo-rate="0.75" aria-pressed="false">0.75×</button><button type="button" class="pharos-mo-rate" data-mo-rate="1" aria-pressed="true">1×</button><button type="button" class="pharos-mo-rate" data-mo-rate="1.25" aria-pressed="false">1.25×</button><button type="button" class="pharos-mo-rate" data-mo-rate="1.5" aria-pressed="false">1.5×</button></div></div>`,
     `</div>`,
     `<div class="pharos-mo-chapters"${colsAttr} role="group" aria-label="Motion scenes">${chaptersHtml}</div>`,
     audioHtml,

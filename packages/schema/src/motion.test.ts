@@ -389,5 +389,11 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
     expect(sixScenes).toContain('class="pharos-mo-chapters" data-mo-cols="2"');
     expect(sixScenes).toContain('class="pharos-mo-ch-idx">06</span>');
     expect(sixScenes).toContain('title="Stage 6"');
+    // Icon-first transport bar + floating speed dropdown
+    expect(sixScenes).toContain('class="pharos-mo-ic-play"');
+    expect(sixScenes).toContain('class="pharos-mo-ic-pause"');
+    expect(sixScenes).toContain('data-mo-menu-btn="1"');
+    expect(sixScenes).toContain('data-mo-menu="1"');
+    expect(sixScenes).toContain('data-mo-rate="1.25"');
   });
 });

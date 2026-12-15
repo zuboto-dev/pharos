@@ -590,12 +590,31 @@ type ReportHtmlToken =
   | { kind: 'open'; tagName: string; start: number; end: number; selfClosing: boolean }
   | { kind: 'close'; tagName: string; start: number; end: number };
 
-const RAW_TAG_CLOSE_RE: Record<RawReportHtmlTag, RegExp> = {
-  script: /<\/script(?=[\t\n\f\r />])[^>]*>/gi,
-  style: /<\/style(?=[\t\n\f\r />])[^>]*>/gi,
-  textarea: /<\/textarea(?=[\t\n\f\r />])[^>]*>/gi,
-  title: /<\/title(?=[\t\n\f\r />])[^>]*>/gi,
-};
+function findRawTagClose(
+  html: string,
+  tagName: RawReportHtmlTag,
+  from: number,
+): { closeStart: number; end: number } {
+  const len = html.length;
+  const tagLen = tagName.length;
+  let search = from;
+  while (search < len) {
+    const idx = html.indexOf('</', search);
+    if (idx === -1) break;
+    const afterSlash = idx + 2;
+    const nameEnd = afterSlash + tagLen;
+    if (nameEnd < len && html.slice(afterSlash, nameEnd).toLowerCase() === tagName) {
+      const delim = html.charCodeAt(nameEnd);
+      if (isAsciiWhitespace(delim) || delim === 47 || delim === 62) {
+        const gt = html.indexOf('>', nameEnd);
+        if (gt === -1) return { closeStart: len, end: len };
+        return { closeStart: idx, end: gt + 1 };
+      }
+    }
+    search = idx + 2;
+  }
+  return { closeStart: len, end: len };
+}
 
 function isAsciiWhitespace(code: number): boolean {
   return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
@@ -764,11 +783,7 @@ function forEachReportHtmlToken(html: string, visit: (token: ReportHtmlToken) =>
         pos = end;
         continue;
       }
-      const closeRe = RAW_TAG_CLOSE_RE[tagName];
-      closeRe.lastIndex = end;
-      const cm = closeRe.exec(html);
-      const closeStart = cm ? cm.index : len;
-      const blockEnd = cm ? cm.index + cm[0].length : len;
+      const { closeStart, end: blockEnd } = findRawTagClose(html, tagName, end);
       visit({ kind: 'raw', tagName, start: lt, openEnd: end, closeStart, end: blockEnd });
       pos = blockEnd;
       continue;

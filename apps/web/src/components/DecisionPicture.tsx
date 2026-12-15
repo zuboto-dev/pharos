@@ -1,4 +1,73 @@
-import { PHAROS_DIAGRAM_STYLE, withPharosFrameStyle } from '@pharos/schema';
+import { PHAROS_DIAGRAM_STYLE, PHAROS_MOTION_STYLE, withPharosFrameStyle } from '@pharos/schema';
+
+const SAFE_API_FILE_URL_RE = /^\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^\s"'<>]*)?$/;
+
+function isSafePosterSrc(raw: string | null | undefined): raw is string {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  return trimmed.startsWith('data:image/') || SAFE_API_FILE_URL_RE.test(trimmed);
+}
+
+function isSafeVideoSrc(raw: string | null | undefined): raw is string {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  return trimmed.startsWith('data:video/') || SAFE_API_FILE_URL_RE.test(trimmed);
+}
+
+export interface ReportMediaPreviewInfo {
+  posterSrc: string | null;
+  videoSrc: string | null;
+  hasVideo: boolean;
+  hasMotion: boolean;
+}
+
+/**
+ * Inspects a visual report's HTML (read-only) for embedded `<video>` posters/sources
+ * and declarative `data-pharos-motion` briefs so Library cards render video poster
+ * thumbnails and quiet Video/Motion indicators cleanly.
+ */
+export function inspectReportMediaPreview(html: string): ReportMediaPreviewInfo {
+  if (!html || typeof DOMParser === 'undefined') {
+    return { posterSrc: null, videoSrc: null, hasVideo: false, hasMotion: false };
+  }
+  const hasQuickHint = /<(?:video|figure)\b|data-pharos-motion|data-pharos-mo/i.test(html);
+  if (!hasQuickHint) {
+    return { posterSrc: null, videoSrc: null, hasVideo: false, hasMotion: false };
+  }
+  let parsed: Document;
+  try {
+    const source = /data-pharos-motion\b/i.test(html) ? withPharosFrameStyle(html) : html;
+    parsed = new DOMParser().parseFromString(source, 'text/html');
+  } catch {
+    return { posterSrc: null, videoSrc: null, hasVideo: false, hasMotion: false };
+  }
+
+  const videos = [...parsed.body.querySelectorAll('video')];
+  const hasVideo = videos.length > 0;
+  const hasMotion =
+    parsed.body.querySelector('[data-pharos-mo="1"], figure[data-pharos-motion]') !== null;
+
+  let posterSrc: string | null = null;
+  let videoSrc: string | null = null;
+  for (const vid of videos) {
+    if (!posterSrc) {
+      const p = vid.getAttribute('poster');
+      if (isSafePosterSrc(p)) posterSrc = p.trim();
+    }
+    if (!videoSrc) {
+      const s = vid.getAttribute('src') ?? vid.querySelector('source[src]')?.getAttribute('src');
+      if (isSafeVideoSrc(s)) videoSrc = s.trim();
+    }
+  }
+  if (!posterSrc) {
+    const moPoster = parsed.body
+      .querySelector('[data-mo-poster]')
+      ?.getAttribute('data-mo-poster');
+    if (isSafePosterSrc(moPoster)) posterSrc = moPoster.trim();
+  }
+
+  return { posterSrc, videoSrc, hasVideo, hasMotion };
+}
 
 const CSP =
   '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; font-src data:;">';
@@ -14,7 +83,8 @@ const PREVIEW_STYLE =
   'body{display:flex!important;align-items:center!important;justify-content:center!important;background:transparent}' +
   '[data-pharos-pic-wrap]{display:flex!important;align-items:center!important;justify-content:center!important;width:100%!important;height:100%!important;min-width:0!important;min-height:0!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;border:0!important;border-radius:0!important;box-shadow:none!important;background:transparent!important;overflow:hidden!important;position:static!important;transform:none!important;visibility:visible!important;opacity:1!important}' +
   '[data-pharos-pic-wrap]::before,[data-pharos-pic-wrap]::after{content:none!important;display:none!important}' +
-  '[data-pharos-pic]{display:block!important;width:100%!important;height:100%!important;min-width:0!important;min-height:0!important;max-width:100%!important;max-height:100%!important;margin:0!important;padding:0!important;object-fit:contain!important}' +
+  'img[data-pharos-pic],svg[data-pharos-pic]{display:block!important;width:100%!important;height:100%!important;min-width:0!important;min-height:0!important;max-width:100%!important;max-height:100%!important;margin:0!important;padding:0!important;object-fit:contain!important}' +
+  '[data-pharos-pic].pharos-mo-stage{width:100%!important;height:100%!important;min-height:0!important;padding:12px 14px!important;overflow:hidden!important}' +
   '</style>';
 
 const SHAPES = 'path, rect, circle, ellipse, line, polyline, polygon, text';
@@ -140,7 +210,8 @@ export function reportPictureDoc(html: string, theme: 'light' | 'dark'): string 
   const img = [...parsed.body.querySelectorAll('img')].find((el) =>
     (el.getAttribute('src') ?? '').startsWith('data:image/'),
   );
-  const picture = svg ?? img;
+  const motionStage = parsed.body.querySelector('.pharos-mo-stage');
+  const picture = svg ?? img ?? motionStage;
   if (!picture) return null;
 
   if (svg) {
@@ -169,6 +240,12 @@ export function reportPictureDoc(html: string, theme: 'light' | 'dark'): string 
   if (hasDiagram && !hasDiagramStyle) {
     const base = styleEls.findIndex((s) => s.hasAttribute('data-pharos-editorial'));
     styles.splice(base + 1, 0, PHAROS_DIAGRAM_STYLE);
+  }
+  const hasMotion = parsed.querySelector('.pharos-mo, [data-pharos-mo="1"]') !== null;
+  const hasMotionStyle = parsed.querySelector('style[data-pharos-motion-style]') !== null;
+  if (hasMotion && !hasMotionStyle) {
+    const base = styleEls.findIndex((s) => s.hasAttribute('data-pharos-editorial'));
+    styles.splice(base + 1, 0, PHAROS_MOTION_STYLE);
   }
 
   // The wrappers between the body and the picture, outermost first

@@ -6,6 +6,7 @@ export * from './report-diff.js';
 export * from './connections.js';
 export * from './diagrams/index.js';
 export * from './charts/index.js';
+export * from './motion/index.js';
 
 import type {
   AttachedFile,

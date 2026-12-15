@@ -67,6 +67,7 @@ import {
   validateFileLocation,
   validateReportCharts,
   validateReportDiagrams,
+  validateReportMotions,
   validateVisualReportHtml,
   type AnswerDecisionInput,
   type AskDecisionInput,
@@ -2942,6 +2943,14 @@ export class PharosStore implements PharosStorePort {
       );
     }
 
+    const motionValidation = validateReportMotions(input.html);
+    if (!motionValidation.ok) {
+      throw new PharosStoreError(
+        `Invalid declarative motion brief in visual report: ${motionValidation.errors.join(' ')}`,
+        400,
+      );
+    }
+
     const normalizedHtml = normalizeVisualReportHtml(input.html, input.title);
     const htmlRefs = extractReportReferences(normalizedHtml);
     const now = nowIso();
@@ -4777,11 +4786,13 @@ export class PharosStore implements PharosStorePort {
     });
   }
 
-  getDocumentHtml(docId: string): { title: string; html: string } {
-    const row = this.db.prepare('SELECT title, html FROM documents WHERE id = ?').get(docId) as
-      { title: string; html: string } | undefined;
+  getDocumentHtml(docId: string): { title: string; html: string; projectId: string } {
+    const row = this.db
+      .prepare('SELECT project_id, title, html FROM documents WHERE id = ?')
+      .get(docId) as { project_id: string; title: string; html: string } | undefined;
     if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
     return {
+      projectId: row.project_id,
       title: row.title,
       html: normalizeVisualReportHtml(row.html, row.title),
     };
@@ -4904,11 +4915,12 @@ export class PharosStore implements PharosStorePort {
     return this.withReadTransaction(() => {
       const doc = this.db
         .prepare(
-          'SELECT id, title, html, revision_number, last_content_updated_at, updated_at FROM documents WHERE id = ?',
+          'SELECT id, project_id, title, html, revision_number, last_content_updated_at, updated_at FROM documents WHERE id = ?',
         )
         .get(docId) as
         | {
             id: string;
+            project_id: string;
             title: string;
             html: string;
             revision_number: number | null;
@@ -4930,6 +4942,7 @@ export class PharosStore implements PharosStorePort {
       if (rev) {
         return {
           documentId: docId,
+          projectId: doc.project_id,
           revisionNumber: Number(rev.revision_number),
           title: rev.title,
           html: normalizeVisualReportHtml(rev.html, rev.title),
@@ -4941,6 +4954,7 @@ export class PharosStore implements PharosStorePort {
       if (revisionNumber === currentRevision) {
         return {
           documentId: docId,
+          projectId: doc.project_id,
           revisionNumber: currentRevision,
           title: doc.title,
           html: normalizeVisualReportHtml(doc.html, doc.title),

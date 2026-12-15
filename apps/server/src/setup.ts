@@ -84,6 +84,7 @@ const LEGACY_ANTIGRAVITY_NUDGE_SHA256 =
  */
 const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> = {
   'SKILL.md': [
+    '8c4a6dc22aa433d8ccae8475e654295eedb68763316e631684b8b4f757947e48',
     '3ad66032215a836b8e317ece44bca6de1d31738202e426ea088057e8518d0d21',
     '118c280d1aa08c513dd34cd1bf06c072a30a3d18ca34817bca0c4755e5f63dfd',
     '3fea6b43d3beafe5db8d98c48d9c3317a8dc367a902c6c1c8ef15dbde347bc61',

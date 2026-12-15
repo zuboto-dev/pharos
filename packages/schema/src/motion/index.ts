@@ -1,0 +1,37 @@
+export {
+  isMotionType,
+  MOTION_ASPECTS,
+  MOTION_LIMITS,
+  MOTION_SCENE_KINDS,
+  MOTION_STEP_STATES,
+  MOTION_TONES,
+  MOTION_TYPES,
+  MotionSpecSchema,
+  parseMotionSpec,
+  type MotionAspect,
+  type MotionCompare,
+  type MotionMetric,
+  type MotionScene,
+  type MotionSceneKind,
+  type MotionSpec,
+  type MotionStep,
+  type MotionStepState,
+  type MotionTone,
+  type MotionType,
+  type ParseMotionResult,
+  type TypedMotionSpec,
+} from './schema.js';
+export {
+  PHAROS_MOTION_STYLE,
+  PHAROS_MOTION_STYLE_MARKER,
+  renderMotionBrief,
+  type RenderMotionOptions,
+} from './render.js';
+export {
+  compileReportMotions,
+  extractDeclarativeMotionFileIds,
+  hasDeclarativeMotions,
+  stripDeclarativeMotionPayloads,
+  validateReportMotions,
+  type MotionValidationResult,
+} from './html.js';

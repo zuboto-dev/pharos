@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   closeSync,
   createReadStream,
@@ -57,6 +58,7 @@ import {
 import { createPharosMcpServer } from './mcp.js';
 import {
   classifyFileDeliveryPolicy,
+  isSafeReportMediaMime,
   openRegularFileReadOnlyNoFollow,
   parseImportRoots,
 } from './paths.js';
@@ -546,6 +548,180 @@ async function tryServeStatic(
   return false;
 }
 
+const REPORT_MEDIA_GRANT_TTL_SEC = 15 * 60;
+const MAX_REPORT_MEDIA_GRANTS_PER_DOC = 64;
+const REPORT_MEDIA_TOKEN_RE = /^(\d{9,12})\.([A-Za-z0-9_-]{32,64})$/;
+const REPORT_MEDIA_PATH_RE = /^\/api\/files\/([A-Za-z0-9_%-]+)\/content(#[^\s"'<>]*)?$/;
+
+function parseReportMediaFilePath(
+  rawUrl: string,
+): { fileId: string; encodedId: string; hash: string } | null {
+  const m = REPORT_MEDIA_PATH_RE.exec(rawUrl.trim());
+  if (!m) return null;
+  try {
+    const fileId = decodeURIComponent(m[1]!).trim();
+    if (!/^[A-Za-z0-9_-]{2,80}$/.test(fileId)) return null;
+    return { fileId, encodedId: m[1]!, hash: m[2] ?? '' };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Rewrites verified same-project safe media URLs (`/api/files/<id>/content`) in HTML media
+ * attributes (`src`, `poster`, `data-mo-poster`, `data-audio-src`, `data-poster-src`, `data-src`)
+ * and non-bridge `<script>` string literals to attach short-lived HMAC-signed grants (`?mt=`),
+ * and adds `crossorigin="anonymous"` on `<video>`/`<audio>` tags containing `<track>` captions so
+ * opaque-origin sandboxed report iframes play authenticated media & WebVTT subtitles without
+ * relaxing `sandbox="allow-scripts"`.
+ */
+function rewriteReportHtmlMediaGrants(
+  html: string,
+  grantByFileId: ReadonlyMap<string, string>,
+): string {
+  if (grantByFileId.size === 0) return html;
+
+  const signUrl = (rawUrl: string): string | null => {
+    const parsed = parseReportMediaFilePath(rawUrl);
+    if (!parsed) return null;
+    const token = grantByFileId.get(parsed.fileId);
+    if (!token) return null;
+    return `/api/files/${encodeURIComponent(parsed.fileId)}/content?mt=${token}${parsed.hash}`;
+  };
+
+  // Single-pass quote-aware scan over HTML preserving comments, style, pre, code, textarea, template, and bridge/data scripts untouched
+  const SEGMENT_RE =
+    /(<!--[\s\S]*?-->|<script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/script>|<(?:style|pre|code|textarea|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/(?:style|pre|code|textarea|template)>|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>)/gi;
+  const ATTR_RE =
+    /\b(src|poster|data-mo-poster|data-audio-src|data-poster-src|data-src)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi;
+  const SCRIPT_LITERAL_RE = /("\/api\/files\/[A-Za-z0-9_%-]+\/content(?:#[^"\\]*)?"|'\/api\/files\/[A-Za-z0-9_%-]+\/content(?:#[^'\\]*)?')/g;
+  const NON_EXEC_SCRIPT_TYPE_RE =
+    /\btype\s*=\s*(?:"(?!text\/javascript\b|application\/javascript\b|module\b)[^"]+"|'(?!text\/javascript\b|application\/javascript\b|module\b)[^']+')/i;
+
+  let rewritten = html.replace(SEGMENT_RE, (segment) => {
+    if (segment.startsWith('<!--')) return segment;
+    const lower = segment.slice(0, 12).toLowerCase();
+    if (
+      lower.startsWith('<style') ||
+      lower.startsWith('<pre') ||
+      lower.startsWith('<code') ||
+      lower.startsWith('<textarea') ||
+      lower.startsWith('<template')
+    ) {
+      return segment;
+    }
+    if (lower.startsWith('<script')) {
+      const openEnd = segment.indexOf('>');
+      if (openEnd === -1) return segment;
+      const openTag = segment.slice(0, openEnd + 1);
+      if (
+        /data-pharos-bridge\s*=\s*["']?1["']?/i.test(openTag) ||
+        NON_EXEC_SCRIPT_TYPE_RE.test(openTag)
+      ) {
+        return segment;
+      }
+      const closeStart = segment.lastIndexOf('</');
+      if (closeStart <= openEnd) return segment;
+      const body = segment.slice(openEnd + 1, closeStart);
+      if (!body.includes('/api/files/')) return segment;
+      const nextBody = body.replace(SCRIPT_LITERAL_RE, (lit) => {
+        const quote = lit[0]!;
+        const inner = lit.slice(1, -1);
+        const signed = signUrl(inner);
+        return signed ? `${quote}${signed}${quote}` : lit;
+      });
+      return `${openTag}${nextBody}${segment.slice(closeStart)}`;
+    }
+    if (!segment.includes('/api/files/')) return segment;
+    return segment.replace(
+      ATTR_RE,
+      (full, attrName: string, eq: string, dq: string | undefined, sq: string | undefined) => {
+        const val = dq !== undefined ? dq : (sq ?? '');
+        const quote = dq !== undefined ? '"' : "'";
+        const signed = signUrl(val);
+        return signed ? `${attrName}${eq}${quote}${signed}${quote}` : full;
+      },
+    );
+  });
+
+  // Ensure <video> / <audio> elements that contain <track> carry crossorigin="anonymous" so
+  // WebVTT subtitles load cleanly from the opaque sandboxed iframe origin via CORS.
+  if (/<track\b/i.test(rewritten)) {
+    rewritten = rewritten.replace(
+      /(<(video|audio)\b(?:[^>"']|"[^"]*"|'[^']*')*>)([\s\S]*?<\/\2>)/gi,
+      (full, openTag: string, _tag: string, inner: string) => {
+        if (!/<track\b/i.test(inner) || /\bcrossorigin\b/i.test(openTag)) return full;
+        const patchedOpen = `${openTag.slice(0, -1)} crossorigin="anonymous">`;
+        return `${patchedOpen}${inner}`;
+      },
+    );
+  }
+
+  return rewritten;
+}
+
+function collectCandidateReportMediaFileIds(html: string): string[] {
+  if (!html.includes('/api/files/')) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (rawUrl: string) => {
+    if (out.length >= MAX_REPORT_MEDIA_GRANTS_PER_DOC) return;
+    const parsed = parseReportMediaFilePath(rawUrl);
+    if (!parsed || seen.has(parsed.fileId)) return;
+    seen.add(parsed.fileId);
+    out.push(parsed.fileId);
+  };
+
+  const SEGMENT_RE =
+    /(<!--[\s\S]*?-->|<script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/script>|<(?:style|pre|code|textarea|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/(?:style|pre|code|textarea|template)>|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>)/gi;
+  const ATTR_RE =
+    /\b(?:src|poster|data-mo-poster|data-audio-src|data-poster-src|data-src)\s*=\s*(?:"([^"]*\/api\/files\/[^"]*)"|'([^']*\/api\/files\/[^']*)')/gi;
+  const SCRIPT_LITERAL_RE = /(?:"(\/api\/files\/[A-Za-z0-9_%-]+\/content(?:#[^"\\]*)?)"|'(\/api\/files\/[A-Za-z0-9_%-]+\/content(?:#[^'\\]*)?)')/g;
+  const NON_EXEC_SCRIPT_TYPE_RE =
+    /\btype\s*=\s*(?:"(?!text\/javascript\b|application\/javascript\b|module\b)[^"]+"|'(?!text\/javascript\b|application\/javascript\b|module\b)[^']+')/i;
+
+  let segMatch: RegExpExecArray | null;
+  while ((segMatch = SEGMENT_RE.exec(html)) !== null) {
+    const segment = segMatch[0];
+    if (segment.startsWith('<!--')) continue;
+    const lower = segment.slice(0, 12).toLowerCase();
+    if (
+      lower.startsWith('<style') ||
+      lower.startsWith('<pre') ||
+      lower.startsWith('<code') ||
+      lower.startsWith('<textarea') ||
+      lower.startsWith('<template')
+    ) {
+      continue;
+    }
+    if (lower.startsWith('<script')) {
+      const openEnd = segment.indexOf('>');
+      if (openEnd === -1) continue;
+      const openTag = segment.slice(0, openEnd + 1);
+      if (
+        /data-pharos-bridge\s*=\s*["']?1["']?/i.test(openTag) ||
+        NON_EXEC_SCRIPT_TYPE_RE.test(openTag)
+      ) {
+        continue;
+      }
+      if (!segment.includes('/api/files/')) continue;
+      SCRIPT_LITERAL_RE.lastIndex = 0;
+      let sm: RegExpExecArray | null;
+      while ((sm = SCRIPT_LITERAL_RE.exec(segment)) !== null) {
+        add(sm[1] ?? sm[2] ?? '');
+      }
+      continue;
+    }
+    if (!segment.includes('/api/files/')) continue;
+    ATTR_RE.lastIndex = 0;
+    let am: RegExpExecArray | null;
+    while ((am = ATTR_RE.exec(segment)) !== null) {
+      add(am[1] ?? am[2] ?? '');
+    }
+  }
+  return out;
+}
+
 export function createPharosHttpServer(options: PharosServerOptions): PharosHttpServerHandle {
   const { store, staticDir } = options;
   const normalizedAuthToken = options.authToken?.trim() || undefined;
@@ -555,7 +731,12 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
   const envLabel = normalizeEnvLabel(options.envLabel);
   const commitSha = normalizeCommitSha(options.commitSha);
   const version = options.version?.trim() || readServerPackageVersion();
-  const reportCspHeader = buildReportCspHeader(options.reportFrameAncestors);
+  // Validate configured reportFrameAncestors eagerly at server startup so invalid origins fail fast.
+  buildReportCspHeader(options.reportFrameAncestors);
+  const mediaGrantKey = createHmac('sha256', randomBytes(32))
+    .update(normalizedAuthToken ?? 'pharos-local')
+    .update('pharos-report-media-v1')
+    .digest();
   const allowedHosts =
     options.allowedHosts !== undefined
       ? parseAllowedHosts(options.allowedHosts.join(','))
@@ -575,6 +756,91 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
   let boundHost = '127.0.0.1';
   let boundPort = 4310;
   const sseHub = new SseHub(store);
+
+  function mintReportMediaToken(fileId: string, projectId: string, expSec: number): string {
+    const payload = `v1:${fileId}:${projectId}:${expSec}`;
+    const sig = createHmac('sha256', mediaGrantKey).update(payload).digest('base64url');
+    return `${expSec}.${sig}`;
+  }
+
+  function verifyReportMediaToken(
+    rawToken: string,
+    fileId: string,
+    projectId: string,
+    nowSec: number,
+  ): boolean {
+    const match = REPORT_MEDIA_TOKEN_RE.exec(rawToken.trim());
+    if (!match) return false;
+    const expSec = Number(match[1]);
+    if (!Number.isSafeInteger(expSec) || expSec <= nowSec || expSec > nowSec + 86_400) {
+      return false;
+    }
+    const providedSig = match[2]!;
+    const expectedSig = createHmac('sha256', mediaGrantKey)
+      .update(`v1:${fileId}:${projectId}:${expSec}`)
+      .digest('base64url');
+    const a = Buffer.from(providedSig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  function resolveReportMediaOrigin(req: IncomingMessage): string | undefined {
+    const rawHost = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+    const parsedHost = parseHostHeader(rawHost);
+    if (!parsedHost) return undefined;
+    const isTls = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+    const rawXfp = Array.isArray(req.headers['x-forwarded-proto'])
+      ? req.headers['x-forwarded-proto'][0]
+      : req.headers['x-forwarded-proto'];
+    const xfp = rawXfp?.split(',')[0]?.trim().toLowerCase();
+    const proto =
+      isTls || (xfp === 'https' && (!isLoopbackHost(parsedHost.hostname) || allowedHosts.length > 0))
+        ? 'https'
+        : 'http';
+    const hostAuthority = parsedHost.port
+      ? `${parsedHost.hostname}:${parsedHost.port}`
+      : parsedHost.hostname;
+    return `${proto}://${hostAuthority}`;
+  }
+
+  async function signReportMediaForDoc(
+    framedHtml: string,
+    docId: string,
+    knownProjectId?: string,
+  ): Promise<string> {
+    const candidateIds = collectCandidateReportMediaFileIds(framedHtml);
+    if (candidateIds.length === 0) return framedHtml;
+    let docProjectId = knownProjectId;
+    if (!docProjectId && store.getDocument) {
+      try {
+        docProjectId = (await store.getDocument(docId)).projectId;
+      } catch {
+        docProjectId = undefined;
+      }
+    }
+    if (!docProjectId) return framedHtml;
+
+    const expSec = Math.floor(Date.now() / 1000) + REPORT_MEDIA_GRANT_TTL_SEC;
+    const grants = new Map<string, string>();
+    for (const fid of candidateIds) {
+      try {
+        const desc = store.getStoredFileDescriptor
+          ? await store.getStoredFileDescriptor(fid)
+          : await Promise.resolve(store.getStoredFileContent(fid)).then((c) => ({
+              file: c.file,
+              mimeType: c.mimeType,
+              rawMimeType: c.rawMimeType,
+            }));
+        if (!desc.file.hasContent) continue;
+        if (desc.file.projectId !== docProjectId) continue;
+        if (!isSafeReportMediaMime(desc.file.name, desc.mimeType, desc.rawMimeType)) continue;
+        grants.set(fid, mintReportMediaToken(fid, docProjectId, expSec));
+      } catch {
+        // Ignore missing/unreadable references so report rendering stays resilient
+      }
+    }
+    return rewriteReportHtmlMediaGrants(framedHtml, grants);
+  }
 
   function isLoopbackLocalSetupAllowed(req: IncomingMessage): boolean {
     if (!isLoopbackHost(boundHost)) return false;
@@ -731,7 +997,38 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       }
     }
 
-    if (!isHealth) {
+    const fileContentRouteMatch =
+      (method === 'GET' || method === 'HEAD')
+        ? pathname.match(/^\/api\/files\/([^/]+)\/content$/)
+        : null;
+    let verifiedMediaGrantFileId: string | null = null;
+    if (fileContentRouteMatch) {
+      const rawMt = url.searchParams.get('mt');
+      if (rawMt) {
+        try {
+          const candidateFid = decodeURIComponent(fileContentRouteMatch[1]!);
+          const desc = store.getStoredFileDescriptor
+            ? await store.getStoredFileDescriptor(candidateFid)
+            : await Promise.resolve(store.getStoredFileContent(candidateFid)).then((c) => ({
+                file: c.file,
+                mimeType: c.mimeType,
+                rawMimeType: c.rawMimeType,
+              }));
+          const nowSec = Math.floor(Date.now() / 1000);
+          if (
+            desc.file.hasContent &&
+            isSafeReportMediaMime(desc.file.name, desc.mimeType, desc.rawMimeType) &&
+            verifyReportMediaToken(rawMt, candidateFid, desc.file.projectId, nowSec)
+          ) {
+            verifiedMediaGrantFileId = candidateFid;
+          }
+        } catch {
+          verifiedMediaGrantFileId = null;
+        }
+      }
+    }
+
+    if (!isHealth && !verifiedMediaGrantFileId) {
       const authorized = await isRequestAuthorized(req, authCtx);
       if (!authorized) {
         sendUnauthorized(res, pathname, isMcp);
@@ -830,8 +1127,17 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       if (!Number.isSafeInteger(revNum) || revNum < 1) {
         throw new PharosStoreError('Revision number must be a positive integer', 400);
       }
-      const { title, html } = await store.getDocumentRevisionHtml(docId, revNum);
-      const normalizedHtml = normalizeVisualReportHtml(html, title);
+      const { title, html, projectId } = await store.getDocumentRevisionHtml(docId, revNum);
+      const mediaOrigin = resolveReportMediaOrigin(req);
+      const reportCspHeader = buildReportCspHeader(options.reportFrameAncestors, mediaOrigin);
+      const normalizedHtml = normalizeVisualReportHtml(html, title, {
+        ...(mediaOrigin ? { mediaOrigin } : {}),
+      });
+      const framedHtml = await signReportMediaForDoc(
+        withPharosFrameStyle(normalizedHtml),
+        docId,
+        projectId,
+      );
       await sendBodyMaybeGzip(
         req,
         res,
@@ -843,7 +1149,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           'Referrer-Policy': 'no-referrer',
           'Cache-Control': 'no-store',
         },
-        withPharosFrameStyle(normalizedHtml),
+        framedHtml,
       );
       return;
     }
@@ -862,6 +1168,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const rawRevParam = url.searchParams.get('rev');
       let title: string;
       let html: string;
+      let docProjectId: string | undefined;
       if (rawRevParam !== null && rawRevParam.trim() !== '') {
         if (!/^\d+$/.test(rawRevParam.trim())) {
           throw new PharosStoreError('rev must be a positive integer', 400);
@@ -880,12 +1187,23 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         const snap = await store.getDocumentRevisionHtml(docId, revNum);
         title = snap.title;
         html = snap.html;
+        docProjectId = snap.projectId;
       } else {
         const latest = await store.getDocumentHtml(docId);
         title = latest.title;
         html = latest.html;
+        docProjectId = latest.projectId;
       }
-      const normalizedHtml = normalizeVisualReportHtml(html, title);
+      const mediaOrigin = resolveReportMediaOrigin(req);
+      const reportCspHeader = buildReportCspHeader(options.reportFrameAncestors, mediaOrigin);
+      const normalizedHtml = normalizeVisualReportHtml(html, title, {
+        ...(mediaOrigin ? { mediaOrigin } : {}),
+      });
+      const framedHtml = await signReportMediaForDoc(
+        withPharosFrameStyle(normalizedHtml),
+        docId,
+        docProjectId,
+      );
       await sendBodyMaybeGzip(
         req,
         res,
@@ -897,7 +1215,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           'Referrer-Policy': 'no-referrer',
           'Cache-Control': 'no-store',
         },
-        withPharosFrameStyle(normalizedHtml),
+        framedHtml,
       );
       return;
     }
@@ -1634,6 +1952,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           resolvedDesc.mimeType,
           resolvedDesc.rawMimeType,
         );
+        const isVerifiedGrant = verifiedMediaGrantFileId === fileId;
         const baseHeaders: Record<string, string> = {
           'Content-Type': resolvedDesc.mimeType,
           'Accept-Ranges': 'bytes',
@@ -1644,7 +1963,14 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           'Content-Security-Policy': deliveryPolicy.csp,
           'X-Content-Type-Options': 'nosniff',
           'Referrer-Policy': 'no-referrer',
-          'Cache-Control': 'private, no-cache',
+          'Cache-Control': isVerifiedGrant ? 'private, no-store' : 'private, no-cache',
+          ...(isVerifiedGrant
+            ? {
+                'Access-Control-Allow-Origin': '*',
+                'Cross-Origin-Resource-Policy': 'cross-origin',
+                Vary: 'Origin',
+              }
+            : {}),
         };
 
         const isPartial = parsedRange?.kind === 'range';

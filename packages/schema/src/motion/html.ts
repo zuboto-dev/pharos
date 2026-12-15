@@ -1,0 +1,243 @@
+import {
+  buildCompiledFigureOpenTag,
+  extractDeclarativeFigureParts,
+  injectDeclarativeStyle,
+  scanDeclarativeFigureBlocks,
+  stripTagsPlain,
+  type ExtractedFigureParts,
+  type ScannedFigureBlock,
+} from '../declarative-html.js';
+import { PHAROS_MOTION_STYLE, renderMotionBrief } from './render.js';
+import {
+  isMotionType,
+  MOTION_LIMITS,
+  MOTION_TYPES,
+  parseMotionSpec,
+  type MotionType,
+  type TypedMotionSpec,
+} from './schema.js';
+
+export type MotionValidationResult = { ok: true; count: number } | { ok: false; errors: string[] };
+
+const MOTION_ATTR = 'data-pharos-motion';
+const MOTION_COMPILED_ATTR = 'data-pharos-motion-compiled';
+const MOTION_STYLE_TAG_RE = /<style\b[^>]*\bdata-pharos-motion-style\s*=\s*["']?1["']?[^>]*>/i;
+
+function parseBlock(
+  block: ScannedFigureBlock,
+  ordinal: number,
+):
+  | { ok: true; typed: TypedMotionSpec; parts: ExtractedFigureParts }
+  | { ok: false; errors: string[] } {
+  const prefix = `Motion #${ordinal}`;
+  if (block.end === -1) {
+    const label = block.rawType || 'unknown';
+    return {
+      ok: false,
+      errors: [
+        `${prefix} (${label}): Unclosed <figure ${MOTION_ATTR}="${label}"> block (missing </figure>).`,
+      ],
+    };
+  }
+
+  const normalizedType = (block.rawType.trim() || 'brief').toLowerCase();
+  if (!isMotionType(normalizedType)) {
+    return {
+      ok: false,
+      errors: [
+        `${prefix}: Unknown motion preset "${block.rawType}". Supported presets: ${MOTION_TYPES.join(', ')}.`,
+      ],
+    };
+  }
+  const type: MotionType = normalizedType;
+  const parts = extractDeclarativeFigureParts(block.innerHtml, MOTION_ATTR, type);
+  if (parts.error) {
+    return { ok: false, errors: [`${prefix} (${type}): ${parts.error}`] };
+  }
+
+  if (!parts.rawJson) {
+    return {
+      ok: false,
+      errors: [
+        `${prefix} (${type}): Missing JSON spec inside <figure ${MOTION_ATTR}="${type}">. Provide a JSON object or <script type="application/json">{...}</script>.`,
+      ],
+    };
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(parts.rawJson);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'syntax error';
+    return {
+      ok: false,
+      errors: [`${prefix} (${type}): Invalid JSON — ${msg}.`],
+    };
+  }
+
+  const result = parseMotionSpec(type, parsedJson);
+  if (!result.ok) {
+    return {
+      ok: false,
+      errors: result.errors.map((e) => `${prefix} (${type}): ${e}`),
+    };
+  }
+
+  return { ok: true, typed: result.value, parts };
+}
+
+/** Returns true when the HTML contains at least one declarative `<figure data-pharos-motion="...">` block. */
+export function hasDeclarativeMotions(html: string): boolean {
+  return scanDeclarativeFigureBlocks(html, MOTION_ATTR, MOTION_COMPILED_ATTR).length > 0;
+}
+
+const MAX_REPORT_MOTION_ERRORS = 25;
+
+/**
+ * Validates every declarative `<figure data-pharos-motion="...">` block in an HTML report.
+ */
+export function validateReportMotions(html: string): MotionValidationResult {
+  const blocks = scanDeclarativeFigureBlocks(html, MOTION_ATTR, MOTION_COMPILED_ATTR);
+  if (blocks.length === 0) return { ok: true, count: 0 };
+
+  if (blocks.length > MOTION_LIMITS.maxMotionsPerReport) {
+    return {
+      ok: false,
+      errors: [
+        `Report contains ${blocks.length} declarative motion briefs (maximum ${MOTION_LIMITS.maxMotionsPerReport}).`,
+      ],
+    };
+  }
+
+  const errors: string[] = [];
+  let totalErrors = 0;
+  let ordinal = 0;
+  for (const block of blocks) {
+    ordinal += 1;
+    if (block.compiled) continue;
+    const res = parseBlock(block, ordinal);
+    if (!res.ok) {
+      totalErrors += res.errors.length;
+      if (errors.length < MAX_REPORT_MOTION_ERRORS) {
+        const room = MAX_REPORT_MOTION_ERRORS - errors.length;
+        errors.push(...res.errors.slice(0, room));
+      }
+    }
+  }
+
+  if (totalErrors === 0) return { ok: true, count: blocks.length };
+  if (totalErrors > MAX_REPORT_MOTION_ERRORS) {
+    errors.push(
+      `... and ${totalErrors - MAX_REPORT_MOTION_ERRORS} more motion brief validation issues across this report.`,
+    );
+  }
+  return { ok: false, errors };
+}
+
+/**
+ * Deterministically compiles every valid declarative `<figure data-pharos-motion="...">`
+ * block in an HTML report into an interactive, dark-mode-aware Swiss kinetic player
+ * while preserving `<figcaption>` elements and injecting the motion stylesheet once.
+ * Strictly idempotent.
+ */
+export function compileReportMotions(html: string): string {
+  const blocks = scanDeclarativeFigureBlocks(html, MOTION_ATTR, MOTION_COMPILED_ATTR);
+  if (blocks.length === 0) return html;
+
+  let out = '';
+  let cursor = 0;
+  let compiledAny = false;
+  let ordinal = 0;
+
+  for (const block of blocks) {
+    ordinal += 1;
+    if (block.compiled || block.end === -1) continue;
+
+    const parsed = parseBlock(block, ordinal);
+    if (!parsed.ok) continue;
+
+    const captionText = parsed.parts.figcaptionHtml
+      ? stripTagsPlain(parsed.parts.figcaptionHtml)
+      : undefined;
+    const rendered = renderMotionBrief(parsed.typed, {
+      ...(captionText && !parsed.typed.spec.title ? { ariaLabel: captionText } : {}),
+    });
+
+    const openTag = buildCompiledFigureOpenTag(block.openTag, 'pharos-mo', MOTION_COMPILED_ATTR);
+    const caption = parsed.parts.figcaptionHtml ?? '';
+    const inner =
+      caption && parsed.parts.captionPosition === 'before'
+        ? `${caption}\n${rendered}`
+        : caption
+          ? `${rendered}\n${caption}`
+          : rendered;
+
+    out += html.slice(cursor, block.start);
+    out += `${openTag}\n${inner}\n</figure>`;
+    cursor = block.end;
+    compiledAny = true;
+  }
+
+  if (!compiledAny) return html;
+  out += html.slice(cursor);
+  return injectDeclarativeStyle(out, MOTION_STYLE_TAG_RE, PHAROS_MOTION_STYLE);
+}
+
+/**
+ * Strips raw JSON payloads inside uncompiled `<figure data-pharos-motion="...">` blocks
+ * while retaining the `<figure>` element and any `<figcaption>`, so report quality linting
+ * counts declarative motion briefs as visuals without inspecting raw JSON strings.
+ */
+export function stripDeclarativeMotionPayloads(html: string): string {
+  const blocks = scanDeclarativeFigureBlocks(html, MOTION_ATTR, MOTION_COMPILED_ATTR);
+  if (blocks.length === 0) return html;
+
+  let out = '';
+  let cursor = 0;
+  let changed = false;
+
+  for (const block of blocks) {
+    if (block.compiled || block.end === -1) continue;
+    const parts = extractDeclarativeFigureParts(block.innerHtml, MOTION_ATTR, block.rawType);
+    out += html.slice(cursor, block.start);
+    out += `${block.openTag}${parts.figcaptionHtml ?? ''}</figure>`;
+    cursor = block.end;
+    changed = true;
+  }
+
+  if (!changed) return html;
+  out += html.slice(cursor);
+  return out;
+}
+
+/**
+ * Extracts referenced Pharos file IDs (`audioFileId`, `posterFileId`, scene `imageFileId`,
+ * scene `fileId`) from valid uncompiled `<figure data-pharos-motion="...">` blocks so
+ * `extractReportReferences` and `publish_document` auto-link motion media assets cleanly.
+ */
+export function extractDeclarativeMotionFileIds(html: string): string[] {
+  const blocks = scanDeclarativeFigureBlocks(html, MOTION_ATTR, MOTION_COMPILED_ATTR);
+  if (blocks.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (id?: string) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  };
+
+  let ordinal = 0;
+  for (const block of blocks) {
+    ordinal += 1;
+    if (block.compiled || block.end === -1) continue;
+    const parsed = parseBlock(block, ordinal);
+    if (!parsed.ok) continue;
+    add(parsed.typed.spec.audioFileId);
+    add(parsed.typed.spec.posterFileId);
+    for (const sc of parsed.typed.spec.scenes) {
+      add(sc.imageFileId);
+      add(sc.fileId);
+    }
+  }
+  return out;
+}

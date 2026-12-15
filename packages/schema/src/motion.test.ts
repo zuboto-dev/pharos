@@ -1,0 +1,259 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildReportCspHeader,
+  buildReportCspMeta,
+  compileReportMotions,
+  extractDeclarativeMotionFileIds,
+  extractReportReferences,
+  hasDeclarativeMotions,
+  lintVisualReportHtml,
+  normalizeVisualReportHtml,
+  parseMotionSpec,
+  reportStylesDarkMode,
+  stripDeclarativeMotionPayloads,
+  validateReportMotions,
+  withPharosFrameStyle,
+} from './index.js';
+
+const SAMPLE_BRIEF_SPEC = {
+  title: 'Rollout Summary',
+  subtitle: '3 stages in 18 seconds',
+  aspect: '16:9',
+  audioFileId: 'file_narration_01',
+  posterFileId: 'file_poster_01',
+  scenes: [
+    {
+      id: 'intro',
+      label: 'Problem',
+      headline: 'Chat logs bury key decisions under hundreds of messages',
+      body: 'Long threads scatter status updates, files, and open questions.',
+      durationSec: 6,
+      tone: 'warn',
+      metrics: [
+        { value: '42', label: 'Messages per task', tone: 'warn' },
+        { value: '0', label: 'Decision cards', delta: 'before Pharos', tone: 'danger' },
+      ],
+      caption: 'Before Pharos, updates vanished into scrolling chat history.',
+    },
+    {
+      id: 'compare',
+      label: 'Shift',
+      headline: 'Pharos anchors plans, briefs, and choices side by side',
+      durationSec: 6,
+      tone: 'accent',
+      compare: {
+        leftTitle: 'Before (Chat only)',
+        leftItems: ['Walls of raw Markdown', 'Lost file links'],
+        rightTitle: 'With Pharos',
+        rightItems: ['Calm visual briefs', '1-click decisions'],
+      },
+      imageFileId: 'file_shot_01',
+      imageAlt: 'Pharos comparison board',
+      fileId: 'file_evidence_01',
+      fileLabel: 'Open rollout log',
+    },
+    {
+      id: 'steps',
+      label: 'Rollout',
+      headline: 'Three steps ship every milestone cleanly',
+      durationSec: 6,
+      tone: 'ok',
+      steps: [
+        { label: 'Orient', detail: 'Read project snapshot & inbox', state: 'done' },
+        { label: 'Publish', detail: 'Attach media & visual brief', state: 'active' },
+        { label: 'Decide', detail: 'Surface 1-click owner choice', state: 'pending' },
+      ],
+    },
+  ],
+};
+
+function wrapMotionHtml(spec: unknown, preset = 'brief', extra = ''): string {
+  const safeJson = JSON.stringify(spec).replace(/<\//g, '<\\/');
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Motion Test</title></head>
+<body>
+<main class="page pharos-editorial">
+  <h1>Motion brief test</h1>
+  <p class="lead">Concise lead summary before the kinetic visual.</p>
+  <figure data-pharos-motion="${preset}">
+    <script type="application/json">${safeJson}</script>
+    <figcaption>Interactive 18-second executive recap</figcaption>
+  </figure>
+  ${extra}
+</main>
+</body>
+</html>`;
+}
+
+describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
+  it('validates, compiles idempotently, escapes HTML, and preserves captions & dark-mode parity', () => {
+    const html = wrapMotionHtml(SAMPLE_BRIEF_SPEC, 'brief');
+    expect(hasDeclarativeMotions(html)).toBe(true);
+    expect(validateReportMotions(html)).toEqual({ ok: true, count: 1 });
+
+    const compiled = compileReportMotions(html);
+    expect(compiled).toContain('data-pharos-motion-compiled="1"');
+    expect(compiled).toContain('data-pharos-motion-style="1"');
+    expect(compiled).toContain('data-pharos-mo="1"');
+    expect(compiled).toContain('data-mo-active="1"');
+    expect(compiled).toContain('01 / 03');
+    expect(compiled).toContain('0:00 / 0:18');
+    expect(compiled).toContain('src="/api/files/file_narration_01/content"');
+    expect(compiled).toContain('data-mo-poster="/api/files/file_poster_01/content"');
+    expect(compiled).toContain('src="/api/files/file_shot_01/content"');
+    expect(compiled).toContain('data-file-id="file_evidence_01"');
+    expect(compiled).toContain('<figcaption>Interactive 18-second executive recap</figcaption>');
+
+    // Strictly idempotent
+    expect(compileReportMotions(compiled)).toBe(compiled);
+    expect(withPharosFrameStyle(html)).toContain('data-pharos-motion-compiled="1"');
+    expect(reportStylesDarkMode(compiled)).toBe(true);
+  });
+
+  it('escapes untrusted characters in headlines, labels, and captions cleanly', () => {
+    const xssSpec = {
+      title: 'Test <img src=x onerror=alert(1)>',
+      scenes: [
+        {
+          label: 'Step <1>',
+          headline: 'Safe "headline" & <script>alert(1)</script>',
+          body: 'Body <b>escaped</b>',
+          caption: 'Caption "quoted" <svg/onload=1>',
+        },
+        {
+          label: 'Step 2',
+          headline: 'Second scene',
+        },
+      ],
+    };
+    const html = wrapMotionHtml(xssSpec);
+    expect(validateReportMotions(html)).toEqual({ ok: true, count: 1 });
+    const compiled = compileReportMotions(html);
+    expect(compiled).not.toContain('<script>alert(1)</script>');
+    expect(compiled).not.toContain('<img src=x');
+    expect(compiled).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+  });
+
+  it('rejects malformed presets, oversized arrays, bad file IDs, duplicate scene IDs, and missing compare payloads', () => {
+    expect(validateReportMotions(wrapMotionHtml(SAMPLE_BRIEF_SPEC, 'cinema')).ok).toBe(false);
+    expect(parseMotionSpec('brief', { scenes: [{ label: 'Only one', headline: 'Too short' }] }).ok).toBe(false);
+    expect(
+      parseMotionSpec('brief', {
+        audioFileId: '../etc/passwd',
+        scenes: [
+          { label: 'A', headline: 'One' },
+          { label: 'B', headline: 'Two' },
+        ],
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseMotionSpec('brief', {
+        scenes: [
+          { id: 'dup', label: 'A', headline: 'One' },
+          { id: 'dup', label: 'B', headline: 'Two' },
+        ],
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseMotionSpec('compare', {
+        scenes: [
+          { label: 'A', headline: 'No compare block' },
+          { label: 'B', headline: 'Still no compare block' },
+        ],
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseMotionSpec('brief', {
+        scenes: Array.from({ length: 11 }, (_, i) => ({ label: `S${i}`, headline: `H${i}` })),
+      }).ok,
+    ).toBe(false);
+  });
+
+  it('auto-links motion & video/audio/poster/track file IDs and clears report linter with zero warnings', () => {
+    const html = wrapMotionHtml(SAMPLE_BRIEF_SPEC, 'brief');
+    expect(extractDeclarativeMotionFileIds(html)).toEqual([
+      'file_narration_01',
+      'file_poster_01',
+      'file_shot_01',
+      'file_evidence_01',
+    ]);
+    expect(extractReportReferences(html).fileIds).toEqual([
+      'file_narration_01',
+      'file_poster_01',
+      'file_shot_01',
+      'file_evidence_01',
+    ]);
+
+    const stripped = stripDeclarativeMotionPayloads(html);
+    expect(stripped).not.toContain('file_narration_01');
+    expect(stripped).toContain('<figcaption>Interactive 18-second executive recap</figcaption>');
+
+    const lint = lintVisualReportHtml(html, {
+      takeaway: 'Motion brief distills the rollout into three interactive scenes.',
+      sourceFileIds: ['file_narration_01', 'file_poster_01'],
+    });
+    expect(lint.metrics.hasMedia).toBe(true);
+    expect(lint.metrics.hasSourceLinks).toBe(true);
+    expect(lint.warnings).toEqual([]);
+
+    // Native .video-brief with <video>, poster, and .vtt <track> also auto-links and passes with 0 warnings
+    const videoHtml = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Video Brief</title></head>
+<body>
+<main class="page pharos-editorial">
+  <h1>Walkthrough recording</h1>
+  <p class="lead">Watch the 21-second end-to-end flow with chapters and captions.</p>
+  <figure class="video-brief">
+    <video controls playsinline preload="metadata" poster="/api/files/file_poster_v1/content">
+      <source src="/api/files/file_clip_v1/content" type="video/mp4" />
+      <track kind="subtitles" srclang="en" label="English" src="/api/files/file_subs_v1/content" default />
+    </video>
+    <div class="video-chapters">
+      <button type="button" data-seek="0">Kickoff · 0:00</button>
+      <button type="button" data-seek="7">Visual brief · 0:07</button>
+    </div>
+    <figcaption>Recorded walkthrough clip</figcaption>
+  </figure>
+</main>
+</body>
+</html>`;
+    expect(extractReportReferences(videoHtml).fileIds).toEqual([
+      'file_poster_v1',
+      'file_clip_v1',
+      'file_subs_v1',
+    ]);
+    const videoLint = lintVisualReportHtml(videoHtml, {
+      takeaway: 'The 21-second walkthrough shows kickoff, brief publishing, and decision sign-off.',
+      sourceFileIds: ['file_clip_v1', 'file_poster_v1', 'file_subs_v1'],
+    });
+    expect(videoLint.metrics.hasMedia).toBe(true);
+    expect(videoLint.metrics.hasSourceLinks).toBe(true);
+    expect(videoLint.warnings).toEqual([]);
+  });
+
+  it('includes strict mediaOrigin in report CSP header and meta without relaxing sandbox allow-scripts', () => {
+    const origin = 'https://pharos.int.zuboto.com';
+    const meta = buildReportCspMeta(origin);
+    expect(meta).toContain(`img-src 'self' ${origin} data: blob:;`);
+    expect(meta).toContain(`media-src 'self' ${origin} data: blob:;`);
+    expect(meta).toContain("default-src 'none';");
+    expect(meta).not.toContain('connect-src');
+
+    const header = buildReportCspHeader(undefined, origin);
+    expect(header).toContain(`img-src 'self' ${origin} data: blob:;`);
+    expect(header).toContain(`media-src 'self' ${origin} data: blob:;`);
+    expect(header).toContain('sandbox allow-scripts;');
+    expect(header).not.toContain('allow-same-origin');
+
+    const normalized = normalizeVisualReportHtml('<main><h1>Demo</h1></main>', 'Demo', {
+      mediaOrigin: origin,
+    });
+    expect(normalized).toContain(`content="${meta}"`);
+    expect(normalized).toContain('wireVideoAndMotion');
+
+    expect(() => buildReportCspMeta('https://evil.example/path')).toThrow();
+    expect(() => buildReportCspMeta('javascript:alert(1)')).toThrow();
+  });
+});

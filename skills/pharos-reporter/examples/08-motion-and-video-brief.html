@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Release Walkthrough &amp; Motion Brief</title>
+  </head>
+  <body>
+    <main class="page pharos-editorial">
+      <h1>Two-tier motion briefs let agents explain complex work in under 20 seconds</h1>
+      <p class="lead">
+        Use declarative kinetic briefs for instant zero-CSS recaps, or attach rendered MP4 clips
+        with WebVTT captions when real product footage is needed.
+      </p>
+
+      <div class="kpis">
+        <div class="kpi accent">
+          <div class="val">16 s</div>
+          <div class="lab">Interactive motion recap</div>
+          <div class="delta">3 timed scenes</div>
+        </div>
+        <div class="kpi">
+          <div class="val">0 B</div>
+          <div class="lab">Custom CSS or JS required</div>
+        </div>
+        <div class="kpi ok">
+          <div class="val">206</div>
+          <div class="lab">HTTP byte-range streaming</div>
+          <div class="delta">WebVTT + signed grants</div>
+        </div>
+      </div>
+
+      <section class="sec" data-section="Kinetic motion recap">
+        <h2><span class="sec-num">1</span>Kinetic motion recap</h2>
+        <figure data-pharos-motion="brief">
+          <script type="application/json">
+            {
+              "title": "How work moves cleanly through Pharos",
+              "subtitle": "Zero-CSS declarative motion brief",
+              "aspect": "16:9",
+              "scenes": [
+                {
+                  "label": "Orient",
+                  "headline": "Agents check the live board before writing a single line",
+                  "body": "Session startup reads project state, open decisions, and hand-off notes automatically.",
+                  "durationSec": 5,
+                  "tone": "accent",
+                  "metrics": [
+                    { "value": "7", "label": "MCP tools", "delta": "fixed charter" },
+                    { "value": "1 call", "label": "Project orientation", "tone": "accent" }
+                  ],
+                  "caption": "No manual copy-pasting of status back into chat."
+                },
+                {
+                  "label": "Compare",
+                  "headline": "Visual briefs replace sprawling chat walls",
+                  "durationSec": 6,
+                  "tone": "neutral",
+                  "compare": {
+                    "leftTitle": "Monolithic chat",
+                    "leftItems": [
+                      "Decisions buried 60 messages up",
+                      "Raw Markdown tables without diagrams",
+                      "Lost file attachments across sessions"
+                    ],
+                    "rightTitle": "Pharos visual brief",
+                    "rightItems": [
+                      "One-sentence takeaway + KPI strip",
+                      "Interactive diagrams, charts & motion briefs",
+                      "Clickable source evidence & 1-click sign-off"
+                    ]
+                  }
+                },
+                {
+                  "label": "Deliver",
+                  "headline": "Every milestone closes with proof and clear next moves",
+                  "durationSec": 5,
+                  "tone": "ok",
+                  "steps": [
+                    { "label": "Attach proof files or MP4 clips", "detail": "Up to 100 MB with HTTP 206 seek", "state": "done" },
+                    { "label": "Publish calm Swiss visual brief", "detail": "Validated with 0 quality warnings", "state": "active" },
+                    { "label": "Surface owner decision card", "detail": "2–3 options with trade-offs", "state": "pending" }
+                  ]
+                }
+              ]
+            }
+          </script>
+          <figcaption>FIG. 1 · Declarative kinetic motion brief · press Space or click any chapter</figcaption>
+        </figure>
+      </section>
+
+      <section class="sec" data-section="When to use each motion tier">
+        <h2><span class="sec-num">2</span>When to use each motion tier</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Tier</th>
+              <th>Best for</th>
+              <th>Format</th>
+              <th>Setup cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Declarative Motion Brief</strong></td>
+              <td>Executive recaps, before/after comparisons, milestone walkthroughs</td>
+              <td><code>&lt;figure data-pharos-motion&gt;</code> JSON</td>
+              <td>Zero external tools</td>
+            </tr>
+            <tr>
+              <td><strong>Rendered Video Brief</strong></td>
+              <td>Screen recordings, Playwright demos, subtitled walkthroughs</td>
+              <td><code>.video-brief</code> + MP4/WebM + WebVTT</td>
+              <td>Upload via <code>PUT /api/files/:id/content</code></td>
+            </tr>
+            <tr>
+              <td><strong>Impulse Explainer</strong></td>
+              <td>Narrated 45–60s responsive multi-ratio (16:9 / 4:3 / 9:16) deep dives</td>
+              <td><code>pharos_embed.json</code> + narration MP3</td>
+              <td>Companion <code>impulse-pharos-video</code> skill</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+    </main>
+  </body>
+</html>

@@ -8,6 +8,12 @@ import {
   hasDeclarativeDiagrams,
   stripDeclarativeDiagramPayloads,
 } from './diagrams/html.js';
+import {
+  compileReportMotions,
+  extractDeclarativeMotionFileIds,
+  hasDeclarativeMotions,
+  stripDeclarativeMotionPayloads,
+} from './motion/html.js';
 
 export const MAX_REPORT_HTML_BYTES = 1_500_000;
 
@@ -20,40 +26,68 @@ export const REPORT_CSP_HEADER = `${REPORT_CSP_BASE} sandbox allow-scripts; form
 
 const SAFE_FRAME_ORIGIN_RE = /^https?:\/\/(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?$/;
 
+function validateStrictOrigin(raw: string, label: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  const match = SAFE_FRAME_ORIGIN_RE.exec(trimmed);
+  if (!match) {
+    throw new Error(
+      `Invalid ${label} origin "${raw}": expected explicit http(s)://host[:port] origin without wildcards or paths.`,
+    );
+  }
+  if (match[1]) {
+    const port = Number(match[1]);
+    if (port < 1 || port > 65535) {
+      throw new Error(`Invalid port in ${label} origin "${raw}".`);
+    }
+  }
+  return trimmed;
+}
+
+function buildReportCspBase(mediaOrigin?: string): string {
+  if (!mediaOrigin) return REPORT_CSP_BASE;
+  const origin = validateStrictOrigin(mediaOrigin, 'report media');
+  return `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' ${origin} data: blob:; media-src 'self' ${origin} data: blob:; font-src data:;`;
+}
+
+/**
+ * Builds the `<meta http-equiv="Content-Security-Policy">` directive string for reports.
+ * When `mediaOrigin` is supplied (the exact validated Pharos server origin), allows
+ * opaque-origin sandboxed iframes (`sandbox="allow-scripts"`) to load same-server media,
+ * posters, images, and WebVTT tracks without relaxing `sandbox` or opening `connect-src`.
+ */
+export function buildReportCspMeta(mediaOrigin?: string): string {
+  return `${buildReportCspBase(mediaOrigin)} form-action 'none';`;
+}
+
 /**
  * Builds the strict sandbox Content-Security-Policy header for `/reports/:docId`,
  * isolating even direct top-level report navigations onto an opaque sandboxed origin
  * (`sandbox allow-scripts; form-action 'none';`) and optionally allowing additional
- * explicit `http(s)://host[:port]` embedding origins.
+ * explicit `http(s)://host[:port]` embedding origins and the exact Pharos server
+ * `mediaOrigin` for `img-src` and `media-src`.
  */
-export function buildReportCspHeader(extraFrameAncestors?: readonly string[]): string {
+export function buildReportCspHeader(
+  extraFrameAncestors?: readonly string[],
+  mediaOrigin?: string,
+): string {
+  const base = buildReportCspBase(mediaOrigin);
   if (!extraFrameAncestors || extraFrameAncestors.length === 0) {
-    return REPORT_CSP_HEADER;
+    return `${base} sandbox allow-scripts; form-action 'none'; frame-ancestors 'self' http://localhost:* http://127.0.0.1:*;`;
   }
   const validated: string[] = [];
   const seen = new Set<string>();
   for (const raw of extraFrameAncestors) {
-    const trimmed = raw.trim().replace(/\/+$/, '');
-    if (!trimmed) continue;
-    const match = SAFE_FRAME_ORIGIN_RE.exec(trimmed);
-    if (!match) {
-      throw new Error(
-        `Invalid report frame-ancestors origin "${raw}": expected explicit http(s)://host[:port] origin without wildcards or paths.`,
-      );
-    }
-    if (match[1]) {
-      const port = Number(match[1]);
-      if (port < 1 || port > 65535) {
-        throw new Error(`Invalid port in report frame-ancestors origin "${raw}".`);
-      }
-    }
+    if (!raw.trim()) continue;
+    const trimmed = validateStrictOrigin(raw, 'report frame-ancestors');
     if (!seen.has(trimmed)) {
       seen.add(trimmed);
       validated.push(trimmed);
     }
   }
-  if (validated.length === 0) return REPORT_CSP_HEADER;
-  return `${REPORT_CSP_BASE} sandbox allow-scripts; form-action 'none'; frame-ancestors 'self' http://localhost:* http://127.0.0.1:* ${validated.join(' ')};`;
+  if (validated.length === 0) {
+    return `${base} sandbox allow-scripts; form-action 'none'; frame-ancestors 'self' http://localhost:* http://127.0.0.1:*;`;
+  }
+  return `${base} sandbox allow-scripts; form-action 'none'; frame-ancestors 'self' http://localhost:* http://127.0.0.1:* ${validated.join(' ')};`;
 }
 
 export type HtmlValidationResult = { ok: true } | { ok: false; errors: string[] };
@@ -150,6 +184,7 @@ export interface VisualReportLintResult {
     hasSvg: boolean;
     hasTable: boolean;
     hasKpi: boolean;
+    hasMedia: boolean;
     hasSourceLinks: boolean;
   };
 }
@@ -636,7 +671,7 @@ export function lintVisualReportHtml(
   const withoutInjected = html
     .replace(/<script\b[^>]*data-pharos-bridge="1"[^>]*>[\s\S]*?<\/script>/gi, '')
     .replace(
-      /<style\b[^>]*data-pharos-(?:editorial|frame|diagram-style|chart-style)="1"[^>]*>[\s\S]*?<\/style>/gi,
+      /<style\b[^>]*data-pharos-(?:editorial|frame|diagram-style|chart-style|motion-style)="1"[^>]*>[\s\S]*?<\/style>/gi,
       '',
     );
 
@@ -650,16 +685,31 @@ export function lintVisualReportHtml(
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
   const hasDeclarativeDiagram = hasDeclarativeDiagrams(rawBody);
   const hasDeclarativeChart = hasDeclarativeCharts(rawBody);
-  const body = stripDeclarativeChartPayloads(stripDeclarativeDiagramPayloads(rawBody));
+  const hasDeclarativeMotion = hasDeclarativeMotions(rawBody);
+  const motionFileRefs = extractDeclarativeMotionFileIds(withoutInjected);
+  const body = stripDeclarativeMotionPayloads(
+    stripDeclarativeChartPayloads(stripDeclarativeDiagramPayloads(rawBody)),
+  );
 
   const hasSvg = /<svg\b/i.test(body) || hasDeclarativeDiagram || hasDeclarativeChart;
   const hasTable = /<table\b/i.test(body);
   const hasKpi = /class\s*=\s*["'][^"']*\b(?:kpi|kpis|meter|bar|metric|signal)\b/i.test(body);
-  const hasVisual = hasSvg || hasTable || hasKpi || /<(?:figure|canvas)\b/i.test(body);
-  const hasSourceLinks = /data-file-id\s*=|pharos\.openFile\s*\(/i.test(withoutInjected);
+  const hasMedia = /<(?:video|audio)\b/i.test(body) || hasDeclarativeMotion;
+  const hasVisual =
+    hasSvg || hasTable || hasKpi || hasMedia || /<(?:figure|canvas)\b/i.test(body);
+  const hasEmbeddedApiFiles =
+    /\b(?:src|poster|data-mo-poster|data-audio-src|data-poster-src)\s*=\s*(?:"\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^"]*)?"|'\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^']*)?')/i.test(
+      body,
+    ) ||
+    /"(?:audioSrc|posterSrc|src)"\s*:\s*"\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^"]*)?"/i.test(
+      withoutInjected,
+    ) ||
+    motionFileRefs.length > 0;
+  const hasSourceLinks =
+    /data-file-id\s*=|pharos\.openFile\s*\(/i.test(withoutInjected) || hasEmbeddedApiFiles;
 
   const firstVisualIdx = body.search(
-    /<(?:svg|table|figure|canvas)\b|class\s*=\s*["'][^"']*\b(?:kpi|kpis|meter|bar|metric|signal)\b/i,
+    /<(?:svg|table|figure|canvas|video|audio)\b|class\s*=\s*["'][^"']*\b(?:kpi|kpis|meter|bar|metric|signal)\b/i,
   );
   const beforeVisual = firstVisualIdx === -1 ? body : body.slice(0, firstVisualIdx);
   const wordsBeforeVisual = stripTagsToWords(beforeVisual);
@@ -917,7 +967,7 @@ export function lintVisualReportHtml(
 
   return {
     warnings,
-    metrics: { wordsBeforeVisual, hasSvg, hasTable, hasKpi, hasSourceLinks },
+    metrics: { wordsBeforeVisual, hasSvg, hasTable, hasKpi, hasMedia, hasSourceLinks },
   };
 }
 
@@ -934,7 +984,7 @@ export function buildReportLintHints(
     const low = w.toLowerCase();
     if (low.includes('no visual element')) {
       hints.push(
-        'Add a .kpis strip (<div class="kpis"><div class="kpi">...</div></div>), a declarative <figure data-pharos-diagram="flow"> / <figure data-pharos-chart="..."> block, or a structured <table>.',
+        'Add a .kpis strip (<div class="kpis"><div class="kpi">...</div></div>), a declarative <figure data-pharos-diagram="flow"> / <figure data-pharos-chart="..."> / <figure data-pharos-motion="brief"> block, a <figure class="video-brief"> video embed, or a structured <table>.',
       );
     } else if (low.includes('words appear before the first visual')) {
       hints.push(
@@ -3389,8 +3439,239 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
     if (document.body) ro.observe(document.body);
   }
   window.addEventListener('resize', function(){ scheduleLayout(80, false); });
+  function fmtMoClock(sec){
+    var s = Math.max(0, Math.floor(sec || 0));
+    var m = Math.floor(s / 60);
+    var r = s % 60;
+    return m + ':' + (r < 10 ? '0' : '') + r;
+  }
+  function wireVideoAndMotion(){
+    var reducedMotion = false;
+    try {
+      reducedMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (e) {}
+
+    // 1. Swiss Base Kit .video-brief chapter seeking ([data-seek="<seconds>"])
+    var briefs = document.querySelectorAll('.video-brief');
+    for (var bi = 0; bi < briefs.length; bi++) {
+      (function(brief){
+        if (brief.__pharosVideoWired) return;
+        brief.__pharosVideoWired = true;
+        var media = brief.querySelector('video, audio');
+        var btns = [].slice.call(brief.querySelectorAll('[data-seek]'));
+        if (!media || !btns.length) return;
+        var marks = btns.map(function(b){
+          return { el: b, sec: Math.max(0, parseFloat(b.getAttribute('data-seek') || '0') || 0) };
+        });
+        function syncPressed(curSec){
+          var activeIdx = 0;
+          for (var i = 0; i < marks.length; i++) {
+            if (curSec + 0.15 >= marks[i].sec) activeIdx = i;
+          }
+          for (var j = 0; j < marks.length; j++) {
+            marks[j].el.setAttribute('aria-pressed', j === activeIdx ? 'true' : 'false');
+          }
+        }
+        for (var i = 0; i < marks.length; i++) {
+          (function(mark){
+            mark.el.addEventListener('click', function(){
+              try { media.currentTime = mark.sec; } catch (e) {}
+              syncPressed(mark.sec);
+              try {
+                var p = media.play();
+                if (p && typeof p.catch === 'function') p.catch(function(){});
+              } catch (e) {}
+            });
+          })(marks[i]);
+        }
+        media.addEventListener('timeupdate', function(){ syncPressed(media.currentTime || 0); });
+        syncPressed(0);
+      })(briefs[bi]);
+    }
+
+    // 2. Declarative <figure data-pharos-motion> kinetic players
+    var shells = document.querySelectorAll('[data-pharos-mo="1"]');
+    for (var si = 0; si < shells.length; si++) {
+      (function(shell){
+        if (shell.__pharosMoWired) return;
+        shell.__pharosMoWired = true;
+        var scenes = [].slice.call(shell.querySelectorAll('[data-mo-scene]'));
+        if (!scenes.length) return;
+        var stage = shell.querySelector('[data-mo-stage="1"]');
+        var chapters = [].slice.call(shell.querySelectorAll('[data-mo-jump]'));
+        var counter = shell.querySelector('[data-mo-counter="1"]');
+        var timeEl = shell.querySelector('[data-mo-time="1"]');
+        var progressEl = shell.querySelector('[data-mo-progress="1"]');
+        var toggleBtn = shell.querySelector('[data-mo-toggle="1"]');
+        var prevBtn = shell.querySelector('[data-mo-prev="1"]');
+        var nextBtn = shell.querySelector('[data-mo-next="1"]');
+        var restartBtn = shell.querySelector('[data-mo-restart="1"]');
+        var audioEl = shell.querySelector('[data-mo-audio="1"]');
+        var loop = shell.getAttribute('data-mo-loop') === '1';
+        var autoplay = shell.getAttribute('data-mo-autoplay') === '1' && !reducedMotion;
+
+        var starts = [];
+        var durs = [];
+        var total = 0;
+        for (var i = 0; i < scenes.length; i++) {
+          var st = Math.max(0, parseFloat(scenes[i].getAttribute('data-mo-start') || String(total)) || 0);
+          var du = Math.max(1, parseFloat(scenes[i].getAttribute('data-mo-duration') || '5') || 5);
+          starts.push(st);
+          durs.push(du);
+          total = Math.max(total, st + du);
+        }
+        if (total <= 0) total = scenes.length * 5;
+
+        var curIdx = 0;
+        var elapsed = 0;
+        var playing = false;
+        var timer = null;
+        var lastTick = 0;
+
+        function indexForTime(t){
+          var idx = 0;
+          for (var i = 0; i < starts.length; i++) {
+            if (t + 0.05 >= starts[i]) idx = i;
+          }
+          return idx;
+        }
+        function renderState(t, forceIdx){
+          var clamped = Math.max(0, Math.min(total, t));
+          elapsed = clamped;
+          var idx = typeof forceIdx === 'number' ? forceIdx : indexForTime(clamped);
+          var changed = idx !== curIdx;
+          curIdx = idx;
+          for (var i = 0; i < scenes.length; i++) {
+            if (i === idx) scenes[i].setAttribute('data-mo-active', '1');
+            else scenes[i].removeAttribute('data-mo-active');
+          }
+          for (var j = 0; j < chapters.length; j++) {
+            if (j === idx) chapters[j].setAttribute('aria-current', 'step');
+            else chapters[j].removeAttribute('aria-current');
+          }
+          if (counter) {
+            var n = String(idx + 1);
+            var tot = String(scenes.length);
+            counter.textContent = (n.length < 2 ? '0' + n : n) + ' / ' + (tot.length < 2 ? '0' + tot : tot);
+          }
+          if (timeEl) timeEl.textContent = fmtMoClock(clamped) + ' / ' + fmtMoClock(total);
+          if (progressEl) {
+            var pct = total > 0 ? Math.min(100, Math.max(0, (clamped / total) * 100)) : 0;
+            progressEl.style.width = pct.toFixed(1) + '%';
+          }
+          if (changed) scheduleLayout(40, true);
+        }
+        function setPlayUi(isOn){
+          playing = isOn;
+          if (toggleBtn) {
+            toggleBtn.textContent = isOn ? 'Pause' : 'Play';
+            toggleBtn.setAttribute('data-mo-playing', isOn ? '1' : '0');
+            toggleBtn.setAttribute('aria-label', isOn ? 'Pause motion brief' : 'Play motion brief');
+          }
+        }
+        function stopTimer(){
+          if (timer !== null) {
+            clearInterval(timer);
+            timer = null;
+          }
+        }
+        function pause(syncAudio){
+          stopTimer();
+          setPlayUi(false);
+          if (syncAudio && audioEl) {
+            try { audioEl.pause(); } catch (e) {}
+          }
+        }
+        function jumpTo(idx, keepPlaying){
+          var target = Math.max(0, Math.min(scenes.length - 1, idx));
+          var sec = starts[target] || 0;
+          renderState(sec, target);
+          if (audioEl) {
+            try { audioEl.currentTime = sec; } catch (e) {}
+          }
+          if (!keepPlaying && !playing) return;
+          if (keepPlaying && !playing) play();
+        }
+        function play(){
+          if (elapsed >= total - 0.05) {
+            renderState(0, 0);
+            if (audioEl) { try { audioEl.currentTime = 0; } catch (e) {} }
+          }
+          setPlayUi(true);
+          if (audioEl) {
+            try {
+              var pr = audioEl.play();
+              if (pr && typeof pr.catch === 'function') pr.catch(function(){});
+            } catch (e) {}
+          }
+          stopTimer();
+          lastTick = Date.now();
+          timer = setInterval(function(){
+            if (!playing) { stopTimer(); return; }
+            var nextT;
+            if (audioEl && !audioEl.paused && typeof audioEl.currentTime === 'number' && !isNaN(audioEl.currentTime)) {
+              nextT = audioEl.currentTime;
+            } else {
+              var now = Date.now();
+              var dt = Math.min(0.5, Math.max(0, (now - lastTick) / 1000));
+              lastTick = now;
+              nextT = elapsed + dt;
+            }
+            if (nextT >= total) {
+              if (loop) {
+                renderState(0, 0);
+                if (audioEl) { try { audioEl.currentTime = 0; audioEl.play(); } catch (e) {} }
+                lastTick = Date.now();
+              } else {
+                renderState(total, scenes.length - 1);
+                pause(true);
+              }
+              return;
+            }
+            renderState(nextT);
+          }, 100);
+        }
+
+        if (toggleBtn) toggleBtn.addEventListener('click', function(){ if (playing) pause(true); else play(); });
+        if (prevBtn) prevBtn.addEventListener('click', function(){ jumpTo(curIdx - 1, false); });
+        if (nextBtn) nextBtn.addEventListener('click', function(){ jumpTo(curIdx + 1, false); });
+        if (restartBtn) restartBtn.addEventListener('click', function(){ jumpTo(0, true); });
+        for (var ci = 0; ci < chapters.length; ci++) {
+          (function(idx){
+            chapters[idx].addEventListener('click', function(){ jumpTo(idx, false); });
+          })(ci);
+        }
+        if (stage) {
+          stage.addEventListener('keydown', function(ev){
+            if (!ev) return;
+            if (ev.key === ' ' || ev.key === 'Enter') {
+              ev.preventDefault();
+              if (playing) pause(true); else play();
+            } else if (ev.key === 'ArrowRight') {
+              ev.preventDefault();
+              jumpTo(curIdx + 1, false);
+            } else if (ev.key === 'ArrowLeft') {
+              ev.preventDefault();
+              jumpTo(curIdx - 1, false);
+            }
+          });
+        }
+        if (audioEl) {
+          audioEl.addEventListener('ended', function(){
+            if (loop) { jumpTo(0, true); } else { renderState(total, scenes.length - 1); pause(false); }
+          });
+        }
+        document.addEventListener('visibilitychange', function(){
+          if (document.hidden && playing) pause(true);
+        });
+        renderState(0, 0);
+        if (autoplay) play();
+      })(shells[si]);
+    }
+  }
   window.addEventListener('load', function(){
     wireTermAccessibility();
+    wireVideoAndMotion();
     sendHeight(false);
     scheduleSections(0);
     requestFields();
@@ -3406,10 +3687,12 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
   }
   if (document.readyState === 'complete') {
     wireTermAccessibility();
+    wireVideoAndMotion();
     requestFields();
   }
 ${PHAROS_PICK_BLOCK}
   wireTermAccessibility();
+  wireVideoAndMotion();
   setTimeout(sendHeight, 60);
   setTimeout(sendHeight, 250);
   scheduleSections(60);
@@ -3746,10 +4029,20 @@ function injectCspMetaAtTopOfHead(doc: string, cspTag: string): string {
   return `${cspTag}\n${doc}`;
 }
 
-export function normalizeVisualReportHtml(html: string, title: string): string {
+export interface NormalizeVisualReportOptions {
+  /** Exact validated http(s)://host[:port] server origin allowed in `img-src` / `media-src` for opaque sandboxed iframes. */
+  mediaOrigin?: string;
+}
+
+export function normalizeVisualReportHtml(
+  html: string,
+  title: string,
+  options?: NormalizeVisualReportOptions,
+): string {
   let doc = stripAuthorCspMetaTags(html.trim());
   const hasHtmlRoot = scanHtmlTags(doc).some((t) => !t.isClosing && t.name === 'html');
-  const cspTag = `<meta http-equiv="Content-Security-Policy" content="${REPORT_CSP_META}" />`;
+  const cspMetaContent = buildReportCspMeta(options?.mediaOrigin);
+  const cspTag = `<meta http-equiv="Content-Security-Policy" content="${cspMetaContent}" />`;
 
   if (!hasHtmlRoot) {
     doc = `<!doctype html>
@@ -3919,6 +4212,17 @@ export const PHAROS_EDITORIAL_BASE = `<style ${PHAROS_EDITORIAL_BASE_MARKER}>
 :where(.pharos-editorial button[data-file-id],.pharos-editorial button[data-item-id]){appearance:none;display:inline-flex;align-items:center;gap:5px;padding:3px 8px;margin:2px 4px 2px 0;font-family:var(--sans);font-weight:600;font-size:12px;line-height:1.35;color:var(--accent);background:transparent;border:1px solid var(--rule-strong);border-radius:2px;cursor:pointer}
 :where(.pharos-editorial button[data-file-id]:hover,.pharos-editorial button[data-item-id]:hover){border-color:var(--accent);background:var(--accent-soft)}
 :where(.pharos-editorial button[data-file-id]:focus-visible,.pharos-editorial button[data-item-id]:focus-visible){outline:2px solid var(--accent);outline-offset:1px}
+:where(.pharos-editorial .video-brief){margin:18px 0 12px;border:1px solid var(--rule-strong);border-radius:2px;background:var(--tint);overflow:hidden}
+:where(.pharos-editorial .video-brief video,.pharos-editorial .video-brief audio){display:block;width:100%;background:#111111}
+:where(.pharos-editorial .video-brief video){aspect-ratio:16/9;max-height:540px}
+:where(.pharos-editorial .video-brief.ratio-4x3 video){aspect-ratio:4/3}
+:where(.pharos-editorial .video-brief.ratio-9x16 video){aspect-ratio:9/16;max-width:360px}
+:where(.pharos-editorial .video-brief .video-chapters){display:flex;flex-wrap:wrap;gap:6px;padding:10px 12px;border-top:1px solid var(--rule);background:var(--tint)}
+:where(.pharos-editorial .video-brief button[data-seek]){appearance:none;display:inline-flex;align-items:center;gap:6px;padding:4px 9px;font-family:var(--sans);font-size:12px;font-weight:600;line-height:1.3;color:var(--ink);background:transparent;border:1px solid var(--rule-strong);border-radius:2px;cursor:pointer;font-variant-numeric:tabular-nums}
+:where(.pharos-editorial .video-brief button[data-seek]:hover){border-color:var(--ink)}
+:where(.pharos-editorial .video-brief button[data-seek][aria-pressed="true"]){background:var(--ink);color:#ffffff;border-color:var(--ink)}
+:where(html.dark .pharos-editorial .video-brief button[data-seek][aria-pressed="true"]){background:var(--ink);color:#0a0a0a;border-color:var(--ink)}
+:where(.pharos-editorial .video-brief figcaption){margin:0;padding:8px 12px;border-top:1px solid var(--rule);font-size:12px;color:var(--mute)}
 @media (max-width:760px){
   :where(.pharos-editorial .sec-grid){grid-template-columns:minmax(0,1fr)}
   :where(.pharos-editorial aside.side){padding-left:0;padding-top:10px;border-left:0;border-top:1px solid var(--rule)}
@@ -3977,6 +4281,7 @@ html{color-scheme:light}
 html.dark,html.dark body{background-color:#ffffff}
 html.dark .pharos-dg{--dg-bg:#ffffff;--dg-surface:#ffffff;--dg-subtle:#f2f2f2;--dg-ink:#111111;--dg-mute:#555555;--dg-faint:#666666;--dg-rule:#e5e5e5;--dg-border:#cccccc;--dg-line:#555555;--dg-accent:#0047ff;--dg-warn:#b54700;--dg-danger:#c4161c;--dg-ok:#333333}
 html.dark .pharos-ch{--ch-bg:#ffffff;--ch-surface:#ffffff;--ch-subtle:#f2f2f2;--ch-ink:#111111;--ch-mute:#555555;--ch-faint:#666666;--ch-rule:#e5e5e5;--ch-border:#cccccc;--ch-total:#262626;--ch-accent:#0047ff;--ch-warn:#b54700;--ch-danger:#c4161c;--ch-ok:#333333}
+html.dark .pharos-mo{--mo-bg:#ffffff;--mo-surface:#fafafa;--mo-subtle:#f2f2f2;--mo-ink:#111111;--mo-mute:#555555;--mo-faint:#666666;--mo-rule:#e5e5e5;--mo-border:#cccccc;--mo-accent:#0047ff;--mo-accent-soft:#ebebeb;--mo-warn:#b54700;--mo-danger:#c4161c;--mo-ok:#333333}
 ${FRAME_STYLE_RULES}
 </style>`;
 
@@ -3986,7 +4291,7 @@ export function reportStylesDarkMode(html: string): boolean {
   const withoutInjected = html
     .replace(/<script\b[\s\S]*?<\/script>/gi, '')
     .replace(
-      /<style\b[^>]*data-pharos-(?:editorial|frame|diagram-style|chart-style)="1"[^>]*>[\s\S]*?<\/style>/gi,
+      /<style\b[^>]*data-pharos-(?:editorial|frame|diagram-style|chart-style|motion-style)="1"[^>]*>[\s\S]*?<\/style>/gi,
       '',
     );
   if (
@@ -4035,6 +4340,7 @@ export function withPharosFrameStyle(html: string): string {
 
   out = compileReportDiagrams(out);
   out = compileReportCharts(out);
+  out = compileReportMotions(out);
 
   if (!out.includes(PHAROS_FRAME_STYLE_MARKER)) {
     const style = darkAware ? PHAROS_FRAME_STYLE : PHAROS_FRAME_STYLE_LIGHT_ONLY;

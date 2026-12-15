@@ -905,6 +905,14 @@ function assertRegularFileOrAbsent(filePath: string, boundaryDir?: string): void
   }
 }
 
+function assertReadableRegularFileOrAbsent(filePath: string, boundaryDir?: string): void {
+  assertRegularFileOrAbsent(filePath, boundaryDir);
+  if (pathExistsNoFollow(filePath)) {
+    const fd = openSync(filePath, 'r');
+    closeSync(fd);
+  }
+}
+
 function assertDirectoryOrAbsent(dirPath: string, boundaryDir?: string): void {
   assertNotSymlink(dirPath, boundaryDir);
   if (pathExistsNoFollow(dirPath) && !lstatSync(dirPath).isDirectory()) {
@@ -1158,6 +1166,7 @@ function isPharosManagedDir(dir: string, boundaryDir?: string): boolean {
 function dirWouldBeEmptyAfterDeleting(
   dirPath: string,
   deletedPaths: ReadonlySet<string>,
+  prunableDirs: ReadonlySet<string>,
   boundaryDir?: string,
 ): boolean {
   assertNotSymlink(dirPath, boundaryDir);
@@ -1167,7 +1176,9 @@ function dirWouldBeEmptyAfterDeleting(
     assertNotSymlink(child, boundaryDir);
     const st = lstatSync(child);
     if (st.isDirectory()) {
-      if (!dirWouldBeEmptyAfterDeleting(child, deletedPaths, boundaryDir)) return false;
+      // Only recurse into directories that live uninstall will actually prune; untracked dirs stay.
+      if (!prunableDirs.has(child)) return false;
+      if (!dirWouldBeEmptyAfterDeleting(child, deletedPaths, prunableDirs, boundaryDir)) return false;
     } else if (!deletedPaths.has(child)) {
       return false;
     }
@@ -1406,9 +1417,16 @@ function removeManagedSkillDir(
   label: string,
   boundaryDir?: string,
   skillSourceOverride?: string,
-): { plannedDeletedPaths: string[]; removedDir: boolean } {
+): {
+  plannedDeletedPaths: string[];
+  prunedDirs: string[];
+  removedDir: boolean;
+  inventoryFailed: boolean;
+} {
   assertSkillDirPrevalidated(targetDir, boundaryDir);
-  if (!pathExistsNoFollow(targetDir)) return { plannedDeletedPaths: [], removedDir: true };
+  if (!pathExistsNoFollow(targetDir)) {
+    return { plannedDeletedPaths: [], prunedDirs: [], removedDir: true, inventoryFailed: false };
+  }
   if (!isPharosManagedDir(targetDir, boundaryDir)) {
     actions.push({
       client,
@@ -1416,7 +1434,7 @@ function removeManagedSkillDir(
       path: targetDir,
       detail: `kept ${label} (not managed by pharos setup)`,
     });
-    return { plannedDeletedPaths: [], removedDir: false };
+    return { plannedDeletedPaths: [], prunedDirs: [], removedDir: false, inventoryFailed: false };
   }
   const markerPath = join(targetDir, MANAGED_SKILL_MARKER);
   const manifestFiles = parseManagedSkillManifest(markerPath, boundaryDir);
@@ -1436,7 +1454,7 @@ function removeManagedSkillDir(
         path: targetDir,
         detail: `kept ${label} (unable to verify legacy managed files; .pharos-managed preserved)`,
       });
-      return { plannedDeletedPaths: [], removedDir: false };
+      return { plannedDeletedPaths: [], prunedDirs: [], removedDir: false, inventoryFailed: true };
     }
   }
 
@@ -1470,12 +1488,14 @@ function removeManagedSkillDir(
     ...filesToDelete,
     ...(pathExistsNoFollow(markerPath) ? [resolve(markerPath)] : []),
   ];
+  const prunedDirsList = [...dirsToPrune];
 
   let removedDir: boolean;
   if (dryRun) {
     removedDir = dirWouldBeEmptyAfterDeleting(
       targetDir,
       new Set(plannedDeletedPaths),
+      dirsToPrune,
       boundaryDir,
     );
   } else {
@@ -1505,7 +1525,7 @@ function removeManagedSkillDir(
       detail: `removed Pharos-managed files from ${label}; kept folder containing user-added files or backups`,
     });
   }
-  return { plannedDeletedPaths, removedDir };
+  return { plannedDeletedPaths, prunedDirs: prunedDirsList, removedDir, inventoryFailed: false };
 }
 
 function upsertMcpJsonConfig(options: {
@@ -1954,16 +1974,16 @@ function prevalidateTargets(
             options.skillSourceDir,
           );
           assertDirectoryOrAbsent(join(pluginDir, 'hooks'), userHome);
-          assertRegularFileOrAbsent(join(pluginDir, 'hooks', 'session-orient.mjs'), userHome);
-          assertRegularFileOrAbsent(join(pluginDir, 'hooks', 'report-nudge.mjs'), userHome);
+          assertReadableRegularFileOrAbsent(join(pluginDir, 'hooks', 'session-orient.mjs'), userHome);
+          assertReadableRegularFileOrAbsent(join(pluginDir, 'hooks', 'report-nudge.mjs'), userHome);
           const hooksJsonPath = join(pluginDir, 'hooks.json');
-          assertRegularFileOrAbsent(hooksJsonPath, userHome);
+          assertReadableRegularFileOrAbsent(hooksJsonPath, userHome);
           const hooksDoc = safeParseJsonConfig(hooksJsonPath, userHome);
           validateAntigravityHooksDoc(hooksDoc, hooksJsonPath);
           assertValidPreservingBackupTarget(hooksJsonPath, userHome);
         }
         const mcpPath = join(userHome, '.gemini', 'config', 'mcp_config.json');
-        assertRegularFileOrAbsent(mcpPath, userHome);
+        assertReadableRegularFileOrAbsent(mcpPath, userHome);
         const doc = safeParseJsonConfig(mcpPath, userHome);
         assertValidBackupTarget(mcpPath, userHome);
         prevalidateJsonMcpCredTransport(doc, options);
@@ -1974,7 +1994,10 @@ function prevalidateTargets(
           options.skillSourceDir,
         );
         assertDirectoryOrAbsent(join(userHome, '.claude', 'hooks'), userHome);
-        assertRegularFileOrAbsent(join(userHome, '.claude', 'hooks', CLAUDE_HOOK_FILENAME), userHome);
+        assertReadableRegularFileOrAbsent(
+          join(userHome, '.claude', 'hooks', CLAUDE_HOOK_FILENAME),
+          userHome,
+        );
         const claudeJson = join(userHome, '.claude.json');
         assertRegularFileOrAbsent(claudeJson, userHome);
         const doc = safeParseJsonConfig(claudeJson, userHome);
@@ -2070,10 +2093,10 @@ function prevalidateTargets(
           assertDirectoryOrAbsent(join(pluginDir, 'skills'), userHome);
           assertSkillDirPrevalidated(join(pluginDir, 'skills', 'pharos-reporter'), userHome);
           assertDirectoryOrAbsent(join(pluginDir, 'hooks'), userHome);
-          assertRegularFileOrAbsent(join(pluginDir, 'hooks', 'session-orient.mjs'), userHome);
-          assertRegularFileOrAbsent(join(pluginDir, 'hooks', 'report-nudge.mjs'), userHome);
+          assertReadableRegularFileOrAbsent(join(pluginDir, 'hooks', 'session-orient.mjs'), userHome);
+          assertReadableRegularFileOrAbsent(join(pluginDir, 'hooks', 'report-nudge.mjs'), userHome);
           const hooksJsonPath = join(pluginDir, 'hooks.json');
-          assertRegularFileOrAbsent(hooksJsonPath, userHome);
+          assertReadableRegularFileOrAbsent(hooksJsonPath, userHome);
           const hooksDoc = safeParseJsonConfig(hooksJsonPath, userHome);
           validateAntigravityHooksDoc(hooksDoc, hooksJsonPath);
           assertValidPreservingBackupTarget(hooksJsonPath, userHome);
@@ -2081,7 +2104,10 @@ function prevalidateTargets(
       } else if (client === 'claude') {
         assertSkillDirPrevalidated(join(userHome, '.claude', 'skills', 'pharos-reporter'), userHome);
         assertDirectoryOrAbsent(join(userHome, '.claude', 'hooks'), userHome);
-        assertRegularFileOrAbsent(join(userHome, '.claude', 'hooks', CLAUDE_HOOK_FILENAME), userHome);
+        assertReadableRegularFileOrAbsent(
+          join(userHome, '.claude', 'hooks', CLAUDE_HOOK_FILENAME),
+          userHome,
+        );
         const claudeSettingsPath = join(userHome, '.claude', 'settings.json');
         assertRegularFileOrAbsent(claudeSettingsPath, userHome);
         const claudeSettings = safeParseJsonConfig(claudeSettingsPath, userHome);
@@ -2635,26 +2661,37 @@ function uninstallAntigravity(
       const rulesPath = join(pluginDir, 'rules', 'AGENTS.md');
       const manifestPath = join(pluginDir, 'plugin.json');
       const markerPath = join(pluginDir, MANAGED_SKILL_MARKER);
+      const keepParentMarker = skillCleanup.inventoryFailed;
       const plannedDeleted = new Set<string>([
         ...hookCleanup.plannedDeletedPaths,
         ...skillCleanup.plannedDeletedPaths,
         resolve(rulesPath),
         resolve(manifestPath),
-        resolve(markerPath),
+        ...(!keepParentMarker ? [resolve(markerPath)] : []),
+      ]);
+      const prunablePluginDirs = new Set<string>([
+        ...skillCleanup.prunedDirs,
+        resolve(join(pluginDir, 'skills', 'pharos-reporter')),
+        resolve(join(pluginDir, 'skills')),
+        resolve(join(pluginDir, 'rules')),
+        resolve(join(pluginDir, 'hooks')),
       ]);
 
       let removedPluginDir: boolean;
       if (dryRun) {
         removedPluginDir =
+          !keepParentMarker &&
           !hookCleanup.keepsNonEmptyFiles &&
           skillCleanup.removedDir &&
-          dirWouldBeEmptyAfterDeleting(pluginDir, plannedDeleted, userHome);
+          dirWouldBeEmptyAfterDeleting(pluginDir, plannedDeleted, prunablePluginDirs, userHome);
       } else {
         rmdirIfEmpty(join(pluginDir, 'skills'), userHome);
         if (pathExistsNoFollow(rulesPath)) rmSync(rulesPath, { force: true });
         rmdirIfEmpty(join(pluginDir, 'rules'), userHome);
         if (pathExistsNoFollow(manifestPath)) rmSync(manifestPath, { force: true });
-        if (pathExistsNoFollow(markerPath)) rmSync(markerPath, { force: true });
+        if (!keepParentMarker && pathExistsNoFollow(markerPath)) {
+          rmSync(markerPath, { force: true });
+        }
         removedPluginDir = rmdirIfEmpty(pluginDir, userHome);
       }
       if (removedPluginDir) {
@@ -2669,8 +2706,9 @@ function uninstallAntigravity(
           client: 'antigravity',
           action: 'preserve',
           path: pluginDir,
-          detail:
-            'removed Pharos-managed plugin files; kept folder containing user-added files or backups',
+          detail: keepParentMarker
+            ? 'kept Antigravity plugin folder and .pharos-managed marker (legacy skill inventory unavailable)'
+            : 'removed Pharos-managed plugin files; kept folder containing user-added files or backups',
         });
       }
     }
@@ -3109,7 +3147,7 @@ function setupCodex(
 function uninstallCodex(
   userHome: string,
   dryRun: boolean,
-  removeSharedSkill: boolean,
+  sharedSkillAction: 'remove' | 'retained-for-peer' | 'already-handled',
   actions: SetupActionRecord[],
   skillSourceOverride?: string,
 ): void {
@@ -3132,7 +3170,7 @@ function uninstallCodex(
       });
     }
   }
-  if (removeSharedSkill) {
+  if (sharedSkillAction === 'remove') {
     removeManagedSkillDir(
       join(userHome, '.agents', 'skills', 'pharos-reporter'),
       'codex',
@@ -3142,7 +3180,7 @@ function uninstallCodex(
       userHome,
       skillSourceOverride,
     );
-  } else {
+  } else if (sharedSkillAction === 'retained-for-peer') {
     const sharedSkill = join(userHome, '.agents', 'skills', 'pharos-reporter');
     if (existsSync(sharedSkill)) {
       actions.push({
@@ -3229,7 +3267,7 @@ function setupCursor(
 function uninstallCursor(
   userHome: string,
   dryRun: boolean,
-  removeSharedSkill: boolean,
+  sharedSkillAction: 'remove' | 'retained-for-peer' | 'already-handled',
   actions: SetupActionRecord[],
   skillSourceOverride?: string,
 ): void {
@@ -3244,7 +3282,7 @@ function uninstallCursor(
       detail: 'removed Cursor Pharos rule',
     });
   }
-  if (removeSharedSkill) {
+  if (sharedSkillAction === 'remove') {
     removeManagedSkillDir(
       join(userHome, '.agents', 'skills', 'pharos-reporter'),
       'cursor',
@@ -3254,7 +3292,7 @@ function uninstallCursor(
       userHome,
       skillSourceOverride,
     );
-  } else {
+  } else if (sharedSkillAction === 'retained-for-peer') {
     const sharedSkill = join(userHome, '.agents', 'skills', 'pharos-reporter');
     if (existsSync(sharedSkill)) {
       actions.push({
@@ -3389,13 +3427,21 @@ export function runSetupCommand(options: SetupCommandOptions = {}): SetupResult 
       } else if (client === 'claude') {
         uninstallClaude(userHome, dryRun, actions, options.skillSourceDir);
       } else if (client === 'codex') {
-        const shouldRemoveShared = !sharedSkillHandled && !cursorRemainsActive;
-        uninstallCodex(userHome, dryRun, shouldRemoveShared, actions, options.skillSourceDir);
-        if (shouldRemoveShared) sharedSkillHandled = true;
+        const sharedSkillAction = sharedSkillHandled
+          ? 'already-handled'
+          : cursorRemainsActive
+            ? 'retained-for-peer'
+            : 'remove';
+        uninstallCodex(userHome, dryRun, sharedSkillAction, actions, options.skillSourceDir);
+        if (sharedSkillAction === 'remove') sharedSkillHandled = true;
       } else if (client === 'cursor') {
-        const shouldRemoveShared = !sharedSkillHandled && !codexRemainsActive;
-        uninstallCursor(userHome, dryRun, shouldRemoveShared, actions, options.skillSourceDir);
-        if (shouldRemoveShared) sharedSkillHandled = true;
+        const sharedSkillAction = sharedSkillHandled
+          ? 'already-handled'
+          : codexRemainsActive
+            ? 'retained-for-peer'
+            : 'remove';
+        uninstallCursor(userHome, dryRun, sharedSkillAction, actions, options.skillSourceDir);
+        if (sharedSkillAction === 'remove') sharedSkillHandled = true;
       }
       continue;
     }

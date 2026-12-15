@@ -156,13 +156,17 @@ describe('Concise comment guidance & non-blocking length warnings', () => {
       /\b(?:do not|don't|never|must not|should not)\b[^.\n;]*\b(?:list_projects|list_inbox|project_snapshot|upsert_progress|publish_document|attach_file|ask_decision)\b/i;
     const NEGATED_EXEMPTION_RE =
       /\b(?:do not|don't|never|must not|should not)\b[^.\n;]*\bskip Pharos writes\b/i;
+    const DEFERRED_ORIENTATION_RE =
+      /\b(?:only (?:when|if|after) (?:the )?(?:owner|user) asks|only on (?:manual )?request)\b/i;
 
     function findProactivePolicyViolations(text: string): string[] {
       const clauses = text
         .split(/(?:\r?\n|(?<=[.;])\s+|\s+—\s+)/)
         .map((s) => s.trim())
         .filter(Boolean);
-      const affirmativeClauses = clauses.filter((c) => !NEGATION_RE.test(c));
+      const affirmativeClauses = clauses.filter(
+        (c) => !NEGATION_RE.test(c) && !DEFERRED_ORIENTATION_RE.test(c),
+      );
       const errors: string[] = [];
 
       if (
@@ -180,6 +184,9 @@ describe('Concise comment guidance & non-blocking length warnings', () => {
         errors.push(
           'missing affirmative session-start orientation clause calling list_projects and list_inbox',
         );
+      }
+      if (clauses.some((c) => DEFERRED_ORIENTATION_RE.test(c))) {
+        errors.push('found deferred owner-request-only orientation timing');
       }
       if (
         !affirmativeClauses.some((c) =>
@@ -268,6 +275,14 @@ describe('Concise comment guidance & non-blocking length warnings', () => {
         validBaseline.replace(
           'When starting substantive multi-step work, call list_projects and list_inbox at session start.',
           'Never use Pharos proactively for substantive multi-step work. Call list_projects and list_inbox only after the owner asks.',
+        ),
+      ).length,
+    ).toBeGreaterThan(0);
+    expect(
+      findProactivePolicyViolations(
+        validBaseline.replace(
+          'When starting substantive multi-step work, call list_projects and list_inbox at session start.',
+          'When starting substantive multi-step work, call list_projects and list_inbox only after the owner asks.',
         ),
       ).length,
     ).toBeGreaterThan(0);

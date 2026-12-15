@@ -1872,23 +1872,37 @@ describe('runSetupCommand', () => {
       }
     }
 
-    // 6. Failed legacy inventory resolution preserves .pharos-managed instead of losing management state
+    // 6. Failed legacy inventory resolution preserves BOTH nested AND parent Antigravity .pharos-managed markers
+    //    so a subsequent uninstall with a valid bundle cleans up completely!
     const legacyBrokenHome = makeTempDir('pharos-legacy-broken-inv-');
-    const legacySkillDir = join(legacyBrokenHome, '.claude', 'skills', 'pharos-reporter');
-    mkdirSync(legacySkillDir, { recursive: true });
-    writeFileSync(join(legacySkillDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
-    writeFileSync(join(legacySkillDir, 'SKILL.md'), mainSkillMd);
+    const legacyAgyPlugin = join(legacyBrokenHome, '.gemini', 'config', 'plugins', 'pharos');
+    const legacyAgySkill = join(legacyAgyPlugin, 'skills', 'pharos-reporter');
+    mkdirSync(legacyAgySkill, { recursive: true });
+    writeFileSync(join(legacyAgyPlugin, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(legacyAgySkill, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(legacyAgySkill, 'SKILL.md'), mainSkillMd);
     const legacyUnRes = runSetupCommand({
       userHome: legacyBrokenHome,
-      agents: ['claude'],
+      agents: ['antigravity'],
       skillSourceDir: join(legacyBrokenHome, 'missing-bundle-dir'),
       uninstall: true,
     });
-    expect(legacyUnRes.actions.find((a) => a.path === legacySkillDir)?.action).toBe('preserve');
-    expect(existsSync(join(legacySkillDir, '.pharos-managed'))).toBe(true);
-    expect(existsSync(join(legacySkillDir, 'SKILL.md'))).toBe(true);
+    expect(legacyUnRes.actions.find((a) => a.path === legacyAgySkill)?.action).toBe('preserve');
+    expect(legacyUnRes.actions.find((a) => a.path === legacyAgyPlugin)?.action).toBe('preserve');
+    expect(existsSync(join(legacyAgyPlugin, '.pharos-managed'))).toBe(true);
+    expect(existsSync(join(legacyAgySkill, '.pharos-managed'))).toBe(true);
+    expect(existsSync(join(legacyAgySkill, 'SKILL.md'))).toBe(true);
 
-    // 7. Uninstall --dry-run predicts exact directory preservation vs removal consistently with live uninstall
+    // Retry uninstall once bundle is available removes both skill and plugin cleanly
+    runSetupCommand({
+      userHome: legacyBrokenHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+      uninstall: true,
+    });
+    expect(existsSync(legacyAgyPlugin)).toBe(false);
+
+    // 7. Uninstall --dry-run predicts exact directory retention (including untracked empty user dirs) identically to live uninstall
     const dryParityHome = makeTempDir('pharos-uninstall-dry-parity-');
     mkdirSync(join(dryParityHome, '.gemini', 'config'), { recursive: true });
     runSetupCommand({
@@ -1909,18 +1923,89 @@ describe('runSetupCommand', () => {
     expect(cleanDry.actions.find((a) => a.path === drySkillDir)?.action).toBe('remove');
     expect(cleanDry.actions.find((a) => a.path === dryPluginDir)?.action).toBe('remove');
 
-    // With user file inside skill dir: --dry-run predicts 'preserve' for both skill and plugin dir
-    writeFileSync(join(drySkillDir, 'user-note.md'), '# keep\n');
-    const preservedDry = runSetupCommand({
+    // Empty untracked user-folder/ inside skill dir: BOTH --dry-run AND live uninstall report 'preserve'!
+    mkdirSync(join(drySkillDir, 'user-folder'), { recursive: true });
+    const emptyUserDirDry = runSetupCommand({
       userHome: dryParityHome,
       agents: ['antigravity'],
       uninstall: true,
       dryRun: true,
     });
-    expect(preservedDry.actions.find((a) => a.path === drySkillDir)?.action).toBe('preserve');
-    expect(preservedDry.actions.find((a) => a.path === dryPluginDir)?.action).toBe('preserve');
-    // Dry-run mutated nothing on disk
+    expect(emptyUserDirDry.actions.find((a) => a.path === drySkillDir)?.action).toBe('preserve');
+    expect(emptyUserDirDry.actions.find((a) => a.path === dryPluginDir)?.action).toBe('preserve');
     expect(existsSync(join(drySkillDir, 'SKILL.md'))).toBe(true);
-    expect(existsSync(join(dryPluginDir, 'plugin.json'))).toBe(true);
+
+    const emptyUserDirLive = runSetupCommand({
+      userHome: dryParityHome,
+      agents: ['antigravity'],
+      uninstall: true,
+    });
+    expect(emptyUserDirLive.actions.find((a) => a.path === drySkillDir)?.action).toBe('preserve');
+    expect(emptyUserDirLive.actions.find((a) => a.path === dryPluginDir)?.action).toBe('preserve');
+    expect(existsSync(join(drySkillDir, 'user-folder'))).toBe(true);
+    expect(existsSync(join(drySkillDir, 'SKILL.md'))).toBe(false);
+
+    // 8. Joint Codex + Cursor --uninstall --dry-run emits ZERO contradictory preserve action for the shared skill
+    const jointHome = makeTempDir('pharos-joint-codex-cursor-');
+    mkdirSync(join(jointHome, '.codex'), { recursive: true });
+    mkdirSync(join(jointHome, '.cursor'), { recursive: true });
+    runSetupCommand({
+      userHome: jointHome,
+      agents: ['codex', 'cursor'],
+      skillSourceDir: skillDir,
+    });
+    const sharedSkillPath = join(jointHome, '.agents', 'skills', 'pharos-reporter');
+    const jointDry = runSetupCommand({
+      userHome: jointHome,
+      agents: ['codex', 'cursor'],
+      uninstall: true,
+      dryRun: true,
+    });
+    const sharedDryActions = jointDry.actions.filter((a) => a.path === sharedSkillPath);
+    expect(sharedDryActions).toHaveLength(1);
+    expect(sharedDryActions[0]?.action).toBe('remove');
+
+    const jointLive = runSetupCommand({
+      userHome: jointHome,
+      agents: ['codex', 'cursor'],
+      uninstall: true,
+    });
+    const sharedLiveActions = jointLive.actions.filter((a) => a.path === sharedSkillPath);
+    expect(sharedLiveActions).toHaveLength(1);
+    expect(sharedLiveActions[0]?.action).toBe('remove');
+    expect(existsSync(sharedSkillPath)).toBe(false);
+
+    // 9. Unreadable existing Claude hook script fails upfront BEFORE mutating earlier clients (both dry-run and live)
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const unreadableHookHome = makeTempDir('pharos-unreadable-hook-');
+      mkdirSync(join(unreadableHookHome, '.gemini', 'config'), { recursive: true });
+      const claudeHooksDir = join(unreadableHookHome, '.claude', 'hooks');
+      mkdirSync(claudeHooksDir, { recursive: true });
+      const lockedHook = join(claudeHooksDir, 'pharos-session-orient.mjs');
+      writeFileSync(lockedHook, '#!/usr/bin/env node\n// pharos-managed-hook\n');
+      chmodSync(lockedHook, 0o000);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: unreadableHookHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: skillDir,
+            dryRun: true,
+          }),
+        ).toThrow();
+        expect(() =>
+          runSetupCommand({
+            userHome: unreadableHookHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: skillDir,
+          }),
+        ).toThrow();
+        expect(
+          existsSync(join(unreadableHookHome, '.gemini', 'config', 'plugins', 'pharos')),
+        ).toBe(false);
+      } finally {
+        chmodSync(lockedHook, 0o600);
+      }
+    }
   });
 });

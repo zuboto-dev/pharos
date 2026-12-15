@@ -35,6 +35,7 @@ Agents work bottom-up (inspect → edit → test → verify), so writing chronol
    - Prefer: `"Why the old layout broke on long file names"` · `"Two open risks before billing goes live"` · `"Three options for launch timing"`
 4. **Proof over narration:** Cut first-person process narration (*"First I inspected…, then I refactored…, next I ran…"*). Show one concrete visual per claim — a `dumbbell` before/after chart, a `flow`/`sequence` diagram, a `.compare` before/after plate, or an open table — and link supporting files in a compact `.refs` strip.
 5. **Explicit limits (`.honesty`) and crisp next decision (`ask_decision`):** Name what was *not* tested or remains uncertain in `.honesty`, and surface any owner trade-off as a 1-click decision card.
+6. **Narrated Impulse walkthrough on long briefs (`>= 700` words, or `>= 4` sections and `>= 450` words):** When a report grows long enough that skimming takes more than 2 minutes (excluding checklists and map boards), proactively load the `impulse-pharos-video` skill and embed a 45–90s narrated Impulse explainer video right beneath the KPI strip so the owner can grasp the whole argument in one minute before diving into sections (fall back to `<figure data-pharos-motion="walkthrough">` if Impulse is unavailable).
 
 ## 4. Concrete Before / After Rewrites
 
@@ -77,5 +78,6 @@ Before calling `publish_document`, read only your `<h1>`, `takeaway`, `.kpis`, a
 3. **Do the KPIs measure impact or risk**, rather than agent effort (files touched, lines edited, commands run)?
 4. **Is technical detail tucked neatly** into `upsert_progress` `outcomes`, linked source files (`.refs`), or a collapsed `<details>` block?
 5. **Zero first-person work-diary prose** (*"I updated… I ran… I verified…"*) in the main body?
+6. **If the report is long (`>= 700` words, or `>= 4` sections and `>= 450` words):** Did you open with a narrated `impulse-pharos-video` walkthrough (or `<figure data-pharos-motion="walkthrough">` if Impulse isn't installed) so the owner can grasp the brief in under 90 seconds?
 
 > Pharos's non-blocking report linter automatically flags unmistakable activity-log headlines, diary section pairs, and first-person narration walls so you can rewrite before leaving the report for the owner.

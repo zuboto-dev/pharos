@@ -1701,7 +1701,32 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
-    const priorImpulseSkillMd = currentSkillMd
+    const priorWritingCraftSkillMd = currentSkillMd
+      .replace(
+        ' If the report is long or multi-section (**`>= 700` words**, or **`>= 4` substantive sections and `>= 450` words**, excluding checklists and map boards), proactively load the `impulse-pharos-video` skill (see §8 Tier C) and embed a 45–90s narrated Impulse explainer video near the top (falling back to `<figure data-pharos-motion="walkthrough">` if Impulse is unavailable).',
+        '',
+      )
+      .replace(
+        ' If the response includes `videoSuggestion.recommended: true` and `impulse-pharos-video` is available, generate and embed the narrated Impulse walkthrough and re-publish with the same `id`.',
+        '',
+      )
+      .replace(
+        /3\. \*\*Tier C · Narrated 60fps Interactive Explainer \(Impulse — version-following, auto-triggered on long reports\):\*\*[\s\S]*?(?=\n\n## 9\. Non-Negotiable Quality Rules)/,
+        [
+          '3. **Tier C · Narrated 60fps Interactive Explainer (Impulse — version-following):**',
+          '   - When the owner asks for a full narrated animated explainer across Desktop `16:9` / Tablet `4:3` / Mobile `9:16`, load the live `impulse-pharos-video` skill (kept live-linked via `pharos impulse sync-skill`) or run `pharos impulse status` and `pharos impulse formats` to inspect the currently installed Impulse version and formats.',
+          '   - Build through `pharos impulse build ...` (transparently forwards all flags to your active Impulse checkout, installed package, or `npx impulse-video` so new Impulse releases work automatically).',
+          '   - Register and upload `narration.mp3` (plus optional `desktop_3up.jpg` poster and any `media-spotlight` images) via `attach_file` + `PUT /api/files/<id>/content`, then wrap `pharos_embed.json` via `pharos impulse embed --dir <out> --poster-file-id <posterId> --audio-file-id <audioId> --asset-file-id hero_ui=<imgId> --title "..."` (or pass `--audio-src` / `--asset-url hero_ui=/api/files/<imgId>/content` at build time and embed inside `<section class="sec" data-pharos-impulse="1" data-pharos-poster="/api/files/<posterId>/content">`). Pharos automatically auto-links embedded narration/assets into `sourceFileIds`, authenticates `/api/files/<id>/content` inside sandboxed reports, and shows the poster thumbnail + `Video` badge in Library.',
+        ].join('\n'),
+      )
+      .replace(
+        ' For long reports (`>= 700` words, or `>= 4` sections and `>= 450` words; excluding checklists and boards), embed a narrated `impulse-pharos-video` walkthrough near the top (or `<figure data-pharos-motion="walkthrough">` if Impulse is unavailable).',
+        '',
+      );
+    expect(createHash('sha256').update(priorWritingCraftSkillMd, 'utf8').digest('hex')).toBe(
+      '88216c4341c6df3c292dba3b9a7826e8042959759df04c8066a7bed70fb8090c',
+    );
+    const priorImpulseSkillMd = priorWritingCraftSkillMd
       .replace(
         '6. Author a bespoke, reader-first Swiss-style HTML/CSS/SVG report following `references/WRITING-CRAFT.md` (conclusion-first executive writing, zero "what I did" activity-log narration; also apply any installed writing/editorial skills in your environment alongside Pharos\'s visual grammar) and `references/VISUAL-REPORT-STYLE-GUIDE.md`. Take the look from `examples/07-swiss-base-kit-report.html`, which uses only the kit; examples 03 to 06 show features (a project check, explained terms, fill-in fields, an interactive diagram) and carry their own older styles, so copy their markup, not their CSS. Build every new report on the Swiss Base Kit: put `class="page pharos-editorial"` on `<main>` (or `class="pharos-editorial"` on `<body>`) and use its classes (`.lead`, `.kpis`/`.kpi`, `section.sec`, `.sec-grid`, `aside.side`, `.compare`, `<ol class="steps">`, `.callout`, `.honesty`, `.refs`/`.refs-label`, open `table` with `.num`, `.st`/`.dot`, `details`, `button[data-file-id]`).',
         '6. Author a bespoke, self-contained Swiss-style HTML/CSS/SVG report following `references/VISUAL-REPORT-STYLE-GUIDE.md`. Take the look from `examples/07-swiss-base-kit-report.html`, which uses only the kit; examples 03 to 06 show features (a project check, explained terms, fill-in fields, an interactive diagram) and carry their own older styles, so copy their markup, not their CSS. Build every new report on the Swiss Base Kit: put `class="page pharos-editorial"` on `<main>` (or `class="pharos-editorial"` on `<body>`) and use its classes (`.lead`, `.kpis`/`.kpi`, `section.sec`, `.sec-grid`, `aside.side`, `.compare`, `<ol class="steps">`, `.callout`, `.honesty`, open `table` with `.num`, `.st`/`.dot`, `details`, `button[data-file-id]`).',
@@ -1749,6 +1774,72 @@ describe('runSetupCommand', () => {
     expect(readFileSync(join(mainSkillDir, '.pharos-managed'), 'utf8')).toContain(
       'managed-file: references/WRITING-CRAFT.md',
     );
+
+    // Also verify upgrading an untouched legacy installation carrying all three prior files (SKILL.md + VISUAL-REPORT-STYLE-GUIDE.md + WRITING-CRAFT.md)
+    const priorBundleHome = makeTempDir('pharos-prior-bundle-upgrade-');
+    const priorBundlePluginDir = join(priorBundleHome, '.gemini', 'config', 'plugins', 'pharos');
+    const priorBundleSkillDir = join(priorBundlePluginDir, 'skills', 'pharos-reporter');
+    mkdirSync(join(priorBundleSkillDir, 'references'), { recursive: true });
+    const currentStyleGuide = readFileSync(
+      join(skillDir, 'references', 'VISUAL-REPORT-STYLE-GUIDE.md'),
+      'utf8',
+    ).replace(/\r\n/g, '\n');
+    const priorStyleGuide = currentStyleGuide.replace(
+      /### Impulse narrated explainer embed \(version-following, auto-triggered on long reports\)[\s\S]*?(?=\n\n## 11d\. Bespoke hand-coded interactive diagrams)/,
+      [
+        '### Impulse narrated explainer embed (version-following)',
+        '',
+        'Pharos integrates with the companion **Impulse** engine dynamically without pinning an Impulse version:',
+        '',
+        '- Run `pharos impulse status` and `pharos impulse formats` to inspect the active Impulse version and available native formats (`PHAROS_IMPULSE_DIR`, sibling `../impulse`, installed `impulse-video`, or `npx impulse-video`).',
+        '- Run `pharos impulse sync-skill` once to live-link Impulse\'s `impulse-pharos-video` skill into local agent skill directories so every Impulse upgrade is picked up automatically.',
+        '- Build via `pharos impulse build --input topic.json --out ./dist/video ...` (all flags pass through verbatim to the active Impulse version).',
+        '- Upload `narration.mp3` (and optional `desktop_3up.jpg` poster plus any `media-spotlight` images) via `attach_file` + `PUT /api/files/<id>/content`, then run `pharos impulse embed --dir ./dist/video --audio-file-id <audioId> --poster-file-id <posterId> --asset-file-id hero_ui=<imgId> --title "..."` (repeatable `--asset-file-id key=<id>`, or pass `--audio-src` / `--asset-url key=/api/files/<id>/content` directly to `pharos impulse build`) or wrap `pharos_embed.json` in `<section class="sec" data-section="Video Walkthrough" data-pharos-impulse="1" data-pharos-poster="/api/files/<posterId>/content">`.',
+        '- Pharos auto-links `DATA.audioSrc`, `DATA.assets`, and `data-pharos-poster` into `sourceFileIds`, signs all same-project media URLs inside the opaque report sandbox, passes `lintVisualReportHtml` with `0` warnings, and renders the poster + `Video` badge in Library.',
+        '- **Unified Swiss player chrome (automatic):** Pharos automatically skins Impulse embeds (and optional semantic `data-pharos-player="impulse"` / `data-pharos-player-slot="stage|controls|play|rate|scrub|time|chapters|toolbar|meta|hud"` hooks) to match Motion Brief and Video Brief — flush hairline stage + transport rail (`Play`, hairline scrubber, tabular time, quiet `1x` speed + `Options` toggle), developer viewport/SFX/X-Ray/QA controls tucked inside a collapsed `Options` drawer by default, and a crisp hairline numbered section index (`01 Title`, switching to 2 columns at 6+ scenes on desktop) with layout bracket tags stripped from visible labels.',
+      ].join('\n'),
+    );
+    expect(createHash('sha256').update(priorStyleGuide, 'utf8').digest('hex')).toBe(
+      'c9d1707dcc39df50ab60305df792269639fdf95e2e7122c37872334e1e3c2ac2',
+    );
+    const currentWritingCraft = readFileSync(
+      join(skillDir, 'references', 'WRITING-CRAFT.md'),
+      'utf8',
+    ).replace(/\r\n/g, '\n');
+    const priorWritingCraft = currentWritingCraft
+      .replace(
+        '\n6. **Narrated Impulse walkthrough on long briefs (`>= 700` words, or `>= 4` sections and `>= 450` words):** When a report grows long enough that skimming takes more than 2 minutes (excluding checklists and map boards), proactively load the `impulse-pharos-video` skill and embed a 45–90s narrated Impulse explainer video right beneath the KPI strip so the owner can grasp the whole argument in one minute before diving into sections (fall back to `<figure data-pharos-motion="walkthrough">` if Impulse is unavailable).',
+        '',
+      )
+      .replace(
+        '\n6. **If the report is long (`>= 700` words, or `>= 4` sections and `>= 450` words):** Did you open with a narrated `impulse-pharos-video` walkthrough (or `<figure data-pharos-motion="walkthrough">` if Impulse isn\'t installed) so the owner can grasp the brief in under 90 seconds?',
+        '',
+      );
+    expect(createHash('sha256').update(priorWritingCraft, 'utf8').digest('hex')).toBe(
+      '351a0c7f97728b70a3bbb871d7ca2b0a4a777aa92769f2c6a761c990442c8e48',
+    );
+    writeFileSync(join(priorBundlePluginDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(priorBundleSkillDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(priorBundleSkillDir, 'SKILL.md'), priorWritingCraftSkillMd);
+    writeFileSync(
+      join(priorBundleSkillDir, 'references', 'VISUAL-REPORT-STYLE-GUIDE.md'),
+      priorStyleGuide,
+    );
+    writeFileSync(join(priorBundleSkillDir, 'references', 'WRITING-CRAFT.md'), priorWritingCraft);
+    runSetupCommand({
+      userHome: priorBundleHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(readFileSync(join(priorBundleSkillDir, 'SKILL.md'), 'utf8')).toContain(
+      'auto-triggered on long reports',
+    );
+    expect(
+      readFileSync(join(priorBundleSkillDir, 'references', 'VISUAL-REPORT-STYLE-GUIDE.md'), 'utf8'),
+    ).toContain('fixed `42px` icon-first transport rail');
+    expect(
+      readFileSync(join(priorBundleSkillDir, 'references', 'WRITING-CRAFT.md'), 'utf8'),
+    ).toContain('Narrated Impulse walkthrough on long briefs');
 
     // Also verify upgrading an untouched pre-video-kit proactive SKILL.md (digest 8c4a6dc2...)
     const preVideoSkillMd = priorImpulseSkillMd

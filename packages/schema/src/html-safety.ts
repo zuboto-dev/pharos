@@ -15,11 +15,17 @@ import {
   hasDeclarativeDiagrams,
   stripDeclarativeDiagramPayloads,
 } from './diagrams/html.js';
+import { parseHtmlOpenTagAttrs } from './declarative-html.js';
 import {
   compileReportMotions,
   hasDeclarativeMotions,
   stripDeclarativeMotionPayloads,
 } from './motion/html.js';
+import {
+  decodeHtmlEntities,
+  extractReportSectionTitles,
+  htmlHasBoardBlock,
+} from './report-meta.js';
 
 export const MAX_REPORT_HTML_BYTES = 1_500_000;
 
@@ -1139,6 +1145,236 @@ export function buildReportLintHints(
     }
   }
   return hints;
+}
+
+export const LONG_REPORT_VIDEO_WORD_THRESHOLD = 700;
+export const LONG_REPORT_VIDEO_SECTION_THRESHOLD = 4;
+export const LONG_REPORT_VIDEO_MIN_WORDS_WITH_SECTIONS = 450;
+
+export interface ReportVideoSuggestion {
+  recommended: true;
+  skill: 'impulse-pharos-video';
+  wordCount: number;
+  sectionCount: number;
+  reason: string;
+  guidance: string;
+}
+
+/** Strips raw-text elements (`<script>`, `<style>`, `<noscript>`, etc.) in a single linear O(n) pass. */
+function stripRawTextElementsLinear(html: string): string {
+  const tags = scanHtmlTags(html);
+  let out = '';
+  let cursor = 0;
+  for (const t of tags) {
+    if (!t.isClosing && HTML_RAW_TEXT_TAGS.has(t.name)) {
+      if (t.start > cursor) out += html.slice(cursor, t.start);
+      cursor = t.bodyEnd;
+    }
+  }
+  if (cursor < html.length) out += html.slice(cursor);
+  return out;
+}
+
+/** Extracts inner `<body>` slice linearly when present, avoiding `<head>` text and regex backtracking. */
+function extractBodySliceLinear(html: string): string {
+  const tags = scanHtmlTags(html);
+  let bodyOpenEnd = -1;
+  let bodyCloseStart = -1;
+  for (const t of tags) {
+    if (!t.isClosing && t.name === 'body' && bodyOpenEnd === -1) {
+      bodyOpenEnd = t.end;
+    } else if (t.isClosing && t.name === 'body' && bodyOpenEnd !== -1) {
+      bodyCloseStart = t.start;
+    }
+  }
+  if (bodyOpenEnd === -1) return html;
+  return bodyCloseStart !== -1 && bodyCloseStart >= bodyOpenEnd
+    ? html.slice(bodyOpenEnd, bodyCloseStart)
+    : html.slice(bodyOpenEnd);
+}
+
+/**
+ * Linear O(n) strip of collapsed `<details>` blocks while keeping visible `<details open>`
+ * content (handling arbitrary nesting and unclosed collapsed `<details>` to EOF).
+ */
+function stripCollapsedDetailsOnly(html: string): string {
+  const tags = scanHtmlTags(html);
+  let out = '';
+  let cursor = 0;
+  const stack: boolean[] = [];
+  let collapsedCount = 0;
+
+  for (const t of tags) {
+    if (t.name !== 'details') continue;
+    if (!t.isClosing) {
+      const isOpen = parseHtmlOpenTagAttrs(t.raw).some((a) => a.name === 'open');
+      const isCollapsed = !isOpen;
+      if (collapsedCount === 0 && isCollapsed && t.start > cursor) {
+        out += html.slice(cursor, t.start);
+      }
+      stack.push(isCollapsed);
+      if (isCollapsed) collapsedCount += 1;
+    } else if (stack.length > 0) {
+      const wasCollapsed = stack.pop()!;
+      if (wasCollapsed) {
+        collapsedCount -= 1;
+        if (collapsedCount === 0) {
+          cursor = t.end;
+        }
+      }
+    }
+  }
+  if (collapsedCount === 0 && cursor < html.length) {
+    out += html.slice(cursor);
+  }
+  return out;
+}
+
+let cachedWordSegmenter: Intl.Segmenter | null | undefined;
+function getWordSegmenter(): Intl.Segmenter | null {
+  if (cachedWordSegmenter !== undefined) return cachedWordSegmenter;
+  try {
+    cachedWordSegmenter =
+      typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+        ? new Intl.Segmenter(undefined, { granularity: 'word' })
+        : null;
+  } catch {
+    cachedWordSegmenter = null;
+  }
+  return cachedWordSegmenter;
+}
+
+/**
+ * Unicode-aware word counter for HTML fragments: inserts breaks at tags, decodes HTML entities
+ * without splitting contractions, ignores standalone punctuation, and uses `Intl.Segmenter`
+ * so multilingual/CJK reports count accurately (with a documented Unicode-script fallback).
+ */
+function countVisibleHtmlWords(html: string): number {
+  const tags = scanHtmlTags(html);
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const t of tags) {
+    if (t.start > cursor) parts.push(html.slice(cursor, t.start));
+    parts.push(' ');
+    cursor = t.bodyEnd;
+  }
+  if (cursor < html.length) parts.push(html.slice(cursor));
+  const plain = decodeHtmlEntities(parts.join(''));
+  const segmenter = getWordSegmenter();
+  if (segmenter) {
+    let count = 0;
+    for (const seg of segmenter.segment(plain)) {
+      if (seg.isWordLike) count += 1;
+    }
+    return count;
+  }
+  const cjk = plain.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu)?.length ?? 0;
+  const nonCjk = plain.replace(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu, ' ');
+  const latin = nonCjk.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)?.length ?? 0;
+  return latin + Math.ceil(cjk / 2);
+}
+
+/**
+ * Evaluates whether a narrative Pharos report is long enough to benefit from an embedded
+ * 45–90s narrated Impulse explainer video (via the `impulse-pharos-video` skill).
+ *
+ * Returns a structured non-blocking suggestion when visible narrative reaches >= 700 words
+ * (or >= 4 substantive sections with >= 450 words) and no visible video, Impulse embed, or
+ * Motion Brief is present yet. Excludes checklists, project map boards (modern and legacy),
+ * collapsed `<details>` appendices (while counting `<details open>`), inert code/template
+ * blocks, and declarative JSON payloads in linear O(n) time.
+ */
+export function evaluateReportVideoSuggestion(
+  html: string,
+  meta?: { kind?: string },
+): ReportVideoSuggestion | null {
+  if (meta?.kind === 'checklist' || meta?.kind === 'board') return null;
+
+  const liveHtml = stripCommentsAndInertHtml(html);
+  if (htmlHasBoardBlock(liveHtml)) return null;
+
+  const withoutRaw = stripRawTextElementsLinear(liveHtml);
+  const rawBody = extractBodySliceLinear(withoutRaw);
+  const body = stripDeclarativeMotionPayloads(
+    stripDeclarativeChartPayloads(stripDeclarativeDiagramPayloads(rawBody)),
+  );
+  const visibleBody = stripCollapsedDetailsOnly(body);
+
+  // Inspect actual opening-tag attributes on visible markup (never prose or tooltip strings)
+  const visibleTags = scanHtmlTags(visibleBody);
+  const wrapPrefixes = new Set<string>();
+  const stagePrefixes = new Set<string>();
+  let hasVideoOrMotion = false;
+
+  for (const t of visibleTags) {
+    if (t.isClosing) continue;
+    if (t.name === 'video') {
+      hasVideoOrMotion = true;
+      break;
+    }
+    const attrs = parseHtmlOpenTagAttrs(t.raw);
+    for (const attr of attrs) {
+      const val = (attr.value ?? '').trim();
+      if (attr.name === 'data-pharos-impulse') {
+        hasVideoOrMotion = true;
+        break;
+      }
+      if (attr.name === 'data-pharos-player' && val.toLowerCase() === 'impulse') {
+        hasVideoOrMotion = true;
+        break;
+      }
+      if (attr.name === 'data-pharos-mo' && val === '1') {
+        hasVideoOrMotion = true;
+        break;
+      }
+      if (t.name === 'figure' && attr.name === 'data-pharos-motion') {
+        hasVideoOrMotion = true;
+        break;
+      }
+      if (attr.name === 'id' && val) {
+        const lowerId = val.toLowerCase();
+        if (lowerId.endsWith('_wrap') && lowerId.length > 5) {
+          const prefix = lowerId.slice(0, -5);
+          if (stagePrefixes.has(prefix)) {
+            hasVideoOrMotion = true;
+            break;
+          }
+          wrapPrefixes.add(prefix);
+        } else if (lowerId.endsWith('_stage') && lowerId.length > 6) {
+          const prefix = lowerId.slice(0, -6);
+          if (wrapPrefixes.has(prefix)) {
+            hasVideoOrMotion = true;
+            break;
+          }
+          stagePrefixes.add(prefix);
+        }
+      }
+    }
+    if (hasVideoOrMotion) break;
+  }
+  if (hasVideoOrMotion) return null;
+
+  const wordCount = countVisibleHtmlWords(visibleBody);
+  const sectionCount = extractReportSectionTitles(visibleBody).length;
+
+  const meetsWordThreshold = wordCount >= LONG_REPORT_VIDEO_WORD_THRESHOLD;
+  const meetsSectionThreshold =
+    sectionCount >= LONG_REPORT_VIDEO_SECTION_THRESHOLD &&
+    wordCount >= LONG_REPORT_VIDEO_MIN_WORDS_WITH_SECTIONS;
+  if (!meetsWordThreshold && !meetsSectionThreshold) return null;
+
+  const scopeLabel =
+    sectionCount > 0 ? `${wordCount} words across ${sectionCount} sections` : `${wordCount} words`;
+
+  return {
+    recommended: true,
+    skill: 'impulse-pharos-video',
+    wordCount,
+    sectionCount,
+    reason: `This report is long enough (${scopeLabel}) that a 45–90s narrated walkthrough video will help the owner grasp the conclusions immediately.`,
+    guidance:
+      'If the impulse-pharos-video skill is installed or `pharos impulse status` resolves a local installation (source != "npx"), generate a concise narrated Impulse walkthrough grounded in this report\'s verified findings, upload narration.mp3 and a 16:9 poster via attach_file + PUT /api/files/<id>/content, run `pharos impulse embed --dir <out> --audio-file-id <audioId> --poster-file-id <posterId>` (without --title to get fragment css/sectionHtml/script), merge it near the top of your existing report, and re-call publish_document with the same id. If no local Impulse installation is available, embed a declarative <figure data-pharos-motion="walkthrough"> kinetic brief instead.',
+  };
 }
 
 /**

@@ -488,4 +488,153 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
     expect(rangeRes.headers.get('access-control-allow-origin')).toBe('*');
     expect(await rangeRes.text()).toBe('IMPULSE-MP3');
   });
+
+  it('surfaces a non-blocking videoSuggestion pointing to impulse-pharos-video over MCP when a long report lacks a walkthrough and clears it once embedded', async () => {
+    const { store, baseUrl } = await startServer('secret-suggest-token');
+    store.upsertProgress({
+      project: { id: 'prj_long', name: 'Long Brief Lab', summary: 'Impulse trigger test' },
+    });
+    const mcpHeaders = {
+      Authorization: 'Bearer secret-suggest-token',
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    };
+
+    const initRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: mcpHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'impulse-trigger-test', version: '1.0' },
+        },
+      }),
+    });
+    expect(initRes.status).toBe(200);
+    const sid = initRes.headers.get('mcp-session-id');
+    const sessionHeaders = sid ? { ...mcpHeaders, 'mcp-session-id': sid } : mcpHeaders;
+
+    async function callPublish(id: number, args: Record<string, unknown>) {
+      const res = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: sessionHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: { name: 'publish_document', arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      const dataLine = text.split('\n').find((l) => l.startsWith('data:'));
+      const rpc = JSON.parse(dataLine ? dataLine.slice(5).trim() : text);
+      expect(rpc.result?.isError).not.toBe(true);
+      return JSON.parse(rpc.result.content[0].text);
+    }
+
+    const para = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, i) => `${prefix}${i + 1}`).join(' ');
+    const longHtml = `<!doctype html><html lang="en"><body><main class="page pharos-editorial">
+      <h1>Quarterly reliability posture improved across four core services</h1>
+      <p class="lead">Regional failover, queue backpressure, and cache warming cut customer-visible incidents by half.</p>
+      <div class="kpis">
+        <div class="kpi"><div class="val">99.96%</div><div class="lab">Availability</div></div>
+        <div class="kpi"><div class="val">4</div><div class="lab">Core services</div></div>
+      </div>
+      <section class="sec" data-section="Regional failover behavior"><h2>1. Regional failover behavior</h2><p>${para('region', 120)}</p><p>${para('failover', 120)}</p></section>
+      <section class="sec" data-section="Queue backpressure limits"><h2>2. Queue backpressure limits</h2><p>${para('queue', 120)}</p><p>${para('limit', 120)}</p></section>
+      <section class="sec" data-section="Cache warming cadence"><h2>3. Cache warming cadence</h2><p>${para('cache', 120)}</p></section>
+      <section class="sec" data-section="Remaining risk boundaries"><h2>4. Remaining risk boundaries</h2><p>${para('risk', 120)}</p></section>
+    </main></body></html>`;
+
+    // 1. Long narrative report without video -> zero qualityWarnings, non-blocking videoSuggestion recommending impulse-pharos-video
+    const first = await callPublish(2, {
+      projectId: 'prj_long',
+      id: 'doc_long_reliability',
+      title: 'Quarterly Reliability Posture',
+      topic: 'Reliability',
+      kind: 'report',
+      summary: 'Deep quarterly reliability synthesis across four core services.',
+      takeaway: 'Regional failover and queue limits cut incidents in half while one cache edge case remains.',
+      html: longHtml,
+    });
+    expect(first.qualityWarnings).toEqual([]);
+    expect(first.revisionNeeded).toBeUndefined();
+    expect(first.videoSuggestion).toBeTruthy();
+    expect(first.videoSuggestion.recommended).toBe(true);
+    expect(first.videoSuggestion.skill).toBe('impulse-pharos-video');
+    expect(first.videoSuggestion.sectionCount).toBe(4);
+    expect(first.videoSuggestion.wordCount).toBeGreaterThanOrEqual(700);
+
+    // 2. Re-publishing the same report with an embedded Impulse section clears videoSuggestion
+    const withImpulse = longHtml.replace(
+      '<section class="sec" data-section="Regional failover behavior">',
+      '<section class="sec" data-section="Video walkthrough" data-pharos-impulse="1"><div id="imp_wrap"><div id="imp_stage"></div></div></section><section class="sec" data-section="Regional failover behavior">',
+    );
+    const second = await callPublish(3, {
+      projectId: 'prj_long',
+      id: 'doc_long_reliability',
+      title: 'Quarterly Reliability Posture',
+      topic: 'Reliability',
+      kind: 'report',
+      summary: 'Deep quarterly reliability synthesis with embedded Impulse walkthrough.',
+      takeaway: 'Regional failover and queue limits cut incidents in half while one cache edge case remains.',
+      html: withImpulse,
+    });
+    expect(second.qualityWarnings).toEqual([]);
+    expect(second.videoSuggestion).toBeUndefined();
+
+    // 3. Long checklist report does NOT suggest a video — even when republished without repeating `kind`
+    const checklist = await callPublish(4, {
+      projectId: 'prj_long',
+      id: 'doc_long_checklist',
+      title: 'Release Checklist',
+      topic: 'Reliability',
+      kind: 'checklist',
+      summary: 'Detailed operational launch checklist.',
+      takeaway: 'Complete every pre-launch verification box before opening traffic.',
+      html: longHtml,
+    });
+    expect(checklist.videoSuggestion).toBeUndefined();
+
+    const checklistRepublishedWithoutKind = await callPublish(5, {
+      projectId: 'prj_long',
+      id: 'doc_long_checklist',
+      title: 'Release Checklist',
+      topic: 'Reliability',
+      summary: 'Updated launch checklist without repeating kind.',
+      takeaway: 'Complete every pre-launch verification box before opening traffic.',
+      html: longHtml,
+    });
+    expect(checklistRepublishedWithoutKind.videoSuggestion).toBeUndefined();
+
+    // 4. Republishing with a declarative Motion Brief fallback also clears videoSuggestion cleanly
+    const withMotionFallback = longHtml.replace(
+      '<section class="sec" data-section="Regional failover behavior">',
+      `<section class="sec" data-section="Motion walkthrough"><figure data-pharos-motion="walkthrough"><script type="application/json">${JSON.stringify({
+        title: 'Reliability Walkthrough',
+        scenes: [
+          { label: 'Failover', headline: 'Regional failover cuts recovery time in half', durationSec: 5 },
+          { label: 'Limits', headline: 'Queue backpressure caps cascade load cleanly', durationSec: 5 },
+        ],
+      })}</script></figure></section><section class="sec" data-section="Regional failover behavior">`,
+    );
+    const motionRes = await callPublish(6, {
+      projectId: 'prj_long',
+      id: 'doc_long_motion_fallback',
+      title: 'Reliability With Motion Fallback',
+      topic: 'Reliability',
+      kind: 'report',
+      summary: 'Long reliability brief using declarative motion fallback.',
+      takeaway: 'Regional failover and queue limits cut incidents in half while one cache edge case remains.',
+      html: withMotionFallback,
+    });
+    expect(motionRes.qualityWarnings).toEqual([]);
+    expect(motionRes.videoSuggestion).toBeUndefined();
+  });
 });

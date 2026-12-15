@@ -3,6 +3,7 @@ import {
   buildReportCspHeader,
   buildReportCspMeta,
   compileReportMotions,
+  evaluateReportVideoSuggestion,
   extractDeclarativeMotionFileIds,
   extractReportReferences,
   hasDeclarativeMotions,
@@ -413,5 +414,209 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
     expect(refreshed).toContain('@container (max-width:280px)');
     // Strictly idempotent
     expect(compileReportMotions(refreshed)).toBe(refreshed);
+  });
+
+  it('suggests the impulse-pharos-video skill on long reports while skipping short briefs, checklists, boards, collapsed appendices, and reports that already embed video or motion', () => {
+    const words = (n: number) => Array.from({ length: n }, (_, i) => `finding${i + 1}`).join(' ');
+    const wrapDoc = (inner: string) =>
+      `<!doctype html><html><body><main class="page pharos-editorial"><h1>Executive Brief</h1><div class="kpis"><div class="kpi"><div class="val">1</div><div class="lab">Signal</div></div></div>${inner}</main></body></html>`;
+
+    // Short brief (< 450 words) -> null
+    expect(
+      evaluateReportVideoSuggestion(
+        wrapDoc(`<section class="sec" data-section="Overview"><p>${words(220)}</p></section>`),
+      ),
+    ).toBeNull();
+
+    // 4 sections but still compact (< 450 words) -> null
+    expect(
+      evaluateReportVideoSuggestion(
+        wrapDoc(
+          [1, 2, 3, 4]
+            .map((i) => `<section class="sec" data-section="Finding ${i}"><p>${words(70)}</p></section>`)
+            .join(''),
+        ),
+      ),
+    ).toBeNull();
+
+    // 4 sections + >= 450 words -> recommends impulse-pharos-video
+    const multiSectionLong = wrapDoc(
+      [1, 2, 3, 4]
+        .map((i) => `<section class="sec" data-section="Finding ${i}"><p>${words(125)}</p></section>`)
+        .join(''),
+    );
+    const multiSuggest = evaluateReportVideoSuggestion(multiSectionLong, { kind: 'report' });
+    expect(multiSuggest).toBeTruthy();
+    expect(multiSuggest?.recommended).toBe(true);
+    expect(multiSuggest?.skill).toBe('impulse-pharos-video');
+    expect(multiSuggest?.sectionCount).toBe(4);
+    expect(multiSuggest?.wordCount).toBeGreaterThanOrEqual(500);
+
+    // >= 700 words with only 2 sections -> recommends impulse-pharos-video
+    const longTwoSection = wrapDoc(
+      `<section class="sec" data-section="Core Thesis"><p>${words(380)}</p></section><section class="sec" data-section="Risk Analysis"><p>${words(360)}</p></section>`,
+    );
+    const wordSuggest = evaluateReportVideoSuggestion(longTwoSection);
+    expect(wordSuggest?.recommended).toBe(true);
+    expect(wordSuggest?.skill).toBe('impulse-pharos-video');
+    expect(wordSuggest?.wordCount).toBeGreaterThanOrEqual(700);
+
+    // Checklists and map boards (by kind or embedded board script) -> null even when long
+    expect(evaluateReportVideoSuggestion(longTwoSection, { kind: 'checklist' })).toBeNull();
+    expect(evaluateReportVideoSuggestion(longTwoSection, { kind: 'board' })).toBeNull();
+    expect(
+      evaluateReportVideoSuggestion(
+        wrapDoc(
+          `<section class="sec" data-section="Map"><p>${words(750)}</p></section><script type="application/pharos-board+json">{"title":"Map","nodes":[],"edges":[]}</script>`,
+        ),
+      ),
+    ).toBeNull();
+
+    // Collapsed <details> appendices & declarative JSON payloads must NOT inflate primary word count
+    const shortWithHugeDetails = wrapDoc(
+      `<section class="sec" data-section="Summary"><p>${words(180)}</p></section><details><summary>Full log</summary><p>${words(900)}</p></details>`,
+    );
+    expect(evaluateReportVideoSuggestion(shortWithHugeDetails)).toBeNull();
+
+    const shortWithHugeDiagramJson = wrapDoc(
+      `<section class="sec" data-section="Diagram"><p>${words(180)}</p><figure data-pharos-diagram="flow"><script type="application/json">${JSON.stringify({
+        nodes: Array.from({ length: 12 }, (_, i) => ({
+          key: `n${i}`,
+          label: `Node ${i}`,
+          description: words(65),
+        })),
+        edges: [],
+      })}</script></figure></section>`,
+    );
+    expect(evaluateReportVideoSuggestion(shortWithHugeDiagramJson)).toBeNull();
+
+    // Inert code examples or mismatched _wrap/_stage IDs must NOT suppress the suggestion
+    const longWithInertMediaAndMismatch = wrapDoc(
+      `<section class="sec" data-section="Docs"><p>${words(740)}</p><div id="card_wrap"></div><div id="deploy_stage"></div><pre><code>&lt;video&gt;&lt;/video&gt;<video src="/api/files/f/content"></video><div data-pharos-impulse="1"></div></code></pre></section>`,
+    );
+    expect(evaluateReportVideoSuggestion(longWithInertMediaAndMismatch)?.skill).toBe(
+      'impulse-pharos-video',
+    );
+
+    // Already embeds Impulse, <video>, declarative motion, or compiled motion -> null
+    expect(
+      evaluateReportVideoSuggestion(
+        wrapDoc(`<section class="sec" data-section="Walkthrough" data-pharos-impulse="1"><p>${words(750)}</p></section>`),
+      ),
+    ).toBeNull();
+    expect(
+      evaluateReportVideoSuggestion(
+        wrapDoc(`<div id="imp_wrap"><div id="imp_stage"></div></div><p>${words(750)}</p>`),
+      ),
+    ).toBeNull();
+    expect(
+      evaluateReportVideoSuggestion(
+        wrapDoc(`<video controls src="/api/files/file_v/content"></video><p>${words(750)}</p>`),
+      ),
+    ).toBeNull();
+    expect(
+      evaluateReportVideoSuggestion(
+        wrapDoc(
+          `<figure data-pharos-motion="brief"><script type="application/json">${JSON.stringify(SAMPLE_BRIEF_SPEC)}</script></figure><p>${words(750)}</p>`,
+        ),
+      ),
+    ).toBeNull();
+    expect(
+      evaluateReportVideoSuggestion(
+        wrapDoc(`<div data-pharos-mo="1"></div><p>${words(750)}</p>`),
+      ),
+    ).toBeNull();
+    expect(
+      evaluateReportVideoSuggestion(
+        wrapDoc(`<div data-pharos-player="impulse"></div><p>${words(750)}</p>`),
+      ),
+    ).toBeNull();
+
+    // Exact word & section boundary thresholds (449 vs 450 @ 4 sections; 699 vs 700 @ 2 sections; 3 vs 4 sections @ 500 words)
+    const exactDoc = (secCount: number, totalWords: number) => {
+      const perSec = Math.floor(totalWords / secCount);
+      const rem = totalWords - perSec * secCount;
+      const body = Array.from({ length: secCount }, (_, idx) => {
+        const w = perSec + (idx === 0 ? rem : 0);
+        return `<section data-section="S${idx + 1}"><p>${words(w)}</p></section>`;
+      }).join('');
+      return `<!doctype html><html><body><main>${body}</main></body></html>`;
+    };
+    expect(evaluateReportVideoSuggestion(exactDoc(4, 449))).toBeNull();
+    expect(evaluateReportVideoSuggestion(exactDoc(4, 450))?.wordCount).toBe(450);
+    expect(evaluateReportVideoSuggestion(exactDoc(3, 500))).toBeNull();
+    expect(evaluateReportVideoSuggestion(exactDoc(4, 500))?.sectionCount).toBe(4);
+    expect(evaluateReportVideoSuggestion(exactDoc(2, 699))).toBeNull();
+    expect(evaluateReportVideoSuggestion(exactDoc(2, 700))?.wordCount).toBe(700);
+
+    // <h2> fallback (when no data-section is present) + <nav> exclusion
+    const h2Fallback = `<!doctype html><html><body><nav><h2>Nav A</h2><h2>Nav B</h2><h2>Nav C</h2><h2>Nav D</h2></nav><main>${[
+      1, 2, 3, 4,
+    ]
+      .map((i) => `<h2>Heading ${i}</h2><p>${words(120)}</p>`)
+      .join('')}</main></body></html>`;
+    const h2Res = evaluateReportVideoSuggestion(h2Fallback);
+    expect(h2Res?.sectionCount).toBe(4);
+    const navOnlySections = `<!doctype html><html><body><nav><a data-section="Nav 1">1</a><a data-section="Nav 2">2</a><a data-section="Nav 3">3</a><a data-section="Nav 4">4</a></nav><main><p>${words(500)}</p></main></body></html>`;
+    expect(evaluateReportVideoSuggestion(navOnlySections)).toBeNull();
+
+    // Legacy board <script type="application/json" id="pharos-board"> excluded; unrelated data-type is NOT excluded
+    expect(
+      evaluateReportVideoSuggestion(
+        wrapDoc(
+          `<section data-section="Map"><p>${words(740)}</p></section><script type="application/json" id="pharos-board">{"title":"Legacy","nodes":[],"edges":[]}</script>`,
+        ),
+      ),
+    ).toBeNull();
+    expect(
+      evaluateReportVideoSuggestion(
+        wrapDoc(
+          `<section data-section="Notes"><p data-type="application/pharos-board+json">${words(740)}</p></section>`,
+        ),
+      )?.skill,
+    ).toBe('impulse-pharos-video');
+
+    // Tooltips mentioning data-pharos-impulse / data-section must NOT suppress or inflate counts
+    expect(
+      evaluateReportVideoSuggestion(
+        wrapDoc(
+          `<section data-section="Guide"><p><span data-tip='Use data-pharos-impulse="1" and data-section="One"'>Guide</span> ${words(740)}</p></section>`,
+        ),
+      )?.sectionCount,
+    ).toBe(1);
+
+    // Unclosed <script>/<style> and whitespace closing tags (</script >) never inflate word counts
+    expect(
+      evaluateReportVideoSuggestion(
+        `<!doctype html><html><body><main><p>${words(120)}</p><script>/* ${words(900)} */</script ><style>/* ${words(900)} */</style ><script>const unclosed = "${words(900)}"`,
+      ),
+    ).toBeNull();
+
+    // Expanded <details open> counts as visible content; collapsed <details> (including nested <details open> or hidden <video>) stays excluded
+    expect(
+      evaluateReportVideoSuggestion(
+        `<!doctype html><html><body><main><details open><summary>Analysis</summary><p>${words(720)}</p></details></main></body></html>`,
+      )?.wordCount,
+    ).toBeGreaterThanOrEqual(700);
+    expect(
+      evaluateReportVideoSuggestion(
+        `<!doctype html><html><body><main><p>${words(120)}</p><details><summary>Hidden</summary><details open><p>${words(900)}</p></details></details></main></body></html>`,
+      ),
+    ).toBeNull();
+    expect(
+      evaluateReportVideoSuggestion(
+        `<!doctype html><html><body><main><p>${words(740)}</p><details><summary>Appendix</summary><video src="/api/files/f/content"></video></details></main></body></html>`,
+      )?.skill,
+    ).toBe('impulse-pharos-video');
+
+    // Multilingual CJK report triggers accurately while punctuation-only noise does NOT inflate word counts
+    const cjkSentence = '시스템 아키텍처와 성능 병목을 단계별로 분석하여 핵심 개선 과제를 정리했습니다. ';
+    const cjkLong = `<!doctype html><html><body><main><section data-section="요약"><p>${cjkSentence.repeat(95)}</p></section></main></body></html>`;
+    expect(evaluateReportVideoSuggestion(cjkLong)?.skill).toBe('impulse-pharos-video');
+    const zhSentence = '我们全面评估了系统吞吐量、延迟分布与容错边界条件并提出了可落地的架构优化方案。';
+    const zhLong = `<!doctype html><html><body><main><section data-section="总结"><p>${zhSentence.repeat(40)}</p></section></main></body></html>`;
+    expect(evaluateReportVideoSuggestion(zhLong)?.skill).toBe('impulse-pharos-video');
+    const punctuationNoise = `<!doctype html><html><body><main><p>${words(100)} ${'— · | : / '.repeat(200)}</p></main></body></html>`;
+    expect(evaluateReportVideoSuggestion(punctuationNoise)).toBeNull();
   });
 });

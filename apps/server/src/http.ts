@@ -578,14 +578,17 @@ function parseReportMediaFilePath(
 /**
  * Single-pass HTML token scanner shared by report media collection, signing, and CORS patching:
  * - Preserves HTML comments intact.
- * - Matches raw-text / RCDATA elements (`<script>`, `<style>`, `<textarea>`) to their exact own
- *   closing tag via backreference `\1`.
+ * - Matches HTML5 raw-text / RCDATA elements (`<script>`, `<style>`, `<textarea>`, `<title>`) to
+ *   their exact own closing tag via backreference `\1`.
  * - Tokenizes individual HTML open/close tags so nestable inert containers (`<template>`, `<pre>`,
  *   `<code>`) are tracked via depth counters rather than cross-matching regex alternations.
  */
 function createReportHtmlTokenRegex(): RegExp {
-  return /<!--[\s\S]*?-->|<(script|style|textarea)(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>|<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>/gi;
+  return /<!--[\s\S]*?-->|<(script|style|textarea|title)(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>|<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>/gi;
 }
+
+const RAW_NON_SCRIPT_TAG_RE = /^<(?:style|textarea|title)(?=[\s/>])/i;
+const SCRIPT_TAG_START_RE = /^<script(?=[\s/>])/i;
 
 interface InertContainerDepths {
   template: number;
@@ -594,11 +597,11 @@ interface InertContainerDepths {
 }
 
 function trackInertContainer(tok: string, depths: InertContainerDepths): boolean {
+  // HTML5 non-void elements (`template`, `pre`, `code`) are never self-closing; a trailing `/`
+  // can legitimately terminate an unquoted attribute value like `<template data-base=/clips/>`.
   const openMatch = /^<(template|pre|code)(?=[\s/>])/i.exec(tok);
   if (openMatch) {
-    if (!tok.endsWith('/>')) {
-      depths[openMatch[1]!.toLowerCase() as keyof InertContainerDepths] += 1;
-    }
+    depths[openMatch[1]!.toLowerCase() as keyof InertContainerDepths] += 1;
     return true;
   }
   const closeMatch = /^<\/(template|pre|code)\s*>$/i.exec(tok);
@@ -673,11 +676,9 @@ function rewriteReportHtmlMediaGrants(
     parts.push(tok);
     cursor = m.index + tok.length;
 
-    if (tok.startsWith('<!--')) continue;
-    const lower = tok.slice(0, 12).toLowerCase();
-    if (lower.startsWith('<style') || lower.startsWith('<textarea')) continue;
+    if (tok.startsWith('<!--') || RAW_NON_SCRIPT_TAG_RE.test(tok)) continue;
 
-    if (lower.startsWith('<script')) {
+    if (SCRIPT_TAG_START_RE.test(tok)) {
       if (depths.template > 0 || depths.pre > 0 || depths.code > 0) continue;
       const openEnd = tok.indexOf('>');
       if (openEnd === -1) continue;
@@ -717,7 +718,7 @@ function rewriteReportHtmlMediaGrants(
     }
 
     const openMedia = /^<(video|audio)(?=[\s/>])/i.exec(tok);
-    if (openMedia && !tok.endsWith('/>')) {
+    if (openMedia) {
       const tag = openMedia[1]!.toLowerCase() as 'video' | 'audio';
       mediaStack.push({
         tag,
@@ -781,11 +782,9 @@ function collectCandidateReportMediaFileIds(html: string): string[] {
   let segMatch: RegExpExecArray | null;
   while ((segMatch = tokenRe.exec(html)) !== null) {
     const segment = segMatch[0];
-    if (segment.startsWith('<!--')) continue;
-    const lower = segment.slice(0, 12).toLowerCase();
-    if (lower.startsWith('<style') || lower.startsWith('<textarea')) continue;
+    if (segment.startsWith('<!--') || RAW_NON_SCRIPT_TAG_RE.test(segment)) continue;
 
-    if (lower.startsWith('<script')) {
+    if (SCRIPT_TAG_START_RE.test(segment)) {
       if (depths.template > 0 || depths.pre > 0 || depths.code > 0) continue;
       const openEnd = segment.indexOf('>');
       if (openEnd === -1) continue;

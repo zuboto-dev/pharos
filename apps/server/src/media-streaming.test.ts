@@ -259,7 +259,7 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
       takeaway: 'Sandboxed reports play authenticated video, audio, posters, and VTT subtitles safely.',
       html: `<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8" /><title>Signed Video & Motion Report</title></head>
+<head><meta charset="utf-8" /><title>Signed Video &amp; <code> Motion Report</title></head>
 <body>
 <main class="page pharos-editorial">
   <h1>Signed Video &amp; Motion Report</h1>
@@ -277,7 +277,7 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
   </figure>
   <img src="/api/files/file_a_svg/content" alt="Active svg must not be signed" />
   <video src="/api/files/file_b_secret/content"></video>
-  <template id="inert-tpl">
+  <template id="inert-tpl" data-base=/clips/>
     <style>.unused { color: red; }</style>
     <template><p>nested</p></template>
     <video data-inert="1"><source src="/api/files/file_a_video/content" /><track src="/api/files/file_a_subs/content" /></video>

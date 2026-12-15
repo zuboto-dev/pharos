@@ -952,6 +952,7 @@ export class PharosStore implements PharosStorePort {
         (!prev?.commitSha || !areCommitShasEquivalent(prev.commitSha, nextCommit));
       const versionChanged =
         (nextVersion !== undefined && nextVersion !== prev?.version) || commitChanged;
+      const nextZone = pickOpt(u.zone, prev?.zone);
       const nextLabel = pickOpt(u.label, prev?.label);
       const nextBranch = pickOpt(u.branch, prev?.branch);
       const nextUrl = pickOpt(u.url, prev?.url);
@@ -979,6 +980,7 @@ export class PharosStore implements PharosStorePort {
 
       const merged: DeploymentEnvironment = {
         key: u.key,
+        ...(nextZone ? { zone: nextZone } : {}),
         ...(nextLabel ? { label: nextLabel } : {}),
         status: u.status ?? prev?.status ?? 'unknown',
         ...(nextVersion ? { version: nextVersion } : {}),

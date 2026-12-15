@@ -235,7 +235,7 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
   });
 
   it('includes strict mediaOrigin in report CSP header and meta without relaxing sandbox allow-scripts', () => {
-    const origin = 'https://pharos.int.zuboto.com';
+    const origin = 'https://pharos.example.com';
     const meta = buildReportCspMeta(origin);
     expect(meta).toContain(`img-src 'self' ${origin} data: blob:;`);
     expect(meta).toContain(`media-src 'self' ${origin} data: blob:;`);

@@ -1984,19 +1984,25 @@ describe('@pharos/schema', () => {
     ).toBe(false);
   });
 
-  it('validates deployment URLs, normalizes canonical 5-stage order, and computes version/SHA parity', () => {
-    expect(isSafeDeploymentUrl('https://pharos.int.zuboto.com/api/health')).toBe(true);
+  it('validates deployment URLs, normalizes canonical pipeline order with zones & cloud, and computes version/SHA parity', () => {
+    expect(isSafeDeploymentUrl('https://app.example.com/api/health')).toBe(true);
     expect(isSafeDeploymentUrl('http://127.0.0.1:4310')).toBe(true);
     expect(isSafeDeploymentUrl('javascript:alert(1)')).toBe(false);
     expect(isSafeDeploymentUrl('https://user:pass@example.com/health')).toBe(false);
     expect(isSafeDeploymentUrl('file:///etc/passwd')).toBe(false);
 
     const normalized = normalizeProjectDeployments([
-      { key: 'remote_production', status: 'healthy', version: 'v0.3.0', updatedAt: '2026-12-15T00:00:00Z' },
+      { key: 'cloud_production', zone: 'Cloud', status: 'planned', updatedAt: '2026-12-15T00:00:00Z' },
+      { key: 'remote_production', zone: 'Cluster', status: 'healthy', version: 'v0.3.0', updatedAt: '2026-12-15T00:00:00Z' },
       { key: 'local_dev', status: 'healthy', version: 'v0.3.1', updatedAt: '2026-12-15T00:00:00Z' },
-      { key: 'remote_stage', status: 'healthy', version: 'v0.3.0', updatedAt: '2026-12-15T00:00:00Z' },
+      { key: 'remote_stage', zone: 'Cluster', status: 'healthy', version: 'v0.3.0', updatedAt: '2026-12-15T00:00:00Z' },
     ]);
-    expect(normalized.map((e) => e.key)).toEqual(['local_dev', 'remote_stage', 'remote_production']);
+    expect(normalized.map((e) => e.key)).toEqual([
+      'local_dev',
+      'remote_stage',
+      'remote_production',
+      'cloud_production',
+    ]);
 
     expect(
       compareDeploymentParity(
@@ -2019,6 +2025,12 @@ describe('@pharos/schema', () => {
     expect(
       compareDeploymentParity(
         { status: 'not_configured', version: 'v0.3.0' },
+        { status: 'healthy', version: 'v0.3.0' },
+      ),
+    ).toBe('none');
+    expect(
+      compareDeploymentParity(
+        { status: 'planned', version: 'v1.0.0' },
         { status: 'healthy', version: 'v0.3.0' },
       ),
     ).toBe('none');

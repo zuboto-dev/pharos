@@ -746,6 +746,7 @@ export function useOwnerActions() {
               (!prev?.commitSha || !areCommitShasEquivalent(prev.commitSha, commitSha));
             const versionChanged =
               (version !== undefined && version !== prev?.version) || commitChanged;
+            const zone = pick(u.zone, prev?.zone);
             const label = pick(u.label, prev?.label);
             const branch = pick(u.branch, prev?.branch);
             const url = pick(u.url, prev?.url);
@@ -764,6 +765,7 @@ export function useOwnerActions() {
             const updatedBy = u.updatedBy ?? 'owner';
             byKey.set(u.key, {
               key: u.key,
+              ...(zone ? { zone } : {}),
               ...(label ? { label } : {}),
               status: u.status ?? prev?.status ?? 'unknown',
               ...(version ? { version } : {}),

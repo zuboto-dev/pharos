@@ -462,10 +462,10 @@ export const UpsertProgressInputSchema = z.object({
   items: z.array(UpsertItemInputSchema).optional(),
   deployments: z
     .array(UpsertDeploymentEnvironmentInputSchema)
-    .max(5)
+    .max(8)
     .optional()
     .describe(
-      'Optional deployment environment updates (local_dev, local_stage, remote_dev, remote_stage, remote_production) merged by key',
+      'Optional deployment environment updates (local_dev, local_stage, remote_dev, remote_stage, remote_production, cloud_dev, cloud_stage, cloud_production) merged by key; supports optional zone label and planned status',
     ),
   comments: z.array(UpsertItemCommentInputSchema).optional(),
   resolveComments: z.array(ResolveCommentActionSchema).optional(),

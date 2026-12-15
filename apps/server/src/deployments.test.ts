@@ -383,4 +383,99 @@ describe('Project deployment stages & SSRF-hardened remote health probes', () =>
       store.close();
     }
   });
+
+  it('persists custom zone names, skips planned stages during probes, and probes active cloud stages', async () => {
+    const home = makeTempHome('pharos-dep-zones-');
+    const store = new PharosStore(home);
+    store.upsertProgress({
+      project: {
+        id: 'prj_zones',
+        name: 'Zones Lab',
+        slug: 'zones-lab',
+        category: 'Product',
+        summary: 'S',
+        goal: 'G',
+      },
+      deployments: [
+        {
+          key: 'remote_production',
+          zone: 'Home Cluster',
+          status: 'healthy',
+          version: 'v0.3.0',
+          commitSha: '111aaaa',
+          healthUrl: 'https://cluster.example.com/api/health',
+        },
+        {
+          key: 'cloud_stage',
+          zone: 'Cloud',
+          status: 'healthy',
+          version: 'v0.3.0',
+          healthUrl: 'https://cloud-stage.example.com/api/health',
+        },
+        {
+          key: 'cloud_production',
+          zone: 'Cloud',
+          status: 'planned',
+          healthUrl: 'https://cloud.example.com/api/health',
+          note: 'Future hosted SaaS',
+        },
+      ],
+    });
+
+    const probeSpy = vi.fn(async (healthUrl: string) => ({
+      healthUrl,
+      ok: true,
+      status: 'healthy' as const,
+      httpStatus: 200,
+      version: 'v0.3.1',
+      commitSha: '222bbbb',
+      checkedAt: '2026-12-15T22:00:00.000Z',
+    }));
+
+    const handle = createPharosHttpServer({ store, probeDeploymentHealth: probeSpy });
+    const { url } = await handle.listen(0, '127.0.0.1');
+    try {
+      const snap = store.getProjectSnapshot('prj_zones').project.deployments ?? [];
+      expect(snap.find((d) => d.key === 'remote_production')?.zone).toBe('Home Cluster');
+      expect(snap.find((d) => d.key === 'cloud_production')?.status).toBe('planned');
+
+      // Default probe probes remote_production & active cloud_stage, skips planned cloud_production
+      const res = await fetch(`${url}/api/projects/prj_zones/deployments/probe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(res.status).toBe(200);
+      expect(probeSpy).toHaveBeenCalledTimes(2);
+
+      // Explicitly requesting a planned stage skips it cleanly without hitting network
+      const explicitRes = await fetch(`${url}/api/projects/prj_zones/deployments/probe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keys: ['cloud_production'] }),
+      });
+      expect(explicitRes.status).toBe(200);
+      const explicitBody = (await explicitRes.json()) as {
+        results: Array<{ key: string; skipped?: boolean; note?: string }>;
+      };
+      expect(explicitBody.results[0]?.skipped).toBe(true);
+      expect(explicitBody.results[0]?.note).toMatch(/planned/i);
+      expect(probeSpy).toHaveBeenCalledTimes(2);
+
+      // Clearing zone via PATCH with null removes the custom zone cleanly
+      const clearRes = await fetch(`${url}/api/projects/prj_zones/deployments`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deployments: [{ key: 'remote_production', zone: null }] }),
+      });
+      expect(clearRes.status).toBe(200);
+      const cleared = (await clearRes.json()) as {
+        deployments: Array<{ key: string; zone?: string }>;
+      };
+      expect(cleared.deployments.find((d) => d.key === 'remote_production')?.zone).toBeUndefined();
+    } finally {
+      await handle.close();
+      store.close();
+    }
+  });
 });

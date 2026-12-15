@@ -23,7 +23,7 @@ const softwareProject: Project = {
   slug: 'pharos-deploy-ui',
   category: 'Product',
   summary: 'Deployments graph UI verification',
-  goal: 'Track local and remote deployment status and versions',
+  goal: 'Track local, remote host, and planned cloud deployment stages',
   status: 'on_track',
   accent: 'blue',
   currentStageId: null,
@@ -40,7 +40,14 @@ const softwareProject: Project = {
       updatedAt: '2026-12-15T20:00:00.000Z',
     },
     {
+      key: 'local_stage',
+      status: 'not_configured',
+      updatedBy: 'gemini',
+      updatedAt: '2026-12-15T20:00:00.000Z',
+    },
+    {
       key: 'remote_stage',
+      zone: 'Home Host',
       status: 'healthy',
       version: 'v0.3.0',
       commitSha: '3c84aac',
@@ -51,13 +58,22 @@ const softwareProject: Project = {
     },
     {
       key: 'remote_production',
+      zone: 'Home Host',
       status: 'healthy',
       version: 'v0.3.0',
       commitSha: '3c84aac',
-      url: 'https://pharos.int.zuboto.com',
-      healthUrl: 'https://pharos.int.zuboto.com/api/health',
+      url: 'https://app.example.com',
+      healthUrl: 'https://app.example.com/api/health',
       updatedBy: 'deploy',
       updatedAt: '2026-12-15T19:55:00.000Z',
+    },
+    {
+      key: 'cloud_production',
+      zone: 'Cloud',
+      status: 'planned',
+      note: 'Future hosted SaaS',
+      updatedBy: 'gemini',
+      updatedAt: '2026-12-15T20:00:00.000Z',
     },
   ],
   updatedAt: '2026-12-15T20:00:00.000Z',
@@ -83,7 +99,7 @@ function mapDataFor(project: Project): MapData {
 }
 
 describe('Deployments graph Roadmap view', () => {
-  it('auto-registers in MAP_VIEWS and computes Local/Remote zones, 5 stages, and parity against Production', () => {
+  it('auto-registers in MAP_VIEWS, hides unconfigured stages, applies custom zone labels, and marks Cloud planned cleanly', () => {
     const view = MAP_VIEWS.find((v) => v.id === 'deployments');
     expect(view).toBeTruthy();
     expect(view?.label).toBe('Deployments');
@@ -99,35 +115,51 @@ describe('Deployments graph Roadmap view', () => {
     ).toBe(true);
 
     const layout = computeDeploymentsGraphLayout({ project: softwareProject });
-    expect(layout.zones.map((z) => z.scope)).toEqual(['local', 'remote']);
-    expect(layout.nodes).toHaveLength(5);
+    expect(layout.zones.map((z) => ({ scope: z.scope, label: z.label, isPlannedOnly: z.isPlannedOnly }))).toEqual([
+      { scope: 'local', label: 'Local', isPlannedOnly: false },
+      { scope: 'remote', label: 'Home Host', isPlannedOnly: false },
+      { scope: 'cloud', label: 'Cloud', isPlannedOnly: true },
+    ]);
+    // Only configured & planned stages appear (local_stage & remote_dev are hidden)
     expect(layout.nodes.map((n) => n.def.key)).toEqual([
       'local_dev',
-      'local_stage',
-      'remote_dev',
       'remote_stage',
       'remote_production',
+      'cloud_production',
+    ]);
+    expect(layout.availableToAdd.map((d) => d.key)).toEqual([
+      'local_stage',
+      'remote_dev',
+      'cloud_dev',
+      'cloud_stage',
     ]);
     expect(layout.nodes.find((n) => n.def.key === 'local_dev')?.drift).toBe('differs');
-    expect(layout.nodes.find((n) => n.def.key === 'local_stage')?.status).toBe('not_configured');
     expect(layout.nodes.find((n) => n.def.key === 'remote_stage')?.drift).toBe('in_sync');
     expect(layout.nodes.find((n) => n.def.key === 'remote_production')?.drift).toBe('baseline');
+    expect(layout.nodes.find((n) => n.def.key === 'remote_production')?.label).toBe('Home Host Production');
+    expect(layout.nodes.find((n) => n.def.key === 'cloud_production')?.drift).toBe('none');
     expect(layout.edges.find((e) => e.from === 'remote_stage' && e.to === 'remote_production')?.kind).toBe(
       'synced',
     );
+    expect(layout.edges.find((e) => e.from === 'remote_production' && e.to === 'cloud_production')?.kind).toBe(
+      'inactive',
+    );
     expect(layout.summary).toMatchObject({
-      configuredCount: 3,
+      activeCount: 3,
+      plannedCount: 1,
       healthyCount: 3,
       driftCount: 1,
-      remoteProbeCount: 2,
+      probeableCount: 2,
+      productionZoneLabel: 'Home Host',
       productionVersion: 'v0.3.0',
       productionSha: '3c84aac',
     });
   });
 
-  it('renders all 5 stage cards, edits inline via PATCH, validates HTTPS remote healthUrl, and probes remote health via POST', async () => {
+  it('renders only active/planned cards, supports adding/removing stages, renaming zones, HTTPS validation, and live probes', async () => {
     const patchCalls: Array<Record<string, unknown>> = [];
     const probeCalls: Array<Record<string, unknown>> = [];
+    let serverDeps = [...(softwareProject.deployments ?? [])];
 
     const wsData: WorkspaceData = {
       ...INITIAL_WORKSPACE,
@@ -140,7 +172,7 @@ describe('Deployments graph Roadmap view', () => {
         const url = String(input);
         if (url.includes('/api/projects/prj_deploy_ui/deployments/probe') && init?.method === 'POST') {
           probeCalls.push(JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>);
-          const updated = (softwareProject.deployments ?? []).map((d) =>
+          serverDeps = serverDeps.map((d) =>
             d.key === 'remote_stage'
               ? { ...d, status: 'healthy' as const, version: 'v0.4.0', commitSha: '999aaaa', checkedAt: '2026-12-15T20:10:00.000Z' }
               : d,
@@ -149,7 +181,7 @@ describe('Deployments graph Roadmap view', () => {
             new Response(
               JSON.stringify({
                 projectId: 'prj_deploy_ui',
-                deployments: updated,
+                deployments: serverDeps,
                 results: [
                   {
                     key: 'remote_stage',
@@ -167,21 +199,31 @@ describe('Deployments graph Roadmap view', () => {
         }
         if (url.includes('/api/projects/prj_deploy_ui/deployments') && init?.method === 'PATCH') {
           const body = JSON.parse(String(init.body ?? '{}')) as {
-            deployments: Array<{ key: string; version?: string; status?: string }>;
+            deployments: Array<{
+              key: Project['deployments'] extends Array<infer T> | undefined ? (T extends { key: infer K } ? K : never) : string;
+              zone?: string | null;
+              status?: string;
+              version?: string | null;
+              commitSha?: string | null;
+            }>;
           };
           patchCalls.push(body as unknown as Record<string, unknown>);
-          const next = [
-            ...(softwareProject.deployments ?? []),
-            {
-              key: 'local_stage',
-              status: 'healthy',
-              version: 'v0.4.0-rc1',
-              commitSha: '888bbbb',
+          const byKey = new Map(serverDeps.map((d) => [d.key, d]));
+          for (const u of body.deployments) {
+            const prev = byKey.get(u.key as typeof serverDeps[number]['key']);
+            const nextZone = u.zone === null ? undefined : (u.zone ?? prev?.zone);
+            byKey.set(u.key as typeof serverDeps[number]['key'], {
+              ...(prev ?? { key: u.key, status: 'unknown', updatedAt: '2026-12-15T20:05:00.000Z' }),
+              ...(nextZone ? { zone: nextZone } : {}),
+              ...(u.status ? { status: u.status } : {}),
+              ...(u.version ? { version: u.version } : {}),
+              ...(u.commitSha ? { commitSha: u.commitSha } : {}),
               updatedAt: '2026-12-15T20:05:00.000Z',
-            },
-          ];
+            } as typeof serverDeps[number]);
+          }
+          serverDeps = [...byKey.values()];
           return Promise.resolve(
-            new Response(JSON.stringify({ projectId: 'prj_deploy_ui', deployments: next }), { status: 200 }),
+            new Response(JSON.stringify({ projectId: 'prj_deploy_ui', deployments: serverDeps }), { status: 200 }),
           );
         }
         if (url.includes('/api/workspace')) {
@@ -208,19 +250,20 @@ describe('Deployments graph Roadmap view', () => {
     );
 
     expect(document.querySelector('[data-deployments-graph]')).toBeTruthy();
-    expect(document.querySelectorAll('[data-deployment-card]')).toHaveLength(5);
-    expect(document.querySelector('[data-deployment-card="local_dev"]')?.getAttribute('data-deployment-drift')).toBe(
-      'differs',
-    );
+    // Only the 4 active/planned cards render (local_stage & remote_dev are hidden)
+    expect(document.querySelectorAll('[data-deployment-card]')).toHaveLength(4);
+    expect(document.querySelector('[data-deployment-card="local_stage"]')).toBeNull();
+    expect(document.querySelector('[data-deployment-zone="remote"]')?.textContent).toContain('Home Host');
+    expect(document.querySelector('[data-deployment-zone="cloud"]')?.getAttribute('data-zone-planned')).toBe('true');
 
-    // Click Local Stage card -> opens inline editor and saves via PATCH
-    fireEvent.click(document.querySelector('[data-deployment-card="local_stage"]')!);
-    expect(document.querySelector('[data-deployment-panel="local_stage"]')).toBeTruthy();
-    fireEvent.change(document.querySelector('[data-dep-field="status"]')!, { target: { value: 'healthy' } });
-    fireEvent.change(document.querySelector('[data-dep-field="version"]')!, { target: { value: 'v0.4.0-rc1' } });
-    fireEvent.change(document.querySelector('[data-dep-field="commitSha"]')!, { target: { value: '888bbbb' } });
-    fireEvent.click(document.querySelector('[data-dep-save]')!);
+    // Add remote_dev via "+ Add stage" dropdown -> inherits custom zone "Home Host"
+    fireEvent.change(document.querySelector('[data-deployments-add-stage]')!, {
+      target: { value: 'remote_dev' },
+    });
     await waitFor(() => expect(patchCalls).toHaveLength(1));
+    expect(patchCalls[0]).toEqual({
+      deployments: [{ key: 'remote_dev', zone: 'Home Host', status: 'unknown', updatedBy: 'owner' }],
+    });
 
     // Clicking Remote Stage and entering insecure http:// health URL shows inline validation error
     fireEvent.click(document.querySelector('[data-deployment-card="remote_stage"]')!);
@@ -230,7 +273,7 @@ describe('Deployments graph Roadmap view', () => {
     fireEvent.click(document.querySelector('[data-dep-save]')!);
     expect(document.querySelector('[role="alert"]')?.textContent).toMatch(/https:\/\//i);
 
-    // Clicking Check remote health probes configured remote stages via POST
+    // Clicking Check health probes configured active stages via POST
     fireEvent.click(document.querySelector('[data-deployments-probe-all]')!);
     await waitFor(() => expect(probeCalls).toHaveLength(1));
 
@@ -240,13 +283,51 @@ describe('Deployments graph Roadmap view', () => {
     fireEvent.keyDown(noteField, { key: 'Escape' });
     expect(document.querySelector('[data-deployment-panel]')).toBeNull();
     expect(document.activeElement).toBe(document.querySelector('[data-deployment-card="remote_stage"]'));
+
+    // Removing a stage sets status: 'not_configured' and clears stale deployment metadata
+    fireEvent.click(document.querySelector('[data-deployment-card="cloud_production"]')!);
+    fireEvent.click(document.querySelector('[data-dep-remove]')!);
+    await waitFor(() => expect(patchCalls).toHaveLength(2));
+    expect(patchCalls[1]).toEqual({
+      deployments: [
+        {
+          key: 'cloud_production',
+          status: 'not_configured',
+          label: null,
+          version: null,
+          commitSha: null,
+          branch: null,
+          url: null,
+          healthUrl: null,
+          note: null,
+          probeNote: null,
+          deployedAt: null,
+          checkedAt: null,
+          updatedBy: 'owner',
+        },
+      ],
+    });
+    await waitFor(() => expect(document.querySelector('[data-deployment-panel]')).toBeNull());
   });
 
-  it('opens deployment-only projects on ProjectProgressPage instead of showing No tasks yet, and submits only dirty fields on Save', async () => {
+  it('opens deployment-only projects on ProjectProgressPage, submits only dirty fields, and propagates zone renames across the scope', async () => {
     const patchBodies: Array<Record<string, unknown>> = [];
     const wsData: WorkspaceData = {
       ...INITIAL_WORKSPACE,
-      projects: [softwareProject],
+      projects: [
+        {
+          ...softwareProject,
+          deployments: [
+            ...(softwareProject.deployments ?? []),
+            {
+              key: 'remote_dev',
+              zone: 'Home Host',
+              status: 'not_configured',
+              updatedAt: '2026-12-15T19:40:00.000Z',
+            },
+          ],
+        },
+      ],
       stages: [],
       items: [],
       documents: [],
@@ -289,7 +370,7 @@ describe('Deployments graph Roadmap view', () => {
     expect(document.querySelector('[data-project-empty]')).toBeNull();
     expect(document.querySelector('[data-deployments-graph]')).toBeTruthy();
 
-    // Edit ONLY note on remote_production -> PATCH must omit untouched version/commitSha/status
+    // Edit ONLY note on remote_production -> PATCH must omit untouched fields
     fireEvent.click(document.querySelector('[data-deployment-card="remote_production"]')!);
     fireEvent.change(document.querySelector('[data-dep-field="note"]')!, {
       target: { value: 'Release freeze until Monday' },
@@ -305,9 +386,53 @@ describe('Deployments graph Roadmap view', () => {
         },
       ],
     });
+
+    // Renaming Zone label updates every stored stage in the same scope atomically (including removed ones)
+    fireEvent.change(document.querySelector('[data-dep-field="zone"]')!, {
+      target: { value: 'Cluster A' },
+    });
+    fireEvent.click(document.querySelector('[data-dep-save]')!);
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    expect(patchBodies[1]).toEqual({
+      deployments: [
+        { key: 'remote_production', updatedBy: 'owner', zone: 'Cluster A' },
+        { key: 'remote_dev', zone: 'Cluster A', updatedBy: 'owner' },
+        { key: 'remote_stage', zone: 'Cluster A', updatedBy: 'owner' },
+      ],
+    });
   });
 
-  it('does not claim "All active stages in sync" when another configured stage has no version or SHA', () => {
+  it('renders an empty state when no active/planned stages exist and does not claim sync when a stage lacks version/SHA', () => {
+    const emptyProject: Project = {
+      ...softwareProject,
+      deployments: [{ key: 'local_stage', status: 'not_configured', updatedAt: '2026-12-15T20:00:00.000Z' }],
+    };
+    const emptyLayout = computeDeploymentsGraphLayout({ project: emptyProject });
+    expect(emptyLayout.nodes).toHaveLength(0);
+    expect(emptyLayout.zones).toHaveLength(0);
+    expect(emptyLayout.availableToAdd).toHaveLength(8);
+
+    const wsData: WorkspaceData = {
+      ...INITIAL_WORKSPACE,
+      projects: [emptyProject],
+    };
+    render(
+      <WorkspaceProvider initialData={wsData}>
+        <MemoryRouter initialEntries={['/projects/prj_deploy_ui?view=deployments']}>
+          <MapFrame
+            project={emptyProject}
+            stages={[]}
+            items={[]}
+            documents={[]}
+            decisions={[]}
+            files={[]}
+            view="deployments"
+          />
+        </MemoryRouter>
+      </WorkspaceProvider>,
+    );
+    expect(document.querySelector('[data-deployments-empty]')).toBeTruthy();
+
     const partialProject: Project = {
       ...softwareProject,
       deployments: [
@@ -326,7 +451,38 @@ describe('Deployments graph Roadmap view', () => {
       ],
     };
     const layout = computeDeploymentsGraphLayout({ project: partialProject });
-    expect(layout.summary.nonProdConfiguredCount).toBe(1);
+    expect(layout.summary.nonBaselineActiveCount).toBe(1);
     expect(layout.summary.inSyncCount).toBe(0);
+    expect(layout.summary.allActiveInSync).toBe(false);
+
+    // Version-only production baseline with conflicting SHAs upstream must never report global sync
+    const conflictingShaProject: Project = {
+      ...softwareProject,
+      deployments: [
+        {
+          key: 'local_dev',
+          status: 'healthy',
+          version: 'v0.3.0',
+          commitSha: 'aaaa111',
+          updatedAt: '2026-12-15T20:00:00.000Z',
+        },
+        {
+          key: 'remote_stage',
+          status: 'healthy',
+          version: 'v0.3.0',
+          commitSha: 'bbbb222',
+          updatedAt: '2026-12-15T20:00:00.000Z',
+        },
+        {
+          key: 'remote_production',
+          status: 'healthy',
+          version: 'v0.3.0',
+          updatedAt: '2026-12-15T20:00:00.000Z',
+        },
+      ],
+    };
+    const conflictLayout = computeDeploymentsGraphLayout({ project: conflictingShaProject });
+    expect(conflictLayout.edges.find((e) => e.from === 'local_dev' && e.to === 'remote_stage')?.kind).toBe('promote');
+    expect(conflictLayout.summary.allActiveInSync).toBe(false);
   });
 });

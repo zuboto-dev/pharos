@@ -6,12 +6,15 @@ export const DEPLOYMENT_STAGE_KEYS = [
   'remote_dev',
   'remote_stage',
   'remote_production',
+  'cloud_dev',
+  'cloud_stage',
+  'cloud_production',
 ] as const;
 
 export const DeploymentStageKeySchema = z.enum(DEPLOYMENT_STAGE_KEYS);
 export type DeploymentStageKey = z.infer<typeof DeploymentStageKeySchema>;
 
-export const DeploymentScopeSchema = z.enum(['local', 'remote']);
+export const DeploymentScopeSchema = z.enum(['local', 'remote', 'cloud']);
 export type DeploymentScope = z.infer<typeof DeploymentScopeSchema>;
 
 export const DeploymentStatusSchema = z.enum([
@@ -20,6 +23,7 @@ export const DeploymentStatusSchema = z.enum([
   'degraded',
   'down',
   'stopped',
+  'planned',
   'unknown',
   'not_configured',
 ]);
@@ -28,24 +32,40 @@ export type DeploymentStatus = z.infer<typeof DeploymentStatusSchema>;
 export interface DeploymentStageDef {
   key: DeploymentStageKey;
   scope: DeploymentScope;
+  defaultZoneLabel: string;
   shortLabel: string;
   label: string;
   order: number;
 }
 
 export const DEPLOYMENT_STAGE_DEFS: readonly DeploymentStageDef[] = [
-  { key: 'local_dev', scope: 'local', shortLabel: 'Dev', label: 'Local Dev', order: 0 },
-  { key: 'local_stage', scope: 'local', shortLabel: 'Stage', label: 'Local Stage', order: 1 },
-  { key: 'remote_dev', scope: 'remote', shortLabel: 'Dev', label: 'Remote Dev', order: 2 },
-  { key: 'remote_stage', scope: 'remote', shortLabel: 'Stage', label: 'Remote Stage', order: 3 },
+  { key: 'local_dev', scope: 'local', defaultZoneLabel: 'Local', shortLabel: 'Dev', label: 'Local Dev', order: 0 },
+  { key: 'local_stage', scope: 'local', defaultZoneLabel: 'Local', shortLabel: 'Stage', label: 'Local Stage', order: 1 },
+  { key: 'remote_dev', scope: 'remote', defaultZoneLabel: 'Remote', shortLabel: 'Dev', label: 'Remote Dev', order: 2 },
+  { key: 'remote_stage', scope: 'remote', defaultZoneLabel: 'Remote', shortLabel: 'Stage', label: 'Remote Stage', order: 3 },
   {
     key: 'remote_production',
     scope: 'remote',
+    defaultZoneLabel: 'Remote',
     shortLabel: 'Production',
-    label: 'Production',
+    label: 'Remote Production',
     order: 4,
   },
+  { key: 'cloud_dev', scope: 'cloud', defaultZoneLabel: 'Cloud', shortLabel: 'Dev', label: 'Cloud Dev', order: 5 },
+  { key: 'cloud_stage', scope: 'cloud', defaultZoneLabel: 'Cloud', shortLabel: 'Stage', label: 'Cloud Stage', order: 6 },
+  {
+    key: 'cloud_production',
+    scope: 'cloud',
+    defaultZoneLabel: 'Cloud',
+    shortLabel: 'Production',
+    label: 'Cloud Production',
+    order: 7,
+  },
 ] as const;
+
+export function isProbeableDeploymentScope(scope: DeploymentScope): boolean {
+  return scope === 'remote' || scope === 'cloud';
+}
 
 const DEPLOYMENT_STAGE_DEF_BY_KEY = new Map<DeploymentStageKey, DeploymentStageDef>(
   DEPLOYMENT_STAGE_DEFS.map((d) => [d.key, d]),
@@ -110,6 +130,7 @@ const SafeDeploymentUrlSchema = z
 
 export const DeploymentEnvironmentSchema = z.object({
   key: DeploymentStageKeySchema,
+  zone: z.string().trim().min(1).max(40).optional(),
   label: z.string().trim().min(1).max(60).optional(),
   status: DeploymentStatusSchema,
   version: z.string().trim().min(1).max(60).optional(),
@@ -128,6 +149,7 @@ export type DeploymentEnvironment = z.infer<typeof DeploymentEnvironmentSchema>;
 
 export const UpsertDeploymentEnvironmentInputSchema = z.object({
   key: DeploymentStageKeySchema,
+  zone: z.string().trim().min(1).max(40).nullable().optional(),
   label: z.string().trim().min(1).max(60).nullable().optional(),
   status: DeploymentStatusSchema.optional(),
   version: z.string().trim().min(1).max(60).nullable().optional(),
@@ -145,14 +167,14 @@ export type UpsertDeploymentEnvironmentInput = z.infer<typeof UpsertDeploymentEn
 
 export const PatchProjectDeploymentsInputSchema = z
   .object({
-    deployments: z.array(UpsertDeploymentEnvironmentInputSchema).min(1).max(5),
+    deployments: z.array(UpsertDeploymentEnvironmentInputSchema).min(1).max(8),
   })
   .strict();
 export type PatchProjectDeploymentsInput = z.infer<typeof PatchProjectDeploymentsInputSchema>;
 
 export const ProbeProjectDeploymentsInputSchema = z
   .object({
-    keys: z.array(DeploymentStageKeySchema).min(1).max(5).optional(),
+    keys: z.array(DeploymentStageKeySchema).min(1).max(8).optional(),
   })
   .strict();
 export type ProbeProjectDeploymentsInput = z.infer<typeof ProbeProjectDeploymentsInputSchema>;
@@ -183,7 +205,14 @@ export function compareDeploymentParity(
   reference: Pick<DeploymentEnvironment, 'version' | 'commitSha' | 'status'> | null | undefined,
 ): DeploymentDriftState {
   if (!reference) return 'none';
-  if (stage.status === 'not_configured' || reference.status === 'not_configured') return 'none';
+  if (
+    stage.status === 'not_configured' ||
+    stage.status === 'planned' ||
+    reference.status === 'not_configured' ||
+    reference.status === 'planned'
+  ) {
+    return 'none';
+  }
   const aSha = stage.commitSha?.trim().toLowerCase() || '';
   const bSha = reference.commitSha?.trim().toLowerCase() || '';
   const aVer = stage.version?.trim().toLowerCase() || '';
@@ -197,8 +226,8 @@ export function compareDeploymentParity(
 }
 
 /**
- * Normalizes a project's stored deployment environments into canonical 5-stage pipeline order
- * (`local_dev`, `local_stage`, `remote_dev`, `remote_stage`, `remote_production`),
+ * Normalizes a project's stored deployment environments into canonical pipeline order
+ * (`local_dev`..`local_stage`, `remote_dev`..`remote_production`, `cloud_dev`..`cloud_production`),
  * deduplicating by `key` (last write wins).
  */
 export function normalizeProjectDeployments(

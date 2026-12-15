@@ -23,6 +23,7 @@ import {
   extractReportSectionTitles,
   FrictionEventInputSchema,
   getDeploymentStageDef,
+  isProbeableDeploymentScope,
   hashReportHtml,
   isValidIanaTimeZone,
   MCP_TOOL_NAMES,
@@ -2046,7 +2047,13 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const requestedKeys: DeploymentStageKey[] = parsed.keys
         ? [...new Set(parsed.keys)]
         : currentDeps
-            .filter((d) => getDeploymentStageDef(d.key).scope === 'remote' && Boolean(d.healthUrl))
+            .filter(
+              (d) =>
+                d.status !== 'not_configured' &&
+                d.status !== 'planned' &&
+                isProbeableDeploymentScope(getDeploymentStageDef(d.key).scope) &&
+                Boolean(d.healthUrl),
+            )
             .map((d) => d.key);
 
       const probeFn = options.probeDeploymentHealth ?? probeDeploymentHealthUrl;
@@ -2057,7 +2064,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       for (const key of requestedKeys) {
         const def = getDeploymentStageDef(key);
         const existing = byKey.get(key);
-        if (def.scope !== 'remote') {
+        if (!isProbeableDeploymentScope(def.scope)) {
           results.push({
             key,
             ok: false,
@@ -2068,7 +2075,18 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           });
           continue;
         }
-        if (!existing?.healthUrl) {
+        if (!existing || existing.status === 'not_configured' || existing.status === 'planned') {
+          results.push({
+            key,
+            ok: false,
+            skipped: true,
+            status: existing?.status ?? 'not_configured',
+            note: existing?.status === 'planned' ? 'Stage is planned for the future' : 'Stage is not configured',
+            checkedAt: now,
+          });
+          continue;
+        }
+        if (!existing.healthUrl) {
           results.push({
             key,
             ok: false,

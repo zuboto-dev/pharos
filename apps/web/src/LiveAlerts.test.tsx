@@ -256,7 +256,7 @@ describe('detectWorkspaceAlerts (pure diff engine)', () => {
 
     expect(
       sanitizeAlertText(
-        'Check report:doc_1, task:itm_ms_1, bare `doc_unknown_9`, and https://pharos.int.zuboto.com/projects/prj_alpha/docs/doc_1?rev=2',
+        'Check report:doc_1, task:itm_ms_1, bare `doc_unknown_9`, and https://pharos.example.com/projects/prj_alpha/docs/doc_1?rev=2',
         lookup,
         200,
       ),

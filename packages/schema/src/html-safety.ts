@@ -6,7 +6,7 @@ import {
 import {
   extractExecutableScriptBodies,
   extractReportReferences,
-  stripCommentsAndInertHtml,
+  hasLiveOnclickOpenFile,
   stripJsCommentsPreservingStrings,
 } from './connections.js';
 import {
@@ -710,11 +710,7 @@ export function lintVisualReportHtml(
   const hasOpenFileInScript = extractExecutableScriptBodies(withoutInjected).some((code) =>
     /\bpharos\.openFile\s*\(/i.test(stripJsCommentsPreservingStrings(code)),
   );
-  const liveBodyWithoutCommentsOrInert = stripCommentsAndInertHtml(body);
-  const hasOpenFileInAttr =
-    /<[a-zA-Z][a-zA-Z0-9:-]*\b[^>]*\bonclick\s*=\s*(?:"[^"]*\bpharos\.openFile\s*\([^"]*"|'[^']*\bpharos\.openFile\s*\([^']*'|[^\s"'=<>`]*\bpharos\.openFile\s*\([^\s"'=<>`]*)/i.test(
-      liveBodyWithoutCommentsOrInert,
-    );
+  const hasOpenFileInAttr = hasLiveOnclickOpenFile(body);
   const hasSourceLinks = extractedRefs.fileIds.length > 0 || hasOpenFileInScript || hasOpenFileInAttr;
 
   const firstVisualIdx = body.search(

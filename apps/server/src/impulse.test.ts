@@ -202,6 +202,22 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(viaMultiHop.source).toBe('path');
     expect(viaMultiHop.version).toBe('1.9.0');
     expect(viaMultiHop.rootDir).toBe(customTarget);
+
+    // Symlinked wrapper script pointing into another prefix's bin/ discovers that prefix's lib/node_modules/impulse-video
+    const remotePrefix = makeTempDir('pharos-remote-prefix-');
+    mkdirSync(join(remotePrefix, 'bin'), { recursive: true });
+    const remoteWrapper = join(remotePrefix, 'bin', 'impulse');
+    writeFileSync(remoteWrapper, '#!/bin/sh\n', 'utf8');
+    createFakeImpulseRepo(join(remotePrefix, 'lib', 'node_modules', 'impulse-video'), '1.8.0');
+    rmSync(join(unixPrefix, 'bin', 'impulse'), { force: true });
+    symlinkSync(remoteWrapper, join(unixPrefix, 'bin', 'impulse'));
+    const viaSymlinkedWrapper = resolveImpulseInstallation({
+      pharosRoot: isolatedRoot,
+      cwd: isolatedRoot,
+      env: { PATH: join(unixPrefix, 'bin') },
+    });
+    expect(viaSymlinkedWrapper.source).toBe('path');
+    expect(viaSymlinkedWrapper.version).toBe('1.8.0');
   });
 
   it('follows symlinked package-manager upgrades without re-syncing and allows uninstall with stale PHAROS_IMPULSE_DIR', () => {
@@ -253,10 +269,11 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
       'utf8',
     );
     writeFileSync(join(symlinkedSkillRepo, 'bin', 'impulse.mjs'), '#!/usr/bin/env node\n', 'utf8');
-    // Put real skill inside symlinkedSkillRepo and symlink through a wrapper dir so confinement passes
+    // Put real skill inside symlinkedSkillRepo (including an empty subdir) so manifest `dirs` is exercised
     const realSkillDir = join(symlinkedSkillRepo, 'skills', 'real-impulse-skill');
-    mkdirSync(realSkillDir, { recursive: true });
+    mkdirSync(join(realSkillDir, 'empty-assets'), { recursive: true });
     writeFileSync(join(realSkillDir, 'SKILL.md'), '# Dereferenced Skill\n', 'utf8');
+    writeFileSync(join(realSkillDir, 'EXTRA.md'), '# Extra tracked file\n', 'utf8');
     symlinkSync(realSkillDir, join(symlinkedSkillRepo, 'skills', 'impulse-pharos-video'), 'dir');
 
     syncImpulseSkill({
@@ -268,7 +285,19 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(lstatSync(copiedTarget).isSymbolicLink()).toBe(false);
     expect(lstatSync(copiedTarget).isDirectory()).toBe(true);
     expect(existsSync(join(copiedTarget, '.pharos-impulse-managed'))).toBe(true);
+    expect(existsSync(join(copiedTarget, 'empty-assets'))).toBe(true);
     expect(existsSync(join(realSkillDir, '.pharos-impulse-managed'))).toBe(false);
+
+    // Deleting a manifest-tracked file marks the managed copy modified and preserves it
+    const extraCopy = join(copiedTarget, 'EXTRA.md');
+    rmSync(extraCopy, { force: true });
+    const preservedOnDelete = syncImpulseSkill({
+      impulseDir: symlinkedSkillRepo,
+      userHome: copyHome,
+      uninstall: true,
+    });
+    expect(preservedOnDelete.actions.find((a) => a.path === copiedTarget)?.action).toBe('preserve');
+    writeFileSync(extraCopy, '# Extra tracked file\n', 'utf8');
 
     // Adding a custom user file inside a managed copy prevents deletion on update AND uninstall
     const userNote = join(copiedTarget, 'USER-NOTES.md');
@@ -383,12 +412,26 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(readFileSync(join(customDir, 'SKILL.md'), 'utf8')).toContain('My custom user skill');
     expect(lstatSync(sharedLink).isSymbolicLink()).toBe(true);
 
-    const preservedUninstall = syncImpulseSkill({
+    // Unrelated package (non-impulse-video name) with matching skills/impulse-pharos-video path is ALSO preserved
+    const otherPkg = makeTempDir('other-cli-pkg-');
+    mkdirSync(join(otherPkg, 'bin'), { recursive: true });
+    mkdirSync(join(otherPkg, 'skills', 'impulse-pharos-video'), { recursive: true });
+    writeFileSync(
+      join(otherPkg, 'package.json'),
+      JSON.stringify({ name: 'other-video-cli', version: '1.0.0', bin: { other: './bin/cli.mjs' } }),
+      'utf8',
+    );
+    writeFileSync(join(otherPkg, 'bin', 'cli.mjs'), '#!/usr/bin/env node\n', 'utf8');
+    writeFileSync(join(otherPkg, 'skills', 'impulse-pharos-video', 'SKILL.md'), '# Other CLI\n', 'utf8');
+    rmSync(sharedLink, { force: true });
+    symlinkSync(join(otherPkg, 'skills', 'impulse-pharos-video'), sharedLink, 'dir');
+
+    const preservedOtherPkg = syncImpulseSkill({
       impulseDir: impulseRepo,
       userHome: fakeHome,
       uninstall: true,
     });
-    expect(preservedUninstall.actions.every((a) => a.action === 'preserve')).toBe(true);
+    expect(preservedOtherPkg.actions.find((a) => a.path === sharedLink)?.action).toBe('preserve');
     expect(lstatSync(sharedLink).isSymbolicLink()).toBe(true);
   });
 
@@ -460,11 +503,13 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
       {
         css: '.x{}',
         markup: '<div></div>',
-        script: 'const doc = \'{"audioSrc":"./example.mp3"}\'; const cfg = {"audioSrc":"./live.mp3"};',
+        script:
+          'const doc = `outer ${`inner`} {"audioSrc":"./nested-example.mp3"}`; const doc2 = \'{"audioSrc":"./example.mp3"}\'; const cfg = {"audioSrc":"./live.mp3"};',
       },
       { audioFileId: 'file_imp_audio' },
     );
-    expect(patchedFallback.script).toContain('const doc = \'{"audioSrc":"./example.mp3"}\';');
+    expect(patchedFallback.script).toContain('{"audioSrc":"./nested-example.mp3"}');
+    expect(patchedFallback.script).toContain('const doc2 = \'{"audioSrc":"./example.mp3"}\';');
     expect(patchedFallback.script).toContain('const cfg = {"audioSrc":"/api/files/file_imp_audio/content"};');
 
     // Empty audioFileId / posterFileId and invalid assetFileIds fail loudly instead of bypassing validation

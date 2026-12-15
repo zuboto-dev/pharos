@@ -303,6 +303,14 @@ export const UpsertStageInputSchema = z.object({
   status: StageStatusSchema,
   summary: z.string().trim().min(1),
   targetDate: z.string().optional(),
+  version: z
+    .string()
+    .trim()
+    .min(1)
+    .max(40)
+    .nullable()
+    .optional()
+    .describe('Optional release/version label for this stage (e.g. "v0.3", "v0.4", "v1.0"); null clears it'),
 });
 
 export const ItemClaimInputSchema = z.object({

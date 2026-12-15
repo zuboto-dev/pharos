@@ -41,6 +41,8 @@ import {
   resolveProjectIcon,
   validateFileLocation,
   validateVisualReportHtml,
+  resolveStageVersion,
+  UpsertStageInputSchema,
   withPharosFrameStyle,
   type AttachedFile,
   type Item,
@@ -1891,6 +1893,90 @@ describe('@pharos/schema', () => {
         kind: 'findbox_abandon',
         routeKind: 'inbox',
         query: 'must fail',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('resolves explicit stage versions and conservatively detects versions from existing stage titles', () => {
+    expect(resolveStageVersion({ title: 'M6 · v0.4 Roadmap', version: 'v0.4-rc1' })).toEqual({
+      label: 'v0.4-rc1',
+      source: 'explicit',
+    });
+    expect(resolveStageVersion({ title: 'M6 · v0.4 Roadmap' })).toEqual({
+      label: 'v0.4',
+      source: 'inferred',
+    });
+    expect(resolveStageVersion({ title: 'Gaps from the v1 review' })).toEqual({
+      label: 'v1',
+      source: 'inferred',
+    });
+    expect(resolveStageVersion({ title: 'Release 2.1 Rollout' })).toEqual({
+      label: 'v2.1',
+      source: 'inferred',
+    });
+    expect(resolveStageVersion({ title: 'Ship 1.2.0-beta.1' })).toEqual({
+      label: 'v1.2.0-beta.1',
+      source: 'inferred',
+    });
+    expect(resolveStageVersion({ title: 'V0.4 · (v2.0-rc.1) [notes]' })).toEqual({
+      label: 'v0.4',
+      source: 'inferred',
+    });
+    expect(resolveStageVersion({ title: 'Wrapped (v2.0-rc.1)' })).toEqual({
+      label: 'v2.0-rc.1',
+      source: 'inferred',
+    });
+    expect(resolveStageVersion({ title: 'Explicit wins', version: '  v3.0  ' })).toEqual({
+      label: 'v3.0',
+      source: 'explicit',
+    });
+    // Must not false-positive on milestone numbers, phases, hyphenated or dotted dates, plain decimals, or long strings
+    expect(resolveStageVersion({ title: 'M1 · Prototype' })).toBeNull();
+    expect(resolveStageVersion({ title: 'Phase 2 · 2026-12-15 Launch' })).toBeNull();
+    expect(resolveStageVersion({ title: 'Phase 2 · 2026.12.15 Launch' })).toBeNull();
+    expect(resolveStageVersion({ title: 'Cutover 15.12.2026 final' })).toBeNull();
+    expect(resolveStageVersion({ title: 'Cutover 12.15.2026 final' })).toBeNull();
+    expect(resolveStageVersion({ title: '1.5x throughput target' })).toBeNull();
+    expect(resolveStageVersion({ title: 'a'.repeat(500) })).toBeNull();
+
+    expect(
+      UpsertStageInputSchema.safeParse({
+        id: 'stg_1',
+        title: 'M1',
+        order: 0,
+        status: 'done',
+        summary: 'Done',
+        version: 'v'.repeat(40),
+      }).success,
+    ).toBe(true);
+    expect(
+      UpsertStageInputSchema.safeParse({
+        id: 'stg_1',
+        title: 'M1',
+        order: 0,
+        status: 'done',
+        summary: 'Done',
+        version: 'v'.repeat(41),
+      }).success,
+    ).toBe(false);
+    expect(
+      UpsertStageInputSchema.safeParse({
+        id: 'stg_1',
+        title: 'M1',
+        order: 0,
+        status: 'done',
+        summary: 'Done',
+        version: null,
+      }).success,
+    ).toBe(true);
+    expect(
+      UpsertStageInputSchema.safeParse({
+        id: 'stg_1',
+        title: 'M1',
+        order: 0,
+        status: 'done',
+        summary: 'Done',
+        version: '   ',
       }).success,
     ).toBe(false);
   });

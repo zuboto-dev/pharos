@@ -397,6 +397,7 @@ interface RawStageRow {
   status: string;
   summary: string;
   target_date: string | null;
+  version: string | null;
 }
 
 interface RawItemRow {
@@ -600,7 +601,8 @@ export class PharosStore implements PharosStorePort {
         sort_order INTEGER NOT NULL,
         status TEXT NOT NULL,
         summary TEXT NOT NULL,
-        target_date TEXT
+        target_date TEXT,
+        version TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_stages_project ON stages(project_id, sort_order);
 
@@ -768,6 +770,7 @@ export class PharosStore implements PharosStorePort {
     ensureColumn('projects', 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('projects', 'section_name', 'TEXT');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_projects_parent ON projects(parent_project_id)');
+    ensureColumn('stages', 'version', 'TEXT');
     ensureColumn('items', 'done_when', 'TEXT');
     ensureColumn('items', 'claimed_by', 'TEXT');
     ensureColumn('items', 'claimed_at', 'TEXT');
@@ -924,6 +927,7 @@ export class PharosStore implements PharosStorePort {
       status: row.status as Stage['status'],
       summary: row.summary,
       ...(row.target_date ? { targetDate: row.target_date } : {}),
+      ...(row.version ? { version: row.version } : {}),
     };
   }
 
@@ -1412,8 +1416,8 @@ export class PharosStore implements PharosStorePort {
       }
 
       const insStage = this.db.prepare(`
-        INSERT INTO stages (id, project_id, title, sort_order, status, summary, target_date)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO stages (id, project_id, title, sort_order, status, summary, target_date, version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const s of data.stages) {
         insStage.run(
@@ -1424,6 +1428,7 @@ export class PharosStore implements PharosStorePort {
           s.status,
           s.summary,
           s.targetDate ?? null,
+          s.version ?? null,
         );
       }
 
@@ -2523,21 +2528,31 @@ export class PharosStore implements PharosStorePort {
       if (input.stages) {
         const findStage = this.db.prepare('SELECT * FROM stages WHERE id = ?');
         const stmt = this.db.prepare(`
-          INSERT INTO stages (id, project_id, title, sort_order, status, summary, target_date)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO stages (id, project_id, title, sort_order, status, summary, target_date, version)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             sort_order = excluded.sort_order,
             status = excluded.status,
             summary = excluded.summary,
-            target_date = excluded.target_date
+            target_date = excluded.target_date,
+            version = excluded.version
         `);
         for (const s of input.stages) {
           const stageId = s.id ?? makeId('stg');
           const prevStage = s.id ? (findStage.get(s.id) as RawStageRow | undefined) : undefined;
+          if (prevStage && prevStage.project_id !== projectId) {
+            throw new PharosStoreError(`Stage "${stageId}" belongs to a different project`, 409);
+          }
           const targetDate =
             s.targetDate !== undefined ? s.targetDate : (prevStage?.target_date ?? null);
-          stmt.run(stageId, projectId, s.title, s.order, s.status, s.summary, targetDate);
+          const version =
+            s.version === null
+              ? null
+              : s.version !== undefined
+                ? s.version
+                : (prevStage?.version ?? null);
+          stmt.run(stageId, projectId, s.title, s.order, s.status, s.summary, targetDate, version);
           upsertedStageIds.push(stageId);
           if (s.status === 'active' && !autoActiveStageId) {
             autoActiveStageId = stageId;

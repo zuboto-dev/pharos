@@ -119,6 +119,7 @@ export const StageSchema = z.object({
   status: StageStatusSchema,
   summary: z.string().min(1),
   targetDate: z.string().optional(),
+  version: z.string().trim().min(1).max(40).optional(),
 });
 export type Stage = z.infer<typeof StageSchema>;
 

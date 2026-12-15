@@ -198,6 +198,10 @@ export function useMapCamera(opts: {
   const onPointerUp = () => {
     dragRef.current.active = false;
   };
+  const onPointerCancel = () => {
+    dragRef.current.active = false;
+    dragRef.current.moved = false;
+  };
   const takeClick = () => {
     if (dragRef.current.moved) {
       dragRef.current.moved = false;
@@ -240,7 +244,7 @@ export function useMapCamera(opts: {
     zoomStep,
     reset,
     dragged: () => dragRef.current.moved,
-    pointer: { onPointerDown, onPointerMove, onPointerUp, onPointerCancel: onPointerUp },
+    pointer: { onPointerDown, onPointerMove, onPointerUp, onPointerCancel },
     onKey,
     takeClick,
   };

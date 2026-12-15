@@ -447,4 +447,173 @@ describe('Multi-agent review inbox, stale-claim release, and zero-side-file stat
     expect(formatWorkspaceStatus(emptyStatus)).toContain('No local events recorded yet (7d)');
     expect(readdirSync(emptyHome)).toEqual([]);
   });
+
+  it('persists optional stage.version across SQLite reopens, preserves on partial updates, and clears on null', async () => {
+    const home = makeTempHome('pharos-stage-version-');
+    const store = new PharosStore(home);
+    try {
+      store.upsertProgress({
+        project: { id: 'prj_ver', name: 'Versioned Project', summary: 'Stage version test' },
+        stages: [
+          {
+            id: 'stg_v1',
+            title: 'M1 · Foundation',
+            order: 0,
+            status: 'done',
+            summary: 'Initial release',
+            version: 'v0.1',
+          },
+          {
+            id: 'stg_v2',
+            title: 'M2 · v0.2 Beta',
+            order: 1,
+            status: 'active',
+            summary: 'No explicit version',
+          },
+        ],
+      });
+
+      expect(store.getWorkspace().stages.find((s) => s.id === 'stg_v1')?.version).toBe('v0.1');
+      expect(store.getWorkspace().stages.find((s) => s.id === 'stg_v2')?.version).toBeUndefined();
+
+      // Partial update omitting `version` preserves existing version (gap_20)
+      store.upsertProgress({
+        project: { id: 'prj_ver' },
+        stages: [
+          {
+            id: 'stg_v1',
+            title: 'M1 · Foundation (updated)',
+            order: 0,
+            status: 'done',
+            summary: 'Updated summary',
+          },
+        ],
+      });
+      expect(store.getWorkspace().stages.find((s) => s.id === 'stg_v1')?.version).toBe('v0.1');
+
+      // Setting `version: null` explicitly clears it
+      store.upsertProgress({
+        project: { id: 'prj_ver' },
+        stages: [
+          {
+            id: 'stg_v1',
+            title: 'M1 · Foundation (updated)',
+            order: 0,
+            status: 'done',
+            summary: 'Cleared version',
+            version: null,
+          },
+        ],
+      });
+      expect(store.getWorkspace().stages.find((s) => s.id === 'stg_v1')?.version).toBeUndefined();
+
+      // Set version on stg_v2 and verify persistence across SQLite reopen
+      store.upsertProgress({
+        project: { id: 'prj_ver' },
+        stages: [
+          {
+            id: 'stg_v2',
+            title: 'M2 · v0.2 Beta',
+            order: 1,
+            status: 'active',
+            summary: 'Tagged release',
+            version: 'v0.2-beta',
+          },
+        ],
+      });
+    } finally {
+      store.close();
+    }
+
+    const reopened = new PharosStore(home);
+    try {
+      expect(reopened.getWorkspace().stages.find((s) => s.id === 'stg_v1')?.version).toBeUndefined();
+      expect(reopened.getWorkspace().stages.find((s) => s.id === 'stg_v2')?.version).toBe(
+        'v0.2-beta',
+      );
+      // getProjectSnapshot propagates stage.version cleanly
+      const snap = reopened.getProjectSnapshot('prj_ver');
+      expect(snap.stages.find((s) => s.id === 'stg_v2')?.version).toBe('v0.2-beta');
+
+      // Cross-project stage-ID collision throws 409 and rolls back the entire transaction
+      reopened.upsertProgress({
+        project: { id: 'prj_other', name: 'Other Project', summary: 'Isolation test' },
+      });
+      expect(() =>
+        reopened.upsertProgress({
+          project: { id: 'prj_other' },
+          stages: [
+            {
+              id: 'stg_other_new',
+              title: 'Should roll back',
+              order: 0,
+              status: 'active',
+              summary: 'Must not persist',
+              version: 'v9.9',
+            },
+            {
+              id: 'stg_v2',
+              title: 'Collision attempt',
+              order: 1,
+              status: 'done',
+              summary: 'Belongs to prj_ver',
+              version: 'v0.0-hijack',
+            },
+          ],
+        }),
+      ).toThrow(/belongs to a different project/i);
+
+      // Original stage untouched AND sibling stage rolled back
+      expect(reopened.getWorkspace().stages.find((s) => s.id === 'stg_v2')?.version).toBe(
+        'v0.2-beta',
+      );
+      expect(reopened.getWorkspace().stages.find((s) => s.id === 'stg_other_new')).toBeUndefined();
+    } finally {
+      reopened.close();
+    }
+
+    // Legacy database created without `stages.version` column migrates seamlessly on open
+    const legacyHome = makeTempHome('pharos-stage-ver-legacy-');
+    const { DatabaseSync } = await import('node:sqlite');
+    const legacyDb = new DatabaseSync(join(legacyHome, 'pharos.db'));
+    legacyDb.exec(`
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE,
+        category TEXT NOT NULL, summary TEXT NOT NULL, goal TEXT NOT NULL,
+        status TEXT NOT NULL, accent TEXT NOT NULL, current_stage_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE stages (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
+        sort_order INTEGER NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL,
+        target_date TEXT
+      );
+      INSERT INTO projects (id, name, slug, category, summary, goal, status, accent, updated_at)
+      VALUES ('prj_leg', 'Legacy', 'legacy', 'Product', 'S', 'G', 'on_track', 'blue', '2026-12-01T00:00:00.000Z');
+      INSERT INTO stages (id, project_id, title, sort_order, status, summary)
+      VALUES ('stg_leg_1', 'prj_leg', 'M1 · v0.1', 0, 'done', 'Legacy stage');
+    `);
+    legacyDb.close();
+
+    const migrated = new PharosStore(legacyHome);
+    try {
+      expect(migrated.getWorkspace().stages[0]?.version).toBeUndefined();
+      migrated.upsertProgress({
+        project: { id: 'prj_leg' },
+        stages: [
+          {
+            id: 'stg_leg_1',
+            title: 'M1 · v0.1',
+            order: 0,
+            status: 'done',
+            summary: 'Legacy stage',
+            version: 'v0.1',
+          },
+        ],
+      });
+      expect(migrated.getWorkspace().stages[0]?.version).toBe('v0.1');
+    } finally {
+      migrated.close();
+    }
+  });
 });

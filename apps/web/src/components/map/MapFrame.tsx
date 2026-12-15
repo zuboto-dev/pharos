@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Check, CircleDot, CircleHelp, FileText, FunnelX, Maximize2, Minimize2, SlidersHorizontal, X } from 'lucide-react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
-import type { AttachedFile, Decision, Item, PharosDocument, Project, Stage } from '@pharos/schema';
+import { resolveStageVersion, type AttachedFile, type Decision, type Item, type PharosDocument, type Project, type Stage } from '@pharos/schema';
 import { PHASE_WORD } from '../Marks';
 import { MapInfoButton } from '../MarkLegends';
 import { STATUS_WORD, TaskDetails, TaskHeading, statusTone } from '../TaskDetails';
@@ -380,15 +380,38 @@ export function MapFrame({
       heading = <TaskHeading item={item} phaseTitle={stage?.title} />;
       content = <TaskDetails itemId={item.id} onSelectItem={(id) => openTaskInView(id)} />;
     } else if (selected.kind === 'stage') {
-      const stage = stages.find((s) => s.id === selected.id);
+      const stageIdx = stages.findIndex((s) => s.id === selected.id);
+      const stage = stageIdx >= 0 ? stages[stageIdx] : undefined;
       if (!stage) return null;
       const sItems = items.filter((i) => i.stageId === stage.id);
       const rel = stageRelated.get(stage.id);
+      const resolvedVer = resolveStageVersion(stage);
       heading = (
         <div className="min-w-0">
-          <div className="mb-1 text-small" style={{ color: 'var(--mute)' }}>
-            Phase {stage.order + 1} · {PHASE_WORD[stage.status]}
-            {stage.targetDate && <span className="tabular"> · {formatShortDate(stage.targetDate)}</span>}
+          <div className="mb-1 flex flex-wrap items-center gap-1.5 text-small" style={{ color: 'var(--mute)' }}>
+            <span>
+              Phase {stageIdx + 1} · {PHASE_WORD[stage.status]}
+              {stage.targetDate && <span className="tabular"> · {formatShortDate(stage.targetDate)}</span>}
+            </span>
+            {resolvedVer && (
+              <span
+                data-stage-panel-version={resolvedVer.label}
+                title={
+                  resolvedVer.source === 'explicit'
+                    ? `Version ${resolvedVer.label}`
+                    : `Version ${resolvedVer.label} (detected from stage title)`
+                }
+                className="tabular max-w-28 truncate rounded-ctl border px-1.5 py-0.5 text-small font-semibold"
+                style={{
+                  borderColor: 'var(--line-strong)',
+                  borderStyle: resolvedVer.source === 'inferred' ? 'dashed' : 'solid',
+                  color: 'var(--ink)',
+                  background: 'var(--surface-2)',
+                }}
+              >
+                {resolvedVer.label}
+              </span>
+            )}
           </div>
           <h3 className="text-lead font-bold leading-snug">{stage.title}</h3>
         </div>

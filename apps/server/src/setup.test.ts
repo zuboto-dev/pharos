@@ -2431,6 +2431,76 @@ describe('runSetupCommand', () => {
       ),
     ).toBe(false);
 
+    // 1c. Directory-only case rename round-trip (docs/a.md -> Docs/a.md -> docs/a.md) AND uninstall
+    //     when manifest casing (Docs/a.md) differs from on-disk casing (docs/a.md)
+    const dirCaseV1 = makeTempDir('pharos-dircase-v1-');
+    mkdirSync(join(dirCaseV1, 'docs'), { recursive: true });
+    writeFileSync(join(dirCaseV1, 'SKILL.md'), '# Skill v1\n');
+    writeFileSync(join(dirCaseV1, 'docs', 'a.md'), '# v1\n');
+
+    const dirCaseV2 = makeTempDir('pharos-dircase-v2-');
+    mkdirSync(join(dirCaseV2, 'Docs'), { recursive: true });
+    writeFileSync(join(dirCaseV2, 'SKILL.md'), '# Skill v2\n');
+    writeFileSync(join(dirCaseV2, 'Docs', 'a.md'), '# v2\n');
+
+    const dirCaseV3 = makeTempDir('pharos-dircase-v3-');
+    mkdirSync(join(dirCaseV3, 'docs'), { recursive: true });
+    writeFileSync(join(dirCaseV3, 'SKILL.md'), '# Skill v3\n');
+    writeFileSync(join(dirCaseV3, 'docs', 'a.md'), '# v3\n');
+
+    const dirCaseHome = makeTempDir('pharos-dircase-home-');
+    mkdirSync(join(dirCaseHome, '.claude'), { recursive: true });
+    runSetupCommand({ userHome: dirCaseHome, agents: ['claude'], skillSourceDir: dirCaseV1 });
+    // Upgrade 1: docs/a.md -> Docs/a.md (manifest now says Docs/a.md while disk may still be docs/)
+    runSetupCommand({ userHome: dirCaseHome, agents: ['claude'], skillSourceDir: dirCaseV2 });
+    const dirCaseSkillDir = join(dirCaseHome, '.claude', 'skills', 'pharos-reporter');
+    expect(readFileSync(join(dirCaseSkillDir, 'Docs', 'a.md'), 'utf8')).toBe('# v2\n');
+
+    // Dry-run uninstall when manifest says Docs/a.md must still predict 'remove' (exact on-disk canonical match)
+    const dirCaseDryUn = runSetupCommand({
+      userHome: dirCaseHome,
+      agents: ['claude'],
+      uninstall: true,
+      dryRun: true,
+    });
+    expect(dirCaseDryUn.actions.find((a) => a.path === dirCaseSkillDir)?.action).toBe('remove');
+
+    // Read-only parent (~/.claude/skills) must be rejected upfront BEFORE deleting managed files even when manifest casing differs from disk
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const skillsParent = join(dirCaseHome, '.claude', 'skills');
+      chmodSync(skillsParent, 0o555);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: dirCaseHome,
+            agents: ['claude'],
+            uninstall: true,
+          }),
+        ).toThrow(/EACCES|permission denied/i);
+        expect(existsSync(join(dirCaseSkillDir, 'Docs', 'a.md'))).toBe(true);
+        expect(existsSync(join(dirCaseSkillDir, '.pharos-managed'))).toBe(true);
+      } finally {
+        chmodSync(skillsParent, 0o755);
+      }
+    }
+
+    // Upgrade 2: Docs/a.md -> docs/a.md must update cleanly without skipping or deleting a.md during stale cleanup!
+    const roundTripRes = runSetupCommand({
+      userHome: dirCaseHome,
+      agents: ['claude'],
+      skillSourceDir: dirCaseV3,
+    });
+    expect(
+      roundTripRes.actions.some(
+        (a) => a.action === 'preserve' && a.detail.includes('untracked user file'),
+      ),
+    ).toBe(false);
+    expect(readFileSync(join(dirCaseSkillDir, 'docs', 'a.md'), 'utf8')).toBe('# v3\n');
+
+    // Live uninstall cleans up completely
+    runSetupCommand({ userHome: dirCaseHome, agents: ['claude'], uninstall: true });
+    expect(existsSync(dirCaseSkillDir)).toBe(false);
+
     // POSIX permission prevalidation regressions (non-root only)
     if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
       // 2. Read-only (0555) Claude hooks/ fails upfront on --no-hook AND --uninstall (dry-run & live) before mutating earlier clients

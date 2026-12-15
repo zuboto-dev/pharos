@@ -10,6 +10,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmdirSync,
   rmSync,
@@ -1201,6 +1202,15 @@ function isPharosManagedDir(dir: string, boundaryDir?: string): boolean {
   return lstatSync(marker).isFile();
 }
 
+function canonicalExistingPath(filePath: string): string | null {
+  try {
+    if (lstatSync(filePath).isSymbolicLink()) return null;
+    return realpathSync.native(filePath);
+  } catch {
+    return null;
+  }
+}
+
 function dirWouldBeEmptyAfterDeleting(
   dirPath: string,
   deletedPaths: ReadonlySet<string>,
@@ -1209,22 +1219,44 @@ function dirWouldBeEmptyAfterDeleting(
 ): boolean {
   assertNotSymlink(dirPath, boundaryDir);
   if (!pathExistsNoFollow(dirPath) || !lstatSync(dirPath).isDirectory()) return true;
-  for (const name of readdirSync(dirPath)) {
-    const child = resolve(dirPath, name);
-    const st = lstatSync(child);
-    if (st.isSymbolicLink()) {
-      // Untracked user symlinks are never deleted by live uninstall, so the directory is retained.
-      return false;
-    }
-    if (st.isDirectory()) {
-      // Only recurse into directories that live uninstall will actually prune; untracked dirs stay.
-      if (!prunableDirs.has(child)) return false;
-      if (!dirWouldBeEmptyAfterDeleting(child, deletedPaths, prunableDirs, boundaryDir)) return false;
-    } else if (!deletedPaths.has(child)) {
-      return false;
-    }
+  // Normalize planned paths to their real on-disk casing (without following symlinks)
+  // so case-insensitive filesystems match manifest casing against physical directory entries
+  // while distinct hard-linked filenames on case-sensitive filesystems remain distinct.
+  const canonicalDeleted = new Set<string>();
+  for (const p of deletedPaths) {
+    const canon = canonicalExistingPath(p);
+    if (canon !== null) canonicalDeleted.add(canon);
   }
-  return true;
+  const canonicalPrunable = new Set<string>();
+  for (const p of prunableDirs) {
+    const canon = canonicalExistingPath(p);
+    if (canon !== null) canonicalPrunable.add(canon);
+  }
+
+  const walk = (currentDir: string): boolean => {
+    assertNotSymlink(currentDir, boundaryDir);
+    if (!pathExistsNoFollow(currentDir) || !lstatSync(currentDir).isDirectory()) return true;
+    for (const name of readdirSync(currentDir)) {
+      const child = resolve(currentDir, name);
+      const st = lstatSync(child);
+      if (st.isSymbolicLink()) {
+        // Untracked user symlinks are never deleted by live uninstall, so the directory is retained.
+        return false;
+      }
+      const canonChild = canonicalExistingPath(child);
+      if (canonChild === null) return false;
+      if (st.isDirectory()) {
+        // Only recurse into directories that live uninstall will actually prune; untracked dirs stay.
+        if (!canonicalPrunable.has(canonChild)) return false;
+        if (!walk(child)) return false;
+      } else if (!canonicalDeleted.has(canonChild)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  return walk(dirPath);
 }
 
 function listRelativeSkillFiles(rootDir: string, currentDir = rootDir): string[] {
@@ -1575,16 +1607,21 @@ export function isCaseFoldedAlias(
     const relSeg = relParts[i]!;
     const prevSeg = prevParts[i]!;
     if (relSeg !== prevSeg) {
-      if (relSeg.toLowerCase() !== prevSeg.toLowerCase()) return false;
+      const segLower = relSeg.toLowerCase();
+      if (segLower !== prevSeg.toLowerCase()) return false;
       const entries = readdirSync(curDir);
-      // Distinct directory entries on case-sensitive filesystems (e.g. a user hardlink Guide.md -> guide.md)
-      // list BOTH names in readdirSync; a true case-folded alias lists only the existing prevSeg.
-      if (!entries.includes(prevSeg) || entries.includes(relSeg)) {
+      // On case-sensitive filesystems, distinct entries (e.g. a user hardlink Guide.md -> guide.md)
+      // produce >1 case-folded match in curDir; a true case-folded alias has exactly 1 physical entry
+      // regardless of whether disk casing currently matches prevSeg or relSeg.
+      const matchingEntries = entries.filter((entry) => entry.toLowerCase() === segLower);
+      if (matchingEntries.length !== 1) {
         return false;
       }
       sawDifference = true;
+      curDir = join(curDir, matchingEntries[0]!);
+    } else {
+      curDir = join(curDir, prevSeg);
     }
-    curDir = join(curDir, prevSeg);
   }
   return sawDifference;
 }

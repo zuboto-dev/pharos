@@ -5,6 +5,7 @@ import {
   constants as fsConstants,
   cpSync,
   existsSync,
+  fstatSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -973,41 +974,112 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         }
       };
       let claimedTarget = false;
-      const createdTargetFiles: Array<{ path: string; sha256: string | null }> = [];
+      const createdTargetFiles: Array<{
+        relPath: string;
+        sha256: string | null;
+        dev: number;
+        ino: number;
+      }> = [];
       const createdTargetDirs: string[] = [];
       const rollbackClaimedTarget = () => {
-        if (!claimedTarget) return;
-        for (let k = createdTargetFiles.length - 1; k >= 0; k -= 1) {
-          const entry = createdTargetFiles[k]!;
-          try {
-            const st = lstatSync(entry.path);
-            if (st.isSymbolicLink() || !st.isFile()) continue;
-            if (entry.sha256 !== null) {
-              const actualHash = createHash('sha256').update(readFileSync(entry.path)).digest('hex');
-              if (actualHash !== entry.sha256) continue;
-            }
-            unlinkSync(entry.path);
-          } catch {
-            // Best-effort rollback of files created by this install
-          }
-        }
-        for (let k = createdTargetDirs.length - 1; k >= 0; k -= 1) {
-          try {
-            rmdirSync(createdTargetDirs[k]!);
-          } catch {
-            // Leave directory intact if non-empty
-          }
-        }
+        if (!claimedTarget || !pathExistsNoFollow(target.path)) return;
+        const rollbackDir = join(
+          parentDir,
+          `.${basename(target.path)}.pharos-rb-${process.pid}-${randomBytes(6).toString('hex')}`,
+        );
         try {
-          rmdirSync(target.path);
+          // Atomically move claimed target off the live path BEFORE verifying inodes/hashes & unlinking.
+          renameSync(target.path, rollbackDir);
         } catch {
-          // Leave directory intact if concurrently populated
+          return;
+        }
+        let deletedAny = false;
+        try {
+          const expectedFiles = new Map(createdTargetFiles.map((entry) => [entry.relPath, entry]));
+          const expectedDirs = new Set(createdTargetDirs);
+          const snap = scanManagedCopyTree(rollbackDir);
+          let allOurs = snap.ok;
+          if (snap.ok) {
+            if (snap.dirs.some((d) => !expectedDirs.has(d))) allOurs = false;
+            for (const [relPath, actualHash] of Object.entries(snap.files)) {
+              const entry = expectedFiles.get(relPath);
+              if (!entry) {
+                allOurs = false;
+                break;
+              }
+              const st = lstatSync(join(rollbackDir, relPath));
+              if (
+                st.isSymbolicLink() ||
+                !st.isFile() ||
+                st.dev !== entry.dev ||
+                st.ino !== entry.ino ||
+                (entry.sha256 !== null && actualHash !== entry.sha256)
+              ) {
+                allOurs = false;
+                break;
+              }
+            }
+          }
+          // Check marker too if it was placed in rollbackDir
+          const markerPath = join(rollbackDir, IMPULSE_MANAGED_MARKER);
+          if (allOurs && pathExistsNoFollow(markerPath)) {
+            const entry = expectedFiles.get(IMPULSE_MANAGED_MARKER);
+            const st = lstatSync(markerPath);
+            if (
+              !entry ||
+              st.isSymbolicLink() ||
+              !st.isFile() ||
+              st.dev !== entry.dev ||
+              st.ino !== entry.ino ||
+              (entry.sha256 !== null &&
+                createHash('sha256').update(readFileSync(markerPath)).digest('hex') !== entry.sha256)
+            ) {
+              allOurs = false;
+            }
+          }
+          if (!allOurs) {
+            // Preserve user modifications by restoring the directory atomically.
+            renameSync(rollbackDir, target.path);
+            return;
+          }
+          for (let k = createdTargetFiles.length - 1; k >= 0; k -= 1) {
+            const p = join(rollbackDir, createdTargetFiles[k]!.relPath);
+            if (pathExistsNoFollow(p)) {
+              unlinkSync(p);
+              deletedAny = true;
+            }
+          }
+          for (let k = createdTargetDirs.length - 1; k >= 0; k -= 1) {
+            const p = join(rollbackDir, createdTargetDirs[k]!);
+            if (pathExistsNoFollow(p)) {
+              rmdirSync(p);
+              deletedAny = true;
+            }
+          }
+          rmdirSync(rollbackDir);
+          deletedAny = true;
+        } catch {
+          if (!deletedAny && !pathExistsNoFollow(target.path) && pathExistsNoFollow(rollbackDir)) {
+            try {
+              renameSync(rollbackDir, target.path);
+            } catch {
+              // Best-effort restore
+            }
+          }
         }
       };
-      const placeFileExclusively = (src: string, dest: string, expectedSha256: string) => {
+      const placeFileExclusively = (src: string, relPath: string, expectedSha256: string) => {
+        const dest = join(target.path, relPath);
         try {
+          // Record source inode before linkSync so destination inode matches atomically with zero race.
+          const srcStat = lstatSync(src);
           linkSync(src, dest);
-          createdTargetFiles.push({ path: dest, sha256: expectedSha256 });
+          createdTargetFiles.push({
+            relPath,
+            sha256: expectedSha256,
+            dev: srcStat.dev,
+            ino: srcStat.ino,
+          });
         } catch (linkErr) {
           const code = (linkErr as NodeJS.ErrnoException | undefined)?.code;
           if (code === 'EPERM' || code === 'ENOTSUP' || code === 'EXDEV') {
@@ -1018,7 +1090,13 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
               fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
               mode,
             );
-            const record: { path: string; sha256: string | null } = { path: dest, sha256: null };
+            const fst = fstatSync(fd);
+            const record: { relPath: string; sha256: string | null; dev: number; ino: number } = {
+              relPath,
+              sha256: null,
+              dev: fst.dev,
+              ino: fst.ino,
+            };
             createdTargetFiles.push(record);
             try {
               writeFileSync(fd, buf);
@@ -1074,16 +1152,15 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           (a, b) => a.split(sep).length - b.split(sep).length,
         );
         for (const relDir of dirsShallowFirst) {
-          const destDir = join(target.path, relDir);
-          mkdirSync(destDir);
-          createdTargetDirs.push(destDir);
+          mkdirSync(join(target.path, relDir));
+          createdTargetDirs.push(relDir);
         }
         for (const [relPath, expectedHash] of Object.entries(copiedTree.files)) {
-          placeFileExclusively(join(copyStagingDir, relPath), join(target.path, relPath), expectedHash);
+          placeFileExclusively(join(copyStagingDir, relPath), relPath, expectedHash);
         }
         placeFileExclusively(
           join(copyStagingDir, IMPULSE_MANAGED_MARKER),
-          join(target.path, IMPULSE_MANAGED_MARKER),
+          IMPULSE_MANAGED_MARKER,
           markerSha256,
         );
         cleanupCopyStaging();

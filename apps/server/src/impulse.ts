@@ -453,17 +453,16 @@ function isImpulseSkillSymlink(
       }
     }
     if (!pointsToImpulse && normalized.endsWith(`/skills/${IMPULSE_SKILL_NAME}`)) {
-      const candidateRoot = dirname(dirname(absTarget));
       if (real !== null) {
         const normalizedReal = real.replace(/\\/g, '/');
-        // Pass 'path' (not 'flag') so package.json "name" === "impulse-video" is strictly enforced.
+        // Always check canonical target when resolvable so lexical paths never override a conflicting realpath.
         pointsToImpulse =
-          inspectImpulseRoot(candidateRoot, 'path') !== null ||
-          (normalizedReal.endsWith(`/skills/${IMPULSE_SKILL_NAME}`) &&
-            inspectImpulseRoot(dirname(dirname(real)), 'path') !== null);
+          normalizedReal.endsWith(`/skills/${IMPULSE_SKILL_NAME}`) &&
+          inspectImpulseRoot(dirname(dirname(real)), 'path') !== null;
       } else {
         // Broken symlink (e.g. Impulse checkout moved/removed): only treat as Impulse-managed
         // if it targeted `<impulse|impulse-video>/skills/impulse-pharos-video`.
+        const candidateRoot = dirname(dirname(absTarget));
         const rootBase = basename(candidateRoot).toLowerCase();
         pointsToImpulse = rootBase === 'impulse' || rootBase === IMPULSE_PACKAGE_NAME;
       }
@@ -557,10 +556,10 @@ function inspectManagedImpulseCopyDir(dirPath: string): ManagedCopyInspection {
     const derivedDirSet = new Set<string>();
     for (const [rawRelPath, hash] of Object.entries(rawFiles)) {
       if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return { state: 'modified' };
-      // Legacy v1 manifests normalized separators to `/`; map back to native `sep` on Windows after validating segments.
+      // Legacy v1 manifests may use either `/` or native `sep` on Windows; accept both after validating segments.
       let relPath = rawRelPath;
-      if (isV1 && sep !== '/') {
-        if (!rawRelPath || rawRelPath.startsWith('/') || rawRelPath.includes('\\')) return { state: 'modified' };
+      if (isV1 && sep !== '/' && rawRelPath.includes('/') && !rawRelPath.includes('\\')) {
+        if (rawRelPath.startsWith('/')) return { state: 'modified' };
         const v1Parts = rawRelPath.split('/');
         if (!v1Parts.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..')) return { state: 'modified' };
         relPath = v1Parts.join(sep);
@@ -616,6 +615,7 @@ function removeCleanManagedImpulseCopyDir(dirPath: string): 'removed' | 'modifie
     `.${basename(dirPath)}.pharos-rm-${process.pid}-${randomBytes(6).toString('hex')}`,
   );
   renameSync(dirPath, stagingDir);
+  let deletedAny = false;
   try {
     const rechecked = inspectManagedImpulseCopyDir(stagingDir);
     if (rechecked.state !== 'clean') {
@@ -624,22 +624,27 @@ function removeCleanManagedImpulseCopyDir(dirPath: string): 'removed' | 'modifie
     }
     for (const relPath of Object.keys(rechecked.files)) {
       unlinkSync(join(stagingDir, relPath));
+      deletedAny = true;
     }
     const marker = join(stagingDir, IMPULSE_MANAGED_MARKER);
     if (pathExistsNoFollow(marker)) {
       const mst = lstatSync(marker);
       if (!mst.isSymbolicLink() && mst.isFile()) {
         unlinkSync(marker);
+        deletedAny = true;
       }
     }
     const dirsDeepestFirst = [...rechecked.dirs].sort((a, b) => b.split(sep).length - a.split(sep).length);
     for (const relDir of dirsDeepestFirst) {
       rmdirSync(join(stagingDir, relDir));
+      deletedAny = true;
     }
     rmdirSync(stagingDir);
+    deletedAny = true;
     return 'removed';
   } catch (err) {
-    if (!pathExistsNoFollow(dirPath) && pathExistsNoFollow(stagingDir)) {
+    // Only restore back to the live path if no files were deleted yet; never restore a half-deleted directory.
+    if (!deletedAny && !pathExistsNoFollow(dirPath) && pathExistsNoFollow(stagingDir)) {
       try {
         renameSync(stagingDir, dirPath);
       } catch {
@@ -977,18 +982,40 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           ) + '\n',
           'utf8',
         );
-        if (pathExistsNoFollow(target.path)) {
-          cleanupCopyStaging();
-          actions.push({
-            client: target.client,
-            action: 'preserve',
-            path: target.path,
-            target: null,
-            detail: 'preserved concurrently created skill directory',
-          });
-          continue;
+        // Atomically claim target.path with mkdirSync (fails with EEXIST even if an empty dir was created concurrently).
+        try {
+          mkdirSync(target.path);
+        } catch (mkdirErr) {
+          if ((mkdirErr as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') {
+            cleanupCopyStaging();
+            actions.push({
+              client: target.client,
+              action: 'preserve',
+              path: target.path,
+              target: null,
+              detail: 'preserved concurrently created skill directory',
+            });
+            continue;
+          }
+          throw mkdirErr;
         }
-        renameSync(copyStagingDir, target.path);
+        const dirsShallowFirst = copiedTree.ok
+          ? [...copiedTree.dirs].sort((a, b) => a.split(sep).length - b.split(sep).length)
+          : [];
+        for (const relDir of dirsShallowFirst) {
+          mkdirSync(join(target.path, relDir));
+        }
+        if (copiedTree.ok) {
+          for (const relPath of Object.keys(copiedTree.files)) {
+            renameSync(join(copyStagingDir, relPath), join(target.path, relPath));
+          }
+        }
+        renameSync(join(copyStagingDir, IMPULSE_MANAGED_MARKER), join(target.path, IMPULSE_MANAGED_MARKER));
+        const dirsDeepestFirst = [...dirsShallowFirst].reverse();
+        for (const relDir of dirsDeepestFirst) {
+          rmdirSync(join(copyStagingDir, relDir));
+        }
+        rmdirSync(copyStagingDir);
         stagedCleaned = true;
       } catch (err) {
         cleanupCopyStaging();
@@ -1184,6 +1211,13 @@ function findActiveConstDataObjectStart(blankedScript: string): number {
       prevKind = 'arrow';
       pendingControlParen = false;
       i += 2;
+      continue;
+    }
+    if (ch === '.' && i + 2 < len && blankedScript[i + 1] === '.' && blankedScript[i + 2] === '.') {
+      expectRegex = true;
+      prevKind = 'expr-op';
+      pendingControlParen = false;
+      i += 3;
       continue;
     }
     if ((ch === '+' || ch === '-') && i + 1 < len && blankedScript[i + 1] === ch) {
@@ -1418,6 +1452,14 @@ function findActiveJsonStringPropertyRange(
       prevSigChar = '>';
       pendingControlParen = false;
       i += 2;
+      continue;
+    }
+    if (ch === '.' && i + 2 < len && blankedScript[i + 1] === '.' && blankedScript[i + 2] === '.') {
+      expectRegex = true;
+      prevKind = 'expr-op';
+      prevSigChar = '.';
+      pendingControlParen = false;
+      i += 3;
       continue;
     }
     if ((ch === '+' || ch === '-') && i + 1 < len && blankedScript[i + 1] === ch) {

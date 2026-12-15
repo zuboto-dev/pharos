@@ -486,6 +486,14 @@ export function stripJsCommentsPreservingStrings(code: string): string {
       i += 2;
       continue;
     }
+    if (ch === '.' && i + 2 < len && code[i + 1] === '.' && code[i + 2] === '.') {
+      parts.push('...');
+      expectRegex = true;
+      prevKind = 'expr-op';
+      pendingControlParen = false;
+      i += 3;
+      continue;
+    }
     if ((ch === '+' || ch === '-') && i + 1 < len && code[i + 1] === ch) {
       parts.push(ch + ch);
       const isPostfix: boolean = prevKind === 'value';

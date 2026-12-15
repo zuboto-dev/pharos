@@ -2437,16 +2437,19 @@ describe('runSetupCommand', () => {
     mkdirSync(join(dirCaseV1, 'docs'), { recursive: true });
     writeFileSync(join(dirCaseV1, 'SKILL.md'), '# Skill v1\n');
     writeFileSync(join(dirCaseV1, 'docs', 'a.md'), '# v1\n');
+    writeFileSync(join(dirCaseV1, '..notes.md'), '# double-dot prefix asset\n');
 
     const dirCaseV2 = makeTempDir('pharos-dircase-v2-');
     mkdirSync(join(dirCaseV2, 'Docs'), { recursive: true });
     writeFileSync(join(dirCaseV2, 'SKILL.md'), '# Skill v2\n');
     writeFileSync(join(dirCaseV2, 'Docs', 'a.md'), '# v2\n');
+    writeFileSync(join(dirCaseV2, '..notes.md'), '# double-dot prefix asset v2\n');
 
     const dirCaseV3 = makeTempDir('pharos-dircase-v3-');
     mkdirSync(join(dirCaseV3, 'docs'), { recursive: true });
     writeFileSync(join(dirCaseV3, 'SKILL.md'), '# Skill v3\n');
     writeFileSync(join(dirCaseV3, 'docs', 'a.md'), '# v3\n');
+    writeFileSync(join(dirCaseV3, '..notes.md'), '# double-dot prefix asset v3\n');
 
     const dirCaseHome = makeTempDir('pharos-dircase-home-');
     mkdirSync(join(dirCaseHome, '.claude'), { recursive: true });

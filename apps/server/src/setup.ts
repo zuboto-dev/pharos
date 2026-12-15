@@ -802,7 +802,7 @@ function assertNotSymlink(filePath: string, boundaryDir?: string): void {
   if (boundaryDir) {
     const absBoundary = resolve(boundaryDir);
     const rel = relative(absBoundary, absPath);
-    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+    if (rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
       let cur = absBoundary;
       for (const part of rel.split(sep).filter(Boolean)) {
         cur = join(cur, part);
@@ -1205,7 +1205,7 @@ function resolvePhysicalRelativePath(rootDir: string, targetPath: string): strin
   const absRoot = resolve(rootDir);
   const absTarget = resolve(targetPath);
   const rel = relative(absRoot, absTarget);
-  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
   const parts = rel.split(sep).filter(Boolean);
   let curDir = absRoot;
   const physicalParts: string[] = [];
@@ -1220,13 +1220,23 @@ function resolvePhysicalRelativePath(rootDir: string, targetPath: string): strin
     if (entries.includes(part)) {
       matched = part;
     } else {
-      const partLower = part.toLowerCase();
-      const ciMatches = entries.filter((entry) => entry.toLowerCase() === partLower);
-      if (ciMatches.length === 1) {
-        const candidatePath = join(curDir, ciMatches[0]!);
-        const requestedPath = join(curDir, part);
-        if (sameFilesystemEntry(candidatePath, requestedPath)) {
-          matched = ciMatches[0]!;
+      // Resolve via kernel equivalence (ASCII/Unicode case-folding such as Σ.md <-> ς.md, or NFC/NFD)
+      // without relying on toLowerCase() string comparisons.
+      const requestedPath = join(curDir, part);
+      if (pathExistsNoFollow(requestedPath)) {
+        const sameInodeEntries = entries.filter((entry) =>
+          sameFilesystemEntry(join(curDir, entry), requestedPath),
+        );
+        if (sameInodeEntries.length === 1) {
+          matched = sameInodeEntries[0]!;
+        } else if (sameInodeEntries.length > 1) {
+          // Disambiguate when an unrelated hardlink in the same directory shares the inode.
+          const foldedMatches = sameInodeEntries.filter(
+            (entry) => entry.localeCompare(part, 'und', { sensitivity: 'accent' }) === 0,
+          );
+          if (foldedMatches.length === 1) {
+            matched = foldedMatches[0]!;
+          }
         }
       }
     }
@@ -1627,7 +1637,7 @@ export function isCaseFoldedAlias(
   destFile: string,
   prevPath: string,
 ): boolean {
-  if (rel === prevRel || rel.toLowerCase() !== prevRel.toLowerCase()) return false;
+  if (rel === prevRel) return false;
   if (!sameFilesystemEntry(destFile, prevPath)) return false;
   const relParts = rel.split('/');
   const prevParts = prevRel.split('/');
@@ -1638,20 +1648,39 @@ export function isCaseFoldedAlias(
     const relSeg = relParts[i]!;
     const prevSeg = prevParts[i]!;
     if (relSeg !== prevSeg) {
-      const segLower = relSeg.toLowerCase();
-      if (segLower !== prevSeg.toLowerCase()) return false;
       const entries = readdirSync(curDir);
-      // On case-sensitive filesystems, distinct entries (e.g. a user hardlink Guide.md -> guide.md)
-      // produce >1 case-folded match in curDir; a true case-folded alias has exactly 1 physical entry
-      // regardless of whether disk casing currently matches prevSeg or relSeg.
-      const matchingEntries = entries.filter((entry) => entry.toLowerCase() === segLower);
-      if (matchingEntries.length !== 1) {
+      // Distinct directory entries (e.g. a user hardlink Guide.md -> guide.md or other.md -> guide.md)
+      // appear as two separate names in readdirSync; a kernel-aliased name never has both entries present.
+      if (entries.includes(relSeg) && entries.includes(prevSeg)) {
         return false;
       }
+      const relPath = join(curDir, relSeg);
+      const prevSegPath = join(curDir, prevSeg);
+      if (!sameFilesystemEntry(relPath, prevSegPath)) {
+        return false;
+      }
+      let physicalSeg: string | undefined;
+      if (entries.includes(prevSeg)) {
+        physicalSeg = prevSeg;
+      } else if (entries.includes(relSeg)) {
+        physicalSeg = relSeg;
+      } else {
+        const sameInodeEntries = entries.filter((entry) =>
+          sameFilesystemEntry(join(curDir, entry), prevSegPath),
+        );
+        if (sameInodeEntries.length === 1) {
+          physicalSeg = sameInodeEntries[0]!;
+        }
+      }
+      if (physicalSeg === undefined) return false;
+      const nextPath = join(curDir, physicalSeg);
+      if (lstatSync(nextPath).isSymbolicLink()) return false;
       sawDifference = true;
-      curDir = join(curDir, matchingEntries[0]!);
+      curDir = nextPath;
     } else {
-      curDir = join(curDir, prevSeg);
+      const nextPath = join(curDir, prevSeg);
+      if (lstatSync(nextPath).isSymbolicLink()) return false;
+      curDir = nextPath;
     }
   }
   return sawDifference;
@@ -1664,9 +1693,8 @@ function findCaseRenamedPrevEntry(
   targetDir: string,
 ): string | null {
   if (!prevManifest) return null;
-  const lower = rel.toLowerCase();
   for (const prevRel of prevManifest) {
-    if (prevRel === rel || prevRel.toLowerCase() !== lower) continue;
+    if (prevRel === rel) continue;
     const prevPath = join(targetDir, ...prevRel.split('/'));
     if (pathExistsNoFollow(prevPath) && isCaseFoldedAlias(targetDir, rel, prevRel, destFile, prevPath)) {
       return prevRel;

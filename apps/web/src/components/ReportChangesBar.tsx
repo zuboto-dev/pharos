@@ -185,10 +185,9 @@ export function ReportChangesBar({
     <section
       aria-label="What changed in this report"
       data-report-changes-bar="diff"
-      className="rounded-box border border-l-2 px-3 py-2"
+      className="rounded-box border px-3 py-2"
       style={{
         borderColor: 'var(--line)',
-        borderLeftColor: 'var(--accent)',
         background: 'var(--surface-2)',
       }}
     >

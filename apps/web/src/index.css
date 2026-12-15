@@ -370,43 +370,17 @@ body {
   transition: transform 380ms var(--ease-in-out);
 }
 
-.ph-onboard-enter {
-  animation: ph-onboard-enter 280ms var(--ease-out) both;
-}
-.ph-onboard-delay-1 {
-  animation-delay: 45ms;
-}
-.ph-onboard-delay-2 {
-  animation-delay: 95ms;
-}
-.ph-onboard-delay-3 {
-  animation-delay: 145ms;
-}
-.ph-onboard-delay-4 {
-  animation-delay: 190ms;
-}
-@keyframes ph-onboard-enter {
-  from {
-    opacity: 0;
-    transform: translateY(8px) scale(0.99);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
 .ph-tour-card {
-  animation: ph-tour-card-in 260ms var(--ease-out) both;
+  animation: ph-tour-card-in 180ms var(--ease-out) both;
 }
 @keyframes ph-tour-card-in {
   from {
     opacity: 0;
-    transform: translateY(10px) scale(0.96);
+    transform: translateY(6px);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translateY(0);
   }
 }
 
@@ -415,11 +389,11 @@ body {
   left: 0;
   will-change: transform, width, height;
   transition:
-    transform 320ms var(--ease-in-out),
-    width 320ms var(--ease-in-out),
-    height 320ms var(--ease-in-out),
-    opacity 200ms var(--ease-out);
-  animation: ph-spotlight-breathe 2.4s ease-in-out infinite;
+    transform 220ms var(--ease-in-out),
+    width 220ms var(--ease-in-out),
+    height 220ms var(--ease-in-out),
+    opacity 150ms var(--ease-out);
+  animation: ph-spotlight-breathe 0.9s ease-out 2;
 }
 @keyframes ph-spotlight-breathe {
   0%,
@@ -524,7 +498,6 @@ body {
   .ph-peek-in,
   .ph-menu-in,
   .ph-fade-in,
-  .ph-onboard-enter,
   .ph-step-check,
   .ph-tour-card,
   .ph-tour-spotlight,

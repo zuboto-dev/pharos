@@ -1,13 +1,17 @@
 /*
- * Style lock: keeps builders from adding hand-picked colours, sizes and weights to the screens.
+ * Style lock: keeps builders from adding hand-picked colours, sizes, weights, or AI-slop UI tells
+ * to the screens.
  *
  * It reads every screen file in apps/web/src (*.tsx, *.ts, *.css; not tests, not a design-study
- * folder) and counts four kinds of one-off style:
+ * folder) and counts five kinds of style breach:
  *   raw colour     a hex, rgb() or hsl() value outside the token block of index.css
  *   one-off size   a Tailwind bracket value for size, spacing, corner or text size, e.g. w-[240px]
  *   inline literal a style object that sets a colour, fontSize, fontWeight or borderRadius to a
  *                  literal instead of a var(--…) token
  *   font weight    a weight outside 400, 500, 600, 700
+ *   ai slop        UI tells from Claude's design review: coloured left accent stripes on cards/bars,
+ *                  spaced capitals, pulsing/bouncing dots, stock AI Sparkles chrome, raw drop
+ *                  shadows, gradients, or glass backdrop blur
  *
  * Today's values per file are recorded in style-lock.baseline.json. The test fails when a file
  * gains a value it did not have, or a file not in the baseline has any. When a file loses some,
@@ -31,8 +35,8 @@ const fs = (await import(/* @vite-ignore */ fsSpecifier)) as {
 const SRC = fs.existsSync('src/index.css') ? 'src' : 'apps/web/src';
 const BASELINE_FILE = 'style-lock.baseline.json';
 
-export type Rule = 'raw colour' | 'one-off size' | 'inline literal' | 'font weight';
-const RULES: Rule[] = ['raw colour', 'one-off size', 'inline literal', 'font weight'];
+export type Rule = 'raw colour' | 'one-off size' | 'inline literal' | 'font weight' | 'ai slop';
+const RULES: Rule[] = ['raw colour', 'one-off size', 'inline literal', 'font weight', 'ai slop'];
 
 export interface Hit {
   rule: Rule;
@@ -74,6 +78,37 @@ export const ALLOW: AllowEntry[] = [
     reason:
       'The 44 px answer row (and its touch target) is a settled size in the design rules; it has no token yet.',
     matches: (_file, hit) => hit.rule === 'one-off size' && /^min-[hw]-\[44px\]$/.test(hit.value),
+  },
+  {
+    what: 'pages/ReportReaderPage.tsx, left border on active TOC heading link',
+    reason:
+      'Active section rail in the report Table of Contents marks reading position along the left TOC hairline, not a decorative card stripe.',
+    matches: (file, hit, lineText) =>
+      file === 'pages/ReportReaderPage.tsx' &&
+      hit.rule === 'ai slop' &&
+      ((hit.value === 'border-l-2' &&
+        lineText.includes('h-ctl-sm w-full cursor-pointer items-center gap-2 border-l-2')) ||
+        (hit.value === 'borderLeftColor' &&
+          lineText.includes("borderLeftColor: isActive ? 'var(--accent)' : 'transparent'"))),
+  },
+  {
+    what: 'components/SourceFileModal.tsx, left border on rendered Markdown blockquote',
+    reason:
+      'Standard typographic blockquote rule when previewing Markdown source files inside the file modal.',
+    matches: (file, hit, lineText) =>
+      file === 'components/SourceFileModal.tsx' &&
+      hit.rule === 'ai slop' &&
+      hit.value === 'border-l-2' &&
+      lineText.includes('my-4 border-l-2 pl-4'),
+  },
+  {
+    what: 'data/reports/report-frame-shell.ts, legacy uppercase CSS inside closed report iframe',
+    reason:
+      'Legacy iframe stylesheet kept for pre-Swiss sample reports; new reports are linted separately by lintVisualReportHtml.',
+    matches: (file, hit) =>
+      file === 'data/reports/report-frame-shell.ts' &&
+      hit.rule === 'ai slop' &&
+      hit.value === 'spaced capitals',
   },
 ];
 
@@ -176,6 +211,71 @@ function blankTokenBlocks(css: string): string {
   return css
     .replace(/\/\*[\s\S]*?\*\//g, blank)
     .replace(/(?:@theme|:root|html\.dark)\s*\{[^}]*\}/g, blank);
+}
+
+/** Blanks JS/TS/CSS/JSX comments while preserving newlines so hit line numbers stay exact. */
+function blankCommentsPreserveLines(source: string): string {
+  const out = source.split('');
+  let quote: string | null = null;
+  for (let i = 0; i < out.length; i += 1) {
+    const ch = out[i]!;
+    const next = out[i + 1];
+    if (quote) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out[i] = ' ';
+      out[i + 1] = ' ';
+      i += 2;
+      while (i < out.length) {
+        if (out[i] === '*' && out[i + 1] === '/') {
+          out[i] = ' ';
+          out[i + 1] = ' ';
+          i += 1;
+          break;
+        }
+        if (out[i] !== '\n') out[i] = ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < out.length && out[i] !== '\n') {
+        out[i] = ' ';
+        i += 1;
+      }
+    }
+  }
+  return out.join('');
+}
+
+function isPositiveCssSpacing(rawVal: string): boolean {
+  const v = rawVal.trim().toLowerCase();
+  if (!v || v === 'normal' || v === 'inherit' || v === 'initial' || v === 'unset') return false;
+  const numMatch = /^([+-]?\d*\.?\d+)(?:px|em|rem|ch|%)?$/.exec(v);
+  if (!numMatch) return false;
+  return Number.parseFloat(numMatch[1]!) > 0;
+}
+
+function isEmphasizedBorderWidth(rawVal: string): boolean {
+  const v = rawVal.trim().toLowerCase().replace(/^['"`]|['"`]$/g, '');
+  if (!v || v === '0' || v === 'none' || v === 'inherit' || v === 'initial' || v === 'unset') {
+    return false;
+  }
+  const pxMatch = /^(\d*\.?\d+)(?:px)?$/.exec(v);
+  if (pxMatch) return Number.parseFloat(pxMatch[1]!) >= 2;
+  const remMatch = /^(\d*\.?\d+)(?:rem|em)$/.exec(v);
+  if (remMatch) return Number.parseFloat(remMatch[1]!) >= 0.125;
+  return v === 'medium' || v === 'thick';
 }
 
 /** The expression after `key:` up to the next , ; or } at bracket depth 0. */
@@ -297,6 +397,195 @@ export function scanSource(file: string, source: string): Hit[] {
     }
   }
 
+  // Anti-AI-slop UI tells (from Claude's UI design review & Pharos design rules)
+  const slopSrc = blankCommentsPreserveLines(src);
+  const isCssFile = /\.css$/.test(file);
+
+  // 1. Emphasized left accent stripes: Tailwind utilities, React inline style props, and CSS rules
+  const scanClassUtilities = (text: string, baseIndex: number) => {
+    for (const m of text.matchAll(/(?<![\w-])(border-l-(?:[248]|\[[^\]]+\]))(?![\w-])/g)) {
+      const inner = /\[([^\]]+)\]/.exec(m[1]!)?.[1];
+      if (inner !== undefined && !isEmphasizedBorderWidth(inner)) continue;
+      raw.push({
+        index: baseIndex + m.index!,
+        hit: {
+          rule: 'ai slop',
+          value: m[1]!,
+          hint: 'a quiet uniform 1px border (or ph-map-card top rule on map cards) without an emphasized left accent bar',
+        },
+      });
+    }
+    for (const m of text.matchAll(/(?<![\w-])(animate-(?:ping|bounce|pulse))(?![\w-])/g)) {
+      raw.push({
+        index: baseIndex + m.index!,
+        hit: {
+          rule: 'ai slop',
+          value: m[1]!,
+          hint: 'a calm static .ph-status square or WorkingSign (no infinite pulsing/bouncing dots)',
+        },
+      });
+    }
+    for (const m of text.matchAll(
+      /(?<![\w-])(shadow-(?:md|lg|xl|2xl|\[[^\]]+\])|bg-(?:gradient|linear|radial|conic)(?:-[a-z0-9[\]-]+)?|backdrop-blur(?:-[a-z0-9[\]]+)?)(?![\w-])/g,
+    )) {
+      if (m[1] === 'shadow-[none]') continue;
+      raw.push({
+        index: baseIndex + m.index!,
+        hit: {
+          rule: 'ai slop',
+          value: m[1]!,
+          hint: 'ph-pop for floating popovers/menus, or flat opaque surfaces and hairline rules for cards/bars',
+        },
+      });
+    }
+    for (const m of text.matchAll(
+      /(?:\buppercase\b[^\n"'`]*\btracking-(?:wide|wider|widest|\[[^\]]+\])|\btracking-(?:wide|wider|widest|\[[^\]]+\])[^\n"'`]*\buppercase\b)/gi,
+    )) {
+      const bracketTrack = /tracking-\[([^\]]+)\]/i.exec(m[0])?.[1];
+      if (bracketTrack !== undefined && !isPositiveCssSpacing(bracketTrack)) continue;
+      raw.push({
+        index: baseIndex + m.index!,
+        hit: {
+          rule: 'ai slop',
+          value: 'spaced capitals',
+          hint: 'sentence-case headings with .ph-heading (never small tracked capitals)',
+        },
+      });
+    }
+  };
+
+  if (isCssFile) {
+    scanClassUtilities(slopSrc, 0);
+  } else {
+    // Parse className="..." / className='...' / balanced className={...} expressions
+    // (handling nested `${...}` template braces cleanly without prematurely stopping at `}`).
+    const attrRe = /\bclassName\s*=\s*/g;
+    let m: RegExpExecArray | null;
+    while ((m = attrRe.exec(slopSrc)) !== null) {
+      const start = m.index + m[0].length;
+      const open = slopSrc[start];
+      if (open === '"' || open === "'") {
+        let i = start + 1;
+        while (i < slopSrc.length && slopSrc[i] !== open) {
+          if (slopSrc[i] === '\\') i += 1;
+          i += 1;
+        }
+        scanClassUtilities(slopSrc.slice(start + 1, i), start + 1);
+      } else if (open === '{') {
+        let depth = 1;
+        let quote: string | null = null;
+        let i = start + 1;
+        while (i < slopSrc.length && depth > 0) {
+          const ch = slopSrc[i]!;
+          if (quote) {
+            if (ch === '\\') {
+              i += 2;
+              continue;
+            }
+            if (quote === '`' && ch === '$' && slopSrc[i + 1] === '{') {
+              // Template interpolation: track inner brace depth until matching `}`
+              let tplDepth = 1;
+              i += 2;
+              while (i < slopSrc.length && tplDepth > 0) {
+                if (slopSrc[i] === '{') tplDepth += 1;
+                else if (slopSrc[i] === '}') tplDepth -= 1;
+                i += 1;
+              }
+              continue;
+            }
+            if (ch === quote) quote = null;
+            i += 1;
+            continue;
+          }
+          if (ch === "'" || ch === '"' || ch === '`') quote = ch;
+          else if (ch === '{') depth += 1;
+          else if (ch === '}') depth -= 1;
+          i += 1;
+        }
+        scanClassUtilities(slopSrc.slice(start + 1, i - 1), start + 1);
+      }
+    }
+  }
+
+  // Inline React borderLeft* properties (ignore resets like `0`, `'0px'`, `'none'`, `'transparent'`)
+  if (/\.tsx?$/.test(file)) {
+    for (const m of slopSrc.matchAll(/(?<![\w.$-])(borderLeftColor|borderLeftWidth|borderLeft)\s*:\s*/g)) {
+      const prop = m[1]!;
+      const exprStart = m.index! + m[0].length;
+      const expr = readExpression(slopSrc, exprStart).trim();
+      if (/^(?:string|number)\b/.test(expr)) continue;
+      const unquoted = expr.replace(/^['"`]|['"`]$/g, '').trim().toLowerCase();
+      if (
+        unquoted === '0' ||
+        unquoted === '0px' ||
+        unquoted === 'none' ||
+        unquoted === 'transparent' ||
+        unquoted === 'inherit' ||
+        unquoted === 'initial' ||
+        unquoted === 'unset'
+      ) {
+        continue;
+      }
+      if (prop === 'borderLeftWidth' && !isEmphasizedBorderWidth(expr)) {
+        // Only flag emphasized widths (>= 2px or dynamic non-zero expressions); ignore `0` / `'1px'`
+        if (/^['"`]?\d*\.?\d+(?:px|rem|em)?['"`]?$/.test(expr)) continue;
+      }
+      if (prop === 'borderLeft') {
+        const widthToken = /\b(\d*\.?\d+(?:px|rem|em))\b/i.exec(unquoted)?.[1];
+        if (widthToken && !isEmphasizedBorderWidth(widthToken)) continue;
+      }
+      raw.push({
+        index: m.index!,
+        hit: {
+          rule: 'ai slop',
+          value: prop,
+          hint: 'a uniform borderColor or .ph-status square mark instead of an emphasized left stripe',
+        },
+      });
+    }
+    for (const m of slopSrc.matchAll(/<Sparkles\b/g)) {
+      raw.push({
+        index: m.index!,
+        hit: {
+          rule: 'ai slop',
+          value: '<Sparkles',
+          hint: 'plain text or a specific functional icon (avoid the stock AI sparkle mark)',
+        },
+      });
+    }
+  }
+
+  // CSS blocks (both `.css` files and inline CSS strings): check border-left stripes & multiline spaced capitals in either order
+  for (const m of slopSrc.matchAll(/\bborder-left\s*:\s*([^;}\n]+)/gi)) {
+    const val = m[1]!.trim();
+    const widthToken = /\b(\d*\.?\d+(?:px|rem|em))\b/i.exec(val)?.[1];
+    if (widthToken && isEmphasizedBorderWidth(widthToken)) {
+      raw.push({
+        index: m.index!,
+        hit: {
+          rule: 'ai slop',
+          value: 'border-left',
+          hint: 'a quiet uniform 1px border without a thick left accent stripe',
+        },
+      });
+    }
+  }
+  for (const m of slopSrc.matchAll(/\{([^{}]+)\}/g)) {
+    const block = m[1]!;
+    if (!/\btext-transform\s*:\s*uppercase\b/i.test(block)) continue;
+    const ls = /\bletter-spacing\s*:\s*([^;}\n]+)/i.exec(block);
+    if (ls && isPositiveCssSpacing(ls[1]!)) {
+      raw.push({
+        index: m.index! + Math.max(0, block.indexOf(ls[0])),
+        hit: {
+          rule: 'ai slop',
+          value: 'spaced capitals',
+          hint: 'sentence-case headings with .ph-heading (never small tracked capitals)',
+        },
+      });
+    }
+  }
+
   const hits: Hit[] = [];
   for (const { hit, index } of raw) {
     let line = 0;
@@ -407,10 +696,13 @@ function readBaseline(): Baseline | null {
 }
 
 function totals(scan: Record<string, Hit[]>): Record<Rule, number> {
-  const t = { 'raw colour': 0, 'one-off size': 0, 'inline literal': 0, 'font weight': 0 } as Record<
-    Rule,
-    number
-  >;
+  const t = {
+    'raw colour': 0,
+    'one-off size': 0,
+    'inline literal': 0,
+    'font weight': 0,
+    'ai slop': 0,
+  } as Record<Rule, number>;
   for (const hits of Object.values(scan)) for (const h of hits) t[h.rule] += 1;
   return t;
 }
@@ -419,7 +711,7 @@ function totals(scan: Record<string, Hit[]>): Record<Rule, number> {
  * Tests.
  * ---------------------------------------------------------------------------------------------- */
 describe('style lock', () => {
-  it('no screen file gains a raw colour, one-off size, inline literal or odd font weight', () => {
+  it('no screen file gains a raw colour, one-off size, inline literal, odd font weight, or AI-slop tell', () => {
     const scan = scanAll();
     const baseline = readBaseline();
     if (!baseline) {
@@ -430,7 +722,7 @@ describe('style lock', () => {
     const { failures, notes } = compare(scan, baseline);
     const t = totals(scan);
     console.info(
-      `Style lock: ${t['raw colour']} raw colours, ${t['one-off size']} one-off sizes, ${t['inline literal']} inline literals, ${t['font weight']} odd font weights in ${Object.keys(scan).length} files.`,
+      `Style lock: ${t['raw colour']} raw colours, ${t['one-off size']} one-off sizes, ${t['inline literal']} inline literals, ${t['font weight']} odd font weights, ${t['ai slop']} AI-slop tells in ${Object.keys(scan).length} files.`,
     );
     for (const note of notes) console.warn(note);
     if (failures.length) {
@@ -538,6 +830,9 @@ describe('style lock', () => {
       'data/reports/*-reports.ts (every rule)',
       'data/reports/report-frame-shell.ts, raw colours in --name: value declarations only',
       'min-h-[44px] and min-w-[44px]',
+      'pages/ReportReaderPage.tsx, left border on active TOC heading link',
+      'components/SourceFileModal.tsx, left border on rendered Markdown blockquote',
+      'data/reports/report-frame-shell.ts, legacy uppercase CSS inside closed report iframe',
     ]);
     for (const a of ALLOW) expect(a.reason.length).toBeGreaterThan(30);
     expect(
@@ -558,5 +853,86 @@ describe('style lock', () => {
         `:root { --ink: #111315; }\n.x { box-shadow: 0 4px 12px rgb(0 0 0 / 0.12); }`,
       ).map((h) => h.value),
     ).toEqual(['rgb(0 0 0 / 0.12)']);
+  });
+
+  it('flags Claude UI review AI-slop tells (left accent bars, spaced capitals, pulsing dots, sparkles, shadows/blur/gradients) without false positives on resets or prose', () => {
+    const slop = scanSource(
+      'components/SlopCard.tsx',
+      [
+        `<section className="rounded-box border border-l-2 shadow-lg shadow-[0_4px_12px_black] backdrop-blur-sm bg-linear-to-r bg-radial" style={{ borderLeftColor: 'var(--accent)', borderLeft: '3px solid var(--accent)' }}>`,
+        `  <span className="uppercase tracking-wider">STATUS</span>`,
+        `  <span className="animate-ping" />`,
+        `  <Sparkles className="h-4 w-4" />`,
+        `</section>`,
+      ].join('\n'),
+    );
+    expect(slop.filter((h) => h.rule === 'ai slop').map((h) => h.value)).toEqual([
+      'border-l-2',
+      'shadow-lg',
+      'shadow-[0_4px_12px_black]',
+      'backdrop-blur-sm',
+      'bg-linear-to-r',
+      'bg-radial',
+      'borderLeftColor',
+      'borderLeft',
+      'spaced capitals',
+      'animate-ping',
+      '<Sparkles',
+    ]);
+
+    // Multiline CSS with reversed declaration order and thick border-left stripe
+    const cssSlop = scanSource(
+      'components/Slop.css',
+      [
+        `.card {`,
+        `  letter-spacing: 0.08em;`,
+        `  text-transform: uppercase;`,
+        `  border-left: 3px solid var(--accent);`,
+        `}`,
+      ].join('\n'),
+    );
+    expect(cssSlop.filter((h) => h.rule === 'ai slop').map((h) => h.value)).toEqual([
+      'spaced capitals',
+      'border-left',
+    ]);
+
+    // Interpolated template className={`${base} shadow-lg`} must still be scanned past `${...}`
+    const interpSlop = scanSource(
+      'components/InterpSlop.tsx',
+      `<div className={\`\${base} shadow-lg border-l-2\`} />`,
+    );
+    expect(interpSlop.filter((h) => h.rule === 'ai slop').map((h) => h.value)).toEqual([
+      'border-l-2',
+      'shadow-lg',
+    ]);
+
+    // Scoped allow-list still blocks new left stripes added elsewhere in ReportReaderPage.tsx
+    const newStripeInReader = scanSource(
+      'pages/ReportReaderPage.tsx',
+      `<div className="border-l-2 px-3" style={{ borderLeftColor: 'var(--accent)' }} />`,
+    );
+    expect(newStripeInReader.filter((h) => h.rule === 'ai slop').map((h) => h.value)).toEqual([
+      'border-l-2',
+      'borderLeftColor',
+    ]);
+
+    // Negative fixtures: resets, zero spacing, comments, and prose copy are clean
+    const clean = scanSource(
+      'components/CleanCard.tsx',
+      [
+        `{/* Do not use border-l-2 or animate-ping or shadow-lg */}`,
+        `<section className="rounded-box border px-3 py-2 ph-pop" style={{ borderColor: 'var(--line)', borderLeftWidth: 0, borderLeft: 'none', background: 'var(--surface-2)' }}>`,
+        `  <span className="ph-status" style={{ color: 'var(--accent)' }}>Updated</span>`,
+        `  <p>Avoid border-l-2 and animate-ping in new UI components.</p> // shadow-lg comment`,
+        `</section>`,
+      ].join('\n'),
+    );
+    expect(clean.filter((h) => h.rule === 'ai slop')).toEqual([]);
+
+    const zeroTrackingCss = scanSource(
+      'components/ZeroTrack.css',
+      `.label { text-transform: uppercase; letter-spacing: 0; border-left: 1px solid var(--line); }`,
+    );
+    expect(zeroTrackingCss.filter((h) => h.rule === 'ai slop')).toEqual([]);
   });
 });

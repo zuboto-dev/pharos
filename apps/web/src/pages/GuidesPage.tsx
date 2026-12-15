@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   ArrowRight,
+  BookOpen,
   Compass,
   Copy,
   Crosshair,
@@ -9,7 +10,6 @@ import {
   Play,
   Plug,
   Search,
-  Sparkles,
   X,
 } from 'lucide-react';
 import { Link, useNavigate } from 'react-router';
@@ -101,7 +101,7 @@ export function GuidesPage() {
           }
         />
         <MoreRow
-          icon={<Sparkles className="h-4 w-4" />}
+          icon={<BookOpen className="h-4 w-4" />}
           label="Onboarding & setup guide"
           value="Revisit the full Start with Pharos setup screen anytime"
           dataAttrs={{ 'data-guide': 'onboarding' }}

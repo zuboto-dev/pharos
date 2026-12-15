@@ -31,7 +31,10 @@ import {
   computeSubprojectRollup,
   daysBetween,
   defaultProjectIconForCategory,
+  compareDeploymentParity,
   extractReportReferences,
+  isSafeDeploymentUrl,
+  normalizeProjectDeployments,
   findNextDeadline,
   formatRequestBrief,
   inferFileLocationType,
@@ -1979,5 +1982,57 @@ describe('@pharos/schema', () => {
         version: '   ',
       }).success,
     ).toBe(false);
+  });
+
+  it('validates deployment URLs, normalizes canonical 5-stage order, and computes version/SHA parity', () => {
+    expect(isSafeDeploymentUrl('https://pharos.int.zuboto.com/api/health')).toBe(true);
+    expect(isSafeDeploymentUrl('http://127.0.0.1:4310')).toBe(true);
+    expect(isSafeDeploymentUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeDeploymentUrl('https://user:pass@example.com/health')).toBe(false);
+    expect(isSafeDeploymentUrl('file:///etc/passwd')).toBe(false);
+
+    const normalized = normalizeProjectDeployments([
+      { key: 'remote_production', status: 'healthy', version: 'v0.3.0', updatedAt: '2026-12-15T00:00:00Z' },
+      { key: 'local_dev', status: 'healthy', version: 'v0.3.1', updatedAt: '2026-12-15T00:00:00Z' },
+      { key: 'remote_stage', status: 'healthy', version: 'v0.3.0', updatedAt: '2026-12-15T00:00:00Z' },
+    ]);
+    expect(normalized.map((e) => e.key)).toEqual(['local_dev', 'remote_stage', 'remote_production']);
+
+    expect(
+      compareDeploymentParity(
+        { status: 'healthy', version: 'v0.3.0', commitSha: '3c84aac' },
+        { status: 'healthy', version: 'v0.3.0', commitSha: '3c84aac998877665544332211' },
+      ),
+    ).toBe('in_sync');
+    expect(
+      compareDeploymentParity(
+        { status: 'healthy', version: 'v0.3.0', commitSha: 'aaaa111' },
+        { status: 'healthy', version: 'v0.3.0', commitSha: '3c84aac' },
+      ),
+    ).toBe('differs');
+    expect(
+      compareDeploymentParity(
+        { status: 'healthy', version: 'v0.3.0', commitSha: '3c84aac' },
+        { status: 'healthy', version: 'v0.4.0', commitSha: '3c84aac' },
+      ),
+    ).toBe('differs');
+    expect(
+      compareDeploymentParity(
+        { status: 'not_configured', version: 'v0.3.0' },
+        { status: 'healthy', version: 'v0.3.0' },
+      ),
+    ).toBe('none');
+  });
+
+  it('uses paint-only zero-layout-shift rules for report update highlights and out-of-flow badges', () => {
+    const changeRules = PHAROS_FRAME_STYLE.split('\n').filter((line) =>
+      line.includes('data-pharos-change') || line.includes('data-pharos-block-change') || line.includes('.pharos-change-badge'),
+    );
+    const joined = changeRules.join('\n');
+    expect(joined).toContain('position:absolute');
+    expect(joined).toContain('box-shadow:0 0 0 3px var(--ph-chg-block-bg)');
+    expect(joined).not.toMatch(/\[data-pharos-(?:block-)?change[^\n]*border-left:/);
+    expect(joined).not.toMatch(/\[data-pharos-(?:block-)?change[^\n]*padding(?:-left)?:/);
+    expect(PHAROS_FRAME_STYLE_LIGHT_ONLY).not.toContain('transparent');
   });
 });

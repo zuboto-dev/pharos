@@ -130,7 +130,7 @@ function RecipientButton({ value, onChange }: { value: string; onChange: (value:
           id={listId}
           role="listbox"
           aria-label={RECIPIENT_FIELD}
-          className="ph-panel absolute bottom-full right-0 z-20 mb-1 w-44 p-1 shadow-lg"
+          className="ph-panel ph-pop absolute bottom-full right-0 z-20 mb-1 w-44 p-1"
         >
           {RECIPIENTS.map((r, i) => {
             const isSel = r.value === chosen.value;

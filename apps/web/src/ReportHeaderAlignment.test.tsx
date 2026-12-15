@@ -273,6 +273,9 @@ describe('The connected strip lines up and owns report sources alone', () => {
         onDismiss={() => {}}
       />,
     );
+    const diffBox = container.querySelector<HTMLElement>('[data-report-changes-bar="diff"]')!;
+    expect(classes(diffBox)).not.toContain('border-l-2');
+    expect(diffBox.style.borderLeftColor).toBe('');
     const diffRow = container.querySelector('[data-changes-bar-row]')!;
     expect(classes(diffRow)).toEqual(expect.arrayContaining(['flex', 'flex-nowrap', 'items-center']));
     expect(classes(diffRow)).not.toContain('flex-wrap');

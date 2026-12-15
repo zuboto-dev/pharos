@@ -148,13 +148,18 @@ describe('Report bridge visual revision highlights (pharos:highlight-changes)', 
       expect(win.document.getElementById('p-det')?.getAttribute('data-pharos-block-change')).toBe('1');
       expect(win.document.getElementById('det-notes')?.getAttribute('data-pharos-change-inside')).toBe('1');
 
-      // Section containers & badges
+      // Section containers & non-intrusive overlay badges (zero section DOM child mutations)
       const overviewSec = win.document.querySelector('[data-section="Overview"]')!;
       const rolloutSec = win.document.querySelector('[data-section="Rollout"]')!;
       expect(overviewSec.getAttribute('data-pharos-change')).toBe('modified');
       expect(rolloutSec.getAttribute('data-pharos-change')).toBe('added');
-      expect(overviewSec.querySelector('[data-pharos-change-badge]')?.textContent).toBe('Updated');
-      expect(rolloutSec.querySelector('[data-pharos-change-badge]')?.textContent).toBe('New');
+      expect(overviewSec.querySelector('[data-pharos-change-badge]')).toBeNull();
+      expect(
+        win.document.querySelector('[data-pharos-change-overlay] [data-pharos-change-badge-section="Overview"]')?.textContent,
+      ).toBe('Updated');
+      expect(
+        win.document.querySelector('[data-pharos-change-overlay] [data-pharos-change-badge-section="Rollout"]')?.textContent,
+      ).toBe('New');
 
       // Posted change targets for Jump-to-change (intro + 2 sections)
       const targetMsgs = posted.filter((m) => m.type === 'pharos:change-targets');

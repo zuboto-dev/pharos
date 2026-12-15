@@ -1,16 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ArrowLeft,
-  ArrowRight,
-  Check,
-  Compass,
-  FolderOpen,
-  Inbox,
-  LayoutGrid,
-  MapIcon,
-  Search,
-  X,
-} from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, Search, X } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router';
 import { onboardingTour, useOnboardingTour } from '../state/onboardingTour';
 import { useWorkspace } from '../state/workspace';
@@ -23,7 +12,6 @@ interface TourStepSpec {
   hint: string;
   route: (projectId: string | null) => string;
   selectors: string[];
-  icon: typeof LayoutGrid;
 }
 
 const TOUR_STEPS: ReadonlyArray<TourStepSpec> = [
@@ -35,7 +23,6 @@ const TOUR_STEPS: ReadonlyArray<TourStepSpec> = [
     hint: 'Click any project row to open its live map, or press Next to tour one now.',
     route: () => '/',
     selectors: ['[data-portfolio-project]', '[data-sidebar]', 'main h1'],
-    icon: LayoutGrid,
   },
   {
     id: 'plan',
@@ -45,7 +32,6 @@ const TOUR_STEPS: ReadonlyArray<TourStepSpec> = [
     hint: 'Click a phase header to drill into tasks, or switch views (List, Timeline, Workflow) in the map bar.',
     route: (pid) => (pid ? `/projects/${pid}` : '/'),
     selectors: ['[data-map-phase]', '.map-plane', '[data-project-empty]', 'main'],
-    icon: MapIcon,
   },
   {
     id: 'library',
@@ -55,7 +41,6 @@ const TOUR_STEPS: ReadonlyArray<TourStepSpec> = [
     hint: 'Use Cards, Compact list, or Sources — every report stays searchable even after archiving.',
     route: (pid) => (pid ? `/projects/${pid}/docs` : '/'),
     selectors: ['[data-library-tools]', '[data-library-group="pinned"]', '[data-library-item]', 'main'],
-    icon: FolderOpen,
   },
   {
     id: 'inbox',
@@ -65,7 +50,6 @@ const TOUR_STEPS: ReadonlyArray<TourStepSpec> = [
     hint: 'Click any decision row to inspect options and supporting evidence side-by-side.',
     route: () => '/inbox',
     selectors: ['[data-decision-row]', '[data-count="waiting"]', '[data-inbox-empty]', 'main h1'],
-    icon: Inbox,
   },
   {
     id: 'finder',
@@ -75,7 +59,6 @@ const TOUR_STEPS: ReadonlyArray<TourStepSpec> = [
     hint: 'Try opening ⌘K right now, or replay this tour anytime from Guides.',
     route: () => '/',
     selectors: ['[data-sidebar]', 'header', 'main'],
-    icon: Search,
   },
 ];
 
@@ -201,7 +184,6 @@ export function InteractiveTour({ onOpenFinder }: { onOpenFinder?: () => void })
 
   if (!tour.active) return null;
 
-  const Icon = step.icon;
   const isFirst = tour.stepIndex === 0;
   const isLast = tour.stepIndex === TOUR_STEPS.length - 1;
 
@@ -235,11 +217,8 @@ export function InteractiveTour({ onOpenFinder }: { onOpenFinder?: () => void })
         }}
       >
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-small font-semibold" style={{ color: 'var(--accent)' }}>
-            <Compass className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>
-              Interactive tour · {tour.stepIndex + 1} / {TOUR_STEPS.length}
-            </span>
+          <div className="tabular text-small font-semibold" style={{ color: 'var(--accent)' }}>
+            Interactive tour · {tour.stepIndex + 1} / {TOUR_STEPS.length}
           </div>
           <button
             type="button"
@@ -257,24 +236,16 @@ export function InteractiveTour({ onOpenFinder }: { onOpenFinder?: () => void })
           key={step.id}
           className={direction === 'back' ? 'ph-tour-step-back' : 'ph-tour-step-fwd'}
         >
-          <div className="mt-3 flex items-start gap-2.5">
-            <span
-              className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-ctl"
-              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-            >
-              <Icon className="h-4 w-4" aria-hidden="true" />
-            </span>
-            <div className="min-w-0 flex-1">
-              <h2 className="text-lead font-bold" style={{ color: 'var(--ink)' }}>
-                {step.title}
-              </h2>
-              <p className="mt-1.5 text-body leading-relaxed" style={{ color: 'var(--mute)' }}>
-                {step.body}
-              </p>
-              <p className="mt-2 text-small" style={{ color: 'var(--faint)' }}>
-                {step.hint}
-              </p>
-            </div>
+          <div className="mt-3 min-w-0">
+            <h2 className="text-lead font-bold" style={{ color: 'var(--ink)' }}>
+              {step.title}
+            </h2>
+            <p className="mt-1.5 text-body leading-relaxed" style={{ color: 'var(--mute)' }}>
+              {step.body}
+            </p>
+            <p className="mt-2 text-small" style={{ color: 'var(--faint)' }}>
+              {step.hint}
+            </p>
           </div>
 
           {step.id === 'finder' && onOpenFinder && (
@@ -293,8 +264,23 @@ export function InteractiveTour({ onOpenFinder }: { onOpenFinder?: () => void })
           )}
         </div>
 
-        {/* Clickable step dots */}
-        <div className="mt-4 flex items-center gap-1.5" role="tablist" aria-label="Tour steps">
+        {/* Clickable step segments (28px hit target wrapping a crisp 4px Swiss hairline bar) */}
+        <div
+          className="mt-2 flex items-center gap-1"
+          role="tablist"
+          aria-label="Tour steps"
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+              e.preventDefault();
+              e.stopPropagation();
+              const delta = e.key === 'ArrowRight' ? 1 : -1;
+              const nextIdx = (tour.stepIndex + delta + TOUR_STEPS.length) % TOUR_STEPS.length;
+              onboardingTour.goTo(nextIdx);
+              const tabs = e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+              tabs[nextIdx]?.focus();
+            }
+          }}
+        >
           {TOUR_STEPS.map((s, idx) => {
             const active = idx === tour.stepIndex;
             const done = idx < tour.stepIndex;
@@ -303,19 +289,24 @@ export function InteractiveTour({ onOpenFinder }: { onOpenFinder?: () => void })
                 key={s.id}
                 type="button"
                 role="tab"
+                tabIndex={active ? 0 : -1}
                 aria-selected={active}
                 aria-label={`Step ${idx + 1}: ${s.label}`}
                 title={`${idx + 1}. ${s.label}`}
                 onClick={() => onboardingTour.goTo(idx)}
-                className="ph-press h-1.5 flex-1 cursor-pointer rounded-full"
-                style={{
-                  background: active
-                    ? 'var(--accent)'
-                    : done
-                      ? 'var(--ink)'
-                      : 'var(--line-strong)',
-                }}
-              />
+                className="ph-press flex h-ctl-sm flex-1 cursor-pointer items-center focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+              >
+                <span
+                  className="block h-1 w-full"
+                  style={{
+                    background: active
+                      ? 'var(--accent)'
+                      : done
+                        ? 'var(--ink)'
+                        : 'var(--line-strong)',
+                  }}
+                />
+              </button>
             );
           })}
         </div>

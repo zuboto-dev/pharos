@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, Calendar, CircleHelp, FileText, Tag } from 'lucide-react';
 import { ChangedMark, PHASE_WORD, PhaseMark } from '../../../Marks';
 import { changedSinceTooltip } from '../../../../lib/changes';
 import { computeFitViewport, MIN_MAP_ZOOM } from '../../../../lib/mapZoom';
@@ -296,7 +295,6 @@ export function StagesGraphView({
   const leftControls = showVersionControl ? (
     useVersionSelect ? (
       <label className="inline-flex min-w-0 items-center gap-1.5 text-small" style={{ color: 'var(--mute)' }}>
-        <Tag className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         <select
           aria-label="Filter by release version"
           data-stages-version-select=""
@@ -556,15 +554,15 @@ export function StagesGraphView({
               })}
             </svg>
 
-            {/* Release Version Bracket Rail */}
+            {/* Release Version Bracket Rail (top-ruled Swiss bracket, no tinted box or decorative icon) */}
             {layout.versionBands.map((band) => {
               const bandTone = band.hasBlocked
-                ? { borderColor: 'var(--danger)', color: 'var(--danger)', background: 'var(--danger-soft)' }
+                ? { borderColor: 'var(--danger)', color: 'var(--danger)' }
                 : band.hasActive
-                  ? { borderColor: 'var(--accent)', color: 'var(--accent)', background: 'var(--bg)' }
+                  ? { borderColor: 'var(--accent)', color: 'var(--accent)' }
                   : band.allDone
-                    ? { borderColor: 'var(--ink)', color: 'var(--ink)', background: 'var(--surface-2)' }
-                    : { borderColor: 'var(--line-control)', color: 'var(--mute)', background: 'var(--bg)' };
+                    ? { borderColor: 'var(--ink)', color: 'var(--ink)' }
+                    : { borderColor: 'var(--line-control)', color: 'var(--mute)' };
               const tip = `${band.label} (${band.source === 'explicit' ? 'stage version' : 'detected from title'}) · ${band.doneTasks} of ${band.totalTasks} tasks done across ${band.stageCount} ${band.stageCount === 1 ? 'stage' : 'stages'}`;
               return (
                 <div
@@ -572,20 +570,17 @@ export function StagesGraphView({
                   data-version-band={band.label}
                   data-version-source={band.source}
                   title={tip}
-                  className="absolute flex items-center justify-between gap-2 rounded-ctl border px-2 text-small"
+                  className="absolute flex items-center justify-between gap-2 border-t-2 px-1 text-small"
                   style={{
                     left: band.x,
                     top: band.y,
                     width: band.w,
                     height: band.h,
-                    borderStyle: band.source === 'inferred' ? 'dashed' : 'solid',
+                    borderTopStyle: band.source === 'inferred' ? 'dashed' : 'solid',
                     ...bandTone,
                   }}
                 >
-                  <span className="inline-flex min-w-0 items-center gap-1 font-bold">
-                    <Tag className="h-3 w-3 shrink-0" aria-hidden="true" />
-                    <span className="truncate">{band.label}</span>
-                  </span>
+                  <span className="min-w-0 truncate font-bold">{band.label}</span>
                   <span className="tabular shrink-0 font-normal" style={{ color: 'var(--mute)' }}>
                     {band.totalTasks > 0 ? `${band.doneTasks}/${band.totalTasks}` : `${band.stageCount} stg`}
                   </span>
@@ -675,7 +670,7 @@ export function StagesGraphView({
                     data-map-card=""
                     aria-pressed={isSelected}
                     onClick={(e) => activateStage(e, node.stage.id)}
-                    className="absolute flex cursor-pointer flex-col justify-between rounded-box border p-3 text-left transition hover:border-[var(--accent)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                    className="ph-map-card absolute flex cursor-pointer flex-col justify-between px-3 py-2.5 text-left transition hover:border-[var(--accent)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
                     style={{
                       left: node.cardBox.x,
                       top: node.cardBox.y,
@@ -685,7 +680,11 @@ export function StagesGraphView({
                         ? 'var(--accent)'
                         : node.counts.blocked > 0
                           ? 'var(--danger)'
-                          : 'var(--line-strong)',
+                          : node.stage.status === 'active' || node.isCurrent
+                            ? 'var(--accent)'
+                            : node.stage.status === 'done'
+                              ? 'var(--ink)'
+                              : 'var(--line-control)',
                       background: 'var(--card)',
                       opacity: dimmed ? 0.32 : 1,
                     }}
@@ -707,15 +706,12 @@ export function StagesGraphView({
                                 ? `Version ${node.version.label}`
                                 : `Version ${node.version.label} (detected from stage title)`
                             }
-                            className="tabular max-w-20 shrink-0 truncate rounded-ctl border px-1.5 py-0.5 text-small font-semibold"
+                            className="tabular max-w-20 shrink-0 truncate text-small font-semibold"
                             style={{
-                              borderColor:
+                              color:
                                 node.version.source === 'explicit'
-                                  ? 'var(--line-control)'
-                                  : 'var(--line-strong)',
-                              borderStyle: node.version.source === 'inferred' ? 'dashed' : 'solid',
-                              color: 'var(--ink)',
-                              background: 'var(--surface-2)',
+                                  ? 'var(--ink)'
+                                  : 'var(--mute)',
                             }}
                           >
                             {node.version.label}
@@ -752,12 +748,8 @@ export function StagesGraphView({
                               <span style={{ color: 'var(--mute)' }}>{open} open</span>
                             )}
                             {blocked > 0 && (
-                              <span
-                                className="inline-flex items-center gap-0.5 font-semibold"
-                                style={{ color: 'var(--danger)' }}
-                              >
-                                <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                                {blocked}
+                              <span className="font-semibold" style={{ color: 'var(--danger)' }}>
+                                {blocked} blocked
                               </span>
                             )}
                           </>
@@ -770,34 +762,32 @@ export function StagesGraphView({
                         className="tabular flex items-center justify-between gap-2 border-t pt-1 text-small"
                         style={{ borderColor: 'var(--line)', color: 'var(--mute)' }}
                       >
-                        <span className="inline-flex min-w-0 items-center gap-1 truncate">
-                          {node.stage.targetDate ? (
-                            <>
-                              <Calendar className="h-3 w-3 shrink-0" aria-hidden="true" />
-                              <span className="truncate">{formatShortDate(node.stage.targetDate)}</span>
-                            </>
-                          ) : (
-                            <span>Phase {node.phaseNumber}</span>
-                          )}
+                        <span className="min-w-0 truncate">
+                          {node.stage.targetDate
+                            ? formatShortDate(node.stage.targetDate)
+                            : `Phase ${node.phaseNumber}`}
                         </span>
-                        <span className="inline-flex shrink-0 items-center gap-2">
+                        <span className="inline-flex shrink-0 items-center gap-1.5">
                           {node.openDecisions > 0 && (
                             <span
-                              className="inline-flex items-center gap-0.5 font-semibold"
+                              className="font-semibold"
                               style={{ color: 'var(--warn)' }}
+                              aria-label={`${node.openDecisions} open ${node.openDecisions === 1 ? 'decision' : 'decisions'}`}
                               title={`${node.openDecisions} open ${node.openDecisions === 1 ? 'decision' : 'decisions'}`}
                             >
-                              <CircleHelp className="h-3 w-3" aria-hidden="true" />
-                              {node.openDecisions}
+                              {node.cardBox.w <= 168
+                                ? `${node.openDecisions}d`
+                                : `${node.openDecisions} dec`}
                             </span>
                           )}
                           {node.reportCount > 0 && (
                             <span
-                              className="inline-flex items-center gap-0.5"
+                              aria-label={`${node.reportCount} ${node.reportCount === 1 ? 'report' : 'reports'}`}
                               title={`${node.reportCount} ${node.reportCount === 1 ? 'report' : 'reports'}`}
                             >
-                              <FileText className="h-3 w-3" aria-hidden="true" />
-                              {node.reportCount}
+                              {node.cardBox.w <= 168
+                                ? `${node.reportCount}r`
+                                : `${node.reportCount} rep`}
                             </span>
                           )}
                         </span>
@@ -817,31 +807,31 @@ export function StagesGraphView({
           style={{ borderColor: 'var(--line)', background: 'var(--card)', color: 'var(--mute)' }}
         >
           <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block h-2.5 w-2.5 rounded-ctl" style={{ background: 'var(--ink)' }} />
+            <span className="inline-block h-2 w-2" style={{ background: 'var(--ink)' }} />
             Done
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block h-2.5 w-2.5 rounded-ctl" style={{ background: 'var(--accent)' }} />
+            <span className="inline-block h-2 w-2" style={{ background: 'var(--accent)' }} />
             In progress
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block h-2.5 w-2.5 rounded-ctl" style={{ background: 'var(--line-control)' }} />
+            <span className="inline-block h-2 w-2" style={{ background: 'var(--line-control)' }} />
             Open
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block h-2.5 w-2.5 rounded-ctl" style={{ background: 'var(--danger)' }} />
+            <span className="inline-block h-2 w-2" style={{ background: 'var(--danger)' }} />
             Blocked
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span
-              className="inline-block h-2.5 w-4 rounded-ctl border"
+              className="inline-block h-0 w-4 border-t-2"
               style={{ borderColor: 'var(--line-control)' }}
             />
             Stage version
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span
-              className="inline-block h-2.5 w-4 rounded-ctl border border-dashed"
+              className="inline-block h-0 w-4 border-t-2 border-dashed"
               style={{ borderColor: 'var(--line-control)' }}
             />
             Detected from title

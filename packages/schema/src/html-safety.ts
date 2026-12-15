@@ -4090,9 +4090,55 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
       changePulsedEl = null;
     }
   }
+  var changeBadgePairs = [];
+  function removeChangeOverlay(){
+    changeBadgePairs = [];
+    if (!document.querySelectorAll) return;
+    var overlays = document.querySelectorAll('[data-pharos-change-overlay]');
+    for (var i = 0; i < overlays.length; i++) {
+      if (overlays[i].parentNode) overlays[i].parentNode.removeChild(overlays[i]);
+    }
+  }
+  function getOrCreateChangeOverlay(){
+    if (!document.body) return null;
+    var existing = document.querySelector ? document.querySelector('[data-pharos-change-overlay]') : null;
+    if (existing) return existing;
+    var overlay = document.createElement('div');
+    overlay.setAttribute('data-pharos-change-overlay', '1');
+    overlay.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(overlay);
+    return overlay;
+  }
+  function repositionChangeBadges(){
+    if (!changeBadgePairs.length || !document.body) return;
+    var scrollY = window.scrollY || window.pageYOffset || 0;
+    var scrollX = window.scrollX || window.pageXOffset || 0;
+    var bodyRect = document.body.getBoundingClientRect ? document.body.getBoundingClientRect() : { top: 0, left: 0 };
+    var docW = (document.documentElement && document.documentElement.clientWidth) || window.innerWidth || 0;
+    for (var i = 0; i < changeBadgePairs.length; i++) {
+      var pair = changeBadgePairs[i];
+      if (!pair || !pair.secNode || !pair.badge || !pair.secNode.getBoundingClientRect) continue;
+      var rect = pair.secNode.getBoundingClientRect();
+      var padTop = 0;
+      try {
+        if (!pair.isHeading && window.getComputedStyle) {
+          padTop = parseFloat(window.getComputedStyle(pair.secNode).paddingTop || '0') || 0;
+        }
+      } catch (e) {}
+      var secTop = rect.top - bodyRect.top + scrollY;
+      var secRight = rect.right - bodyRect.left + scrollX;
+      var badgeTop = pair.isHeading || padTop < 20 ? Math.max(2, Math.round(secTop - 18)) : Math.round(secTop + 3);
+      var badgeRight = docW > 0 ? Math.max(4, Math.round(docW - secRight)) : 4;
+      var topStr = badgeTop + 'px';
+      var rightStr = badgeRight + 'px';
+      if (pair.badge.style.top !== topStr) pair.badge.style.top = topStr;
+      if (pair.badge.style.right !== rightStr) pair.badge.style.right = rightStr;
+    }
+  }
   function clearChangeHighlights(){
     clearChangePulse();
     changeTargetNodes = [];
+    removeChangeOverlay();
     if (!document.querySelectorAll) return;
     var badges = document.querySelectorAll('[data-pharos-change-badge]');
     for (var b = 0; b < badges.length; b++) {
@@ -4272,24 +4318,20 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
     }
     return matched;
   }
-  function appendSectionBadge(secNode, kind){
+  function appendSectionBadge(secNode, kind, sectionTitle){
+    var overlay = getOrCreateChangeOverlay();
+    if (!overlay) return;
     var badge = document.createElement('span');
     badge.className = 'pharos-change-badge ' + (kind === 'added' ? 'pharos-change-badge-added' : 'pharos-change-badge-modified');
-    badge.setAttribute('data-pharos-change-badge', '1');
+    badge.setAttribute('data-pharos-change-badge', kind === 'added' ? 'added' : 'modified');
+    if (sectionTitle) badge.setAttribute('data-pharos-change-badge-section', sectionTitle);
     badge.textContent = kind === 'added' ? 'New' : 'Updated';
     var tag = (secNode.tagName || '').toUpperCase();
-    if (CHANGE_HEADING_TAGS[tag]) {
-      secNode.appendChild(badge);
-      return;
-    }
-    var heading = secNode.querySelector ? secNode.querySelector('h2, h3, h1') : null;
-    if (heading && (!heading.closest || heading.closest('[data-section]') === secNode || !secNode.hasAttribute('data-section'))) {
-      heading.appendChild(badge);
-    } else if (secNode.firstChild) {
-      secNode.insertBefore(badge, secNode.firstChild);
-    } else {
-      secNode.appendChild(badge);
-    }
+    var isHeading = !!CHANGE_HEADING_TAGS[tag];
+    // Render inside the dedicated document.body overlay so report DOM children, :last-child
+    // margins, and section positioning contexts remain 100% untouched (0px layout shift).
+    overlay.appendChild(badge);
+    changeBadgePairs.push({ secNode: secNode, badge: badge, isHeading: isHeading });
   }
   function getElementTop(el){
     var anchor = el;
@@ -4376,7 +4418,7 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
       var isHeadingSec = !sec.contain || !!CHANGE_HEADING_TAGS[secTag];
       var kind = sd.kind === 'added' ? 'added' : 'modified';
       secNode.setAttribute('data-pharos-change', kind);
-      appendSectionBadge(secNode, kind);
+      appendSectionBadge(secNode, kind, entry.title);
       var jumpAnchor = secNode;
       if (kind === 'modified') {
         var nextEntry = sec.list[domIdx + 1];
@@ -4414,6 +4456,7 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
         el: outsideMatchedAfterIntro[0]
       });
     }
+    repositionChangeBadges();
     sendChangeTargets();
     scheduleLayout(40, false);
   }
@@ -4452,6 +4495,7 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
   var userLayoutTimer = null;
   var layoutQueuedAt = 0;
   function sendLayout(userAction){
+    repositionChangeBadges();
     sendHeight(userAction);
     scheduleSections(80);
   }
@@ -5661,16 +5705,17 @@ pre,code{white-space:pre-wrap;overflow-wrap:anywhere}
 img,svg,video,canvas,table{max-width:100%}
 :where(abbr[title]){text-decoration:none}
 :root{--ph-chg-rail:#0047ff;--ph-chg-rail-soft:rgba(0,71,255,.28);--ph-chg-added-bg:rgba(0,71,255,.045);--ph-chg-block-bg:rgba(0,71,255,.075);--ph-chg-badge-bg:#0047ff;--ph-chg-badge-fg:#ffffff;--ph-chg-badge-mod-bg:rgba(0,71,255,.08);--ph-chg-badge-mod-fg:#0047ff;--ph-chg-badge-mod-border:rgba(0,71,255,.32);--ph-chg-outline:rgba(0,71,255,.45);--ph-pl-bg:#ffffff;--ph-pl-surface:#fafafa;--ph-pl-subtle:#f2f2f2;--ph-pl-ink:#111111;--ph-pl-mute:#555555;--ph-pl-faint:#666666;--ph-pl-rule:#e5e5e5;--ph-pl-border:#cccccc;--ph-pl-accent:#0047ff;--ph-pl-shadow:0 8px 24px rgba(0,0,0,.14)}
-[data-pharos-change="added"]{border-left:3px solid var(--ph-chg-rail)!important;padding-left:14px!important;background:var(--ph-chg-added-bg)!important;border-radius:2px}
-[data-pharos-change="modified"]{border-left:2px solid var(--ph-chg-rail-soft)!important;padding-left:12px!important}
-[data-pharos-change="modified"][data-pharos-change-section-only="1"]{background:var(--ph-chg-added-bg)!important;border-left-color:var(--ph-chg-rail)!important;border-radius:2px}
-[data-pharos-block-change="1"]{background:var(--ph-chg-block-bg)!important;border-left:2px solid var(--ph-chg-rail)!important;padding:3px 8px 3px 10px!important;border-radius:2px}
-tr[data-pharos-block-change="1"]{border-left:0!important;padding:0!important;background:var(--ph-chg-block-bg)!important}
-tr[data-pharos-block-change="1"]>td:first-child,tr[data-pharos-block-change="1"]>th:first-child{box-shadow:inset 3px 0 0 var(--ph-chg-rail)}
-figure[data-pharos-block-change="1"],svg[data-pharos-block-change="1"],.kpi[data-pharos-block-change="1"]{border-left:0!important;padding:8px 10px!important;outline:1.5px solid var(--ph-chg-outline);outline-offset:2px;box-shadow:inset 3px 0 0 var(--ph-chg-rail)}
-details[data-pharos-change-inside="1"]>summary{border-left:2px solid var(--ph-chg-rail);padding-left:8px}
+[data-pharos-change-overlay="1"]{position:absolute;top:0;left:0;width:100%;height:0;overflow:visible;pointer-events:none;z-index:20}
+[data-pharos-change="added"]{background:var(--ph-chg-added-bg)!important;box-shadow:0 0 0 6px var(--ph-chg-added-bg)!important;outline:1px solid var(--ph-chg-outline)!important;outline-offset:6px!important;border-radius:2px}
+[data-pharos-change="modified"]{outline:1px solid var(--ph-chg-rail-soft)!important;outline-offset:6px!important;border-radius:2px}
+[data-pharos-change="modified"][data-pharos-change-section-only="1"]{background:var(--ph-chg-added-bg)!important;box-shadow:0 0 0 6px var(--ph-chg-added-bg)!important;outline-color:var(--ph-chg-outline)!important}
+[data-pharos-block-change="1"]{background:var(--ph-chg-block-bg)!important;box-shadow:0 0 0 3px var(--ph-chg-block-bg)!important;border-radius:2px}
+tr[data-pharos-block-change="1"]{background:var(--ph-chg-block-bg)!important;box-shadow:none!important}
+tr[data-pharos-block-change="1"]>td:first-child,tr[data-pharos-block-change="1"]>th:first-child{box-shadow:inset 2px 0 0 var(--ph-chg-rail)}
+figure[data-pharos-block-change="1"],svg[data-pharos-block-change="1"],.kpi[data-pharos-block-change="1"]{background:var(--ph-chg-added-bg)!important;outline:1.5px solid var(--ph-chg-outline)!important;outline-offset:3px!important;box-shadow:none!important}
+details[data-pharos-change-inside="1"]>summary{background:var(--ph-chg-block-bg)!important;box-shadow:0 0 0 3px var(--ph-chg-block-bg)!important;border-radius:2px}
 [data-pharos-change-pulse="1"]{outline:2px solid var(--ph-chg-rail)!important;outline-offset:3px!important;border-radius:2px}
-.pharos-change-badge{display:inline-flex;align-items:center;vertical-align:middle;margin-left:8px;padding:1px 6px;font-family:"Helvetica Neue",Helvetica,Inter,"Segoe UI",Roboto,Arial,system-ui,sans-serif;font-size:11px;font-weight:600;line-height:1.45;letter-spacing:0;border-radius:2px;white-space:nowrap}
+.pharos-change-badge{position:absolute;top:0;right:4px;z-index:20;pointer-events:none;display:inline-flex;align-items:center;padding:1px 6px;font-family:"Helvetica Neue",Helvetica,Inter,"Segoe UI",Roboto,Arial,system-ui,sans-serif;font-size:11px;font-weight:600;line-height:1.45;letter-spacing:0;border-radius:2px;white-space:nowrap}
 .pharos-change-badge-added{background:var(--ph-chg-badge-bg);color:var(--ph-chg-badge-fg);border:1px solid var(--ph-chg-badge-bg)}
 .pharos-change-badge-modified{background:var(--ph-chg-badge-mod-bg);color:var(--ph-chg-badge-mod-fg);border:1px solid var(--ph-chg-badge-mod-border)}
 [data-pharos-ref-row="1"]{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:8px 0 12px}

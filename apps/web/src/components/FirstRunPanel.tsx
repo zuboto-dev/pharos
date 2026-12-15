@@ -221,8 +221,8 @@ export function CopyBlock({ text, where, label }: { text: string; where?: string
 }
 
 /**
- * Pulsing dot while Pharos waits for the agent; the step's number turns to a check once it
- * happened. Wordless; the words are in the tooltip.
+ * Calm square indicator while Pharos waits for the agent; the step mark turns to a check once it
+ * happens. Wordless; the words live in the tooltip and accessible label.
  */
 function LiveSign({ waiting }: { waiting: string }) {
   return (
@@ -232,16 +232,11 @@ function LiveSign({ waiting }: { waiting: string }) {
       aria-label={waiting}
       className="inline-flex items-center"
     >
-      <span className="relative inline-flex h-2.5 w-2.5" aria-hidden="true">
-        <span
-          className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-60"
-          style={{ background: 'var(--accent)' }}
-        />
-        <span
-          className="relative inline-flex h-2.5 w-2.5 rounded-full"
-          style={{ background: 'var(--accent)' }}
-        />
-      </span>
+      <span
+        className="inline-block h-2 w-2"
+        style={{ background: 'var(--accent)' }}
+        aria-hidden="true"
+      />
     </span>
   );
 }
@@ -255,19 +250,19 @@ function StepMark({ n, state }: { n: number; state: StepState }) {
       role="img"
       title={word}
       aria-label={word}
-      className="tabular grid h-7 w-7 shrink-0 place-items-center rounded-full text-small font-bold transition-colors duration-200"
+      className="tabular grid h-7 w-7 shrink-0 place-items-center rounded-ctl border text-small font-bold transition-colors duration-200"
       style={
         state === 'done'
-          ? { background: 'var(--ok-soft)', color: 'var(--ok)' }
+          ? { borderColor: 'var(--line-strong)', background: 'var(--surface-2)', color: 'var(--ink)' }
           : state === 'current'
-            ? { background: 'var(--accent)', color: 'var(--bg)' }
-            : { background: 'var(--surface-2)', color: 'var(--mute)' }
+            ? { borderColor: 'var(--accent)', background: 'var(--accent)', color: 'var(--bg)' }
+            : { borderColor: 'var(--line)', background: 'var(--bg)', color: 'var(--mute)' }
       }
     >
       {state === 'done' ? (
         <Check className="ph-step-check h-3.5 w-3.5" aria-hidden="true" />
       ) : (
-        n
+        String(n).padStart(2, '0')
       )}
     </span>
   );
@@ -279,7 +274,6 @@ function Step({
   title,
   side,
   open,
-  delayClass,
   children,
 }: {
   n: number;
@@ -287,7 +281,6 @@ function Step({
   title: string;
   side?: ReactNode;
   open?: boolean;
-  delayClass?: string;
   children?: ReactNode;
 }) {
   const isOpen = (open ?? state === 'current') && Boolean(children);
@@ -296,12 +289,8 @@ function Step({
       data-step={n}
       data-step-state={state}
       aria-current={state === 'current' ? 'step' : undefined}
-      className={`ph-panel ph-step-card ph-onboard-enter flex gap-3.5 px-5 py-4 ${delayClass ?? ''}`}
-      style={
-        state === 'current'
-          ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 3px var(--accent-soft)' }
-          : undefined
-      }
+      className="ph-panel ph-step-card flex gap-3.5 px-5 py-4"
+      style={state === 'current' ? { borderColor: 'var(--accent)' } : undefined}
     >
       <StepMark n={n} state={state} />
       <div className="min-w-0 flex-1">
@@ -478,7 +467,7 @@ export function FirstRunPanel({ revisit = false }: { revisit?: boolean }) {
 
   return (
     <section className="mx-auto max-w-3xl" aria-label="Start with Pharos">
-      <div className="ph-onboard-enter">
+      <div>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="ph-title">Start with Pharos</h1>
           {revisit && ownProjectCount > 0 && (
@@ -504,14 +493,10 @@ export function FirstRunPanel({ revisit = false }: { revisit?: boolean }) {
           data-step-state={connected ? 'done' : 'current'}
           aria-current={!connected && !hasConfiguredLocal ? 'step' : undefined}
           data-local-autoconnect={hasDetectedLocal ? '' : undefined}
-          className={`ph-panel ph-step-card ph-onboard-enter ph-onboard-delay-1 flex gap-3.5 px-5 ${
+          className={`ph-panel ph-step-card flex gap-3.5 px-5 ${
             connected || hasConfiguredLocal ? 'py-3' : 'py-4'
           }`}
-          style={
-            !connected && !hasConfiguredLocal
-              ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 3px var(--accent-soft)' }
-              : undefined
-          }
+          style={!connected && !hasConfiguredLocal ? { borderColor: 'var(--accent)' } : undefined}
         >
           <StepMark n={1} state={connected || hasConfiguredLocal ? 'done' : 'current'} />
           <div className="min-w-0 flex-1">
@@ -626,7 +611,6 @@ export function FirstRunPanel({ revisit = false }: { revisit?: boolean }) {
           n={2}
           state={promptFocused ? 'current' : 'next'}
           open
-          delayClass="ph-onboard-delay-2"
           title="Ask it to set up your first project"
           side={
             connected ? (
@@ -651,10 +635,7 @@ export function FirstRunPanel({ revisit = false }: { revisit?: boolean }) {
       </ol>
 
       {/* Single calm preview strip: watch 21s example usage OR take interactive tour */}
-      <div
-        className="ph-onboard-enter ph-onboard-delay-3 mt-6 border-t pt-5"
-        style={{ borderColor: 'var(--line)' }}
-      >
+      <div className="mt-6 border-t pt-5" style={{ borderColor: 'var(--line)' }}>
         <div className="text-small font-semibold" style={{ color: 'var(--faint)' }}>
           Want to see how it feels first?
         </div>
@@ -680,8 +661,8 @@ export function FirstRunPanel({ revisit = false }: { revisit?: boolean }) {
                 aria-hidden="true"
               >
                 <span
-                  className="grid h-7 w-7 place-items-center rounded-full"
-                  style={{ background: 'var(--accent)', color: 'var(--bg)' }}
+                  className="grid h-7 w-7 place-items-center rounded-ctl"
+                  style={{ background: 'var(--ink)', color: 'var(--bg)' }}
                 >
                   <Play className="h-3.5 w-3.5 fill-current" />
                 </span>
@@ -735,7 +716,7 @@ export function FirstRunPanel({ revisit = false }: { revisit?: boolean }) {
         {sampleProjectCount > 0 && (
           <div
             data-starter-toggle=""
-            className="ph-onboard-enter ph-onboard-delay-4 mt-4 flex flex-wrap items-center justify-between gap-3 pt-1"
+            className="mt-4 flex flex-wrap items-center justify-between gap-3 pt-1"
           >
             <div className="min-w-0 text-small" style={{ color: 'var(--mute)' }}>
               <span className="font-semibold" style={{ color: 'var(--ink)' }}>
@@ -823,7 +804,7 @@ export function FirstRunDone() {
     <>
       <section
         aria-label="Your first project is in"
-        className="ph-panel ph-onboard-enter mt-5 flex flex-wrap items-center gap-3 px-5 py-3.5"
+        className="ph-panel mt-5 flex flex-wrap items-center gap-3 px-5 py-3.5"
       >
         <StepMark n={1} state="done" />
         <span className="min-w-0 flex-1 text-lead font-semibold">

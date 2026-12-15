@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Compass, Play, Plug, Sparkles, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { INITIAL_WORKSPACE } from '../data/fixtures';
 import { buildDemoWorkspaceWithProject, DEMO_PROJECT_ID } from '../lib/onboardingDemo';
@@ -178,48 +178,43 @@ export function OnboardingDemoBar({ sidebarPinned = false }: { sidebarPinned?: b
         color: 'var(--ink)',
       }}
     >
-      <span className="inline-flex items-center gap-1 pr-1 font-semibold" style={{ color: 'var(--accent)' }}>
-        <Play className="h-3 w-3" aria-hidden="true" />
+      <span className="pr-1 font-semibold" style={{ color: 'var(--accent)' }}>
         Demo
       </span>
       <button
         type="button"
         data-demo-step="connected"
         onClick={showConnectedDefault}
-        className="ph-press inline-flex h-ctl-sm cursor-pointer items-center gap-1 rounded-ctl border px-2 text-small font-semibold"
+        className="ph-press inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl border px-2 text-small font-semibold"
         style={btnStyle(stage === 'connected')}
       >
-        <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
         1. Connected (default)
       </button>
       <button
         type="button"
         data-demo-step="local"
         onClick={showLocalOneClick}
-        className="ph-press inline-flex h-ctl-sm cursor-pointer items-center gap-1 rounded-ctl border px-2 text-small font-semibold"
+        className="ph-press inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl border px-2 text-small font-semibold"
         style={btnStyle(stage === 'local')}
       >
-        <Plug className="h-3 w-3" aria-hidden="true" />
         2. 1-Click local connect
       </button>
       <button
         type="button"
         data-demo-step="arrived"
         onClick={simulateFirstProject}
-        className="ph-press inline-flex h-ctl-sm cursor-pointer items-center gap-1 rounded-ctl border px-2 text-small font-semibold"
+        className="ph-press inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl border px-2 text-small font-semibold"
         style={btnStyle(stage === 'arrived')}
       >
-        <Sparkles className="h-3 w-3" aria-hidden="true" />
         3. First brief lands
       </button>
       <button
         type="button"
         data-demo-step="tour"
         onClick={launchTour}
-        className="ph-press inline-flex h-ctl-sm cursor-pointer items-center gap-1 rounded-ctl border px-2 text-small font-semibold"
+        className="ph-press inline-flex h-ctl-sm cursor-pointer items-center rounded-ctl border px-2 text-small font-semibold"
         style={btnStyle(stage === 'tour')}
       >
-        <Compass className="h-3 w-3" aria-hidden="true" />
         4. Interactive tour
       </button>
       <button

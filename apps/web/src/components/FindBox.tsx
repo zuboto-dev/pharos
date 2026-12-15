@@ -330,7 +330,7 @@ function FilterMenu({
       role="group"
       aria-label="Filters"
       data-finder-filters=""
-      className="ph-panel absolute right-0 top-full z-10 mt-1.5 w-80 space-y-2.5 p-3 shadow-lg"
+      className="ph-panel ph-pop absolute right-0 top-full z-10 mt-1.5 w-80 space-y-2.5 p-3"
     >
       <div className="flex flex-wrap gap-1.5">
         {FINDER_KINDS.map(({ kind, word }) => {

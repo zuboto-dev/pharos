@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bell, CircleHelp, FileText, Flag, MessageSquare, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router';
 import {
   showBrowserNotification,
@@ -13,24 +13,6 @@ function alertAccent(kind: LiveAlertKind): string {
   if (kind === 'decision') return 'var(--warn)';
   if (kind === 'milestone') return 'var(--ok)';
   return 'var(--accent)';
-}
-
-function AlertIcon({ kind }: { kind: LiveAlertKind }) {
-  const cls = 'h-3.5 w-3.5 shrink-0';
-  const color = alertAccent(kind);
-  if (kind === 'decision') {
-    return <CircleHelp className={cls} style={{ color }} aria-hidden="true" />;
-  }
-  if (kind === 'report') {
-    return <FileText className={cls} style={{ color }} aria-hidden="true" />;
-  }
-  if (kind === 'comment') {
-    return <MessageSquare className={cls} style={{ color }} aria-hidden="true" />;
-  }
-  if (kind === 'milestone') {
-    return <Flag className={cls} style={{ color }} aria-hidden="true" />;
-  }
-  return <Bell className={cls} style={{ color }} aria-hidden="true" />;
 }
 
 function LiveAlertCard({
@@ -83,12 +65,10 @@ function LiveAlertCard({
           setFocused(false);
         }
       }}
-      className="pointer-events-auto flex w-full items-start gap-2 rounded-box border border-l-2 p-2.5 ph-pop"
+      className="ph-pop pointer-events-auto flex w-full items-start gap-2 rounded-box border p-2.5"
       style={{
         background: 'var(--card)',
         borderColor: 'var(--line-strong)',
-        borderLeftColor: accent,
-        boxShadow: 'var(--shadow-pop)',
       }}
     >
       <button
@@ -100,8 +80,7 @@ function LiveAlertCard({
         className="min-w-0 flex-1 cursor-pointer rounded-ctl text-left transition hover:text-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
       >
         <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap">
-          <AlertIcon kind={alert.kind} />
-          <span className="shrink-0 text-small font-semibold" style={{ color: accent }}>
+          <span className="ph-status shrink-0" style={{ color: accent }}>
             {alert.eyebrow}
           </span>
           {alert.projectName && (

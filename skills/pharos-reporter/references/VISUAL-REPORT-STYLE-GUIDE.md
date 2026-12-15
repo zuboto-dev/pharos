@@ -216,7 +216,80 @@ All 6 declarative chart types:
 
 All 6 types accept an optional top-level `title` (used as SVG `aria-label`; otherwise `<figcaption>` text is used). Clicking or pressing `Enter`/`Space` on any bar, node, flow ribbon, scatter point, swimlane step, schedule bar, or dumbbell row focuses it (and its connected upstream/downstream path); clicking again or pressing `Escape` resets. Declarative charts count as visual elements in Pharos's quality linter just like inline `<svg>`.
 
-## 11c. Bespoke hand-coded interactive diagrams
+## 11c. Declarative motion briefs (`<figure data-pharos-motion="...">`) & video briefs (`.video-brief`)
+
+Use a **Motion Brief** or **Video Brief** when timed sequencing, before/after contrast, or a recorded demo communicates faster than static charts. Full example to copy: `examples/08-motion-and-video-brief.html`.
+
+### Declarative kinetic motion brief (`<figure data-pharos-motion="brief|walkthrough|compare">`)
+
+Pharos validates the JSON strictly on `publish_document` and compiles it deterministically into a dark-mode-aware Swiss kinetic player (`Play/Pause`, `Prev/Next`, `Restart`, chapter jump buttons, progress rail, keyboard `Space`/`ArrowLeft`/`ArrowRight`, `prefers-reduced-motion` support, and optional synchronized `<audio>` narration).
+
+```html
+<figure data-pharos-motion="brief">
+  <script type="application/json">
+    {
+      "title": "Why Pharos replaces monolithic chat logs",
+      "aspect": "16:9",
+      "scenes": [
+        {
+          "label": "Problem",
+          "headline": "Questions create questions until decisions vanish in chat",
+          "durationSec": 5,
+          "tone": "warn",
+          "metrics": [
+            { "value": "42", "label": "Messages per feature", "tone": "warn" },
+            { "value": "0", "label": "Anchored decisions", "tone": "danger" }
+          ]
+        },
+        {
+          "label": "Shift",
+          "headline": "Pharos separates live plans, visual briefs, and 1-click choices",
+          "durationSec": 6,
+          "tone": "accent",
+          "compare": {
+            "leftTitle": "Chat only",
+            "leftItems": ["Buried links", "Re-reading walls of text"],
+            "rightTitle": "With Pharos",
+            "rightItems": ["Calm visual briefs", "Signed-off decisions"]
+          }
+        }
+      ]
+    }
+  </script>
+  <figcaption>FIG. 3 · 11-second kinetic recap · press Space or click any chapter</figcaption>
+</figure>
+```
+
+| Field | Required | Notes & limits |
+| :---- | :------- | :------------- |
+| `data-pharos-motion` | yes | `brief` \| `walkthrough` \| `compare` (`compare` requires at least one scene with `compare`) |
+| `scenes` | yes | 2–10 scenes. Each scene requires `label` (≤ 44 chars) and `headline` (≤ 120 chars) |
+| `title`, `subtitle`, `aspect`, `loop`, `autoplay` | optional | `aspect`: `16:9` (default) \| `4:3` \| `16:10`. `autoplay` is automatically suppressed under `prefers-reduced-motion: reduce` |
+| `audioFileId`, `posterFileId` | optional | Pharos file IDs in the same project; auto-linked into `sourceFileIds` and signed securely inside sandboxed reports |
+| Scene fields | optional | `durationSec` (2–30, default 5), `tone` (`neutral`\|`accent`\|`warn`\|`danger`\|`ok`), `kind` (`statement`\|`metrics`\|`steps`\|`compare`\|`quote`), `body`, `metrics` (≤ 4), `steps` (≤ 5), `compare` (≤ 5 items/side), `caption`, `imageFileId`, `imageAlt`, `fileId`, `fileLabel` |
+
+### Rendered video brief (`.video-brief`) & WebVTT subtitles
+
+Attach `.mp4`/`.webm` (`fileType: "video"`), poster `.webp`/`.png` (`fileType: "image"`), and optional `.vtt` captions (`mimeType: "text/vtt"`), stream bytes via `PUT /api/files/<id>/content`, and embed:
+
+```html
+<figure class="video-brief">
+  <video controls playsinline preload="metadata" poster="/api/files/<posterId>/content">
+    <source src="/api/files/<videoId>/content" type="video/mp4" />
+    <track kind="subtitles" srclang="en" label="English" src="/api/files/<vttId>/content" default />
+  </video>
+  <div class="video-chapters">
+    <button type="button" data-seek="0">1. Kickoff · 0:00</button>
+    <button type="button" data-seek="7">2. Brief · 0:07</button>
+  </div>
+  <figcaption>FIG. 4 · Recorded walkthrough · click any chapter to jump</figcaption>
+</figure>
+```
+
+- Add `ratio-4x3` or `ratio-9x16` to `.video-brief` for non-16:9 recordings.
+- Pharos automatically signs same-project `/api/files/<id>/content` URLs inside sandboxed reports (including Impulse `pharos_embed.json` narration audio/images), injects `crossorigin="anonymous"` when `<track>` is present, auto-links embedded files into `sourceFileIds`, and displays the video poster in Library cards.
+
+## 11d. Bespoke hand-coded interactive diagrams
 
 Use an interactive diagram when a report explains a connected flow — a process with hand-offs, a dependency chain, a multi-team workflow, or a system map with roughly 5 to 12 boxes — where inspecting one box and its links makes the picture clearer than static labels. For simple counts, trends, or 2–3 linear steps, stick to a plain static `<svg>` chart instead. Full example to copy: `examples/06-interactive-diagram.html`.
 

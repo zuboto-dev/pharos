@@ -107,6 +107,7 @@ Smaller, faster, local (Ollama), and token-capped models do **not** need to hand
 
 - **Supported diagram types (`data-pharos-diagram`):** `flow`, `sequence`, `schema`, `state`, `systems`, `tree`, `ideas`, `screens`.
 - **Supported chart types (`data-pharos-chart`):** `waterfall`, `sankey`, `quadrant`, `swimlane`, `plan-bars`, `dumbbell` (full JSON reference in `references/VISUAL-REPORT-STYLE-GUIDE.md` §11a–§11b).
+- **Supported motion presets (`data-pharos-motion`):** `brief`, `walkthrough`, `compare` (timed multi-scene kinetic player with optional synchronized narration audio and poster thumbnail; §11c).
 - **Two valid payload forms:** wrap JSON in `<script type="application/json">{...}</script>` (recommended) or place raw JSON directly inside `<figure data-pharos-diagram="...">` / `<figure data-pharos-chart="...">`, alongside an optional `<figcaption>`.
 - **Fail-fast validation & automatic compilation:** `publish_document` validates every declarative diagram and chart block on save (400 error naming the exact field path and known keys if malformed) and compiles it deterministically at serve time into a responsive, `html.dark`-aware, click-to-focus inline `<svg>` with zero overlap and zero linter warnings.
 
@@ -188,7 +189,21 @@ Minimal zero-CSS template (compiles cleanly with 0 warnings):
 </html>
 ```
 
-## 8. Non-Negotiable Quality Rules
+## 8. "Video & Motion Brief" Recipe (Kinetic + Rendered + Impulse)
+
+When a report explains a multi-step flow, before/after contrast, walkthrough, or complex domain better in motion than in static text, choose the right tier (copy-ready template: `examples/08-motion-and-video-brief.html`, full spec in `references/VISUAL-REPORT-STYLE-GUIDE.md` §11c):
+
+1. **Tier A · Declarative Kinetic Motion Brief (`<figure data-pharos-motion="brief|walkthrough|compare">`) — Zero CSS, Zero JS, Fast:**
+   - Ideal for any model (no FFmpeg or Chrome needed). Emit 2–10 timed scenes with `label`, `headline`, optional `body`, `metrics`, `steps`, `compare`, `caption`, `imageFileId`, `fileId`, plus top-level optional `audioFileId` (synchronized narration track) and `posterFileId` (Library card thumbnail).
+   - Pharos validates the JSON fail-fast on `publish_document`, compiles a dark-mode-aware Swiss kinetic player (`Play/Pause`, `Prev/Next`, `Restart`, chapter scrubber, keyboard shortcuts, `prefers-reduced-motion` support), auto-links referenced file IDs, and renders Scene 1 cleanly as a Library thumbnail.
+2. **Tier B · Rendered Video Brief (`<figure class="video-brief">`) — MP4/WebM + Poster + WebVTT Subtitles:**
+   - Register the clip (`fileType: "video"`), optional poster frame (`fileType: "image"`), and optional `.vtt` caption file (`mimeType: "text/vtt"`) via `attach_file`, then stream binary bytes to `PUT /api/files/<file.id>/content` (up to 100 MB, HTTP 206 range streaming).
+   - Embed `<figure class="video-brief">` (add `ratio-4x3` or `ratio-9x16` if non-16:9) with `<video controls playsinline preload="metadata" poster="/api/files/<posterId>/content">`, `<source src="/api/files/<videoId>/content" type="video/mp4" />`, optional `<track kind="subtitles" srclang="en" label="English" src="/api/files/<vttId>/content" default />`, and clickable `<div class="video-chapters"><button type="button" data-seek="0">...</button></div>`.
+   - Pharos automatically signs same-project media/image/VTT URLs inside sandboxed reports (without relaxing `sandbox="allow-scripts"`), enables CORS for `.vtt` tracks, auto-links embedded files into `sourceFileIds`, and displays the video poster thumbnail in Library.
+3. **Tier C · Narrated 60fps Interactive Explainer (Impulse / Edutainment Short-Form Video):**
+   - When the owner asks for a full narrated 45–60s animated explainer across Desktop `16:9` / Tablet `4:3` / Mobile `9:16`, use the companion **Impulse** (`impulse-pharos-video`) workflow to render `narration.mp3` + `pharos_embed.json`, upload the narration MP3 (and any spotlight images) via `attach_file` + `PUT /api/files/<id>/content`, and embed the responsive player inside a Swiss Base Kit `<section class="sec">`. Pharos automatically authenticates the embedded `/api/files/<id>/content` narration and assets inside the sandboxed report frame.
+
+## 9. Non-Negotiable Quality Rules
 
 **First-Pass 0-Warning Checklist** *(eliminates the most common triggers of multi-pass `publish_document` retries)*:
 1. **Visual within 90 words & concrete proof:** Place `.kpis`, `<figure data-pharos-diagram="...">`, `<figure data-pharos-chart="...">`, `<svg>`, or `<table>` immediately after `<h1>` and a 1-sentence `<p class="lead">`. In audit, review, and engineering reports, illustrate key catches and resolutions with concrete visual proof (`dumbbell` before/after metrics, `sequence`/`tree` diagrams, `.compare` rendered diffs, or cropped screenshots) instead of plain text rows.

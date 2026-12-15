@@ -171,4 +171,234 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
     expect(REPORT_CSP_META).toContain("media-src 'self' data: blob:");
     expect(REPORT_CSP_META).toContain("img-src 'self' data: blob:");
   });
+
+  it('signs same-project media/image/vtt URLs for opaque sandboxed reports, isolates cross-project & non-media files, and serves .vtt inline with CORS', async () => {
+    const { store, baseUrl } = await startServer('secret-media-token');
+    const authHeaders = { Authorization: 'Bearer secret-media-token' };
+
+    store.upsertProgress({
+      project: { id: 'prj_a', name: 'Project Alpha', summary: 'Primary project' },
+    });
+    store.upsertProgress({
+      project: { id: 'prj_b', name: 'Project Beta', summary: 'Other project' },
+    });
+
+    // Attach video, poster, WebVTT subtitles, narration audio, SVG (active!), and cross-project video
+    store.attachFile({
+      id: 'file_a_video',
+      projectId: 'prj_a',
+      name: 'demo.mp4',
+      topic: 'Videos',
+      fileType: 'video',
+      contentBase64: Buffer.from('MP4-BYTES-0123456789').toString('base64'),
+      summary: 'Walkthrough clip',
+    });
+    store.attachFile({
+      id: 'file_a_poster',
+      projectId: 'prj_a',
+      name: 'poster.png',
+      topic: 'Videos',
+      fileType: 'image',
+      contentBase64: Buffer.from('PNG-BYTES').toString('base64'),
+      summary: 'Poster image',
+    });
+    store.attachFile({
+      id: 'file_a_subs',
+      projectId: 'prj_a',
+      name: 'captions.vtt',
+      topic: 'Videos',
+      fileType: 'document',
+      contentText: 'WEBVTT\n\n00:00.000 --> 00:05.000\nWelcome to Pharos.\n',
+      summary: 'English subtitles',
+    });
+    store.attachFile({
+      id: 'file_a_audio',
+      projectId: 'prj_a',
+      name: 'narration.mp3',
+      topic: 'Videos',
+      fileType: 'audio',
+      contentBase64: Buffer.from('MP3-NARRATION-BYTES').toString('base64'),
+      summary: 'Narration audio',
+    });
+    store.attachFile({
+      id: 'file_a_svg',
+      projectId: 'prj_a',
+      name: 'active.svg',
+      topic: 'Videos',
+      fileType: 'image',
+      contentText: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+      summary: 'Active SVG should never get signed grant',
+    });
+    store.attachFile({
+      id: 'file_b_secret',
+      projectId: 'prj_b',
+      name: 'secret.mp4',
+      topic: 'Videos',
+      fileType: 'video',
+      contentBase64: Buffer.from('SECRET-PROJECT-B-VIDEO').toString('base64'),
+      summary: 'Another project video',
+    });
+
+    const motionSpec = {
+      title: 'Executive Motion Brief',
+      audioFileId: 'file_a_audio',
+      posterFileId: 'file_a_poster',
+      scenes: [
+        { label: 'Overview', headline: 'Zero-relaxation sandboxed media works cleanly', durationSec: 5 },
+        { label: 'Evidence', headline: 'Subtitles and byte ranges stay authenticated', durationSec: 5 },
+      ],
+    };
+
+    const pub = store.publishDocument({
+      id: 'doc_media_signed',
+      projectId: 'prj_a',
+      folder: 'Videos',
+      title: 'Signed Video & Motion Report',
+      kind: 'brief',
+      summary: 'Verifies signed media grants, VTT captions, and motion briefs inside sandboxed reports.',
+      takeaway: 'Sandboxed reports play authenticated video, audio, posters, and VTT subtitles safely.',
+      html: `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Signed Video &amp; <code> Motion Report</title></head>
+<body>
+<main class="page pharos-editorial">
+  <h1>Signed Video &amp; Motion Report</h1>
+  <p class="lead">Plays authenticated video, WebVTT subtitles, and kinetic motion briefs.</p>
+  <svg width="16" height="16"><title/></svg>
+  <title.custom-el>non-rcdata custom element</title.custom-el>
+  <figure class="video-brief">
+    <video controls playsinline poster="/api/files/file_a_poster/content">
+      <source src="/api/files/file_a_video/content?v=2&amp;mode=hd#t=2" type="video/mp4" />
+      <script>const NESTED_TRAP = "</video><video controls><track src='/nested.vtt'></video>";</script>
+      <track kind="subtitles" srclang="en" label="English" src="/api/files/file_a_subs/content" default />
+    </video>
+    <figcaption>Recorded clip with captions</figcaption>
+  </figure>
+  <figure data-pharos-motion="brief">
+    <script type="application/json">${JSON.stringify(motionSpec)}</script>
+  </figure>
+  <svg width="16" height="16"><title>Trailing SVG title</title></svg>
+  <img src="/api/files/file_a_svg/content" alt="Active svg must not be signed" />
+  <video src="/api/files/file_b_secret/content"></video>
+  <template id="inert-tpl" data-base=/clips/>
+    <style>.unused { color: red; }</style>
+    <template><p>nested</p></template>
+    <video data-inert="1"><source src="/api/files/file_a_video/content" /><track src="/api/files/file_a_subs/content" /></video>
+  </template>
+  <script data-base=/clips/>
+    const IMPULSE_DATA = { audioSrc: "/api/files/file_a_audio/content?v=1&lang=en", other: "/api/files/file_b_secret/content" };
+    const CUSTOM_TEMPLATE = "<video controls><track src='/captions.vtt'></video>";
+  </script>
+</main>
+</body>
+</html>`,
+    });
+
+    expect(pub.qualityWarnings).toEqual([]);
+    // Auto-linked same-project video, poster, subtitles, audio (never Project B's file)
+    expect(pub.document.sourceFileIds).toContain('file_a_video');
+    expect(pub.document.sourceFileIds).toContain('file_a_poster');
+    expect(pub.document.sourceFileIds).toContain('file_a_subs');
+    expect(pub.document.sourceFileIds).toContain('file_a_audio');
+    expect(pub.document.sourceFileIds).not.toContain('file_b_secret');
+
+    // Fetch /reports/:docId authenticated
+    const repRes = await fetch(`${baseUrl}/reports/doc_media_signed`, { headers: authHeaders });
+    expect(repRes.status).toBe(200);
+    const cspHeader = repRes.headers.get('content-security-policy') ?? '';
+    expect(cspHeader).toContain(`media-src 'self' ${baseUrl} data: blob:;`);
+    expect(cspHeader).toContain(`img-src 'self' ${baseUrl} data: blob:;`);
+    expect(cspHeader).toContain('sandbox allow-scripts;');
+    expect(cspHeader).not.toContain('allow-same-origin');
+    expect(cspHeader).not.toContain('connect-src');
+
+    const html = await repRes.text();
+    expect(html).toContain(`media-src 'self' ${baseUrl} data: blob:;`);
+    expect(html).toContain('data-pharos-motion-compiled="1"');
+    expect(html).toContain('crossorigin="anonymous"');
+    // Custom script strings containing </video> or <video><track> (even nested inside <video>) must stay valid JS
+    expect(html).toContain(`const CUSTOM_TEMPLATE = "<video controls><track src='/captions.vtt'></video>";`);
+    expect(html).toContain(`const NESTED_TRAP = "</video><video controls><track src='/nested.vtt'></video>";`);
+    // Inert <template> containing <style> + nested <template> + <video><track> must stay completely untouched
+    expect(html).toContain(
+      `<video data-inert="1"><source src="/api/files/file_a_video/content" /><track src="/api/files/file_a_subs/content" /></video>`,
+    );
+
+    // Extract signed URLs: HTML attribute preserves decoded & re-escaped &amp; query params; JS literal keeps raw &
+    const videoMatch = html.match(
+      /\/api\/files\/file_a_video\/content\?v=2&amp;mode=hd&amp;mt=([A-Za-z0-9._-]+)#t=2/,
+    );
+    const posterMatch = html.match(/\/api\/files\/file_a_poster\/content\?mt=([A-Za-z0-9._-]+)/);
+    const subsMatch = html.match(/\/api\/files\/file_a_subs\/content\?mt=([A-Za-z0-9._-]+)/);
+    const audioMatch = html.match(
+      /audioSrc:\s*"\/api\/files\/file_a_audio\/content\?v=1&lang=en&mt=([A-Za-z0-9._-]+)"/,
+    );
+    expect(videoMatch).toBeTruthy();
+    expect(html).not.toContain('amp%3Bmode');
+    expect(posterMatch).toBeTruthy();
+    expect(subsMatch).toBeTruthy();
+    expect(audioMatch).toBeTruthy();
+
+    // Active SVG & cross-project file MUST NOT receive signed tokens!
+    expect(html).not.toContain('file_a_svg/content?mt=');
+    expect(html).not.toContain('file_b_secret/content?mt=');
+
+    // Unauthenticated opaque-origin fetches WITH valid ?mt= succeed with CORS & HTTP 206 Range!
+    const signedVideoRange = await fetch(`${baseUrl}/api/files/file_a_video/content?mt=${videoMatch![1]}`, {
+      headers: { Range: 'bytes=0-8', Origin: 'null' },
+    });
+    expect(signedVideoRange.status).toBe(206);
+    expect(signedVideoRange.headers.get('access-control-allow-origin')).toBe('*');
+    expect(signedVideoRange.headers.get('cross-origin-resource-policy')).toBe('cross-origin');
+    expect(signedVideoRange.headers.get('cache-control')).toBe('private, no-store');
+    expect(await signedVideoRange.text()).toBe('MP4-BYTES');
+
+    // Signed WebVTT served inline with text/vtt + CORS
+    const signedSubs = await fetch(`${baseUrl}/api/files/file_a_subs/content?mt=${subsMatch![1]}`, {
+      headers: { Origin: 'null' },
+    });
+    expect(signedSubs.status).toBe(200);
+    expect(signedSubs.headers.get('content-type')).toBe('text/vtt; charset=utf-8');
+    expect(signedSubs.headers.get('content-disposition')).toContain('inline');
+    expect(signedSubs.headers.get('access-control-allow-origin')).toBe('*');
+    expect(await signedSubs.text()).toContain('WEBVTT');
+
+    // Signed audio works unauthenticated via ?mt=
+    const signedAudio = await fetch(`${baseUrl}/api/files/file_a_audio/content?mt=${audioMatch![1]}`);
+    expect(signedAudio.status).toBe(200);
+    expect(await signedAudio.text()).toBe('MP3-NARRATION-BYTES');
+
+    // Security checks: wrong fileId, tampered signature, missing token, and PUT with valid ?mt= all return 401!
+    const wrongFile = await fetch(`${baseUrl}/api/files/file_a_poster/content?mt=${videoMatch![1]}`);
+    expect(wrongFile.status).toBe(401);
+    const tampered = await fetch(`${baseUrl}/api/files/file_a_video/content?mt=${videoMatch![1]}x`);
+    expect(tampered.status).toBe(401);
+    const noToken = await fetch(`${baseUrl}/api/files/file_a_video/content`);
+    expect(noToken.status).toBe(401);
+    const putWithGrant = await fetch(`${baseUrl}/api/files/file_a_video/content?mt=${videoMatch![1]}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'video/mp4' },
+      body: Buffer.from('overwrite'),
+    });
+    expect(putWithGrant.status).toBe(401);
+
+    // Authenticated direct fetch WITHOUT ?mt= does NOT emit wildcard CORS header
+    const directAuth = await fetch(`${baseUrl}/api/files/file_a_video/content`, {
+      headers: authHeaders,
+    });
+    expect(directAuth.status).toBe(200);
+    expect(directAuth.headers.get('access-control-allow-origin')).toBeNull();
+
+    // Malformed declarative motion brief is rejected fail-fast on publish
+    expect(() =>
+      store.publishDocument({
+        projectId: 'prj_a',
+        folder: 'Videos',
+        title: 'Bad Motion',
+        summary: 'Invalid motion brief test.',
+        takeaway: 'Invalid motion spec should fail fast.',
+        html: '<main class="page pharos-editorial"><h1>Bad</h1><figure data-pharos-motion="brief">{"scenes":[]}</figure></main>',
+      }),
+    ).toThrow(/Invalid declarative motion brief/i);
+  });
 });

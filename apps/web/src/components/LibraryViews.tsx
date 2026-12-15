@@ -9,12 +9,13 @@ import {
   List,
   Pin,
   PinOff,
+  Play,
   Rows3,
   SlidersHorizontal,
 } from 'lucide-react';
 import { Link } from 'react-router';
 import type { Decision, PharosDocument, Project } from '@pharos/schema';
-import { reportPictureDoc } from './DecisionPicture';
+import { inspectReportMediaPreview, reportPictureDoc } from './DecisionPicture';
 import { ShowMoreBar, useProgressiveList } from './ListScaleControls';
 import { ChangedMark, UnreadMark, WaitingCount } from './Marks';
 import { Spinner } from './WorkingSign';
@@ -404,17 +405,57 @@ function ReportMedia({ doc, small = false }: { doc: PharosDocument; small?: bool
     return () => observer.disconnect();
   }, [doc.id, loadDocumentHtml, needsHtml, requestKey]);
 
+  const mediaInfo = useMemo(() => inspectReportMediaPreview(doc.html), [doc.html]);
   const pictureDoc = useMemo(() => reportPictureDoc(doc.html, theme), [doc.html, theme]);
   const imageFile = useMemo(
     () =>
-      pictureDoc || connectionMode !== 'server'
+      connectionMode !== 'server'
         ? undefined
         : data.files.find(
             (f) => doc.sourceFileIds.includes(f.id) && f.fileType === 'image' && f.hasContent,
           ),
-    [connectionMode, data.files, doc.sourceFileIds, pictureDoc],
+    [connectionMode, data.files, doc.sourceFileIds],
   );
-  const kind = pictureDoc ? 'picture' : imageFile ? 'file' : 'none';
+  const videoFile = useMemo(
+    () =>
+      connectionMode !== 'server'
+        ? undefined
+        : data.files.find(
+            (f) => doc.sourceFileIds.includes(f.id) && f.fileType === 'video' && f.hasContent,
+          ),
+    [connectionMode, data.files, doc.sourceFileIds],
+  );
+
+  const directPosterSrc = useMemo(() => {
+    const raw = mediaInfo.posterSrc;
+    if (!raw) return null;
+    if (raw.startsWith('data:image/')) return raw;
+    if (raw.startsWith('/api/files/') && connectionMode === 'server') return raw;
+    return null;
+  }, [connectionMode, mediaInfo.posterSrc]);
+
+  const directVideoSrc = useMemo(() => {
+    if (directPosterSrc || pictureDoc || imageFile || connectionMode !== 'server') return null;
+    const raw =
+      mediaInfo.videoSrc ??
+      (videoFile ? `/api/files/${encodeURIComponent(videoFile.id)}/content` : null);
+    if (!raw) return null;
+    return raw.includes('#') ? raw : `${raw}#t=0.1`;
+  }, [connectionMode, directPosterSrc, imageFile, mediaInfo.videoSrc, pictureDoc, videoFile]);
+
+  const isVideoReport = mediaInfo.hasVideo || Boolean(videoFile);
+  const isMotionReport = mediaInfo.hasMotion;
+  const badgeKind = isVideoReport ? 'video' : isMotionReport ? 'motion' : null;
+  const kind = directPosterSrc
+    ? 'video-poster'
+    : pictureDoc
+      ? 'picture'
+      : imageFile
+        ? 'file'
+        : directVideoSrc
+          ? 'video'
+          : 'none';
+
   return (
     <div
       ref={containerRef}
@@ -427,7 +468,15 @@ function ReportMedia({ doc, small = false }: { doc: PharosDocument; small?: bool
       }
       style={{ background: 'var(--surface-2)' }}
     >
-      {pictureDoc ? (
+      {directPosterSrc ? (
+        <img
+          src={directPosterSrc}
+          alt=""
+          title={doc.title}
+          loading="lazy"
+          className="absolute inset-0 h-full w-full object-cover"
+        />
+      ) : pictureDoc ? (
         <iframe
           title={`First picture in ${doc.title}`}
           sandbox=""
@@ -448,7 +497,28 @@ function ReportMedia({ doc, small = false }: { doc: PharosDocument; small?: bool
           loading="lazy"
           className="absolute inset-0 h-full w-full object-cover"
         />
+      ) : directVideoSrc ? (
+        <video
+          src={directVideoSrc}
+          preload="metadata"
+          muted
+          playsInline
+          tabIndex={-1}
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 h-full w-full object-cover"
+        />
       ) : null}
+      {badgeKind && (
+        <span
+          data-library-media-badge={badgeKind}
+          aria-hidden="true"
+          className="pointer-events-none absolute bottom-1.5 left-1.5 inline-flex items-center gap-1 rounded-ctl px-1.5 py-0.5 text-small font-semibold leading-none"
+          style={{ background: 'var(--ink)', color: 'var(--bg)' }}
+        >
+          <Play className="h-2.5 w-2.5" />
+          {!small && <span>{badgeKind === 'video' ? 'Video' : 'Motion'}</span>}
+        </span>
+      )}
     </div>
   );
 }

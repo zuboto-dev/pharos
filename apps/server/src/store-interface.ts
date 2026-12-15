@@ -269,6 +269,7 @@ export interface DocumentRevisionHtmlResult {
   title: string;
   html: string;
   createdAt: string;
+  projectId?: string;
 }
 
 export interface GetDocumentRevisionDiffOptions {
@@ -416,7 +417,7 @@ export interface PharosStorePort {
   listInbox(opts?: ListInboxOptions): MaybePromise<InboxResult>;
   /** Optional single-document fetch returning full HTML and metadata for on-demand hydration. */
   getDocument?(docId: string): MaybePromise<PharosDocument>;
-  getDocumentHtml(docId: string): MaybePromise<{ title: string; html: string }>;
+  getDocumentHtml(docId: string): MaybePromise<{ title: string; html: string; projectId?: string }>;
   getStoredFileContent(fileId: string): MaybePromise<StoredFileContent>;
   /** Optional zero-buffer descriptor for streaming reads and HTTP 206 byte-range requests. */
   getStoredFileDescriptor?(fileId: string): MaybePromise<StoredFileDescriptor>;

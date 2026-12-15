@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   closeSync,
   createReadStream,
@@ -57,6 +58,7 @@ import {
 import { createPharosMcpServer } from './mcp.js';
 import {
   classifyFileDeliveryPolicy,
+  isSafeReportMediaMime,
   openRegularFileReadOnlyNoFollow,
   parseImportRoots,
 } from './paths.js';
@@ -546,6 +548,472 @@ async function tryServeStatic(
   return false;
 }
 
+const REPORT_MEDIA_GRANT_TTL_SEC = 24 * 60 * 60;
+const MAX_REPORT_MEDIA_GRANTS_PER_DOC = 256;
+const REPORT_MEDIA_TOKEN_RE = /^(\d{9,12})\.([A-Za-z0-9_-]{32,64})$/;
+const REPORT_MEDIA_PATH_RE =
+  /^\/api\/files\/([A-Za-z0-9_%-]+)\/content(\?[^#\s"'<>]*)?(#[^\s"'<>]*)?$/;
+
+function decodeHtmlAttrUrl(raw: string): string {
+  return raw
+    .replace(/&amp;/gi, '&')
+    .replace(/&#0*38;/g, '&')
+    .replace(/&#x0*26;/gi, '&');
+}
+
+function parseReportMediaFilePath(
+  rawUrl: string,
+): { fileId: string; encodedId: string; query: string; hash: string } | null {
+  const m = REPORT_MEDIA_PATH_RE.exec(rawUrl.trim());
+  if (!m) return null;
+  try {
+    const fileId = decodeURIComponent(m[1]!).trim();
+    if (!/^[A-Za-z0-9_-]{2,80}$/.test(fileId)) return null;
+    return { fileId, encodedId: m[1]!, query: m[2] ?? '', hash: m[3] ?? '' };
+  } catch {
+    return null;
+  }
+}
+
+type RawReportHtmlTag = 'script' | 'style' | 'textarea' | 'title';
+
+type ReportHtmlToken =
+  | { kind: 'comment'; start: number; end: number }
+  | {
+      kind: 'raw';
+      tagName: RawReportHtmlTag;
+      start: number;
+      openEnd: number;
+      closeStart: number;
+      end: number;
+    }
+  | { kind: 'open'; tagName: string; start: number; end: number; selfClosing: boolean }
+  | { kind: 'close'; tagName: string; start: number; end: number };
+
+function findRawTagClose(
+  html: string,
+  tagName: RawReportHtmlTag,
+  from: number,
+): { closeStart: number; end: number } {
+  const len = html.length;
+  const tagLen = tagName.length;
+  let search = from;
+  while (search < len) {
+    const idx = html.indexOf('</', search);
+    if (idx === -1) break;
+    const afterSlash = idx + 2;
+    const nameEnd = afterSlash + tagLen;
+    if (nameEnd < len && html.slice(afterSlash, nameEnd).toLowerCase() === tagName) {
+      const delim = html.charCodeAt(nameEnd);
+      if (isAsciiWhitespace(delim) || delim === 47 || delim === 62) {
+        const gt = html.indexOf('>', nameEnd);
+        if (gt === -1) return { closeStart: len, end: len };
+        return { closeStart: idx, end: gt + 1 };
+      }
+    }
+    search = idx + 2;
+  }
+  return { closeStart: len, end: len };
+}
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+/**
+ * Character-level HTML5 open-tag scanner that parses tag names (delimited by whitespace, `/`, or `>`)
+ * and quoted/unquoted attributes accurately, distinguishing genuine standalone self-closing `/>`
+ * from an unquoted attribute ending in `/` such as `<script data-base=/clips/>`.
+ * Returns `'not-a-tag'` in O(1) when `<` is not followed by ASCII alpha, or `'eof'` when an open
+ * tag / quoted attribute reaches EOF unclosed so the caller stops immediately in O(n) worst-case.
+ */
+function scanHtmlOpenTag(
+  html: string,
+  start: number,
+): { tagName: string; end: number; selfClosing: boolean } | 'not-a-tag' | 'eof' {
+  const len = html.length;
+  let i = start + 1;
+  if (i >= len || !isAsciiAlpha(html.charCodeAt(i))) return 'not-a-tag';
+  const nameStart = i;
+  i += 1;
+  while (i < len) {
+    const c = html.charCodeAt(i);
+    if (isAsciiWhitespace(c) || c === 47 || c === 62) break; // '/', '>'
+    i += 1;
+  }
+  const tagName = html.slice(nameStart, i).toLowerCase();
+
+  while (i < len) {
+    while (i < len && isAsciiWhitespace(html.charCodeAt(i))) i += 1;
+    if (i >= len) return 'eof';
+    const ch = html[i]!;
+    if (ch === '>') return { tagName, end: i + 1, selfClosing: false };
+    if (ch === '/') {
+      if (i + 1 < len && html[i + 1] === '>') {
+        return { tagName, end: i + 2, selfClosing: true };
+      }
+      i += 1;
+      continue;
+    }
+    // Attribute name
+    while (i < len) {
+      const c = html.charCodeAt(i);
+      if (isAsciiWhitespace(c) || c === 61 || c === 62 || c === 47) break; // '=', '>', '/'
+      i += 1;
+    }
+    while (i < len && isAsciiWhitespace(html.charCodeAt(i))) i += 1;
+    if (i < len && html[i] === '=') {
+      i += 1;
+      while (i < len && isAsciiWhitespace(html.charCodeAt(i))) i += 1;
+      if (i < len && (html[i] === '"' || html[i] === "'")) {
+        const quote = html[i]!;
+        i += 1;
+        const closeQuote = html.indexOf(quote, i);
+        if (closeQuote === -1) return 'eof';
+        i = closeQuote + 1;
+      } else {
+        // Unquoted attribute value ends only at ASCII whitespace or '>' (never '/').
+        while (i < len) {
+          const c = html.charCodeAt(i);
+          if (isAsciiWhitespace(c) || c === 62) break;
+          i += 1;
+        }
+      }
+    }
+  }
+  return 'eof';
+}
+
+/**
+ * Linear O(n) HTML5 + foreign-content (`<svg>`/`<math>`) token iterator shared by report media
+ * collection, URL grant signing, and WebVTT CORS patching.
+ */
+function forEachReportHtmlToken(html: string, visit: (token: ReportHtmlToken) => void): void {
+  const len = html.length;
+  let pos = 0;
+  let foreignDepth = 0;
+
+  while (pos < len) {
+    const lt = html.indexOf('<', pos);
+    if (lt === -1) break;
+    if (lt + 1 >= len) break;
+
+    const next = html[lt + 1]!;
+    if (next === '!') {
+      if (html.startsWith('<!--', lt)) {
+        const endIdx = html.indexOf('-->', lt + 4);
+        const end = endIdx === -1 ? len : endIdx + 3;
+        visit({ kind: 'comment', start: lt, end });
+        pos = end;
+        continue;
+      }
+      if (html.startsWith('<![CDATA[', lt)) {
+        const endIdx = html.indexOf(']]>', lt + 9);
+        const end = endIdx === -1 ? len : endIdx + 3;
+        visit({ kind: 'comment', start: lt, end });
+        pos = end;
+        continue;
+      }
+      const gt = html.indexOf('>', lt + 2);
+      const end = gt === -1 ? len : gt + 1;
+      visit({ kind: 'comment', start: lt, end });
+      pos = end;
+      continue;
+    }
+
+    if (next === '?') {
+      const gt = html.indexOf('>', lt + 2);
+      const end = gt === -1 ? len : gt + 1;
+      visit({ kind: 'comment', start: lt, end });
+      pos = end;
+      continue;
+    }
+
+    if (next === '/') {
+      let i = lt + 2;
+      if (i < len && isAsciiAlpha(html.charCodeAt(i))) {
+        const nameStart = i;
+        i += 1;
+        while (i < len) {
+          const c = html.charCodeAt(i);
+          if (isAsciiWhitespace(c) || c === 47 || c === 62) break;
+          i += 1;
+        }
+        const tagName = html.slice(nameStart, i).toLowerCase();
+        const gt = html.indexOf('>', i);
+        if (gt === -1) break;
+        if ((tagName === 'svg' || tagName === 'math') && foreignDepth > 0) {
+          foreignDepth -= 1;
+        }
+        visit({ kind: 'close', tagName, start: lt, end: gt + 1 });
+        pos = gt + 1;
+        continue;
+      }
+      pos = lt + 1;
+      continue;
+    }
+
+    const open = scanHtmlOpenTag(html, lt);
+    if (open === 'eof') break;
+    if (open === 'not-a-tag') {
+      pos = lt + 1;
+      continue;
+    }
+
+    const { tagName, end, selfClosing } = open;
+    if (tagName === 'svg' || tagName === 'math') {
+      if (!selfClosing) foreignDepth += 1;
+      visit({ kind: 'open', tagName, start: lt, end, selfClosing });
+      pos = end;
+      continue;
+    }
+
+    if (
+      tagName === 'script' ||
+      tagName === 'style' ||
+      tagName === 'textarea' ||
+      tagName === 'title'
+    ) {
+      if (foreignDepth > 0 && selfClosing) {
+        visit({ kind: 'open', tagName, start: lt, end, selfClosing: true });
+        pos = end;
+        continue;
+      }
+      const { closeStart, end: blockEnd } = findRawTagClose(html, tagName, end);
+      visit({ kind: 'raw', tagName, start: lt, openEnd: end, closeStart, end: blockEnd });
+      pos = blockEnd;
+      continue;
+    }
+
+    visit({ kind: 'open', tagName, start: lt, end, selfClosing });
+    pos = end;
+  }
+}
+
+interface InertContainerDepths {
+  template: number;
+  pre: number;
+  code: number;
+}
+
+function trackInertContainer(
+  kind: 'open' | 'close',
+  tagName: string,
+  depths: InertContainerDepths,
+): boolean {
+  // HTML5 non-void elements (`template`, `pre`, `code`) are never self-closing.
+  if (tagName === 'template' || tagName === 'pre' || tagName === 'code') {
+    if (kind === 'open') {
+      depths[tagName] += 1;
+    } else if (depths[tagName] > 0) {
+      depths[tagName] -= 1;
+    }
+    return true;
+  }
+  return depths.template > 0 || depths.pre > 0 || depths.code > 0;
+}
+
+/**
+ * Rewrites verified same-project safe media URLs (`/api/files/<id>/content`) in HTML media
+ * attributes (`src`, `poster`, `data-mo-poster`, `data-audio-src`, `data-poster-src`, `data-src`)
+ * and non-bridge `<script>` string literals to attach short-lived HMAC-signed grants (`?mt=`),
+ * preserving any existing benign query params (e.g. `?v=2&amp;mode=x`) and `#t=` fragments, and adds
+ * `crossorigin="anonymous"` on `<video>`/`<audio>` tags containing `<track>` captions so
+ * opaque-origin sandboxed report iframes play authenticated media & WebVTT subtitles without
+ * relaxing `sandbox="allow-scripts"`.
+ */
+function rewriteReportHtmlMediaGrants(
+  html: string,
+  grantByFileId: ReadonlyMap<string, string>,
+): string {
+  if (grantByFileId.size === 0) return html;
+
+  const signUrl = (rawUrl: string, isHtmlAttr: boolean): string | null => {
+    const normalizedRaw = isHtmlAttr ? decodeHtmlAttrUrl(rawUrl) : rawUrl;
+    const parsed = parseReportMediaFilePath(normalizedRaw);
+    if (!parsed) return null;
+    const token = grantByFileId.get(parsed.fileId);
+    if (!token) return null;
+    const params = new URLSearchParams(parsed.query ? parsed.query.slice(1) : '');
+    params.set('mt', token);
+    const signed = `/api/files/${encodeURIComponent(parsed.fileId)}/content?${params.toString()}${parsed.hash}`;
+    return isHtmlAttr ? signed.replace(/&/g, '&amp;') : signed;
+  };
+
+  const ATTR_RE =
+    /\b(src|poster|data-mo-poster|data-audio-src|data-poster-src|data-src)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi;
+  const SCRIPT_LITERAL_RE =
+    /("\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#"\\]*)?(?:#[^"\\]*)?"|'\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#'\\]*)?(?:#[^'\\]*)?')/g;
+  const NON_EXEC_SCRIPT_TYPE_RE =
+    /\btype\s*=\s*(?:"(?!text\/javascript\b|application\/javascript\b|module\b)[^"]+"|'(?!text\/javascript\b|application\/javascript\b|module\b)[^']+')/i;
+
+  const parts: string[] = [];
+  const depths: InertContainerDepths = { template: 0, pre: 0, code: 0 };
+  const mediaStack: Array<{
+    tag: 'video' | 'audio';
+    partIdx: number;
+    hasTrack: boolean;
+    hasCrossorigin: boolean;
+  }> = [];
+  const mediaCounts: Record<'video' | 'audio', number> = { video: 0, audio: 0 };
+  const patchCrossorigin = (frame: {
+    partIdx: number;
+    hasTrack: boolean;
+    hasCrossorigin: boolean;
+  }) => {
+    if (!frame.hasTrack || frame.hasCrossorigin) return;
+    const orig = parts[frame.partIdx]!;
+    parts[frame.partIdx] = `${orig.slice(0, -1)} crossorigin="anonymous">`;
+  };
+
+  let cursor = 0;
+  forEachReportHtmlToken(html, (token) => {
+    if (token.start > cursor) parts.push(html.slice(cursor, token.start));
+    const tok = html.slice(token.start, token.end);
+    const partIdx = parts.length;
+    parts.push(tok);
+    cursor = token.end;
+
+    if (token.kind === 'comment') return;
+
+    if (token.kind === 'raw') {
+      if (token.tagName !== 'script') return;
+      if (depths.template > 0 || depths.pre > 0 || depths.code > 0) return;
+      const openTag = html.slice(token.start, token.openEnd);
+      if (
+        /data-pharos-(?:bridge|media-runtime)\s*=\s*["']?1["']?/i.test(openTag) ||
+        NON_EXEC_SCRIPT_TYPE_RE.test(openTag)
+      ) {
+        return;
+      }
+      if (token.closeStart <= token.openEnd) return;
+      const body = html.slice(token.openEnd, token.closeStart);
+      if (!body.includes('/api/files/')) return;
+      const nextBody = body.replace(SCRIPT_LITERAL_RE, (lit) => {
+        const quote = lit[0]!;
+        const inner = lit.slice(1, -1);
+        const signed = signUrl(inner, false);
+        return signed ? `${quote}${signed}${quote}` : lit;
+      });
+      parts[partIdx] = `${openTag}${nextBody}${html.slice(token.closeStart, token.end)}`;
+      return;
+    }
+
+    if (trackInertContainer(token.kind, token.tagName, depths)) return;
+
+    if (token.kind === 'open') {
+      if (tok.includes('/api/files/')) {
+        parts[partIdx] = tok.replace(
+          ATTR_RE,
+          (full, attrName: string, eq: string, dq: string | undefined, sq: string | undefined) => {
+            const val = dq !== undefined ? dq : (sq ?? '');
+            const quote = dq !== undefined ? '"' : "'";
+            const signed = signUrl(val, true);
+            return signed ? `${attrName}${eq}${quote}${signed}${quote}` : full;
+          },
+        );
+      }
+
+      if (token.tagName === 'video' || token.tagName === 'audio') {
+        mediaStack.push({
+          tag: token.tagName,
+          partIdx,
+          hasTrack: false,
+          hasCrossorigin: /\bcrossorigin\b/i.test(tok),
+        });
+        mediaCounts[token.tagName] += 1;
+        return;
+      }
+
+      if (mediaStack.length > 0 && token.tagName === 'track') {
+        mediaStack[mediaStack.length - 1]!.hasTrack = true;
+      }
+      return;
+    }
+
+    if (token.tagName === 'video' || token.tagName === 'audio') {
+      if (mediaCounts[token.tagName] > 0) {
+        // Amortized O(1): every pushed frame is popped at most once across the entire document.
+        while (mediaStack.length > 0) {
+          const frame = mediaStack.pop()!;
+          mediaCounts[frame.tag] -= 1;
+          patchCrossorigin(frame);
+          if (frame.tag === token.tagName) break;
+        }
+      }
+    }
+  });
+
+  if (cursor < html.length) parts.push(html.slice(cursor));
+  while (mediaStack.length > 0) {
+    patchCrossorigin(mediaStack.pop()!);
+  }
+
+  return parts.join('');
+}
+
+function collectCandidateReportMediaFileIds(html: string): string[] {
+  if (!html.includes('/api/files/')) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (rawUrl: string, isHtmlAttr: boolean) => {
+    if (out.length >= MAX_REPORT_MEDIA_GRANTS_PER_DOC) return;
+    const parsed = parseReportMediaFilePath(isHtmlAttr ? decodeHtmlAttrUrl(rawUrl) : rawUrl);
+    if (!parsed || seen.has(parsed.fileId)) return;
+    seen.add(parsed.fileId);
+    out.push(parsed.fileId);
+  };
+
+  const depths: InertContainerDepths = { template: 0, pre: 0, code: 0 };
+  const ATTR_RE =
+    /\b(?:src|poster|data-mo-poster|data-audio-src|data-poster-src|data-src)\s*=\s*(?:"([^"]*\/api\/files\/[^"]*)"|'([^']*\/api\/files\/[^']*)')/gi;
+  const SCRIPT_LITERAL_RE =
+    /(?:"(\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#"\\]*)?(?:#[^"\\]*)?)"|'(\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#'\\]*)?(?:#[^'\\]*)?)')/g;
+  const NON_EXEC_SCRIPT_TYPE_RE =
+    /\btype\s*=\s*(?:"(?!text\/javascript\b|application\/javascript\b|module\b)[^"]+"|'(?!text\/javascript\b|application\/javascript\b|module\b)[^']+')/i;
+
+  forEachReportHtmlToken(html, (token) => {
+    if (token.kind === 'comment') return;
+
+    if (token.kind === 'raw') {
+      if (token.tagName !== 'script') return;
+      if (depths.template > 0 || depths.pre > 0 || depths.code > 0) return;
+      const openTag = html.slice(token.start, token.openEnd);
+      if (
+        /data-pharos-(?:bridge|media-runtime)\s*=\s*["']?1["']?/i.test(openTag) ||
+        NON_EXEC_SCRIPT_TYPE_RE.test(openTag)
+      ) {
+        return;
+      }
+      if (token.closeStart <= token.openEnd) return;
+      const body = html.slice(token.openEnd, token.closeStart);
+      if (!body.includes('/api/files/')) return;
+      SCRIPT_LITERAL_RE.lastIndex = 0;
+      let sm: RegExpExecArray | null;
+      while ((sm = SCRIPT_LITERAL_RE.exec(body)) !== null) {
+        add(sm[1] ?? sm[2] ?? '', false);
+      }
+      return;
+    }
+
+    if (trackInertContainer(token.kind, token.tagName, depths)) return;
+    if (token.kind !== 'open') return;
+    const segment = html.slice(token.start, token.end);
+    if (!segment.includes('/api/files/')) return;
+    ATTR_RE.lastIndex = 0;
+    let am: RegExpExecArray | null;
+    while ((am = ATTR_RE.exec(segment)) !== null) {
+      add(am[1] ?? am[2] ?? '', true);
+    }
+  });
+
+  return out;
+}
+
 export function createPharosHttpServer(options: PharosServerOptions): PharosHttpServerHandle {
   const { store, staticDir } = options;
   const normalizedAuthToken = options.authToken?.trim() || undefined;
@@ -555,7 +1023,12 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
   const envLabel = normalizeEnvLabel(options.envLabel);
   const commitSha = normalizeCommitSha(options.commitSha);
   const version = options.version?.trim() || readServerPackageVersion();
-  const reportCspHeader = buildReportCspHeader(options.reportFrameAncestors);
+  // Validate configured reportFrameAncestors eagerly at server startup so invalid origins fail fast.
+  buildReportCspHeader(options.reportFrameAncestors);
+  const mediaGrantKey = createHmac('sha256', randomBytes(32))
+    .update(normalizedAuthToken ?? 'pharos-local')
+    .update('pharos-report-media-v1')
+    .digest();
   const allowedHosts =
     options.allowedHosts !== undefined
       ? parseAllowedHosts(options.allowedHosts.join(','))
@@ -575,6 +1048,95 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
   let boundHost = '127.0.0.1';
   let boundPort = 4310;
   const sseHub = new SseHub(store);
+
+  function mintReportMediaToken(fileId: string, projectId: string, expSec: number): string {
+    const payload = `v1:${fileId}:${projectId}:${expSec}`;
+    const sig = createHmac('sha256', mediaGrantKey).update(payload).digest('base64url');
+    return `${expSec}.${sig}`;
+  }
+
+  function verifyReportMediaToken(
+    rawToken: string,
+    fileId: string,
+    projectId: string,
+    nowSec: number,
+  ): boolean {
+    const match = REPORT_MEDIA_TOKEN_RE.exec(rawToken.trim());
+    if (!match) return false;
+    const expSec = Number(match[1]);
+    if (
+      !Number.isSafeInteger(expSec) ||
+      expSec <= nowSec ||
+      expSec > nowSec + REPORT_MEDIA_GRANT_TTL_SEC + 60
+    ) {
+      return false;
+    }
+    const providedSig = match[2]!;
+    const expectedSig = createHmac('sha256', mediaGrantKey)
+      .update(`v1:${fileId}:${projectId}:${expSec}`)
+      .digest('base64url');
+    const a = Buffer.from(providedSig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  function resolveReportMediaOrigin(req: IncomingMessage): string | undefined {
+    const rawHost = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+    const parsedHost = parseHostHeader(rawHost);
+    if (!parsedHost) return undefined;
+    const isTls = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+    const rawXfp = Array.isArray(req.headers['x-forwarded-proto'])
+      ? req.headers['x-forwarded-proto'][0]
+      : req.headers['x-forwarded-proto'];
+    const xfp = rawXfp?.split(',')[0]?.trim().toLowerCase();
+    const proto =
+      isTls || (xfp === 'https' && (!isLoopbackHost(parsedHost.hostname) || allowedHosts.length > 0))
+        ? 'https'
+        : 'http';
+    const hostAuthority = parsedHost.port
+      ? `${parsedHost.hostname}:${parsedHost.port}`
+      : parsedHost.hostname;
+    return `${proto}://${hostAuthority}`;
+  }
+
+  async function signReportMediaForDoc(
+    framedHtml: string,
+    docId: string,
+    knownProjectId?: string,
+  ): Promise<string> {
+    const candidateIds = collectCandidateReportMediaFileIds(framedHtml);
+    if (candidateIds.length === 0) return framedHtml;
+    let docProjectId = knownProjectId;
+    if (!docProjectId && store.getDocument) {
+      try {
+        docProjectId = (await store.getDocument(docId)).projectId;
+      } catch {
+        docProjectId = undefined;
+      }
+    }
+    if (!docProjectId) return framedHtml;
+
+    const expSec = Math.floor(Date.now() / 1000) + REPORT_MEDIA_GRANT_TTL_SEC;
+    const grants = new Map<string, string>();
+    for (const fid of candidateIds) {
+      try {
+        const desc = store.getStoredFileDescriptor
+          ? await store.getStoredFileDescriptor(fid)
+          : await Promise.resolve(store.getStoredFileContent(fid)).then((c) => ({
+              file: c.file,
+              mimeType: c.mimeType,
+              rawMimeType: c.rawMimeType,
+            }));
+        if (!desc.file.hasContent) continue;
+        if (desc.file.projectId !== docProjectId) continue;
+        if (!isSafeReportMediaMime(desc.file.name, desc.mimeType, desc.rawMimeType)) continue;
+        grants.set(fid, mintReportMediaToken(fid, docProjectId, expSec));
+      } catch {
+        // Ignore missing/unreadable references so report rendering stays resilient
+      }
+    }
+    return rewriteReportHtmlMediaGrants(framedHtml, grants);
+  }
 
   function isLoopbackLocalSetupAllowed(req: IncomingMessage): boolean {
     if (!isLoopbackHost(boundHost)) return false;
@@ -731,7 +1293,38 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       }
     }
 
-    if (!isHealth) {
+    const fileContentRouteMatch =
+      (method === 'GET' || method === 'HEAD')
+        ? pathname.match(/^\/api\/files\/([^/]+)\/content$/)
+        : null;
+    let verifiedMediaGrantFileId: string | null = null;
+    if (fileContentRouteMatch) {
+      const rawMt = url.searchParams.get('mt');
+      if (rawMt) {
+        try {
+          const candidateFid = decodeURIComponent(fileContentRouteMatch[1]!);
+          const desc = store.getStoredFileDescriptor
+            ? await store.getStoredFileDescriptor(candidateFid)
+            : await Promise.resolve(store.getStoredFileContent(candidateFid)).then((c) => ({
+                file: c.file,
+                mimeType: c.mimeType,
+                rawMimeType: c.rawMimeType,
+              }));
+          const nowSec = Math.floor(Date.now() / 1000);
+          if (
+            desc.file.hasContent &&
+            isSafeReportMediaMime(desc.file.name, desc.mimeType, desc.rawMimeType) &&
+            verifyReportMediaToken(rawMt, candidateFid, desc.file.projectId, nowSec)
+          ) {
+            verifiedMediaGrantFileId = candidateFid;
+          }
+        } catch {
+          verifiedMediaGrantFileId = null;
+        }
+      }
+    }
+
+    if (!isHealth && !verifiedMediaGrantFileId) {
       const authorized = await isRequestAuthorized(req, authCtx);
       if (!authorized) {
         sendUnauthorized(res, pathname, isMcp);
@@ -830,8 +1423,17 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       if (!Number.isSafeInteger(revNum) || revNum < 1) {
         throw new PharosStoreError('Revision number must be a positive integer', 400);
       }
-      const { title, html } = await store.getDocumentRevisionHtml(docId, revNum);
-      const normalizedHtml = normalizeVisualReportHtml(html, title);
+      const { title, html, projectId } = await store.getDocumentRevisionHtml(docId, revNum);
+      const mediaOrigin = resolveReportMediaOrigin(req);
+      const reportCspHeader = buildReportCspHeader(options.reportFrameAncestors, mediaOrigin);
+      const normalizedHtml = normalizeVisualReportHtml(html, title, {
+        ...(mediaOrigin ? { mediaOrigin } : {}),
+      });
+      const framedHtml = await signReportMediaForDoc(
+        withPharosFrameStyle(normalizedHtml),
+        docId,
+        projectId,
+      );
       await sendBodyMaybeGzip(
         req,
         res,
@@ -843,7 +1445,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           'Referrer-Policy': 'no-referrer',
           'Cache-Control': 'no-store',
         },
-        withPharosFrameStyle(normalizedHtml),
+        framedHtml,
       );
       return;
     }
@@ -862,6 +1464,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const rawRevParam = url.searchParams.get('rev');
       let title: string;
       let html: string;
+      let docProjectId: string | undefined;
       if (rawRevParam !== null && rawRevParam.trim() !== '') {
         if (!/^\d+$/.test(rawRevParam.trim())) {
           throw new PharosStoreError('rev must be a positive integer', 400);
@@ -880,12 +1483,23 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         const snap = await store.getDocumentRevisionHtml(docId, revNum);
         title = snap.title;
         html = snap.html;
+        docProjectId = snap.projectId;
       } else {
         const latest = await store.getDocumentHtml(docId);
         title = latest.title;
         html = latest.html;
+        docProjectId = latest.projectId;
       }
-      const normalizedHtml = normalizeVisualReportHtml(html, title);
+      const mediaOrigin = resolveReportMediaOrigin(req);
+      const reportCspHeader = buildReportCspHeader(options.reportFrameAncestors, mediaOrigin);
+      const normalizedHtml = normalizeVisualReportHtml(html, title, {
+        ...(mediaOrigin ? { mediaOrigin } : {}),
+      });
+      const framedHtml = await signReportMediaForDoc(
+        withPharosFrameStyle(normalizedHtml),
+        docId,
+        docProjectId,
+      );
       await sendBodyMaybeGzip(
         req,
         res,
@@ -897,7 +1511,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           'Referrer-Policy': 'no-referrer',
           'Cache-Control': 'no-store',
         },
-        withPharosFrameStyle(normalizedHtml),
+        framedHtml,
       );
       return;
     }
@@ -1634,6 +2248,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           resolvedDesc.mimeType,
           resolvedDesc.rawMimeType,
         );
+        const isVerifiedGrant = verifiedMediaGrantFileId === fileId;
         const baseHeaders: Record<string, string> = {
           'Content-Type': resolvedDesc.mimeType,
           'Accept-Ranges': 'bytes',
@@ -1644,7 +2259,14 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           'Content-Security-Policy': deliveryPolicy.csp,
           'X-Content-Type-Options': 'nosniff',
           'Referrer-Policy': 'no-referrer',
-          'Cache-Control': 'private, no-cache',
+          'Cache-Control': isVerifiedGrant ? 'private, no-store' : 'private, no-cache',
+          ...(isVerifiedGrant
+            ? {
+                'Access-Control-Allow-Origin': '*',
+                'Cross-Origin-Resource-Policy': 'cross-origin',
+                Vary: 'Origin',
+              }
+            : {}),
         };
 
         const isPartial = parsedRange?.kind === 'range';

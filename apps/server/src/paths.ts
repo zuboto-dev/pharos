@@ -310,6 +310,7 @@ const MIME_BY_EXT: Record<string, string> = {
   '.ogg': 'audio/ogg',
   '.opus': 'audio/opus',
   '.flac': 'audio/flac',
+  '.vtt': 'text/vtt; charset=utf-8',
   '.csv': 'text/csv; charset=utf-8',
   '.tsv': 'text/tab-separated-values; charset=utf-8',
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -386,8 +387,30 @@ const SAFE_INLINE_TEXT_TYPES = new Set([
   'text/markdown',
   'text/csv',
   'text/tab-separated-values',
+  'text/vtt',
   'application/json',
 ]);
+
+/**
+ * Returns true ONLY for safe passive media/image/subtitle formats eligible for
+ * signed opaque-origin report media grants (`video/*`, `audio/*`, `text/vtt`, and
+ * raster images — strictly excluding SVG, HTML, scripts, PDFs, and arbitrary documents).
+ */
+export function isSafeReportMediaMime(
+  filename: string,
+  mimeType: string,
+  rawMimeType?: string,
+): boolean {
+  const policy = classifyFileDeliveryPolicy(filename, mimeType, rawMimeType);
+  if (policy.disposition !== 'inline') return false;
+  const mediaType = (mimeType.split(';')[0] ?? '').trim().toLowerCase();
+  return (
+    mediaType.startsWith('video/') ||
+    mediaType.startsWith('audio/') ||
+    mediaType === 'text/vtt' ||
+    SAFE_INLINE_IMAGE_TYPES.has(mediaType)
+  );
+}
 
 export interface FileDeliveryPolicy {
   disposition: 'inline' | 'attachment';

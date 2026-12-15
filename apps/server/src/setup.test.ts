@@ -1706,7 +1706,15 @@ describe('runSetupCommand', () => {
         'description: Proactively orient sessions, track project milestones and blockers, publish calm visual HTML/SVG reports, attach reference files, and surface owner decisions in Pharos via its 7-tool MCP server. Use automatically once Pharos is connected whenever doing substantive multi-step work, completing research/audits/plans/milestones, or facing a choice that needs owner input.',
         'description: Publish visual progress updates, bespoke self-contained HTML/SVG reports, attached local reference files, and structured decision cards to a local Pharos v2 workspace via its 7-tool MCP server. Use when checking Pharos report requests, updating project milestones/blockers, publishing visual briefs, or posting owner decisions.',
       )
-      .replace(/## 0\. Proactive Session Rhythm \(Once Connected\)[\s\S]*?(?=## 1\. Connecting to Pharos v2 MCP)/, '');
+      .replace(/## 0\. Proactive Session Rhythm \(Once Connected\)[\s\S]*?(?=## 1\. Connecting to Pharos v2 MCP)/, '')
+      .replace(
+        '- **Supported motion presets (`data-pharos-motion`):** `brief`, `walkthrough`, `compare` (timed multi-scene kinetic player with optional synchronized narration audio and poster thumbnail; §11c).\n',
+        '',
+      )
+      .replace(
+        /## 8\. "Video & Motion Brief" Recipe \(Kinetic \+ Rendered \+ Impulse\)[\s\S]*?## 9\. Non-Negotiable Quality Rules/,
+        '## 8. Non-Negotiable Quality Rules',
+      );
     expect(createHash('sha256').update(mainSkillMd, 'utf8').digest('hex')).toBe(
       '3ad66032215a836b8e317ece44bca6de1d31738202e426ea088057e8518d0d21',
     );
@@ -1725,6 +1733,35 @@ describe('runSetupCommand', () => {
     );
     expect(readFileSync(join(mainSkillDir, '.pharos-managed'), 'utf8')).toContain(
       'managed-file: SKILL.md',
+    );
+
+    // Also verify upgrading an untouched pre-video-kit proactive SKILL.md (digest 8c4a6dc2...)
+    const preVideoSkillMd = currentSkillMd
+      .replace(
+        '- **Supported motion presets (`data-pharos-motion`):** `brief`, `walkthrough`, `compare` (timed multi-scene kinetic player with optional synchronized narration audio and poster thumbnail; §11c).\n',
+        '',
+      )
+      .replace(
+        /## 8\. "Video & Motion Brief" Recipe \(Kinetic \+ Rendered \+ Impulse\)[\s\S]*?## 9\. Non-Negotiable Quality Rules/,
+        '## 8. Non-Negotiable Quality Rules',
+      );
+    expect(createHash('sha256').update(preVideoSkillMd, 'utf8').digest('hex')).toBe(
+      '8c4a6dc22aa433d8ccae8475e654295eedb68763316e631684b8b4f757947e48',
+    );
+    const preVideoHome = makeTempDir('pharos-prevideo-upgrade-');
+    const preVideoPluginDir = join(preVideoHome, '.gemini', 'config', 'plugins', 'pharos');
+    const preVideoSkillDir = join(preVideoPluginDir, 'skills', 'pharos-reporter');
+    mkdirSync(preVideoSkillDir, { recursive: true });
+    writeFileSync(join(preVideoPluginDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(preVideoSkillDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(preVideoSkillDir, 'SKILL.md'), preVideoSkillMd);
+    runSetupCommand({
+      userHome: preVideoHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(readFileSync(join(preVideoSkillDir, 'SKILL.md'), 'utf8')).toContain(
+      '## 8. "Video & Motion Brief" Recipe',
     );
 
     // Uninstall removes upgraded skill and clean plugin dir completely; reinstall succeeds cleanly

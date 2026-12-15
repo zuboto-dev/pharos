@@ -1,4 +1,5 @@
 import type { AttachedFile, Decision, Item, PharosDocument, Stage } from './entities.js';
+import { extractDeclarativeMotionFileIds } from './motion/html.js';
 
 export type ConnectionEntityKind = 'task' | 'report' | 'decision' | 'file';
 
@@ -44,13 +45,30 @@ export interface ExtractedReportReferences {
 const HTML_OPEN_TAG_RE = /<[a-zA-Z][a-zA-Z0-9:-]*(?:\s[^>]*)?>/g;
 const DATA_FILE_ID_RE = /\bdata-file-id\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
 const DATA_ITEM_ID_RE = /\bdata-item-id\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+const MEDIA_FILE_URL_ATTR_RE =
+  /\b(?:src|poster|data-mo-poster|data-audio-src|data-poster-src)\s*=\s*(?:"([^"]*\/api\/files\/[^"]+)"|'([^']*\/api\/files\/[^']+)')/gi;
+const PHAROS_FILE_CONTENT_PATH_RE = /^\/api\/files\/([A-Za-z0-9_%-]+)\/content(?:[?#].*)?$/;
+
+function extractFileIdFromMediaUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  const match = PHAROS_FILE_CONTENT_PATH_RE.exec(trimmed);
+  if (!match) return null;
+  try {
+    const decoded = decodeURIComponent(match[1]!).trim();
+    return /^[A-Za-z0-9_-]{2,80}$/.test(decoded) ? decoded : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
- * Extracts explicit `data-file-id` and `data-item-id` attributes from real HTML tags
- * (ignoring comments, `<script>`, `<style>`, `<pre>`, `<code>`, `<textarea>`, and `<template>`
- * so documentation examples or prose never create phantom links).
+ * Extracts explicit `data-file-id`, `data-item-id`, embedded `/api/files/<id>/content` media/image
+ * attributes (`src`, `poster`, `data-mo-poster`), and declarative `data-pharos-motion` file references
+ * from real HTML tags (ignoring comments, `<script>`, `<style>`, `<pre>`, `<code>`, `<textarea>`,
+ * and `<template>` so documentation examples or prose never create phantom links).
  */
 export function extractReportReferences(html: string): ExtractedReportReferences {
+  const motionFileIds = extractDeclarativeMotionFileIds(html);
   const cleaned = html
     .replace(/<!--[\s\S]*?-->/g, '')
     .replace(/<(script|style|pre|code|textarea|template)\b[\s\S]*?<\/\1>/gi, '');
@@ -59,6 +77,12 @@ export function extractReportReferences(html: string): ExtractedReportReferences
   const itemIds: string[] = [];
   const seenFiles = new Set<string>();
   const seenItems = new Set<string>();
+
+  const addFile = (val: string) => {
+    if (!val || seenFiles.has(val)) return;
+    seenFiles.add(val);
+    fileIds.push(val);
+  };
 
   const collectInTag = (tag: string, re: RegExp, target: string[], seen: Set<string>) => {
     re.lastIndex = 0;
@@ -77,7 +101,16 @@ export function extractReportReferences(html: string): ExtractedReportReferences
     const tag = tagMatch[0];
     collectInTag(tag, DATA_FILE_ID_RE, fileIds, seenFiles);
     collectInTag(tag, DATA_ITEM_ID_RE, itemIds, seenItems);
+    MEDIA_FILE_URL_ATTR_RE.lastIndex = 0;
+    let mediaMatch: RegExpExecArray | null;
+    while ((mediaMatch = MEDIA_FILE_URL_ATTR_RE.exec(tag)) !== null) {
+      const rawUrl = (mediaMatch[1] ?? mediaMatch[2] ?? '').trim();
+      const fid = extractFileIdFromMediaUrl(rawUrl);
+      if (fid) addFile(fid);
+    }
   }
+
+  for (const fid of motionFileIds) addFile(fid);
 
   return { fileIds, itemIds };
 }

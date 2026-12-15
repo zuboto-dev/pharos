@@ -932,7 +932,8 @@ function assertDirectoryOrAbsent(dirPath: string, boundaryDir?: string): void {
 function assertWritableDirectory(dirPath: string, boundaryDir?: string): void {
   assertDirectoryOrAbsent(dirPath, boundaryDir);
   if (pathExistsNoFollow(dirPath)) {
-    accessSync(dirPath, fsConstants.W_OK | fsConstants.X_OK);
+    // Require read, write, and search permissions so atomic writes and cleanup readdir/rmdir succeed.
+    accessSync(dirPath, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
   }
 }
 
@@ -1165,7 +1166,10 @@ function writeAtomicTextFile(
     createBackupOnce(targetPath, options?.boundaryDir);
   }
 
-  const tmpPath = `${targetPath}.pharos-tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
+  const tmpPath = join(
+    dirname(targetPath),
+    `.pharos-tmp-${process.pid}-${randomBytes(8).toString('hex')}`,
+  );
   try {
     // Create temp file exclusively with restrictive mode from the start (no symlink follow / 0644 window).
     writeFileSync(tmpPath, content, {
@@ -1295,7 +1299,11 @@ function copyFileAtomic(srcFile: string, destFile: string, boundaryDir?: string)
   const targetPath = resolve(destFile);
   assertRegularFileOrAbsent(targetPath, boundaryDir);
   const data = readFileSync(srcFile);
-  const tmpPath = `${targetPath}.pharos-tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
+  // Use a short independent temp basename so valid 240-byte POSIX filenames never exceed NAME_MAX.
+  const tmpPath = join(
+    dirname(targetPath),
+    `.pharos-tmp-${process.pid}-${randomBytes(8).toString('hex')}`,
+  );
   try {
     writeFileSync(tmpPath, data, { flag: 'wx' });
     assertNotSymlink(targetPath, boundaryDir);
@@ -2020,6 +2028,8 @@ function prevalidateTargets(
     url?: string;
     token?: string;
     skillSourceDir?: string;
+    includeHook: boolean;
+    removeSharedSkillOnUninstall: boolean;
     uninstall: boolean;
   },
 ): void {
@@ -2054,6 +2064,9 @@ function prevalidateTargets(
           assertDirectoryOrAbsent(join(pluginDir, 'hooks'), userHome);
           assertReadableRegularFileOrAbsent(join(pluginDir, 'hooks', 'session-orient.mjs'), userHome);
           assertReadableRegularFileOrAbsent(join(pluginDir, 'hooks', 'report-nudge.mjs'), userHome);
+          if (options.includeHook) {
+            assertDeepestExistingAncestorWritable(join(pluginDir, 'hooks'), userHome);
+          }
           const hooksJsonPath = join(pluginDir, 'hooks.json');
           assertReadableRegularFileOrAbsent(hooksJsonPath, userHome);
           const hooksDoc = safeParseJsonConfig(hooksJsonPath, userHome);
@@ -2071,11 +2084,19 @@ function prevalidateTargets(
           userHome,
           options.skillSourceDir,
         );
-        assertDirectoryOrAbsent(join(userHome, '.claude', 'hooks'), userHome);
-        assertReadableRegularFileOrAbsent(
-          join(userHome, '.claude', 'hooks', CLAUDE_HOOK_FILENAME),
-          userHome,
-        );
+        const claudeHooksDir = join(userHome, '.claude', 'hooks');
+        const claudeHookScript = join(claudeHooksDir, CLAUDE_HOOK_FILENAME);
+        assertDirectoryOrAbsent(claudeHooksDir, userHome);
+        assertReadableRegularFileOrAbsent(claudeHookScript, userHome);
+        if (options.includeHook) {
+          const needsHookWrite =
+            !pathExistsNoFollow(claudeHookScript) ||
+            (hasManagedHookMarker(readNonSymlinkTextFile(claudeHookScript, userHome)) &&
+              readNonSymlinkTextFile(claudeHookScript, userHome) !== CLAUDE_SESSION_ORIENT_HOOK);
+          if (needsHookWrite) {
+            assertDeepestExistingAncestorWritable(claudeHooksDir, userHome);
+          }
+        }
         const claudeJson = join(userHome, '.claude.json');
         assertRegularFileOrAbsent(claudeJson, userHome);
         const doc = safeParseJsonConfig(claudeJson, userHome);
@@ -2212,12 +2233,14 @@ function prevalidateTargets(
           );
         }
       } else if (client === 'codex') {
-        assertSkillDirPrevalidated(
-          join(userHome, '.agents', 'skills', 'pharos-reporter'),
-          userHome,
-          undefined,
-          options.skillSourceDir,
-        );
+        if (options.removeSharedSkillOnUninstall) {
+          assertSkillDirPrevalidated(
+            join(userHome, '.agents', 'skills', 'pharos-reporter'),
+            userHome,
+            undefined,
+            options.skillSourceDir,
+          );
+        }
         const agentsMd = join(userHome, '.codex', 'AGENTS.md');
         assertRegularFileOrAbsent(agentsMd, userHome);
         if (pathExistsNoFollow(agentsMd)) {
@@ -2232,12 +2255,14 @@ function prevalidateTargets(
         const rulePath = join(userHome, '.cursor', 'rules', 'pharos.mdc');
         assertRegularFileOrAbsent(rulePath, userHome);
         assertValidBackupTarget(rulePath, userHome);
-        assertSkillDirPrevalidated(
-          join(userHome, '.agents', 'skills', 'pharos-reporter'),
-          userHome,
-          undefined,
-          options.skillSourceDir,
-        );
+        if (options.removeSharedSkillOnUninstall) {
+          assertSkillDirPrevalidated(
+            join(userHome, '.agents', 'skills', 'pharos-reporter'),
+            userHome,
+            undefined,
+            options.skillSourceDir,
+          );
+        }
       }
     }
   }
@@ -3515,6 +3540,17 @@ export function runSetupCommand(options: SetupCommandOptions = {}): SetupResult 
     listRelativeSkillFiles(skillSourceDir);
   }
 
+  const targetSet = new Set(targetClients);
+  const cursorRemainsActive =
+    !targetSet.has('cursor') && existsSync(join(userHome, '.cursor', 'rules', 'pharos.mdc'));
+  const codexRemainsActive =
+    !targetSet.has('codex') &&
+    existsSync(join(userHome, '.codex', 'AGENTS.md')) &&
+    readFileSync(join(userHome, '.codex', 'AGENTS.md'), 'utf8').includes(RULE_BEGIN);
+  const removeSharedSkillOnUninstall =
+    (targetSet.has('codex') && !cursorRemainsActive) ||
+    (targetSet.has('cursor') && !codexRemainsActive);
+
   // Pre-validate all JSON configs, symlinks, skill file targets, credential transport & markers before mutating any file.
   prevalidateTargets(userHome, targetClients, {
     ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),
@@ -3526,18 +3562,12 @@ export function runSetupCommand(options: SetupCommandOptions = {}): SetupResult 
       : options.skillSourceDir !== undefined
         ? { skillSourceDir: options.skillSourceDir }
         : {}),
+    includeHook,
+    removeSharedSkillOnUninstall,
     uninstall,
   });
 
   const actions: SetupActionRecord[] = [];
-
-  const targetSet = new Set(targetClients);
-  const cursorRemainsActive =
-    !targetSet.has('cursor') && existsSync(join(userHome, '.cursor', 'rules', 'pharos.mdc'));
-  const codexRemainsActive =
-    !targetSet.has('codex') &&
-    existsSync(join(userHome, '.codex', 'AGENTS.md')) &&
-    readFileSync(join(userHome, '.codex', 'AGENTS.md'), 'utf8').includes(RULE_BEGIN);
 
   let sharedSkillHandled = false;
   for (const client of targetClients) {

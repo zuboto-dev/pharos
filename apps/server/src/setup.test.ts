@@ -2150,13 +2150,89 @@ describe('runSetupCommand', () => {
       } finally {
         chmodSync(lockedClaudeSkillDir, 0o700);
       }
+
+      // 0555 Claude hooks directory with missing script fails upfront BEFORE mutating Antigravity!
+      const roHooksHome = makeTempDir('pharos-ro-hooks-dir-');
+      mkdirSync(join(roHooksHome, '.gemini', 'config'), { recursive: true });
+      const lockedHooksDir = join(roHooksHome, '.claude', 'hooks');
+      mkdirSync(lockedHooksDir, { recursive: true });
+      chmodSync(lockedHooksDir, 0o555);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: roHooksHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: overrideBundle,
+            dryRun: true,
+          }),
+        ).toThrow();
+        expect(() =>
+          runSetupCommand({
+            userHome: roHooksHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: overrideBundle,
+          }),
+        ).toThrow();
+        expect(existsSync(join(roHooksHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+      } finally {
+        chmodSync(lockedHooksDir, 0o700);
+      }
+
+      // 0300 (write+search without read) managed skill dir fails upfront BEFORE deleting files or markers on uninstall!
+      const noReadSkillHome = makeTempDir('pharos-noread-skill-dir-');
+      mkdirSync(join(noReadSkillHome, '.claude'), { recursive: true });
+      runSetupCommand({
+        userHome: noReadSkillHome,
+        agents: ['claude'],
+        skillSourceDir: overrideBundle,
+      });
+      const noReadSkillDir = join(noReadSkillHome, '.claude', 'skills', 'pharos-reporter');
+      chmodSync(noReadSkillDir, 0o300);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: noReadSkillHome,
+            agents: ['claude'],
+            uninstall: true,
+          }),
+        ).toThrow();
+      } finally {
+        chmodSync(noReadSkillDir, 0o700);
+      }
+      expect(existsSync(join(noReadSkillDir, 'SKILL.md'))).toBe(true);
+      expect(existsSync(join(noReadSkillDir, '.pharos-managed'))).toBe(true);
+
+      // Uninstalling ONLY Codex while Cursor still uses the shared skill succeeds even if the retained shared skill dir is 0555!
+      const retainedSharedHome = makeTempDir('pharos-retained-shared-ro-');
+      mkdirSync(join(retainedSharedHome, '.codex'), { recursive: true });
+      mkdirSync(join(retainedSharedHome, '.cursor'), { recursive: true });
+      runSetupCommand({
+        userHome: retainedSharedHome,
+        agents: ['codex', 'cursor'],
+        skillSourceDir: overrideBundle,
+      });
+      const retainedSharedDir = join(retainedSharedHome, '.agents', 'skills', 'pharos-reporter');
+      chmodSync(retainedSharedDir, 0o555);
+      try {
+        const codexOnlyUn = runSetupCommand({
+          userHome: retainedSharedHome,
+          agents: ['codex'],
+          uninstall: true,
+        });
+        expect(codexOnlyUn.actions.find((a) => a.path === retainedSharedDir)?.action).toBe('preserve');
+      } finally {
+        chmodSync(retainedSharedDir, 0o700);
+      }
     }
 
-    // 11. Manifest round-trips filenames with leading/trailing spaces verbatim without deleting unrelated user files
+    // 11. Manifest round-trips filenames with leading/trailing spaces verbatim AND atomic copy succeeds on 240-byte filenames
     const spaceNameHome = makeTempDir('pharos-manifest-space-');
     const spaceBundle = makeTempDir('pharos-space-bundle-');
+    const longFilename = `${'a'.repeat(237)}.md`;
+    expect(Buffer.byteLength(longFilename, 'utf8')).toBe(240);
     writeFileSync(join(spaceBundle, 'SKILL.md'), '# Space Skill\n');
     writeFileSync(join(spaceBundle, ' notes.md'), '# Bundled leading-space file\n');
+    writeFileSync(join(spaceBundle, longFilename), '# Long filename skill asset\n');
     mkdirSync(join(spaceNameHome, '.claude'), { recursive: true });
     runSetupCommand({
       userHome: spaceNameHome,
@@ -2164,6 +2240,9 @@ describe('runSetupCommand', () => {
       skillSourceDir: spaceBundle,
     });
     const spaceSkillDir = join(spaceNameHome, '.claude', 'skills', 'pharos-reporter');
+    expect(readFileSync(join(spaceSkillDir, longFilename), 'utf8')).toBe(
+      '# Long filename skill asset\n',
+    );
     writeFileSync(join(spaceSkillDir, 'notes.md'), '# User untracked file\n');
     runSetupCommand({
       userHome: spaceNameHome,
@@ -2171,6 +2250,7 @@ describe('runSetupCommand', () => {
       uninstall: true,
     });
     expect(existsSync(join(spaceSkillDir, ' notes.md'))).toBe(false);
+    expect(existsSync(join(spaceSkillDir, longFilename))).toBe(false);
     expect(readFileSync(join(spaceSkillDir, 'notes.md'), 'utf8')).toBe('# User untracked file\n');
 
     // 10. Antigravity hook repair (dry-run + live create + outdated update + nudge script),

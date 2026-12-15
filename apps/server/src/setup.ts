@@ -10,7 +10,6 @@ import {
   openSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmdirSync,
   rmSync,
@@ -1202,13 +1201,46 @@ function isPharosManagedDir(dir: string, boundaryDir?: string): boolean {
   return lstatSync(marker).isFile();
 }
 
-function canonicalExistingPath(filePath: string): string | null {
-  try {
-    if (lstatSync(filePath).isSymbolicLink()) return null;
-    return realpathSync.native(filePath);
-  } catch {
-    return null;
+function resolvePhysicalRelativePath(rootDir: string, targetPath: string): string | null {
+  const absRoot = resolve(rootDir);
+  const absTarget = resolve(targetPath);
+  const rel = relative(absRoot, absTarget);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
+  const parts = rel.split(sep).filter(Boolean);
+  let curDir = absRoot;
+  const physicalParts: string[] = [];
+  for (const part of parts) {
+    let entries: string[];
+    try {
+      entries = readdirSync(curDir);
+    } catch {
+      return null;
+    }
+    let matched: string | undefined;
+    if (entries.includes(part)) {
+      matched = part;
+    } else {
+      const partLower = part.toLowerCase();
+      const ciMatches = entries.filter((entry) => entry.toLowerCase() === partLower);
+      if (ciMatches.length === 1) {
+        const candidatePath = join(curDir, ciMatches[0]!);
+        const requestedPath = join(curDir, part);
+        if (sameFilesystemEntry(candidatePath, requestedPath)) {
+          matched = ciMatches[0]!;
+        }
+      }
+    }
+    if (matched === undefined) return null;
+    const nextPath = join(curDir, matched);
+    try {
+      if (lstatSync(nextPath).isSymbolicLink()) return null;
+    } catch {
+      return null;
+    }
+    physicalParts.push(matched);
+    curDir = nextPath;
   }
+  return physicalParts.join('/');
 }
 
 function dirWouldBeEmptyAfterDeleting(
@@ -1219,21 +1251,21 @@ function dirWouldBeEmptyAfterDeleting(
 ): boolean {
   assertNotSymlink(dirPath, boundaryDir);
   if (!pathExistsNoFollow(dirPath) || !lstatSync(dirPath).isDirectory()) return true;
-  // Normalize planned paths to their real on-disk casing (without following symlinks)
-  // so case-insensitive filesystems match manifest casing against physical directory entries
-  // while distinct hard-linked filenames on case-sensitive filesystems remain distinct.
-  const canonicalDeleted = new Set<string>();
+  // Resolve planned paths against physical directory entries segment-by-segment (without following
+  // symlinks) so all case-insensitive filesystems (APFS, NTFS, Linux casefolded ext4) match
+  // manifest casing against disk entries while distinct hard-linked filenames stay distinct.
+  const physicalDeleted = new Set<string>();
   for (const p of deletedPaths) {
-    const canon = canonicalExistingPath(p);
-    if (canon !== null) canonicalDeleted.add(canon);
+    const relKey = resolvePhysicalRelativePath(dirPath, p);
+    if (relKey !== null) physicalDeleted.add(relKey);
   }
-  const canonicalPrunable = new Set<string>();
+  const physicalPrunable = new Set<string>();
   for (const p of prunableDirs) {
-    const canon = canonicalExistingPath(p);
-    if (canon !== null) canonicalPrunable.add(canon);
+    const relKey = resolvePhysicalRelativePath(dirPath, p);
+    if (relKey !== null) physicalPrunable.add(relKey);
   }
 
-  const walk = (currentDir: string): boolean => {
+  const walk = (currentDir: string, relPrefix: string): boolean => {
     assertNotSymlink(currentDir, boundaryDir);
     if (!pathExistsNoFollow(currentDir) || !lstatSync(currentDir).isDirectory()) return true;
     for (const name of readdirSync(currentDir)) {
@@ -1243,20 +1275,19 @@ function dirWouldBeEmptyAfterDeleting(
         // Untracked user symlinks are never deleted by live uninstall, so the directory is retained.
         return false;
       }
-      const canonChild = canonicalExistingPath(child);
-      if (canonChild === null) return false;
+      const relKey = relPrefix ? `${relPrefix}/${name}` : name;
       if (st.isDirectory()) {
         // Only recurse into directories that live uninstall will actually prune; untracked dirs stay.
-        if (!canonicalPrunable.has(canonChild)) return false;
-        if (!walk(child)) return false;
-      } else if (!canonicalDeleted.has(canonChild)) {
+        if (!physicalPrunable.has(relKey)) return false;
+        if (!walk(child, relKey)) return false;
+      } else if (!physicalDeleted.has(relKey)) {
         return false;
       }
     }
     return true;
   };
 
-  return walk(dirPath);
+  return walk(dirPath, '');
 }
 
 function listRelativeSkillFiles(rootDir: string, currentDir = rootDir): string[] {

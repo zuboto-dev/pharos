@@ -490,7 +490,7 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     // Regex literal after closing block, commented-out const DATA, AND postfix division inside template interpolation (`${index++ / 10}`)
     const commentedBundle = {
       ...sampleBundle,
-      script: `const R = /'/g;\nif (R) {} /'/.test("x");\n// const DATA = {};\n/* const DATA = {"audioSrc":"./decoy.mp3"}; */\nconst T = \`\${index++ / 10}\`; const DATA = {"audioSrc":"./orig.mp3","assets":{"hero_ui":"./orig.png"}};`,
+      script: `const R = /'/g;\nif (R) {} /'/.test("x");\n// const DATA = {};\n/* const DATA = {"audioSrc":"./decoy.mp3"}; */\nconst T = \`\${stats.in++ / 10}\`; const DATA = {"audioSrc":"./orig.mp3","assets":{"hero_ui":"./orig.png"}};`,
     };
     const patchedCommented = buildImpulseEmbedFragment(commentedBundle, {
       audioFileId: 'file_imp_audio',

@@ -357,7 +357,7 @@ export function stripJsCommentsPreservingStrings(code: string): string {
   const len = code.length;
   let i = 0;
   let expectRegex = true;
-  let prevKind: 'stmt' | 'expr-op' | 'value' | 'control-close' | 'arrow' | 'colon' = 'stmt';
+  let prevKind: 'stmt' | 'expr-op' | 'value' | 'control-close' | 'arrow' | 'colon' | 'dot' = 'stmt';
   let pendingControlParen = false;
   const parenAfterControl: boolean[] = [];
   const braceKinds: Array<'block' | 'object' | 'template'> = [];
@@ -467,9 +467,15 @@ export function stripJsCommentsPreservingStrings(code: string): string {
       while (i < len && isIdentChar(code.charCodeAt(i))) i += 1;
       const word = code.slice(start, i);
       parts.push(word);
-      expectRegex = REGEX_PRECEDING_KEYWORDS.has(word);
-      pendingControlParen = CONTROL_PAREN_KEYWORDS.has(word);
-      prevKind = EXPR_OBJECT_KEYWORDS.has(word) ? 'expr-op' : word === 'else' || word === 'do' ? 'stmt' : 'value';
+      if (prevKind === 'dot') {
+        expectRegex = false;
+        pendingControlParen = false;
+        prevKind = 'value';
+      } else {
+        expectRegex = REGEX_PRECEDING_KEYWORDS.has(word);
+        pendingControlParen = CONTROL_PAREN_KEYWORDS.has(word);
+        prevKind = EXPR_OBJECT_KEYWORDS.has(word) ? 'expr-op' : word === 'else' || word === 'do' ? 'stmt' : 'value';
+      }
       continue;
     }
     if (ch === '=' && i + 1 < len && code[i + 1] === '>') {
@@ -524,6 +530,9 @@ export function stripJsCommentsPreservingStrings(code: string): string {
       } else if (ch === ':') {
         expectRegex = true;
         prevKind = 'colon';
+      } else if (ch === '.') {
+        expectRegex = false;
+        prevKind = 'dot';
       } else if ('=,[!&|?+-*%^~<>'.includes(ch)) {
         expectRegex = true;
         prevKind = 'expr-op';

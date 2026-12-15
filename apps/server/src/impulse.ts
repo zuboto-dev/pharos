@@ -446,7 +446,9 @@ function isImpulseSkillSymlink(
     if (expectedSkillDir) {
       const resolvedExpected = resolve(expectedSkillDir);
       const realExpected = safeRealpath(expectedSkillDir);
-      if (absTarget === resolvedExpected || (real !== null && realExpected !== null && real === realExpected)) {
+      if (real !== null && realExpected !== null) {
+        if (real === realExpected) pointsToImpulse = true;
+      } else if (absTarget === resolvedExpected) {
         pointsToImpulse = true;
       }
     }
@@ -553,9 +555,17 @@ function inspectManagedImpulseCopyDir(dirPath: string): ManagedCopyInspection {
     const rawFiles = parsed.files as Record<string, unknown>;
     const verifiedFiles: Record<string, string> = {};
     const derivedDirSet = new Set<string>();
-    for (const [relPath, hash] of Object.entries(rawFiles)) {
-      if (!isSafeRelativeManifestEntry(relPath)) return { state: 'modified' };
+    for (const [rawRelPath, hash] of Object.entries(rawFiles)) {
       if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return { state: 'modified' };
+      // Legacy v1 manifests normalized separators to `/`; map back to native `sep` on Windows after validating segments.
+      let relPath = rawRelPath;
+      if (isV1 && sep !== '/') {
+        if (!rawRelPath || rawRelPath.startsWith('/') || rawRelPath.includes('\\')) return { state: 'modified' };
+        const v1Parts = rawRelPath.split('/');
+        if (!v1Parts.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..')) return { state: 'modified' };
+        relPath = v1Parts.join(sep);
+      }
+      if (!isSafeRelativeManifestEntry(relPath)) return { state: 'modified' };
       verifiedFiles[relPath] = hash;
       const parts = relPath.split(sep);
       for (let i = 1; i < parts.length; i += 1) {
@@ -606,27 +616,38 @@ function removeCleanManagedImpulseCopyDir(dirPath: string): 'removed' | 'modifie
     `.${basename(dirPath)}.pharos-rm-${process.pid}-${randomBytes(6).toString('hex')}`,
   );
   renameSync(dirPath, stagingDir);
-  const rechecked = inspectManagedImpulseCopyDir(stagingDir);
-  if (rechecked.state !== 'clean') {
-    renameSync(stagingDir, dirPath);
-    return 'modified';
-  }
-  for (const relPath of Object.keys(rechecked.files)) {
-    unlinkSync(join(stagingDir, relPath));
-  }
-  const marker = join(stagingDir, IMPULSE_MANAGED_MARKER);
-  if (pathExistsNoFollow(marker)) {
-    const mst = lstatSync(marker);
-    if (!mst.isSymbolicLink() && mst.isFile()) {
-      unlinkSync(marker);
+  try {
+    const rechecked = inspectManagedImpulseCopyDir(stagingDir);
+    if (rechecked.state !== 'clean') {
+      renameSync(stagingDir, dirPath);
+      return 'modified';
     }
+    for (const relPath of Object.keys(rechecked.files)) {
+      unlinkSync(join(stagingDir, relPath));
+    }
+    const marker = join(stagingDir, IMPULSE_MANAGED_MARKER);
+    if (pathExistsNoFollow(marker)) {
+      const mst = lstatSync(marker);
+      if (!mst.isSymbolicLink() && mst.isFile()) {
+        unlinkSync(marker);
+      }
+    }
+    const dirsDeepestFirst = [...rechecked.dirs].sort((a, b) => b.split(sep).length - a.split(sep).length);
+    for (const relDir of dirsDeepestFirst) {
+      rmdirSync(join(stagingDir, relDir));
+    }
+    rmdirSync(stagingDir);
+    return 'removed';
+  } catch (err) {
+    if (!pathExistsNoFollow(dirPath) && pathExistsNoFollow(stagingDir)) {
+      try {
+        renameSync(stagingDir, dirPath);
+      } catch {
+        // Best-effort restore before surfacing original filesystem error
+      }
+    }
+    throw err;
   }
-  const dirsDeepestFirst = [...rechecked.dirs].sort((a, b) => b.split(sep).length - a.split(sep).length);
-  for (const relDir of dirsDeepestFirst) {
-    rmdirSync(join(stagingDir, relDir));
-  }
-  rmdirSync(stagingDir);
-  return 'removed';
 }
 
 function resolveSkillTargets(
@@ -913,26 +934,66 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
     }
 
     if (usedMode === 'copy' && !dryRun) {
-      // Dereference symlinks when copying so target.path is always a real standalone directory
-      // and writing IMPULSE_MANAGED_MARKER never mutates the upstream Impulse source tree.
-      cpSync(targetSkillDir, target.path, { recursive: true, dereference: true });
-      const copiedTree = scanManagedCopyTree(target.path);
-      writeFileSync(
-        join(target.path, IMPULSE_MANAGED_MARKER),
-        JSON.stringify(
-          {
-            manifestVersion: 2,
-            source: targetSkillDir,
-            version: installation.version,
-            syncedAt: new Date().toISOString(),
-            files: copiedTree.ok ? copiedTree.files : {},
-            dirs: copiedTree.ok ? copiedTree.dirs : [],
-          },
-          null,
-          2,
-        ) + '\n',
-        'utf8',
+      // Stage into a private sibling directory before moving into place so we never overwrite
+      // a concurrently created directory or incorporate unrelated files into the managed manifest.
+      const copyStagingDir = join(
+        parentDir,
+        `.${basename(target.path)}.pharos-copy-${process.pid}-${randomBytes(6).toString('hex')}`,
       );
+      let stagedCleaned = false;
+      const cleanupCopyStaging = () => {
+        if (stagedCleaned || !pathExistsNoFollow(copyStagingDir)) return;
+        stagedCleaned = true;
+        try {
+          const snap = scanManagedCopyTree(copyStagingDir);
+          if (snap.ok) {
+            for (const relPath of Object.keys(snap.files)) unlinkSync(join(copyStagingDir, relPath));
+            const mk = join(copyStagingDir, IMPULSE_MANAGED_MARKER);
+            if (pathExistsNoFollow(mk)) unlinkSync(mk);
+            const deepest = [...snap.dirs].sort((a, b) => b.split(sep).length - a.split(sep).length);
+            for (const d of deepest) rmdirSync(join(copyStagingDir, d));
+            rmdirSync(copyStagingDir);
+          }
+        } catch {
+          // Best-effort cleanup of private staging directory
+        }
+      };
+      try {
+        cpSync(targetSkillDir, copyStagingDir, { recursive: true, dereference: true });
+        const copiedTree = scanManagedCopyTree(copyStagingDir);
+        writeFileSync(
+          join(copyStagingDir, IMPULSE_MANAGED_MARKER),
+          JSON.stringify(
+            {
+              manifestVersion: 2,
+              source: targetSkillDir,
+              version: installation.version,
+              syncedAt: new Date().toISOString(),
+              files: copiedTree.ok ? copiedTree.files : {},
+              dirs: copiedTree.ok ? copiedTree.dirs : [],
+            },
+            null,
+            2,
+          ) + '\n',
+          'utf8',
+        );
+        if (pathExistsNoFollow(target.path)) {
+          cleanupCopyStaging();
+          actions.push({
+            client: target.client,
+            action: 'preserve',
+            path: target.path,
+            target: null,
+            detail: 'preserved concurrently created skill directory',
+          });
+          continue;
+        }
+        renameSync(copyStagingDir, target.path);
+        stagedCleaned = true;
+      } catch (err) {
+        cleanupCopyStaging();
+        throw err;
+      }
     }
 
     actions.push({
@@ -976,7 +1037,7 @@ function findActiveConstDataObjectStart(blankedScript: string): number {
   const len = blankedScript.length;
   let i = 0;
   let expectRegex = true;
-  let prevKind: 'stmt' | 'expr-op' | 'value' | 'control-close' | 'arrow' | 'colon' = 'stmt';
+  let prevKind: 'stmt' | 'expr-op' | 'value' | 'control-close' | 'arrow' | 'colon' | 'dot' = 'stmt';
   let pendingControlParen = false;
   const parenAfterControl: boolean[] = [];
   const braceKinds: Array<'block' | 'object' | 'template'> = [];
@@ -1103,13 +1164,19 @@ function findActiveConstDataObjectStart(blankedScript: string): number {
           }
         }
       }
-      expectRegex = regexKeywords.has(word);
-      pendingControlParen = controlKeywords.has(word);
-      prevKind = exprObjectKeywords.has(word)
-        ? 'expr-op'
-        : word === 'else' || word === 'do'
-          ? 'stmt'
-          : 'value';
+      if (prevKind === 'dot') {
+        expectRegex = false;
+        pendingControlParen = false;
+        prevKind = 'value';
+      } else {
+        expectRegex = regexKeywords.has(word);
+        pendingControlParen = controlKeywords.has(word);
+        prevKind = exprObjectKeywords.has(word)
+          ? 'expr-op'
+          : word === 'else' || word === 'do'
+            ? 'stmt'
+            : 'value';
+      }
       continue;
     }
     if (ch === '=' && i + 1 < len && blankedScript[i + 1] === '>') {
@@ -1161,6 +1228,9 @@ function findActiveConstDataObjectStart(blankedScript: string): number {
       } else if (ch === ':') {
         expectRegex = true;
         prevKind = 'colon';
+      } else if (ch === '.') {
+        expectRegex = false;
+        prevKind = 'dot';
       } else if ('=,[!&|?+-*%^~<>'.includes(ch)) {
         expectRegex = true;
         prevKind = 'expr-op';
@@ -1187,7 +1257,7 @@ function findActiveJsonStringPropertyRange(
   const targetKey = JSON.stringify(propName);
   let i = 0;
   let expectRegex = true;
-  let prevKind: 'stmt' | 'expr-op' | 'value' | 'control-close' | 'arrow' | 'colon' = 'stmt';
+  let prevKind: 'stmt' | 'expr-op' | 'value' | 'control-close' | 'arrow' | 'colon' | 'dot' = 'stmt';
   let prevSigChar = '';
   let pendingControlParen = false;
   const parenAfterControl: boolean[] = [];
@@ -1326,13 +1396,19 @@ function findActiveJsonStringPropertyRange(
       const start = i;
       while (i < len && isIdentChar(blankedScript.charCodeAt(i))) i += 1;
       const word = blankedScript.slice(start, i);
-      expectRegex = regexKeywords.has(word);
-      pendingControlParen = controlKeywords.has(word);
-      prevKind = exprObjectKeywords.has(word)
-        ? 'expr-op'
-        : word === 'else' || word === 'do'
-          ? 'stmt'
-          : 'value';
+      if (prevKind === 'dot') {
+        expectRegex = false;
+        pendingControlParen = false;
+        prevKind = 'value';
+      } else {
+        expectRegex = regexKeywords.has(word);
+        pendingControlParen = controlKeywords.has(word);
+        prevKind = exprObjectKeywords.has(word)
+          ? 'expr-op'
+          : word === 'else' || word === 'do'
+            ? 'stmt'
+            : 'value';
+      }
       prevSigChar = 'a';
       continue;
     }
@@ -1392,6 +1468,9 @@ function findActiveJsonStringPropertyRange(
       } else if (ch === ':') {
         expectRegex = true;
         prevKind = 'colon';
+      } else if (ch === '.') {
+        expectRegex = false;
+        prevKind = 'dot';
       } else if ('=,[!&|?+-*%^~<>'.includes(ch)) {
         expectRegex = true;
         prevKind = 'expr-op';

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { ArrowRight, CheckCircle2, CircleHelp, Map as MapIcon, X } from 'lucide-react';
 import { Link } from 'react-router';
-import { computeConnections, type Decision, type Item } from '@pharos/schema';
-import { formatClaimTime, formatShortDate } from '../lib/theme';
+import { computeConnections, getClaimAgeInfo, type Decision, type Item } from '@pharos/schema';
+import { formatClaimTime, formatRelativeTime, formatShortDate } from '../lib/theme';
 import { DECISION_TONE } from '../lib/counts';
 import { useDecisionParam } from '../lib/decisionDetails';
 import { STATUS_WORD, kindMeta, statusTone } from '../lib/taskMeta';
@@ -11,31 +11,53 @@ import { CommentThread } from './CommentThread';
 import { reportHref, taskHref } from './ConnectedStrip';
 import { CopyReferenceButton } from './CopyReferenceButton';
 import { FileTypeIcon, useOpenFile } from './FilePreviewDrawer';
+import { ForceReleaseControl, useNowTick } from './ForceReleaseControl';
 import { OwnerMenu } from './OwnerMenu';
 import { TaskFieldsBlock } from './TaskFields';
 import { PersonMark } from './PersonMark';
 
 export { STATUS_WORD, kindMeta, statusTone };
 
-/** Held-by mark: who is working on a task and since when (in the tooltip). */
-export function HeldByMark({ item, size = 'md' }: { item: Item; size?: 'sm' | 'md' }) {
+/** Held-by mark: who is working on a task, claim age, and stale highlight (>= 2h). */
+export function HeldByMark({
+  item,
+  size = 'md',
+  nowMs,
+}: {
+  item: Item;
+  size?: 'sm' | 'md';
+  nowMs?: number;
+}) {
   if (!item.claimedBy) return null;
-  const label = `Being worked on by ${item.claimedBy} since ${formatClaimTime(item.claimedAt)}`;
+  const ageInfo = getClaimAgeInfo(item.claimedAt, nowMs);
+  const stale = Boolean(ageInfo?.stale);
+  const ageText = item.claimedAt ? formatRelativeTime(item.claimedAt) : null;
+  const label = stale
+    ? `Being worked on by ${item.claimedBy} since ${formatClaimTime(item.claimedAt)} · stale claim${ageText ? ` (${ageText})` : ''}`
+    : `Being worked on by ${item.claimedBy} since ${formatClaimTime(item.claimedAt)}`;
   return (
     <span
       title={label}
       aria-label={label}
+      data-claim-holder={item.claimedBy}
+      data-claim-stale={stale ? '1' : undefined}
       className={
         size === 'sm'
           ? 'inline-flex min-w-0 max-w-[105px] items-center gap-1 text-small font-semibold'
           : 'inline-flex items-center gap-1 text-small font-semibold'
       }
-      style={{ color: 'var(--accent)' }}
+      style={{ color: stale ? 'var(--warn)' : 'var(--accent)' }}
     >
       <span className={`inline-flex shrink-0 ${size === 'sm' ? 'scale-[0.8]' : ''}`}>
         <PersonMark name={item.claimedBy} decorative />
       </span>
       <span className="truncate">{item.claimedBy}</span>
+      {size === 'md' && ageText && (
+        <span className="tabular shrink-0 font-normal" data-claim-age="">
+          · {ageText}
+          {stale ? ' · stale' : ''}
+        </span>
+      )}
     </span>
   );
 }
@@ -71,6 +93,7 @@ export function TaskDetails({
 }) {
   const { data } = useWorkspace();
   const openFilePreview = useOpenFile();
+  const nowMs = useNowTick();
   // The decision row opens the decision details panel (?decision=<id>) on this page
   const decisionPanel = useDecisionParam();
   const item = findItem(data.items, itemId);
@@ -134,7 +157,8 @@ export function TaskDetails({
           <span data-task-status={item.status} className="ph-status" style={{ color: tone.fg }}>
             {STATUS_WORD[item.status]}
           </span>
-          <HeldByMark item={item} />
+          <HeldByMark item={item} nowMs={nowMs} />
+          <ForceReleaseControl item={item} nowMs={nowMs} />
           {item.dueDate && (
             <span
               className="tabular inline-flex items-center gap-1 text-body"

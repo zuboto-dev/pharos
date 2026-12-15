@@ -688,4 +688,153 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
       await withSnapshot.store.close();
     }
   });
+
+  it('keeps server-api exports, docs/ARCHITECTURE-SEAMS.md, and optional 501 degradations in strict parity with PharosStorePort', async () => {
+    const storeInterfaceSrc = readFileSync(resolve(__dirname, 'store-interface.ts'), 'utf-8');
+    const serverApiSrc = readFileSync(resolve(__dirname, 'server-api.ts'), 'utf-8');
+    const seamsDocSrc = readFileSync(
+      resolve(__dirname, '../../../docs/ARCHITECTURE-SEAMS.md'),
+      'utf-8',
+    );
+
+    // 1. Parse ONLY the explicit `export { ... } from './store-interface.js'` block in server-api.ts
+    const reExportMatch = serverApiSrc.match(
+      /export\s*\{([^}]*)\}\s*from\s*['"]\.\/store-interface\.js['"]/,
+    );
+    expect(reExportMatch).toBeTruthy();
+    const reExportedFromStore = new Set(
+      reExportMatch![1]!
+        .split(',')
+        .map((part) => part.replace(/\/\/.*$/gm, '').trim())
+        .filter(Boolean)
+        .map((part) => part.replace(/^type\s+/, '').split(/\s+as\s+/)[0]!.trim()),
+    );
+    const exportedFromStore = [
+      ...storeInterfaceSrc.matchAll(/^export\s+(?:interface|type|class)\s+([A-Za-z0-9_]+)/gm),
+    ].map((m) => m[1]!);
+    expect(exportedFromStore.length).toBeGreaterThan(20);
+    expect(exportedFromStore).toContain('StoredFileDescriptor');
+    expect(exportedFromStore).toContain('ReviewTaskRow');
+    expect(exportedFromStore).toContain('ForceReleaseClaimOptions');
+    expect(exportedFromStore).toContain('ForceReleaseClaimResult');
+    for (const sym of exportedFromStore) {
+      expect(
+        reExportedFromStore.has(sym),
+        `server-api.ts must explicitly re-export ${sym} from ./store-interface.js`,
+      ).toBe(true);
+    }
+
+    // 2. Brace-match the exact `export interface PharosStorePort { ... }` body and verify every member is documented
+    const portHeaderIdx = storeInterfaceSrc.indexOf('export interface PharosStorePort {');
+    expect(portHeaderIdx).toBeGreaterThan(0);
+    const openBraceIdx = storeInterfaceSrc.indexOf('{', portHeaderIdx);
+    let depth = 0;
+    let closeBraceIdx = -1;
+    for (let i = openBraceIdx; i < storeInterfaceSrc.length; i += 1) {
+      const ch = storeInterfaceSrc[i];
+      if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          closeBraceIdx = i;
+          break;
+        }
+      }
+    }
+    expect(closeBraceIdx).toBeGreaterThan(openBraceIdx);
+    const portBody = storeInterfaceSrc.slice(openBraceIdx + 1, closeBraceIdx);
+    const portMembers = [
+      ...portBody.matchAll(/^\s{2}(?:readonly\s+)?([a-zA-Z0-9_]+)\??\s*(?:\(|:)/gm),
+    ].map((m) => m[1]!);
+    expect(portMembers.length).toBeGreaterThan(30);
+    for (const member of portMembers) {
+      expect(
+        seamsDocSrc,
+        `docs/ARCHITECTURE-SEAMS.md must document PharosStorePort member "${member}"`,
+      ).toMatch(new RegExp(`\\b${member}\\b`));
+    }
+
+    // 3. Minimal adapter omitting optional seams returns clean 501 across all optional HTTP routes
+    const { store } = createInMemoryStore();
+    const handle = createPharosHttpServer({ store });
+    try {
+      const { url } = await handle.listen(0, '127.0.0.1');
+      const optional501Checks: Array<{ label: string; path: string; init?: RequestInit }> = [
+        { label: 'POST /api/items/:id/release', path: '/api/items/itm_any/release', init: { method: 'POST' } },
+        { label: 'DELETE /api/files/:id', path: '/api/files/file_any?confirm=1', init: { method: 'DELETE' } },
+        {
+          label: 'PUT /api/files/:id/content',
+          path: '/api/files/file_any/content',
+          init: { method: 'PUT', headers: { 'Content-Type': 'text/plain' }, body: 'hello' },
+        },
+        { label: 'GET /api/search', path: '/api/search?q=adapter' },
+        { label: 'GET /api/documents/:id/revisions', path: '/api/documents/doc_mem_1/revisions' },
+        { label: 'GET /api/documents/:id/diff', path: '/api/documents/doc_mem_1/diff' },
+        { label: 'GET /reports/:docId/revisions/:revNum', path: '/reports/doc_mem_1/revisions/1' },
+        { label: 'GET /reports/:docId?rev=1', path: '/reports/doc_mem_1?rev=1' },
+        { label: 'GET /api/friction/summary', path: '/api/friction/summary' },
+        { label: 'GET /api/backup', path: '/api/backup' },
+      ];
+      for (const check of optional501Checks) {
+        const res = await fetch(`${url}${check.path}`, check.init);
+        expect(res.status, `${check.label} should return 501 when optional seam is omitted`).toBe(501);
+        const body = (await res.json()) as { error: string };
+        expect(body.error).toMatch(/not supported|not enabled/i);
+      }
+    } finally {
+      await handle.close();
+      await store.close();
+    }
+
+    // 4. Async custom forceReleaseItemClaim hook receives all validated options over HTTP
+    const seenReleaseCalls: Array<{ itemId: string; opts: unknown }> = [];
+    const custom = createInMemoryStore();
+    const storeWithRelease: PharosStorePort = {
+      ...custom.store,
+      async forceReleaseItemClaim(itemId, opts) {
+        seenReleaseCalls.push({ itemId, opts });
+        return {
+          id: itemId,
+          projectId: 'prj_mem_1',
+          released: true,
+          previousClaimedBy: opts?.expectedClaimedBy ?? 'gemini',
+          status: opts?.reopenIfInProgress === false ? 'in_progress' : 'open',
+        };
+      },
+    };
+    const customHandle = createPharosHttpServer({ store: storeWithRelease });
+    try {
+      const { url } = await customHandle.listen(0, '127.0.0.1');
+      const res = await fetch(`${url}/api/items/itm_async_1/release`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reopenIfInProgress: false,
+          expectedClaimedBy: 'gemini',
+          expectedClaimedAt: '2026-12-15T12:00:00.000Z',
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        id: 'itm_async_1',
+        projectId: 'prj_mem_1',
+        released: true,
+        previousClaimedBy: 'gemini',
+        status: 'in_progress',
+      });
+      expect(seenReleaseCalls).toEqual([
+        {
+          itemId: 'itm_async_1',
+          opts: {
+            reopenIfInProgress: false,
+            expectedClaimedBy: 'gemini',
+            expectedClaimedAt: '2026-12-15T12:00:00.000Z',
+          },
+        },
+      ]);
+    } finally {
+      await customHandle.close();
+      await storeWithRelease.close();
+    }
+  });
 });

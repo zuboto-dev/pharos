@@ -144,6 +144,8 @@ import {
   type AttachFileOptions,
   type DeleteFileResult,
   type DocumentRevisionHtmlResult,
+  type ForceReleaseClaimOptions,
+  type ForceReleaseClaimResult,
   type GetDocumentRevisionDiffOptions,
   type GetWorkspaceOptions,
   type InboxNoteRow,
@@ -151,6 +153,7 @@ import {
   type ProjectSummaryRow,
   type ReadyTaskRow,
   type ResolvedCommentResult,
+  type ReviewTaskRow,
   type StoredFileContent,
   type StoredFileDescriptor,
 } from './store-interface.js';
@@ -1869,9 +1872,96 @@ export class PharosStore implements PharosStorePort {
       .map((item) => ({
         id: item.id,
         projectId: item.projectId,
+        projectName: projectNameById.get(item.projectId) ?? item.projectId,
         title: item.title,
         stageId: item.stageId ?? null,
+        kind: item.kind,
+        ...(item.priority ? { priority: item.priority } : {}),
+        ...(item.assignee ? { assignee: item.assignee } : {}),
+        ...(item.reviewers && item.reviewers.length > 0 ? { reviewers: item.reviewers } : {}),
+        ...(item.dueDate ? { dueDate: item.dueDate } : {}),
+        ...(item.doneWhen ? { doneWhen: item.doneWhen } : {}),
       }));
+
+    const activeProjectIds = new Set(
+      ws.projects.filter((p) => !p.archivedAt).map((p) => p.id),
+    );
+    const needsReview: ReviewTaskRow[] = [];
+    for (const item of ws.items) {
+      if (filterProjectId) {
+        if (item.projectId !== filterProjectId) continue;
+      } else if (!activeProjectIds.has(item.projectId)) {
+        continue;
+      }
+      const reviewers = item.reviewers ?? [];
+      if (reviewers.length === 0) continue;
+
+      const claimantNorm = item.claimedBy?.trim().toLowerCase();
+      const assigneeNorm = item.assignee?.trim().toLowerCase();
+      const eligibleReviewers = new Set(
+        reviewers
+          .map((r) => r.trim().toLowerCase())
+          .filter((r) => Boolean(r) && r !== claimantNorm && r !== assigneeNorm),
+      );
+      if (eligibleReviewers.size === 0) continue;
+
+      const eligiblePeerReviewers = new Set(
+        [...eligibleReviewers].filter((r) => r !== 'owner'),
+      );
+
+      if (targetAgent) {
+        if (!eligibleReviewers.has(targetAgent)) continue;
+      } else if (eligiblePeerReviewers.size === 0) {
+        continue;
+      }
+
+      const openReviewNoteCount = (item.comments ?? []).filter((c) => {
+        if (c.resolvedAt) return false;
+        const recipient = c.to?.trim().toLowerCase();
+        if (!recipient) return false;
+        const author = c.author.trim().toLowerCase();
+        if (targetAgent) {
+          // Never count a reviewer's own notes (whether direct or broadcast)
+          if (author === targetAgent) return false;
+          return recipient === targetAgent || recipient === 'all';
+        }
+        if (recipient === 'all') {
+          return [...eligiblePeerReviewers].some((r) => r !== author);
+        }
+        return eligiblePeerReviewers.has(recipient) && author !== recipient;
+      }).length;
+
+      const awaitingReview =
+        item.status === 'in_progress' || item.status === 'blocked' || openReviewNoteCount > 0;
+      if (!includeResolved && !awaitingReview) continue;
+
+      needsReview.push({
+        id: item.id,
+        projectId: item.projectId,
+        projectName: projectNameById.get(item.projectId) ?? item.projectId,
+        title: item.title,
+        stageId: item.stageId ?? null,
+        kind: item.kind,
+        status: item.status,
+        ...(item.priority ? { priority: item.priority } : {}),
+        ...(item.assignee ? { assignee: item.assignee } : {}),
+        ...(item.claimedBy ? { claimedBy: item.claimedBy } : {}),
+        ...(item.claimedAt ? { claimedAt: item.claimedAt } : {}),
+        reviewers: [...reviewers],
+        updatedAt: item.updatedAt,
+        openReviewNoteCount,
+      });
+    }
+
+    const reviewStatusRank = (s: Item['status']) =>
+      s === 'in_progress' ? 0 : s === 'blocked' ? 1 : s === 'open' ? 2 : 3;
+    needsReview.sort(
+      (a, b) =>
+        b.openReviewNoteCount - a.openReviewNoteCount ||
+        reviewStatusRank(a.status) - reviewStatusRank(b.status) ||
+        cmpText(b.updatedAt, a.updatedAt) ||
+        cmpText(a.id, b.id),
+    );
 
     const allNotes: InboxNoteRow[] = [];
     for (const item of ws.items) {
@@ -1948,9 +2038,11 @@ export class PharosStore implements PharosStorePort {
       openRequestCount: requests.filter((r) => r.status === 'open').length,
       openDecisionCount: decisions.filter((d) => d.status === 'open').length,
       openNoteCount: notes.filter((n) => !n.resolvedAt).length,
+      needsReviewCount: needsReview.length,
       requests,
       decisions,
       ready,
+      needsReview,
       notes,
     };
   }
@@ -5388,6 +5480,68 @@ export class PharosStore implements PharosStorePort {
     if (!row) throw new PharosStoreError(`Item not found: ${itemId}`, 404);
     this.db.prepare('UPDATE items SET title = ? WHERE id = ?').run(input.title, itemId);
     return { id: row.id, projectId: row.project_id, title: input.title };
+  }
+
+  /** Owner force-release for stale/abandoned agent claims (HTTP-only, never MCP). */
+  forceReleaseItemClaim(
+    itemId: string,
+    opts?: ForceReleaseClaimOptions,
+  ): ForceReleaseClaimResult {
+    const reopenIfInProgress = opts?.reopenIfInProgress !== false;
+    const now = nowIso();
+    return this.withTransaction(() => {
+      const row = this.db
+        .prepare('SELECT id, project_id, claimed_by, claimed_at, status FROM items WHERE id = ?')
+        .get(itemId) as
+        | {
+            id: string;
+            project_id: string;
+            claimed_by: string | null;
+            claimed_at: string | null;
+            status: Item['status'];
+          }
+        | undefined;
+      if (!row) throw new PharosStoreError(`Item not found: ${itemId}`, 404);
+
+      if (!row.claimed_by) {
+        return {
+          id: row.id,
+          projectId: row.project_id,
+          previousClaimedBy: null,
+          previousClaimedAt: null,
+          status: row.status,
+          released: false,
+        };
+      }
+
+      if (
+        (opts?.expectedClaimedBy !== undefined && row.claimed_by !== opts.expectedClaimedBy) ||
+        (opts?.expectedClaimedAt !== undefined && (row.claimed_at ?? '') !== opts.expectedClaimedAt)
+      ) {
+        throw new PharosStoreError(
+          `Claim changed: item "${row.id}" is now held by ${row.claimed_by} since ${row.claimed_at ?? 'unknown time'}`,
+          409,
+        );
+      }
+
+      const nextStatus: Item['status'] =
+        reopenIfInProgress && row.status === 'in_progress' ? 'open' : row.status;
+      this.db
+        .prepare(
+          'UPDATE items SET claimed_by = NULL, claimed_at = NULL, status = ?, updated_at = ? WHERE id = ?',
+        )
+        .run(nextStatus, now, row.id);
+      this.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(now, row.project_id);
+
+      return {
+        id: row.id,
+        projectId: row.project_id,
+        previousClaimedBy: row.claimed_by,
+        previousClaimedAt: row.claimed_at,
+        status: nextStatus,
+        released: true,
+      };
+    });
   }
 
   /** Deletes a task for good. Its comments go with it; other tasks stop depending on it. */

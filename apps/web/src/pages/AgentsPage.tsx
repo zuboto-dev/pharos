@@ -1,7 +1,10 @@
+import { useMemo } from 'react';
 import { ArrowRight, Clock, Plug, Wrench } from 'lucide-react';
 import { Link } from 'react-router';
-import type { ItemStatus, WorkspaceData } from '@pharos/schema';
+import { getClaimAgeInfo, type ItemStatus, type WorkspaceData } from '@pharos/schema';
+import { taskHref } from '../components/ConnectedStrip';
 import { EmptyLine } from '../components/EmptyLine';
+import { ForceReleaseControl, useNowTick } from '../components/ForceReleaseControl';
 import {
   CONNECTION_WORD,
   ConnectionDot,
@@ -58,10 +61,32 @@ export function AgentsPage() {
   const { data, connectionMode, sseConnected } = useWorkspace();
   const connection = useAgentConnection();
   const health = useServerHealth();
+  const nowMs = useNowTick();
   const agents = agentsInWorkspace(data);
   const state = useConnectionState(connectionMode, sseConnected);
   const last = connection.state === 'ready' ? connection.value : null;
   const toolCount = health.state === 'ready' ? health.value.toolCount : undefined;
+
+  const activeProjects = useMemo(
+    () => new Map(data.projects.filter((p) => !p.archivedAt).map((p) => [p.id, p.name])),
+    [data.projects],
+  );
+  const activeClaims = useMemo(
+    () =>
+      data.items
+        .filter((i) => !i.archivedAt && Boolean(i.claimedBy) && activeProjects.has(i.projectId))
+        .map((item) => ({
+          item,
+          ageInfo: getClaimAgeInfo(item.claimedAt, nowMs),
+          projectName: activeProjects.get(item.projectId) ?? item.projectId,
+        }))
+        .sort((a, b) => {
+          const staleDiff = Number(Boolean(b.ageInfo?.stale)) - Number(Boolean(a.ageInfo?.stale));
+          if (staleDiff !== 0) return staleDiff;
+          return (a.item.claimedAt ?? '').localeCompare(b.item.claimedAt ?? '');
+        }),
+    [data.items, activeProjects, nowMs],
+  );
 
   return (
     <MorePage
@@ -119,6 +144,55 @@ export function AgentsPage() {
           />
         )}
       </MoreSection>
+
+      {activeClaims.length > 0 && (
+        <MoreSection
+          title="Active claims"
+          side={
+            <span className="tabular text-small font-normal" style={{ color: 'var(--mute)' }}>
+              {activeClaims.length}
+            </span>
+          }
+        >
+          {activeClaims.map(({ item, ageInfo, projectName }) => {
+            const stale = Boolean(ageInfo?.stale);
+            const ageText = item.claimedAt ? formatRelativeTime(item.claimedAt) : 'Active';
+            return (
+              <div
+                key={item.id}
+                data-active-claim={item.id}
+                data-claim-stale={stale ? '1' : undefined}
+                className="flex min-h-11 items-center gap-3 py-1.5 text-body"
+              >
+                <PersonMark name={item.claimedBy!} agent size="md" />
+                <div className="min-w-0 flex-1">
+                  <Link
+                    to={taskHref(item)}
+                    className="block truncate font-semibold no-underline hover:underline"
+                    style={{ color: 'var(--ink)' }}
+                  >
+                    {item.title}
+                  </Link>
+                  <div className="truncate text-small" style={{ color: 'var(--mute)' }}>
+                    {item.claimedBy} · {projectName}
+                  </div>
+                </div>
+                <span
+                  className="tabular shrink-0 text-small font-semibold"
+                  style={{ color: stale ? 'var(--warn)' : 'var(--mute)' }}
+                  title={item.claimedAt ? `Claimed ${formatClaimTime(item.claimedAt)}` : undefined}
+                >
+                  {ageText}
+                  {stale ? ' · stale' : ''}
+                </span>
+                <span className="flex shrink-0 items-center gap-1">
+                  <ForceReleaseControl item={item} nowMs={nowMs} ariaContext={item.title} />
+                </span>
+              </div>
+            );
+          })}
+        </MoreSection>
+      )}
 
       <MoreSection title="Agents in this workspace">
         {agents.length === 0 ? (

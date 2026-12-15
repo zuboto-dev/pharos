@@ -31,7 +31,11 @@ async function send(method: string, url: string, body?: unknown): Promise<void> 
   if (!res.ok) throw new Error(`${method} ${url} ${res.status}`);
 }
 
-async function sendJson<T>(method: string, url: string, body?: unknown): Promise<T | null> {
+async function sendJsonStatus<T>(
+  method: string,
+  url: string,
+  body?: unknown,
+): Promise<{ ok: boolean; status: number; data: T | null }> {
   const res = await fetch(url, {
     method,
     headers:
@@ -40,12 +44,18 @@ async function sendJson<T>(method: string, url: string, body?: unknown): Promise
         : { 'Content-Type': 'application/json', Accept: 'application/json' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  if (!res.ok) throw new Error(`${method} ${url} ${res.status}`);
+  let data: T | null = null;
   try {
-    return (await res.json()) as T;
+    data = (await res.json()) as T;
   } catch {
-    return null;
+    data = null;
   }
+  return { ok: res.ok, status: res.status, data };
+}
+
+export interface ForceReleaseOutcome {
+  outcome: 'released' | 'already_released' | 'conflict' | 'error';
+  previousClaimedBy?: string | null;
 }
 
 function renamed(data: WorkspaceData, kind: OwnerThing, id: string, title: string): WorkspaceData {
@@ -70,6 +80,12 @@ function archived(
   return kind === 'report'
     ? { ...data, documents: data.documents.map(set) }
     : { ...data, items: data.items.map(set) };
+}
+
+async function sendJson<T>(method: string, url: string, body?: unknown): Promise<T | null> {
+  const res = await sendJsonStatus<T>(method, url, body);
+  if (!res.ok) throw new Error(`${method} ${url} ${res.status}`);
+  return res.data;
 }
 
 /** The workspace without the thing, and without the links other tasks kept to it. */
@@ -550,12 +566,136 @@ export function useOwnerActions() {
     [editWorkspace, pushToast, refreshWorkspace, server],
   );
 
+  /** Owner force-release for a stale or abandoned agent claim (`POST /api/items/:id/release`). */
+  const forceReleaseClaim = useCallback(
+    async (
+      itemId: string,
+      opts?: {
+        reopenIfInProgress?: boolean;
+        expectedClaimedBy?: string;
+        expectedClaimedAt?: string;
+      },
+    ): Promise<ForceReleaseOutcome> => {
+      const reopenIfInProgress = opts?.reopenIfInProgress !== false;
+      const previousItem = dataRef.current.items.find((i) => i.id === itemId);
+      if (!previousItem || !previousItem.claimedBy) {
+        return { outcome: 'already_released', previousClaimedBy: null };
+      }
+
+      const expectedClaimedBy = opts?.expectedClaimedBy ?? previousItem.claimedBy;
+      const expectedClaimedAt = opts?.expectedClaimedAt ?? previousItem.claimedAt;
+      if (
+        previousItem.claimedBy !== expectedClaimedBy ||
+        (expectedClaimedAt !== undefined && previousItem.claimedAt !== expectedClaimedAt)
+      ) {
+        return { outcome: 'conflict' };
+      }
+
+      const prevClaimedBy = previousItem.claimedBy;
+      const prevClaimedAt = previousItem.claimedAt;
+      const prevStatus = previousItem.status;
+      const prevUpdatedAt = previousItem.updatedAt;
+      const opUpdatedAt = new Date().toISOString();
+
+      editWorkspace((d) => ({
+        ...d,
+        items: d.items.map((i) => {
+          if (i.id !== itemId) return i;
+          const next = {
+            ...i,
+            status:
+              reopenIfInProgress && i.status === 'in_progress'
+                ? ('open' as const)
+                : i.status,
+            updatedAt: opUpdatedAt,
+          };
+          delete next.claimedBy;
+          delete next.claimedAt;
+          return next;
+        }),
+      }));
+      if (!server) {
+        return { outcome: 'released', previousClaimedBy: prevClaimedBy };
+      }
+
+      const rollbackClaimFieldsOnly = () => {
+        editWorkspace((d) => ({
+          ...d,
+          items: d.items.map((i) => {
+            if (i.id !== itemId) return i;
+            // Preserve concurrent newer claims/edits; only roll back our own optimistic clear
+            if (i.claimedBy !== undefined || i.updatedAt !== opUpdatedAt) return i;
+            return {
+              ...i,
+              claimedBy: prevClaimedBy,
+              ...(prevClaimedAt !== undefined ? { claimedAt: prevClaimedAt } : {}),
+              status: prevStatus,
+              updatedAt: prevUpdatedAt,
+            };
+          }),
+        }));
+      };
+
+      try {
+        const res = await sendJsonStatus<{
+          id?: string;
+          released?: boolean;
+          previousClaimedBy?: string | null;
+          status?: WorkspaceData['items'][number]['status'];
+        }>('POST', `/api/items/${encodeURIComponent(itemId)}/release`, {
+          reopenIfInProgress,
+          expectedClaimedBy,
+          ...(expectedClaimedAt ? { expectedClaimedAt } : {}),
+        });
+
+        if (res.status === 409) {
+          rollbackClaimFieldsOnly();
+          void refreshWorkspace();
+          pushToast('Claim changed — refreshed latest state', 'info');
+          return { outcome: 'conflict' };
+        }
+        if (!res.ok || !res.data || typeof res.data.released !== 'boolean') {
+          rollbackClaimFieldsOnly();
+          void refreshWorkspace();
+          pushToast('Could not release claim', 'info');
+          return { outcome: 'error' };
+        }
+
+        const authoritativeStatus = res.data.status;
+        if (authoritativeStatus) {
+          editWorkspace((d) => ({
+            ...d,
+            items: d.items.map((i) =>
+              i.id === itemId ? { ...i, status: authoritativeStatus } : i,
+            ),
+          }));
+        }
+
+        const refreshed = await refreshWorkspace();
+        if (!refreshed && res.data.released) {
+          pushToast('Claim released, but could not refresh workspace', 'info');
+        }
+        return {
+          outcome: res.data.released ? 'released' : 'already_released',
+          previousClaimedBy: res.data.previousClaimedBy ?? prevClaimedBy,
+        };
+      } catch {
+        rollbackClaimFieldsOnly();
+        void refreshWorkspace();
+        pushToast('Could not release claim', 'info');
+        return { outcome: 'error' };
+      }
+    },
+    [editWorkspace, pushToast, refreshWorkspace, server],
+  );
+
   return {
     rename,
     remove,
     removeFile,
     addBookmark,
     updateBookmark,
+    forceReleaseClaim,
     setArchived,
     setArchivedMany,
     renameTopic,

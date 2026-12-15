@@ -1266,7 +1266,8 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
       });
 
       const allInbox = store.listInbox();
-      expect(allInbox.ready).toEqual([
+      expect(allInbox.ready).toHaveLength(4);
+      expect(allInbox.ready).toMatchObject([
         { id: 'itm_a_ready', projectId: 'prj_a', title: 'Alpha Ready Task', stageId: 'stg_a0' },
         { id: 'itm_b_ready_1', projectId: 'prj_b', title: 'Ready Early A', stageId: 'stg_b0' },
         { id: 'itm_b_ready_2', projectId: 'prj_b', title: 'Ready Early B', stageId: 'stg_b0' },
@@ -1279,7 +1280,9 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
       ]);
 
       // Filter by projectId (and slug)
-      expect(store.listInbox({ projectId: 'prj_a' }).ready).toEqual([
+      const prjAReady = store.listInbox({ projectId: 'prj_a' }).ready;
+      expect(prjAReady).toHaveLength(1);
+      expect(prjAReady).toMatchObject([
         { id: 'itm_a_ready', projectId: 'prj_a', title: 'Alpha Ready Task', stageId: 'stg_a0' },
       ]);
       expect(store.listInbox({ projectId: 'beta' }).ready.map((r) => r.id)).toEqual([

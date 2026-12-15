@@ -190,8 +190,32 @@ export type InboxDecisionRow = Decision & { projectName: string };
 export interface ReadyTaskRow {
   id: string;
   projectId: string;
+  projectName?: string;
   title: string;
   stageId: string | null;
+  kind?: Item['kind'];
+  priority?: Item['priority'];
+  assignee?: string;
+  reviewers?: string[];
+  dueDate?: string;
+  doneWhen?: string;
+}
+
+export interface ReviewTaskRow {
+  id: string;
+  projectId: string;
+  projectName: string;
+  title: string;
+  stageId: string | null;
+  kind: Item['kind'];
+  status: Item['status'];
+  priority?: Item['priority'];
+  assignee?: string;
+  claimedBy?: string;
+  claimedAt?: string;
+  reviewers: string[];
+  updatedAt: string;
+  openReviewNoteCount: number;
 }
 
 export interface InboxNoteRow {
@@ -213,9 +237,11 @@ export interface InboxResult {
   openRequestCount: number;
   openDecisionCount: number;
   openNoteCount: number;
+  needsReviewCount?: number;
   requests: InboxRequestRow[];
   decisions: InboxDecisionRow[];
   ready: ReadyTaskRow[];
+  needsReview?: ReviewTaskRow[];
   notes: InboxNoteRow[];
 }
 
@@ -337,6 +363,24 @@ export interface DeleteDocumentResult {
 export interface DeleteItemResult {
   deletedItemId: string;
   projectId: string;
+}
+
+export interface ForceReleaseClaimOptions {
+  /** When true (default), resets an `in_progress` item back to `open` so another agent can pick it up cleanly. */
+  reopenIfInProgress?: boolean;
+  /** Optional optimistic claim guard: throws 409 Conflict if held by another agent. */
+  expectedClaimedBy?: string;
+  /** Optional optimistic claim guard: throws 409 Conflict if reacquired with a different timestamp. */
+  expectedClaimedAt?: string;
+}
+
+export interface ForceReleaseClaimResult {
+  id: string;
+  projectId: string;
+  previousClaimedBy: string | null;
+  previousClaimedAt: string | null;
+  status: Item['status'];
+  released: boolean;
 }
 
 export interface DeleteFileResult {
@@ -497,6 +541,11 @@ export interface PharosStorePort {
   deleteDocument(docId: string): MaybePromise<DeleteDocumentResult>;
   renameItem(itemId: string, rawInput: RenameTitleInput): MaybePromise<RenamedEntityResult>;
   deleteItem(itemId: string): MaybePromise<DeleteItemResult>;
+  /** Optional owner stale-claim release (`POST /api/items/:id/release`; HTTP-only, never MCP). */
+  forceReleaseItemClaim?(
+    itemId: string,
+    opts?: ForceReleaseClaimOptions,
+  ): MaybePromise<ForceReleaseClaimResult>;
   /** Optional owner file cleanup (`DELETE /api/files/:id?confirm=1`; HTTP-only, never MCP). */
   deleteFile?(fileId: string): MaybePromise<DeleteFileResult>;
   setArchived(

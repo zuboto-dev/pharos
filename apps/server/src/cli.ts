@@ -1,8 +1,13 @@
 #!/usr/bin/env node
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
+import type { FrictionSummary } from '@pharos/schema';
 import { PharosStore } from './db.js';
+import {
+  inspectFrictionDbReadOnly,
+  withReadOnlySqliteNoSideFiles,
+} from './friction-ledger.js';
 import { readServerPackageVersion } from './http.js';
 import { runImpulseCli } from './impulse.js';
 import { startPharosServer } from './index.js';
@@ -63,6 +68,8 @@ export interface PharosStatusInfo {
   files: number;
   backups: number;
   latestBackup: string | null;
+  friction: FrictionSummary | null;
+  frictionError?: string | null;
 }
 
 export interface CliIo {
@@ -473,6 +480,10 @@ export function inspectWorkspaceStatus(homeDir?: string): PharosStatusInfo {
   const paths = resolvePharosPaths(homeDir);
   const backups = listBackupsReadOnly(paths.backupsDir);
   const dbExists = existsSync(paths.dbPath);
+  const frictionPath = join(paths.homeDir, 'friction.db');
+  const frictionProbe = inspectFrictionDbReadOnly(frictionPath, 7);
+  const friction = frictionProbe.state === 'ok' ? frictionProbe.summary : null;
+  const frictionError = frictionProbe.state === 'error' ? frictionProbe.error : null;
 
   if (!dbExists) {
     return {
@@ -488,29 +499,28 @@ export function inspectWorkspaceStatus(homeDir?: string): PharosStatusInfo {
       files: 0,
       backups: backups.length,
       latestBackup: backups[0] ?? null,
+      friction,
+      frictionError,
     };
   }
 
   const dbSizeBytes = statSync(paths.dbPath).size;
-  const db = new DatabaseSync(paths.dbPath, { readOnly: true });
-  try {
-    return {
-      homeDir: paths.homeDir,
-      dbPath: paths.dbPath,
-      filesDir: paths.filesDir,
-      backupsDir: paths.backupsDir,
-      dbExists: true,
-      dbSizeBytes,
-      projects: countTableIfPresent(db, 'projects'),
-      documents: countTableIfPresent(db, 'documents'),
-      items: countTableIfPresent(db, 'items'),
-      files: countTableIfPresent(db, 'files'),
-      backups: backups.length,
-      latestBackup: backups[0] ?? null,
-    };
-  } finally {
-    db.close();
-  }
+  return withReadOnlySqliteNoSideFiles(paths.dbPath, (db) => ({
+    homeDir: paths.homeDir,
+    dbPath: paths.dbPath,
+    filesDir: paths.filesDir,
+    backupsDir: paths.backupsDir,
+    dbExists: true,
+    dbSizeBytes,
+    projects: countTableIfPresent(db, 'projects'),
+    documents: countTableIfPresent(db, 'documents'),
+    items: countTableIfPresent(db, 'items'),
+    files: countTableIfPresent(db, 'files'),
+    backups: backups.length,
+    latestBackup: backups[0] ?? null,
+    friction,
+    frictionError,
+  }));
 }
 
 export function formatWorkspaceStatus(info: PharosStatusInfo): string {
@@ -521,6 +531,27 @@ export function formatWorkspaceStatus(info: PharosStatusInfo): string {
     ? `${info.backups} (latest: ${basename(info.latestBackup)})`
     : String(info.backups);
 
+  let frictionLine = 'No local events recorded yet (7d)';
+  if (info.frictionError) {
+    frictionLine = `Unavailable (${info.frictionError})`;
+  } else if (info.friction && info.friction.totalEvents > 0) {
+    const f = info.friction;
+    const activeDayWord = f.byDay.length === 1 ? 'active day' : 'active days';
+    const parts = [
+      `${f.totalEvents} events (${f.windowDays}d)`,
+      `${f.countsByKind.checkin_complete} check-ins${
+        f.medianCheckinMs !== null ? ` (${f.medianCheckinMs}ms median)` : ''
+      }`,
+      `${f.countsByKind.quick_back} quick-backs`,
+      `${f.countsByKind.report_bounce} bounces`,
+      ...(f.findboxAbandonRate !== null
+        ? [`Find abandon ${Math.round(f.findboxAbandonRate * 100)}%`]
+        : []),
+      `${f.byDay.length} ${activeDayWord}`,
+    ];
+    frictionLine = parts.join(' · ');
+  }
+
   return [
     'Pharos Workspace Status',
     `  Workspace:  ${info.homeDir}`,
@@ -530,6 +561,7 @@ export function formatWorkspaceStatus(info: PharosStatusInfo): string {
     `  Tasks:      ${info.items}`,
     `  Files:      ${info.files}`,
     `  Backups:    ${backupLine}`,
+    `  Friction:   ${frictionLine}`,
   ].join('\n');
 }
 

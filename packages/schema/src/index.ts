@@ -21,6 +21,30 @@ import type {
 
 // ── Derived helpers ──────────────────────────────────────────────────────────
 
+export const STALE_CLAIM_THRESHOLD_MS = 2 * 60 * 60 * 1000;
+
+export interface ClaimAgeInfo {
+  ageMs: number;
+  stale: boolean;
+}
+
+/**
+ * Computes claim age and staleness from an ISO timestamp.
+ * Future or unparseable timestamps never throw; unparseable returns `null`,
+ * and small clock skew clamps to `ageMs: 0`.
+ */
+export function getClaimAgeInfo(
+  claimedAt: string | undefined | null,
+  nowMs = Date.now(),
+  thresholdMs = STALE_CLAIM_THRESHOLD_MS,
+): ClaimAgeInfo | null {
+  if (!claimedAt) return null;
+  const parsed = Date.parse(claimedAt);
+  if (Number.isNaN(parsed)) return null;
+  const ageMs = Math.max(0, nowMs - parsed);
+  return { ageMs, stale: ageMs >= thresholdMs };
+}
+
 export interface ProjectProgressSummary {
   percent: number;
   completedStages: number;

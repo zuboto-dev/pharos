@@ -2354,6 +2354,71 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       return;
     }
 
+    // ── Owner stale-claim force release (HTTP only, never an MCP tool) ──────
+    const releaseClaimMatch = pathname.match(/^\/api\/items\/([^/]+)\/release$/);
+    if (releaseClaimMatch && method === 'POST') {
+      if (!store.forceReleaseItemClaim) {
+        sendJson(res, 501, {
+          error: 'Force-releasing claims is not supported by this storage adapter',
+        });
+        return;
+      }
+      assertEmptyOrJsonContentType(req);
+      let id: string;
+      try {
+        id = decodeURIComponent(releaseClaimMatch[1]!);
+      } catch {
+        throw new PharosStoreError('Invalid percent-encoding in item ID', 400);
+      }
+      const body = await readJsonBody(req, { requireJsonContentType: false });
+      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        throw new PharosStoreError('Invalid release payload: expected JSON object', 400);
+      }
+      const record = body as Record<string, unknown>;
+      const allowedKeys = new Set(['reopenIfInProgress', 'expectedClaimedBy', 'expectedClaimedAt']);
+      if (Object.keys(record).some((k) => !allowedKeys.has(k))) {
+        throw new PharosStoreError('Invalid release payload: unexpected properties', 400);
+      }
+      let reopenIfInProgress: boolean | undefined;
+      if ('reopenIfInProgress' in record && record.reopenIfInProgress !== undefined) {
+        if (typeof record.reopenIfInProgress !== 'boolean') {
+          throw new PharosStoreError('reopenIfInProgress must be a boolean', 400);
+        }
+        reopenIfInProgress = record.reopenIfInProgress;
+      }
+      let expectedClaimedBy: string | undefined;
+      if ('expectedClaimedBy' in record && record.expectedClaimedBy !== undefined) {
+        if (typeof record.expectedClaimedBy !== 'string' || !record.expectedClaimedBy.trim()) {
+          throw new PharosStoreError('expectedClaimedBy must be a non-empty string', 400);
+        }
+        expectedClaimedBy = record.expectedClaimedBy;
+      }
+      let expectedClaimedAt: string | undefined;
+      if ('expectedClaimedAt' in record && record.expectedClaimedAt !== undefined) {
+        if (typeof record.expectedClaimedAt !== 'string' || !record.expectedClaimedAt.trim()) {
+          throw new PharosStoreError('expectedClaimedAt must be a non-empty string', 400);
+        }
+        expectedClaimedAt = record.expectedClaimedAt;
+      }
+      const releaseOpts = {
+        ...(reopenIfInProgress !== undefined ? { reopenIfInProgress } : {}),
+        ...(expectedClaimedBy !== undefined ? { expectedClaimedBy } : {}),
+        ...(expectedClaimedAt !== undefined ? { expectedClaimedAt } : {}),
+      };
+      const result = await store.forceReleaseItemClaim(
+        id,
+        Object.keys(releaseOpts).length > 0 ? releaseOpts : undefined,
+      );
+      if (result.released) {
+        sseHub.broadcast('item_claim_released', {
+          projectId: result.projectId,
+          entityId: result.id,
+        });
+      }
+      sendJson(res, 200, result);
+      return;
+    }
+
     // ── Owner archive of reports and tasks, and topic rename (HTTP only) ────
     const archiveMatch = pathname.match(/^\/api\/(documents|items)\/([^/]+)\/archive$/);
     if (archiveMatch && method === 'POST') {

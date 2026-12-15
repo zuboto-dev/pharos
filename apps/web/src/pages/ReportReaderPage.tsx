@@ -240,9 +240,9 @@ export function ReportReaderPage() {
   const [showChangesBar, setShowChangesBar] = useState(() =>
     Boolean(doc?.lastViewedRevision != null && (doc.revisionNumber ?? 1) > doc.lastViewedRevision),
   );
-  const [highlightsEnabled, setHighlightsEnabled] = useState(() =>
-    Boolean(doc?.lastViewedRevision != null && (doc.revisionNumber ?? 1) > doc.lastViewedRevision),
-  );
+  // Keep in-report update highlights off on initial open so the reading surface stays calm
+  // until the reader explicitly toggles "Highlight updates", clicks "Jump to change", or compares.
+  const [highlightsEnabled, setHighlightsEnabled] = useState(false);
   const [compareFromRevision, setCompareFromRevision] = useState<number | null>(null);
   const [viewingRevision, setViewingRevision] = useState<number | null>(null);
   const [changeTargets, setChangeTargets] = useState<ReportChangeTarget[]>([]);
@@ -250,7 +250,8 @@ export function ReportReaderPage() {
   const [jumpAnnouncement, setJumpAnnouncement] = useState('');
   const [diffRetryNonce, setDiffRetryNonce] = useState(0);
   const [revisionsRefreshNonce, setRevisionsRefreshNonce] = useState(0);
-  const pendingPulseKeyRef = useRef<string | null>(null);
+  const pendingJumpRef = useRef<{ diffKey: string; targetKey: string } | null>(null);
+  const activeDiffKeyRef = useRef<string | null>(null);
   const displayedLiveRevisionRef = useRef<number | null>(null);
   const hasExplicitRevisionRef = useRef<boolean>(doc?.revisionNumber !== undefined);
   hasExplicitRevisionRef.current = doc?.revisionNumber !== undefined;
@@ -282,8 +283,9 @@ export function ReportReaderPage() {
       setChangeTargets([]);
       setActiveJumpIndex(-1);
       setJumpAnnouncement('');
+      pendingJumpRef.current = null;
       setShowChangesBar(unseen);
-      setHighlightsEnabled(unseen);
+      setHighlightsEnabled(false);
       return;
     }
     if (activeDocId && currentRevision > prev.revision) {
@@ -296,10 +298,11 @@ export function ReportReaderPage() {
         return displayedLiveRevisionRef.current ?? curBaseline ?? priorRev;
       });
       // Never eject a reader inspecting a historical snapshot or an explicit comparison baseline.
+      // Surface the quiet changes bar without forcing highlights on if the reader hasn't enabled them.
       if (viewingRevisionRef.current === null) {
+        pendingJumpRef.current = null;
         setActiveJumpIndex(-1);
         setShowChangesBar(true);
-        setHighlightsEnabled(true);
       }
     }
   }, [activeDocId, currentRevision, doc?.lastViewedRevision]);
@@ -309,6 +312,7 @@ export function ReportReaderPage() {
   }, []);
 
   const handleSelectViewRevision = useCallback((revNum: number | null) => {
+    pendingJumpRef.current = null;
     setViewingRevision(revNum);
     setActiveJumpIndex(-1);
     setJumpAnnouncement('');
@@ -358,6 +362,7 @@ export function ReportReaderPage() {
     params.set('to', String(currentRevision));
     const qs = params.toString();
     // Clear prior diff immediately so a failed replacement request can never retain stale highlights
+    pendingJumpRef.current = null;
     setActiveDiff(null);
     setDiffError(null);
     setActiveJumpIndex(-1);
@@ -458,6 +463,12 @@ export function ReportReaderPage() {
     return map;
   }, [activeDiff, highlightsEnabled, sections, showChangesBar, viewingRevision]);
 
+  const activeDiffKey =
+    activeDocId && activeDiff
+      ? `${activeDocId}|${activeDiff.fromRevision}|${activeDiff.toRevision}`
+      : null;
+  activeDiffKeyRef.current = activeDiffKey;
+
   const effectiveJumpTargets = useMemo<ReportChangeTarget[]>(() => {
     if (!showChangesBar || viewingRevision !== null || !activeDiff?.hasChanges) return [];
     if (changeTargets.length > 0) return changeTargets;
@@ -470,6 +481,15 @@ export function ReportReaderPage() {
       tocByTitleKey.set(key, { idx, section });
     });
     const fallback: ReportChangeTarget[] = [];
+    if (activeDiff.introChanged) {
+      fallback.push({
+        key: 'intro',
+        label: sections.length > 0 ? 'Summary & KPIs' : 'Updated content',
+        kind: 'modified',
+        sectionIndex: -1,
+        top: 0,
+      });
+    }
     for (const secDiff of activeDiff.sections) {
       const fallbackSection = sections[secDiff.sectionIndex];
       const matched = secDiff.titleKey
@@ -516,15 +536,6 @@ export function ReportReaderPage() {
     activeJumpIndex >= 0 && activeJumpIndex < effectiveJumpTargets.length
       ? effectiveJumpTargets[activeJumpIndex]
       : undefined;
-
-  const handleChangeTargetsChange = useCallback((next: ReportChangeTarget[]) => {
-    setChangeTargets(next);
-    if (pendingPulseKeyRef.current && next.length > 0) {
-      const key = pendingPulseKeyRef.current;
-      pendingPulseKeyRef.current = null;
-      frameElRef.current?.contentWindow?.postMessage({ type: 'pharos:pulse-change', key }, '*');
-    }
-  }, []);
 
   // A link to the report's comments (…/docs/<id>#comments) lands on the thread
   const { hash } = useLocation();
@@ -733,10 +744,48 @@ export function ReportReaderPage() {
         { type: 'pharos:pulse-change', key: target.key },
         '*',
       );
-    } else {
-      pendingPulseKeyRef.current = target.key;
+    } else if (activeDiffKeyRef.current) {
+      pendingJumpRef.current = { diffKey: activeDiffKeyRef.current, targetKey: target.key };
     }
   }, [activeJumpIndex, effectiveJumpTargets, getScrollMetrics, highlightsEnabled]);
+
+  const handleChangeTargetsChange = useCallback(
+    (next: ReportChangeTarget[]) => {
+      setChangeTargets(next);
+      const pending = pendingJumpRef.current;
+      if (!pending || next.length === 0) return;
+      if (pending.diffKey !== activeDiffKeyRef.current) {
+        pendingJumpRef.current = null;
+        return;
+      }
+      pendingJumpRef.current = null;
+      const matchedIdx = next.findIndex((t) => t.key === pending.targetKey);
+      const resolvedIdx = matchedIdx >= 0 ? matchedIdx : 0;
+      const resolved = next[resolvedIdx]!;
+      setActiveJumpIndex(resolvedIdx);
+      setJumpAnnouncement(
+        `Jumped to change ${resolvedIdx + 1} of ${next.length}: ${resolved.label} (${resolved.kind === 'added' ? 'New' : 'Updated'})`,
+      );
+      const metrics = getScrollMetrics();
+      if (metrics) {
+        const top = computeSectionScrollTarget({
+          iframeTop: metrics.iframeTop,
+          sectionTop: resolved.top,
+        });
+        const behavior = scrollBehavior();
+        if (metrics.scroller) {
+          metrics.scroller.scrollTo({ top, behavior });
+        } else {
+          window.scrollTo({ top, behavior });
+        }
+      }
+      frameElRef.current?.contentWindow?.postMessage(
+        { type: 'pharos:pulse-change', key: resolved.key },
+        '*',
+      );
+    },
+    [getScrollMetrics],
+  );
 
   // ?section=<title> (from a decision's details) opens the report at that section, once
   const [searchParams, setSearchParams] = useSearchParams();
@@ -935,7 +984,10 @@ export function ReportReaderPage() {
                   }
                   const nextOpen = !showChangesBar;
                   setShowChangesBar(nextOpen);
-                  if (nextOpen) setHighlightsEnabled(true);
+                  if (!nextOpen) {
+                    pendingJumpRef.current = null;
+                    setHighlightsEnabled(false);
+                  }
                 }}
                 aria-pressed={showChangesBar || viewingRevision !== null}
                 data-version-history-btn=""
@@ -1147,9 +1199,15 @@ export function ReportReaderPage() {
                 activeJumpIndex={activeJumpIndex}
                 activeJumpLabel={activeJumpTarget?.label}
                 jumpAnnouncement={jumpAnnouncement}
-                onToggleHighlights={() => setHighlightsEnabled((v) => !v)}
+                onToggleHighlights={() =>
+                  setHighlightsEnabled((v) => {
+                    if (v) pendingJumpRef.current = null;
+                    return !v;
+                  })
+                }
                 onJumpToNextChange={jumpToNextChange}
                 onSelectCompareFrom={(revNum) => {
+                  pendingJumpRef.current = null;
                   setViewingRevision(null);
                   setCompareFromRevision(revNum);
                   setShowChangesBar(true);
@@ -1158,6 +1216,7 @@ export function ReportReaderPage() {
                 onRetryDiff={() => setDiffRetryNonce((n) => n + 1)}
                 onSelectViewRevision={handleSelectViewRevision}
                 onDismiss={() => {
+                  pendingJumpRef.current = null;
                   setShowChangesBar(false);
                   setHighlightsEnabled(false);
                   setViewingRevision(null);

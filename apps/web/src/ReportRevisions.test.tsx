@@ -349,7 +349,11 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
     };
   }
 
-  function mockServerFetch(opts: { revisionNumber: number; lastViewedRevision?: number }) {
+  function mockServerFetch(opts: {
+    revisionNumber: number;
+    lastViewedRevision?: number;
+    diffOverrides?: Partial<DocumentDiffResponse['diff']>;
+  }) {
     const ws = makeWorkspace(opts);
     const revResponse: DocumentRevisionsResponse = {
       documentId: 'doc_rev_1',
@@ -425,6 +429,7 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
             preview: 'Deploy to staging first.',
           },
         ],
+        ...(opts.diffOverrides ?? {}),
       },
     };
 
@@ -532,18 +537,32 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
       ],
     });
 
-    // Highlights message was sent to iframe with enabled: true
+    // Highlights stay OFF by default when first opening an updated report (calm reading surface)
+    const toggleBtn = within(bar).getByRole('button', { name: 'Highlight updates' });
+    expect(toggleBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(
+      sentToIframe.some(
+        (m) =>
+          (m as { type?: string; enabled?: boolean }).type === 'pharos:highlight-changes' &&
+          (m as { enabled?: boolean }).enabled === true,
+      ),
+    ).toBe(false);
+    const toc = screen.getByRole('navigation', { name: 'Sections' });
+    expect(within(toc).queryByTitle('Updated section')).toBeNull();
+    expect(within(toc).queryByTitle('New section')).toBeNull();
+
+    // Toggling "Highlight updates" turns on iframe highlights and sticky TOC markers on demand
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute('aria-pressed')).toBe('true');
     await waitFor(() => {
       expect(
         sentToIframe.some(
-          (m) => (m as { type?: string; enabled?: boolean }).type === 'pharos:highlight-changes' &&
+          (m) =>
+            (m as { type?: string; enabled?: boolean }).type === 'pharos:highlight-changes' &&
             (m as { enabled?: boolean }).enabled === true,
         ),
       ).toBe(true);
     });
-
-    // Sticky TOC shows Updated & New section markers
-    const toc = screen.getByRole('navigation', { name: 'Sections' });
     expect(within(toc).getByTitle('Updated section')).toBeTruthy();
     expect(within(toc).getByTitle('New section')).toBeTruthy();
 
@@ -609,14 +628,74 @@ describe('ReportReaderPage "What changed" bar, TOC marks & read-only historical 
     const versionBtn = await screen.findByRole('button', { name: /v2/i });
     expect(screen.queryByLabelText('What changed in this report')).toBeNull();
 
-    // Clicking v2 opens the bar on demand
+    // Clicking v2 opens the bar on demand with highlights still off until explicitly toggled
     fireEvent.click(versionBtn);
     const bar = await screen.findByLabelText('What changed in this report');
     expect(bar.textContent).toContain('Changes from v1 to v2');
+    await waitFor(() => {
+      expect(
+        within(bar).getByRole('button', { name: 'Highlight updates' }).getAttribute('aria-pressed'),
+      ).toBe('false');
+    });
 
     // Leaving before the versioned iframe ever finished loading does NOT send /seen (P1 #1)
     view.unmount();
     expect(seenPayloads).toHaveLength(0);
+  });
+
+  it('keeps Jump to change working on intro-only updates when highlights start off, and enables highlights on jump', async () => {
+    const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const { ws } = mockServerFetch({
+      revisionNumber: 2,
+      lastViewedRevision: 1,
+      diffOverrides: {
+        addedSections: 0,
+        modifiedSections: 0,
+        removedSections: [],
+        introChanged: true,
+        introChangedBlockCount: 1,
+        sections: [],
+      },
+    });
+    renderReader(ws);
+
+    const bar = await screen.findByLabelText('What changed in this report');
+    const toggleBtn = within(bar).getByRole('button', { name: 'Highlight updates' });
+    expect(toggleBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Jump to change is still available for intro-only updates even while highlights are off
+    const jumpBtn = within(bar).getByRole('button', { name: /Jump to change/i });
+    const iframe = screen.getByTitle('Architecture Review') as HTMLIFrameElement;
+    const sentToIframe: unknown[] = [];
+    const fakeFrameWin = {
+      postMessage: (msg: unknown) => sentToIframe.push(msg),
+    } as unknown as Window;
+    Object.defineProperty(iframe, 'contentWindow', { value: fakeFrameWin, configurable: true });
+    iframe.getBoundingClientRect = () =>
+      ({ top: 120, bottom: 1620, left: 0, right: 800, width: 800, height: 1500, x: 0, y: 120, toJSON: () => ({}) }) as DOMRect;
+    fireEvent.load(iframe);
+
+    fireEvent.click(jumpBtn);
+    expect(toggleBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // When iframe returns authoritative targets after enabling highlights, pending jump scrolls & pulses intro
+    const ev = new MessageEvent('message', {
+      data: {
+        type: 'pharos:change-targets',
+        targets: [{ key: 'intro', label: 'Updated content', kind: 'modified', sectionIndex: -1, top: 44 }],
+      },
+    });
+    Object.defineProperty(ev, 'source', { value: fakeFrameWin });
+    fireEvent(window, ev);
+
+    expect(scrollToSpy).toHaveBeenCalled();
+    expect(
+      sentToIframe.some(
+        (m) =>
+          (m as { type?: string; key?: string }).type === 'pharos:pulse-change' &&
+          (m as { key?: string }).key === 'intro',
+      ),
+    ).toBe(true);
   });
 
   it('keeps revision-aware Library and project changed markers active when an unseen revision exists', () => {

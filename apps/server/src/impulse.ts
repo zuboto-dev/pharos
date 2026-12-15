@@ -1,11 +1,14 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  closeSync,
+  constants as fsConstants,
   cpSync,
   existsSync,
   linkSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -970,13 +973,20 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         }
       };
       let claimedTarget = false;
-      const createdTargetFiles: string[] = [];
+      const createdTargetFiles: Array<{ path: string; sha256: string | null }> = [];
       const createdTargetDirs: string[] = [];
       const rollbackClaimedTarget = () => {
         if (!claimedTarget) return;
         for (let k = createdTargetFiles.length - 1; k >= 0; k -= 1) {
+          const entry = createdTargetFiles[k]!;
           try {
-            unlinkSync(createdTargetFiles[k]!);
+            const st = lstatSync(entry.path);
+            if (st.isSymbolicLink() || !st.isFile()) continue;
+            if (entry.sha256 !== null) {
+              const actualHash = createHash('sha256').update(readFileSync(entry.path)).digest('hex');
+              if (actualHash !== entry.sha256) continue;
+            }
+            unlinkSync(entry.path);
           } catch {
             // Best-effort rollback of files created by this install
           }
@@ -994,38 +1004,54 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           // Leave directory intact if concurrently populated
         }
       };
-      const placeFileExclusively = (src: string, dest: string) => {
+      const placeFileExclusively = (src: string, dest: string, expectedSha256: string) => {
         try {
           linkSync(src, dest);
+          createdTargetFiles.push({ path: dest, sha256: expectedSha256 });
         } catch (linkErr) {
           const code = (linkErr as NodeJS.ErrnoException | undefined)?.code;
           if (code === 'EPERM' || code === 'ENOTSUP' || code === 'EXDEV') {
-            writeFileSync(dest, readFileSync(src), { flag: 'wx' });
+            const mode = statSync(src).mode & 0o777;
+            const buf = readFileSync(src);
+            const fd = openSync(
+              dest,
+              fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+              mode,
+            );
+            const record: { path: string; sha256: string | null } = { path: dest, sha256: null };
+            createdTargetFiles.push(record);
+            try {
+              writeFileSync(fd, buf);
+            } finally {
+              closeSync(fd);
+            }
+            record.sha256 = expectedSha256;
           } else {
             throw linkErr;
           }
         }
-        createdTargetFiles.push(dest);
       };
       try {
         cpSync(targetSkillDir, copyStagingDir, { recursive: true, dereference: true });
         const copiedTree = scanManagedCopyTree(copyStagingDir);
-        writeFileSync(
-          join(copyStagingDir, IMPULSE_MANAGED_MARKER),
+        if (!copiedTree.ok) {
+          throw new Error(`Failed to verify staged Impulse skill copy from "${targetSkillDir}".`);
+        }
+        const markerContent =
           JSON.stringify(
             {
               manifestVersion: 2,
               source: targetSkillDir,
               version: installation.version,
               syncedAt: new Date().toISOString(),
-              files: copiedTree.ok ? copiedTree.files : {},
-              dirs: copiedTree.ok ? copiedTree.dirs : [],
+              files: copiedTree.files,
+              dirs: copiedTree.dirs,
             },
             null,
             2,
-          ) + '\n',
-          'utf8',
-        );
+          ) + '\n';
+        const markerSha256 = createHash('sha256').update(markerContent, 'utf8').digest('hex');
+        writeFileSync(join(copyStagingDir, IMPULSE_MANAGED_MARKER), markerContent, 'utf8');
         // Atomically claim target.path with mkdirSync (fails with EEXIST even if an empty dir was created concurrently).
         try {
           mkdirSync(target.path);
@@ -1044,22 +1070,21 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           }
           throw mkdirErr;
         }
-        const dirsShallowFirst = copiedTree.ok
-          ? [...copiedTree.dirs].sort((a, b) => a.split(sep).length - b.split(sep).length)
-          : [];
+        const dirsShallowFirst = [...copiedTree.dirs].sort(
+          (a, b) => a.split(sep).length - b.split(sep).length,
+        );
         for (const relDir of dirsShallowFirst) {
           const destDir = join(target.path, relDir);
           mkdirSync(destDir);
           createdTargetDirs.push(destDir);
         }
-        if (copiedTree.ok) {
-          for (const relPath of Object.keys(copiedTree.files)) {
-            placeFileExclusively(join(copyStagingDir, relPath), join(target.path, relPath));
-          }
+        for (const [relPath, expectedHash] of Object.entries(copiedTree.files)) {
+          placeFileExclusively(join(copyStagingDir, relPath), join(target.path, relPath), expectedHash);
         }
         placeFileExclusively(
           join(copyStagingDir, IMPULSE_MANAGED_MARKER),
           join(target.path, IMPULSE_MANAGED_MARKER),
+          markerSha256,
         );
         cleanupCopyStaging();
       } catch (err) {

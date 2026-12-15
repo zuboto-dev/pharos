@@ -548,20 +548,21 @@ async function tryServeStatic(
   return false;
 }
 
-const REPORT_MEDIA_GRANT_TTL_SEC = 15 * 60;
-const MAX_REPORT_MEDIA_GRANTS_PER_DOC = 64;
+const REPORT_MEDIA_GRANT_TTL_SEC = 24 * 60 * 60;
+const MAX_REPORT_MEDIA_GRANTS_PER_DOC = 256;
 const REPORT_MEDIA_TOKEN_RE = /^(\d{9,12})\.([A-Za-z0-9_-]{32,64})$/;
-const REPORT_MEDIA_PATH_RE = /^\/api\/files\/([A-Za-z0-9_%-]+)\/content(#[^\s"'<>]*)?$/;
+const REPORT_MEDIA_PATH_RE =
+  /^\/api\/files\/([A-Za-z0-9_%-]+)\/content(\?[^#\s"'<>]*)?(#[^\s"'<>]*)?$/;
 
 function parseReportMediaFilePath(
   rawUrl: string,
-): { fileId: string; encodedId: string; hash: string } | null {
+): { fileId: string; encodedId: string; query: string; hash: string } | null {
   const m = REPORT_MEDIA_PATH_RE.exec(rawUrl.trim());
   if (!m) return null;
   try {
     const fileId = decodeURIComponent(m[1]!).trim();
     if (!/^[A-Za-z0-9_-]{2,80}$/.test(fileId)) return null;
-    return { fileId, encodedId: m[1]!, hash: m[2] ?? '' };
+    return { fileId, encodedId: m[1]!, query: m[2] ?? '', hash: m[3] ?? '' };
   } catch {
     return null;
   }
@@ -571,7 +572,8 @@ function parseReportMediaFilePath(
  * Rewrites verified same-project safe media URLs (`/api/files/<id>/content`) in HTML media
  * attributes (`src`, `poster`, `data-mo-poster`, `data-audio-src`, `data-poster-src`, `data-src`)
  * and non-bridge `<script>` string literals to attach short-lived HMAC-signed grants (`?mt=`),
- * and adds `crossorigin="anonymous"` on `<video>`/`<audio>` tags containing `<track>` captions so
+ * preserving any existing benign query params (e.g. `?v=2`) and `#t=` fragments, and adds
+ * `crossorigin="anonymous"` on `<video>`/`<audio>` tags containing `<track>` captions so
  * opaque-origin sandboxed report iframes play authenticated media & WebVTT subtitles without
  * relaxing `sandbox="allow-scripts"`.
  */
@@ -586,7 +588,9 @@ function rewriteReportHtmlMediaGrants(
     if (!parsed) return null;
     const token = grantByFileId.get(parsed.fileId);
     if (!token) return null;
-    return `/api/files/${encodeURIComponent(parsed.fileId)}/content?mt=${token}${parsed.hash}`;
+    const params = new URLSearchParams(parsed.query ? parsed.query.slice(1) : '');
+    params.set('mt', token);
+    return `/api/files/${encodeURIComponent(parsed.fileId)}/content?${params.toString()}${parsed.hash}`;
   };
 
   // Single-pass quote-aware scan over HTML preserving comments, style, pre, code, textarea, template, and bridge/data scripts untouched
@@ -594,7 +598,8 @@ function rewriteReportHtmlMediaGrants(
     /(<!--[\s\S]*?-->|<script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/script>|<(?:style|pre|code|textarea|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/(?:style|pre|code|textarea|template)>|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>)/gi;
   const ATTR_RE =
     /\b(src|poster|data-mo-poster|data-audio-src|data-poster-src|data-src)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi;
-  const SCRIPT_LITERAL_RE = /("\/api\/files\/[A-Za-z0-9_%-]+\/content(?:#[^"\\]*)?"|'\/api\/files\/[A-Za-z0-9_%-]+\/content(?:#[^'\\]*)?')/g;
+  const SCRIPT_LITERAL_RE =
+    /("\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#"\\]*)?(?:#[^"\\]*)?"|'\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#'\\]*)?(?:#[^'\\]*)?')/g;
   const NON_EXEC_SCRIPT_TYPE_RE =
     /\btype\s*=\s*(?:"(?!text\/javascript\b|application\/javascript\b|module\b)[^"]+"|'(?!text\/javascript\b|application\/javascript\b|module\b)[^']+')/i;
 
@@ -615,7 +620,7 @@ function rewriteReportHtmlMediaGrants(
       if (openEnd === -1) return segment;
       const openTag = segment.slice(0, openEnd + 1);
       if (
-        /data-pharos-bridge\s*=\s*["']?1["']?/i.test(openTag) ||
+        /data-pharos-(?:bridge|media-runtime)\s*=\s*["']?1["']?/i.test(openTag) ||
         NON_EXEC_SCRIPT_TYPE_RE.test(openTag)
       ) {
         return segment;
@@ -676,7 +681,8 @@ function collectCandidateReportMediaFileIds(html: string): string[] {
     /(<!--[\s\S]*?-->|<script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/script>|<(?:style|pre|code|textarea|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/(?:style|pre|code|textarea|template)>|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>)/gi;
   const ATTR_RE =
     /\b(?:src|poster|data-mo-poster|data-audio-src|data-poster-src|data-src)\s*=\s*(?:"([^"]*\/api\/files\/[^"]*)"|'([^']*\/api\/files\/[^']*)')/gi;
-  const SCRIPT_LITERAL_RE = /(?:"(\/api\/files\/[A-Za-z0-9_%-]+\/content(?:#[^"\\]*)?)"|'(\/api\/files\/[A-Za-z0-9_%-]+\/content(?:#[^'\\]*)?)')/g;
+  const SCRIPT_LITERAL_RE =
+    /(?:"(\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#"\\]*)?(?:#[^"\\]*)?)"|'(\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#'\\]*)?(?:#[^'\\]*)?)')/g;
   const NON_EXEC_SCRIPT_TYPE_RE =
     /\btype\s*=\s*(?:"(?!text\/javascript\b|application\/javascript\b|module\b)[^"]+"|'(?!text\/javascript\b|application\/javascript\b|module\b)[^']+')/i;
 
@@ -699,7 +705,7 @@ function collectCandidateReportMediaFileIds(html: string): string[] {
       if (openEnd === -1) continue;
       const openTag = segment.slice(0, openEnd + 1);
       if (
-        /data-pharos-bridge\s*=\s*["']?1["']?/i.test(openTag) ||
+        /data-pharos-(?:bridge|media-runtime)\s*=\s*["']?1["']?/i.test(openTag) ||
         NON_EXEC_SCRIPT_TYPE_RE.test(openTag)
       ) {
         continue;
@@ -772,7 +778,11 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     const match = REPORT_MEDIA_TOKEN_RE.exec(rawToken.trim());
     if (!match) return false;
     const expSec = Number(match[1]);
-    if (!Number.isSafeInteger(expSec) || expSec <= nowSec || expSec > nowSec + 86_400) {
+    if (
+      !Number.isSafeInteger(expSec) ||
+      expSec <= nowSec ||
+      expSec > nowSec + REPORT_MEDIA_GRANT_TTL_SEC + 60
+    ) {
       return false;
     }
     const providedSig = match[2]!;

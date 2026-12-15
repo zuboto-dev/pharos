@@ -252,6 +252,20 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
     });
     expect(normalized).toContain(`content="${meta}"`);
     expect(normalized).toContain('wireVideoAndMotion');
+    expect(normalized).toContain('if (!ev || ev.target !== stage) return;');
+    expect(normalized).toContain('audioFinished = true;');
+
+    // Custom-bridge reports containing data-pharos-motion or .video-brief still receive standalone media runtime (idempotently)
+    const customBridgeMotion = `<!doctype html><html><body><main class="page pharos-editorial"><h1>Custom</h1><figure data-pharos-motion="brief"><script type="application/json">${JSON.stringify({
+      scenes: [
+        { label: 'A', headline: 'First scene' },
+        { label: 'B', headline: 'Second scene' },
+      ],
+    })}</script></figure><script>window.parent.postMessage({type:'pharos:open-file'},'*');window.parent.postMessage({type:'pharos:height',height:300},'*');</script></main></body></html>`;
+    const normalizedCustom = normalizeVisualReportHtml(customBridgeMotion, 'Custom');
+    expect(normalizedCustom).toContain('data-pharos-media-runtime="1"');
+    expect(normalizedCustom).not.toContain('data-pharos-bridge="1"');
+    expect(normalizeVisualReportHtml(normalizedCustom, 'Custom').match(/data-pharos-media-runtime="1"/g)).toHaveLength(1);
 
     expect(() => buildReportCspMeta('https://evil.example/path')).toThrow();
     expect(() => buildReportCspMeta('javascript:alert(1)')).toThrow();

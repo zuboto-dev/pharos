@@ -1,7 +1,7 @@
 import { cleanup, render } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router';
-import type { PharosDocument, WorkspaceData } from '@pharos/schema';
+import { normalizeVisualReportHtml, type PharosDocument, type WorkspaceData } from '@pharos/schema';
 import { inspectReportMediaPreview, reportPictureDoc } from './components/DecisionPicture';
 import { INITIAL_WORKSPACE } from './data/fixtures';
 import { ReportsLibraryPage } from './pages/ReportsLibraryPage';
@@ -150,6 +150,33 @@ describe('Library video poster thumbnails and declarative motion previews', () =
     expect(motionDoc).toBeTruthy();
     expect(motionDoc).toContain('Three milestones shipped cleanly');
     expect(motionDoc).toContain('data-pharos-motion-style="1"');
+
+    // API-backed scene images are stripped from sandboxed data-only motion thumbnails so no broken image icon appears
+    const motionWithApiImage = `<!doctype html><html><body><main class="page pharos-editorial"><h1>Img Motion</h1><figure data-pharos-motion="brief"><script type="application/json">${JSON.stringify({
+      title: 'With Scene Image',
+      scenes: [
+        { label: 'One', headline: 'Scene with API image', imageFileId: 'file_shot_99' },
+        { label: 'Two', headline: 'Second scene' },
+      ],
+    })}</script></figure></main></body></html>`;
+    const strippedMotionPreview = reportPictureDoc(motionWithApiImage, 'light');
+    expect(strippedMotionPreview).toBeTruthy();
+    expect(strippedMotionPreview).toContain('Scene with API image');
+    expect(strippedMotionPreview).not.toContain('/api/files/file_shot_99/content');
+    expect(strippedMotionPreview).not.toContain('class="pharos-mo-img-wrap"');
+    expect(strippedMotionPreview).not.toContain('<img');
+
+    // Normalized ordinary reports (containing PHAROS_BRIDGE_SCRIPT's data-pharos-mo selector) stay fast-path false
+    const ordinaryNormalized = normalizeVisualReportHtml(
+      '<main class="page pharos-editorial"><h1>Plain Report</h1><p>Just text and a table.</p></main>',
+      'Plain Report',
+    );
+    expect(inspectReportMediaPreview(ordinaryNormalized)).toEqual({
+      posterSrc: null,
+      videoSrc: null,
+      hasVideo: false,
+      hasMotion: false,
+    });
   });
 
   it('renders video poster images, first-frame video fallbacks, motion previews, and quiet Video/Motion badges in Library', () => {

@@ -1735,6 +1735,35 @@ describe('runSetupCommand', () => {
       'managed-file: SKILL.md',
     );
 
+    // Also verify upgrading an untouched pre-video-kit proactive SKILL.md (digest 8c4a6dc2...)
+    const preVideoSkillMd = currentSkillMd
+      .replace(
+        '- **Supported motion presets (`data-pharos-motion`):** `brief`, `walkthrough`, `compare` (timed multi-scene kinetic player with optional synchronized narration audio and poster thumbnail; §11c).\n',
+        '',
+      )
+      .replace(
+        /## 8\. "Video & Motion Brief" Recipe \(Kinetic \+ Rendered \+ Impulse\)[\s\S]*?## 9\. Non-Negotiable Quality Rules/,
+        '## 8. Non-Negotiable Quality Rules',
+      );
+    expect(createHash('sha256').update(preVideoSkillMd, 'utf8').digest('hex')).toBe(
+      '8c4a6dc22aa433d8ccae8475e654295eedb68763316e631684b8b4f757947e48',
+    );
+    const preVideoHome = makeTempDir('pharos-prevideo-upgrade-');
+    const preVideoPluginDir = join(preVideoHome, '.gemini', 'config', 'plugins', 'pharos');
+    const preVideoSkillDir = join(preVideoPluginDir, 'skills', 'pharos-reporter');
+    mkdirSync(preVideoSkillDir, { recursive: true });
+    writeFileSync(join(preVideoPluginDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(preVideoSkillDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(preVideoSkillDir, 'SKILL.md'), preVideoSkillMd);
+    runSetupCommand({
+      userHome: preVideoHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(readFileSync(join(preVideoSkillDir, 'SKILL.md'), 'utf8')).toContain(
+      '## 8. "Video & Motion Brief" Recipe',
+    );
+
     // Uninstall removes upgraded skill and clean plugin dir completely; reinstall succeeds cleanly
     runSetupCommand({
       userHome: mainHome,

@@ -1,4 +1,9 @@
-import { PHAROS_DIAGRAM_STYLE, PHAROS_MOTION_STYLE, withPharosFrameStyle } from '@pharos/schema';
+import {
+  compileReportMotions,
+  PHAROS_DIAGRAM_STYLE,
+  PHAROS_MOTION_STYLE,
+  withPharosFrameStyle,
+} from '@pharos/schema';
 
 const SAFE_API_FILE_URL_RE = /^\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^\s"'<>]*)?$/;
 
@@ -30,13 +35,18 @@ export function inspectReportMediaPreview(html: string): ReportMediaPreviewInfo 
   if (!html || typeof DOMParser === 'undefined') {
     return { posterSrc: null, videoSrc: null, hasVideo: false, hasMotion: false };
   }
-  const hasQuickHint = /<(?:video|figure)\b|data-pharos-motion|data-pharos-mo/i.test(html);
-  if (!hasQuickHint) {
+  // Ignore script bodies (including PHAROS_BRIDGE_SCRIPT) so ordinary normalized reports stay on the O(1) fast path.
+  const outsideScripts = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+  const hasVideoHint = /<video\b/i.test(outsideScripts);
+  const hasMotionHint = /\bdata-pharos-motion\b|\bdata-pharos-mo\s*=/i.test(outsideScripts);
+  if (!hasVideoHint && !hasMotionHint) {
     return { posterSrc: null, videoSrc: null, hasVideo: false, hasMotion: false };
   }
   let parsed: Document;
   try {
-    const source = /data-pharos-motion\b/i.test(html) ? withPharosFrameStyle(html) : html;
+    const needsMotionCompile =
+      hasMotionHint && !/\bdata-pharos-motion-compiled\s*=\s*["']?1["']?/i.test(outsideScripts);
+    const source = needsMotionCompile ? compileReportMotions(html) : html;
     parsed = new DOMParser().parseFromString(source, 'text/html');
   } catch {
     return { posterSrc: null, videoSrc: null, hasVideo: false, hasMotion: false };
@@ -221,6 +231,15 @@ export function reportPictureDoc(html: string, theme: 'light' | 'dark'): string 
     if (!svg.getAttribute('viewBox') && w > 0 && h > 0)
       svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
     svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+  } else if (picture === motionStage) {
+    // Preview iframes enforce `img-src data:`; strip API-backed scene images so thumbnails never show broken icons.
+    for (const sceneImg of [...picture.querySelectorAll('img')]) {
+      if (!(sceneImg.getAttribute('src') ?? '').startsWith('data:image/')) {
+        const wrap = sceneImg.closest('.pharos-mo-img-wrap');
+        sceneImg.remove();
+        if (wrap && wrap.children.length === 0) wrap.remove();
+      }
+    }
   }
   const inline = picture.getAttribute('style');
   if (inline !== null) {

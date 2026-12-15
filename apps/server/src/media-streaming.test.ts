@@ -266,7 +266,7 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
   <p class="lead">Plays authenticated video, WebVTT subtitles, and kinetic motion briefs.</p>
   <figure class="video-brief">
     <video controls playsinline poster="/api/files/file_a_poster/content">
-      <source src="/api/files/file_a_video/content#t=2" type="video/mp4" />
+      <source src="/api/files/file_a_video/content?v=2#t=2" type="video/mp4" />
       <track kind="subtitles" srclang="en" label="English" src="/api/files/file_a_subs/content" default />
     </video>
     <figcaption>Recorded clip with captions</figcaption>
@@ -307,8 +307,8 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
     expect(html).toContain('data-pharos-motion-compiled="1"');
     expect(html).toContain('crossorigin="anonymous"');
 
-    // Extract signed URLs
-    const videoMatch = html.match(/\/api\/files\/file_a_video\/content\?mt=([A-Za-z0-9._-]+)#t=2/);
+    // Extract signed URLs (including query-bearing cache-busted ?v=2&mt=...#t=2)
+    const videoMatch = html.match(/\/api\/files\/file_a_video\/content\?v=2&mt=([A-Za-z0-9._-]+)#t=2/);
     const posterMatch = html.match(/\/api\/files\/file_a_poster\/content\?mt=([A-Za-z0-9._-]+)/);
     const subsMatch = html.match(/\/api\/files\/file_a_subs\/content\?mt=([A-Za-z0-9._-]+)/);
     const audioMatch = html.match(/audioSrc:\s*"\/api\/files\/file_a_audio\/content\?mt=([A-Za-z0-9._-]+)"/);

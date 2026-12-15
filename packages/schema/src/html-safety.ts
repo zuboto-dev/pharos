@@ -669,7 +669,7 @@ export function lintVisualReportHtml(
   meta?: { takeaway?: string; sourceFileIds?: readonly string[] },
 ): VisualReportLintResult {
   const withoutInjected = html
-    .replace(/<script\b[^>]*data-pharos-bridge="1"[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<script\b[^>]*data-pharos-(?:bridge|media-runtime)="1"[^>]*>[\s\S]*?<\/script>/gi, '')
     .replace(
       /<style\b[^>]*data-pharos-(?:editorial|frame|diagram-style|chart-style|motion-style)="1"[^>]*>[\s\S]*?<\/style>/gi,
       '',
@@ -1946,6 +1946,281 @@ const PHAROS_PICK_BLOCK = `
 `;
 
 const PHAROS_BRIDGE_MARKER = 'data-pharos-bridge="1"';
+
+const PHAROS_MEDIA_RUNTIME_MARKER = 'data-pharos-media-runtime="1"';
+const PHAROS_MEDIA_RUNTIME_TAG_RE =
+  /<script\b[^>]*\bdata-pharos-media-runtime\s*=\s*["']?1["']?[^>]*>/i;
+
+const PHAROS_MEDIA_RUNTIME_BODY = `
+  function fmtMoClock(sec){
+    var s = Math.max(0, Math.floor(sec || 0));
+    var m = Math.floor(s / 60);
+    var r = s % 60;
+    return m + ':' + (r < 10 ? '0' : '') + r;
+  }
+  function wireVideoAndMotion(){
+    var reducedMotion = false;
+    try {
+      reducedMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (e) {}
+
+    // 1. Swiss Base Kit .video-brief chapter seeking ([data-seek="<seconds>"])
+    var briefs = document.querySelectorAll('.video-brief');
+    for (var bi = 0; bi < briefs.length; bi++) {
+      (function(brief){
+        if (brief.__pharosVideoWired) return;
+        brief.__pharosVideoWired = true;
+        var media = brief.querySelector('video, audio');
+        var btns = [].slice.call(brief.querySelectorAll('[data-seek]'));
+        if (!media || !btns.length) return;
+        var marks = btns.map(function(b){
+          return { el: b, sec: Math.max(0, parseFloat(b.getAttribute('data-seek') || '0') || 0) };
+        });
+        function syncPressed(curSec){
+          var activeIdx = 0;
+          for (var i = 0; i < marks.length; i++) {
+            if (curSec + 0.15 >= marks[i].sec) activeIdx = i;
+          }
+          for (var j = 0; j < marks.length; j++) {
+            marks[j].el.setAttribute('aria-pressed', j === activeIdx ? 'true' : 'false');
+          }
+        }
+        for (var i = 0; i < marks.length; i++) {
+          (function(mark){
+            mark.el.addEventListener('click', function(){
+              try { media.currentTime = mark.sec; } catch (e) {}
+              syncPressed(mark.sec);
+              try {
+                var p = media.play();
+                if (p && typeof p.catch === 'function') p.catch(function(){});
+              } catch (e) {}
+            });
+          })(marks[i]);
+        }
+        media.addEventListener('timeupdate', function(){ syncPressed(media.currentTime || 0); });
+        syncPressed(0);
+      })(briefs[bi]);
+    }
+
+    // 2. Declarative <figure data-pharos-motion> kinetic players
+    var shells = document.querySelectorAll('[data-pharos-mo="1"]');
+    for (var si = 0; si < shells.length; si++) {
+      (function(shell){
+        if (shell.__pharosMoWired) return;
+        shell.__pharosMoWired = true;
+        var scenes = [].slice.call(shell.querySelectorAll('[data-mo-scene]'));
+        if (!scenes.length) return;
+        var stage = shell.querySelector('[data-mo-stage="1"]');
+        var chapters = [].slice.call(shell.querySelectorAll('[data-mo-jump]'));
+        var counter = shell.querySelector('[data-mo-counter="1"]');
+        var timeEl = shell.querySelector('[data-mo-time="1"]');
+        var progressEl = shell.querySelector('[data-mo-progress="1"]');
+        var toggleBtn = shell.querySelector('[data-mo-toggle="1"]');
+        var prevBtn = shell.querySelector('[data-mo-prev="1"]');
+        var nextBtn = shell.querySelector('[data-mo-next="1"]');
+        var restartBtn = shell.querySelector('[data-mo-restart="1"]');
+        var audioEl = shell.querySelector('[data-mo-audio="1"]');
+        var loop = shell.getAttribute('data-mo-loop') === '1';
+        var autoplay = shell.getAttribute('data-mo-autoplay') === '1' && !reducedMotion;
+
+        var starts = [];
+        var durs = [];
+        var total = 0;
+        for (var i = 0; i < scenes.length; i++) {
+          var st = Math.max(0, parseFloat(scenes[i].getAttribute('data-mo-start') || String(total)) || 0);
+          var du = Math.max(1, parseFloat(scenes[i].getAttribute('data-mo-duration') || '5') || 5);
+          starts.push(st);
+          durs.push(du);
+          total = Math.max(total, st + du);
+        }
+        if (total <= 0) total = scenes.length * 5;
+
+        var curIdx = 0;
+        var elapsed = 0;
+        var playing = false;
+        var timer = null;
+        var lastTick = 0;
+        var audioFinished = false;
+        var playSeq = 0;
+
+        function indexForTime(t){
+          var idx = 0;
+          for (var i = 0; i < starts.length; i++) {
+            if (t + 0.05 >= starts[i]) idx = i;
+          }
+          return idx;
+        }
+        function renderState(t, forceIdx){
+          var clamped = Math.max(0, Math.min(total, t));
+          elapsed = clamped;
+          var idx = typeof forceIdx === 'number' ? forceIdx : indexForTime(clamped);
+          var changed = idx !== curIdx;
+          curIdx = idx;
+          for (var i = 0; i < scenes.length; i++) {
+            if (i === idx) scenes[i].setAttribute('data-mo-active', '1');
+            else scenes[i].removeAttribute('data-mo-active');
+          }
+          for (var j = 0; j < chapters.length; j++) {
+            if (j === idx) chapters[j].setAttribute('aria-current', 'step');
+            else chapters[j].removeAttribute('aria-current');
+          }
+          if (counter) {
+            var n = String(idx + 1);
+            var tot = String(scenes.length);
+            counter.textContent = (n.length < 2 ? '0' + n : n) + ' / ' + (tot.length < 2 ? '0' + tot : tot);
+          }
+          if (timeEl) timeEl.textContent = fmtMoClock(clamped) + ' / ' + fmtMoClock(total);
+          if (progressEl) {
+            var pct = total > 0 ? Math.min(100, Math.max(0, (clamped / total) * 100)) : 0;
+            progressEl.style.width = pct.toFixed(1) + '%';
+          }
+          if (changed && typeof scheduleLayout === 'function') scheduleLayout(40, true);
+        }
+        function setPlayUi(isOn){
+          playing = isOn;
+          if (toggleBtn) {
+            toggleBtn.textContent = isOn ? 'Pause' : 'Play';
+            toggleBtn.setAttribute('data-mo-playing', isOn ? '1' : '0');
+            toggleBtn.setAttribute('aria-label', isOn ? 'Pause motion brief' : 'Play motion brief');
+          }
+        }
+        function stopTimer(){
+          if (timer !== null) {
+            clearInterval(timer);
+            timer = null;
+          }
+        }
+        function pause(syncAudio){
+          playSeq += 1;
+          stopTimer();
+          setPlayUi(false);
+          if (syncAudio && audioEl) {
+            try { audioEl.pause(); } catch (e) {}
+          }
+        }
+        function startTimer(){
+          stopTimer();
+          lastTick = Date.now();
+          timer = setInterval(function(){
+            if (!playing) { stopTimer(); return; }
+            var nextT;
+            if (audioEl && !audioFinished) {
+              // Keep visual clock strictly locked to narration until narration ends; never advance while audio is paused.
+              if (audioEl.paused) return;
+              nextT = typeof audioEl.currentTime === 'number' && !isNaN(audioEl.currentTime) ? audioEl.currentTime : elapsed;
+            } else {
+              var now = Date.now();
+              var dt = Math.min(0.5, Math.max(0, (now - lastTick) / 1000));
+              lastTick = now;
+              nextT = elapsed + dt;
+            }
+            if (nextT >= total) {
+              if (loop) {
+                jumpTo(0, true);
+              } else {
+                renderState(total, scenes.length - 1);
+                pause(true);
+              }
+              return;
+            }
+            renderState(nextT);
+          }, 100);
+        }
+        function play(){
+          if (elapsed >= total - 0.05) {
+            audioFinished = false;
+            renderState(0, 0);
+            if (audioEl) { try { audioEl.currentTime = 0; } catch (e) {} }
+          }
+          var mySeq = ++playSeq;
+          setPlayUi(true);
+          if (audioEl && !audioFinished) {
+            try {
+              var pr = audioEl.play();
+              if (pr && typeof pr.then === 'function') {
+                pr.then(function(){
+                  if (mySeq !== playSeq || !playing) return;
+                  startTimer();
+                }, function(){
+                  // Never advance the visual clock silently out of sync when narration playback is rejected.
+                  if (mySeq !== playSeq) return;
+                  pause(false);
+                });
+                return;
+              }
+            } catch (e) {
+              pause(false);
+              return;
+            }
+          }
+          startTimer();
+        }
+        function jumpTo(idx, keepPlaying){
+          var target = Math.max(0, Math.min(scenes.length - 1, idx));
+          var sec = starts[target] || 0;
+          audioFinished = false;
+          renderState(sec, target);
+          if (audioEl) {
+            try { audioEl.currentTime = sec; } catch (e) {}
+          }
+          if (keepPlaying || playing) {
+            play();
+          }
+        }
+
+        if (toggleBtn) toggleBtn.addEventListener('click', function(){ if (playing) pause(true); else play(); });
+        if (prevBtn) prevBtn.addEventListener('click', function(){ jumpTo(curIdx - 1, false); });
+        if (nextBtn) nextBtn.addEventListener('click', function(){ jumpTo(curIdx + 1, false); });
+        if (restartBtn) restartBtn.addEventListener('click', function(){ jumpTo(0, true); });
+        for (var ci = 0; ci < chapters.length; ci++) {
+          (function(idx){
+            chapters[idx].addEventListener('click', function(){ jumpTo(idx, false); });
+          })(ci);
+        }
+        if (stage) {
+          stage.addEventListener('keydown', function(ev){
+            // Never intercept Enter/Space/arrows from nested interactive controls (e.g. [data-file-id] buttons).
+            if (!ev || ev.target !== stage) return;
+            if (ev.key === ' ' || ev.key === 'Enter') {
+              ev.preventDefault();
+              if (playing) pause(true); else play();
+            } else if (ev.key === 'ArrowRight') {
+              ev.preventDefault();
+              jumpTo(curIdx + 1, false);
+            } else if (ev.key === 'ArrowLeft') {
+              ev.preventDefault();
+              jumpTo(curIdx - 1, false);
+            }
+          });
+        }
+        if (audioEl) {
+          audioEl.addEventListener('ended', function(){
+            audioFinished = true;
+            lastTick = Date.now();
+            if (!playing) return;
+            // If narration ended before the final visual scene, let the visual timer finish remaining scenes smoothly.
+            if (elapsed >= total - 0.05) {
+              if (loop) { jumpTo(0, true); } else { renderState(total, scenes.length - 1); pause(false); }
+            }
+          });
+        }
+        document.addEventListener('visibilitychange', function(){
+          if (document.hidden && playing) pause(true);
+        });
+        renderState(0, 0);
+        if (autoplay) play();
+      })(shells[si]);
+    }
+  }`;
+
+const PHAROS_STANDALONE_MEDIA_RUNTIME_SCRIPT = `<script ${PHAROS_MEDIA_RUNTIME_MARKER}>
+(function(){
+${PHAROS_MEDIA_RUNTIME_BODY}
+  window.addEventListener('load', wireVideoAndMotion);
+  if (document.readyState === 'complete') wireVideoAndMotion();
+  wireVideoAndMotion();
+})();
+</script>`;
 
 const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
 (function(){
@@ -3439,236 +3714,7 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
     if (document.body) ro.observe(document.body);
   }
   window.addEventListener('resize', function(){ scheduleLayout(80, false); });
-  function fmtMoClock(sec){
-    var s = Math.max(0, Math.floor(sec || 0));
-    var m = Math.floor(s / 60);
-    var r = s % 60;
-    return m + ':' + (r < 10 ? '0' : '') + r;
-  }
-  function wireVideoAndMotion(){
-    var reducedMotion = false;
-    try {
-      reducedMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-    } catch (e) {}
-
-    // 1. Swiss Base Kit .video-brief chapter seeking ([data-seek="<seconds>"])
-    var briefs = document.querySelectorAll('.video-brief');
-    for (var bi = 0; bi < briefs.length; bi++) {
-      (function(brief){
-        if (brief.__pharosVideoWired) return;
-        brief.__pharosVideoWired = true;
-        var media = brief.querySelector('video, audio');
-        var btns = [].slice.call(brief.querySelectorAll('[data-seek]'));
-        if (!media || !btns.length) return;
-        var marks = btns.map(function(b){
-          return { el: b, sec: Math.max(0, parseFloat(b.getAttribute('data-seek') || '0') || 0) };
-        });
-        function syncPressed(curSec){
-          var activeIdx = 0;
-          for (var i = 0; i < marks.length; i++) {
-            if (curSec + 0.15 >= marks[i].sec) activeIdx = i;
-          }
-          for (var j = 0; j < marks.length; j++) {
-            marks[j].el.setAttribute('aria-pressed', j === activeIdx ? 'true' : 'false');
-          }
-        }
-        for (var i = 0; i < marks.length; i++) {
-          (function(mark){
-            mark.el.addEventListener('click', function(){
-              try { media.currentTime = mark.sec; } catch (e) {}
-              syncPressed(mark.sec);
-              try {
-                var p = media.play();
-                if (p && typeof p.catch === 'function') p.catch(function(){});
-              } catch (e) {}
-            });
-          })(marks[i]);
-        }
-        media.addEventListener('timeupdate', function(){ syncPressed(media.currentTime || 0); });
-        syncPressed(0);
-      })(briefs[bi]);
-    }
-
-    // 2. Declarative <figure data-pharos-motion> kinetic players
-    var shells = document.querySelectorAll('[data-pharos-mo="1"]');
-    for (var si = 0; si < shells.length; si++) {
-      (function(shell){
-        if (shell.__pharosMoWired) return;
-        shell.__pharosMoWired = true;
-        var scenes = [].slice.call(shell.querySelectorAll('[data-mo-scene]'));
-        if (!scenes.length) return;
-        var stage = shell.querySelector('[data-mo-stage="1"]');
-        var chapters = [].slice.call(shell.querySelectorAll('[data-mo-jump]'));
-        var counter = shell.querySelector('[data-mo-counter="1"]');
-        var timeEl = shell.querySelector('[data-mo-time="1"]');
-        var progressEl = shell.querySelector('[data-mo-progress="1"]');
-        var toggleBtn = shell.querySelector('[data-mo-toggle="1"]');
-        var prevBtn = shell.querySelector('[data-mo-prev="1"]');
-        var nextBtn = shell.querySelector('[data-mo-next="1"]');
-        var restartBtn = shell.querySelector('[data-mo-restart="1"]');
-        var audioEl = shell.querySelector('[data-mo-audio="1"]');
-        var loop = shell.getAttribute('data-mo-loop') === '1';
-        var autoplay = shell.getAttribute('data-mo-autoplay') === '1' && !reducedMotion;
-
-        var starts = [];
-        var durs = [];
-        var total = 0;
-        for (var i = 0; i < scenes.length; i++) {
-          var st = Math.max(0, parseFloat(scenes[i].getAttribute('data-mo-start') || String(total)) || 0);
-          var du = Math.max(1, parseFloat(scenes[i].getAttribute('data-mo-duration') || '5') || 5);
-          starts.push(st);
-          durs.push(du);
-          total = Math.max(total, st + du);
-        }
-        if (total <= 0) total = scenes.length * 5;
-
-        var curIdx = 0;
-        var elapsed = 0;
-        var playing = false;
-        var timer = null;
-        var lastTick = 0;
-
-        function indexForTime(t){
-          var idx = 0;
-          for (var i = 0; i < starts.length; i++) {
-            if (t + 0.05 >= starts[i]) idx = i;
-          }
-          return idx;
-        }
-        function renderState(t, forceIdx){
-          var clamped = Math.max(0, Math.min(total, t));
-          elapsed = clamped;
-          var idx = typeof forceIdx === 'number' ? forceIdx : indexForTime(clamped);
-          var changed = idx !== curIdx;
-          curIdx = idx;
-          for (var i = 0; i < scenes.length; i++) {
-            if (i === idx) scenes[i].setAttribute('data-mo-active', '1');
-            else scenes[i].removeAttribute('data-mo-active');
-          }
-          for (var j = 0; j < chapters.length; j++) {
-            if (j === idx) chapters[j].setAttribute('aria-current', 'step');
-            else chapters[j].removeAttribute('aria-current');
-          }
-          if (counter) {
-            var n = String(idx + 1);
-            var tot = String(scenes.length);
-            counter.textContent = (n.length < 2 ? '0' + n : n) + ' / ' + (tot.length < 2 ? '0' + tot : tot);
-          }
-          if (timeEl) timeEl.textContent = fmtMoClock(clamped) + ' / ' + fmtMoClock(total);
-          if (progressEl) {
-            var pct = total > 0 ? Math.min(100, Math.max(0, (clamped / total) * 100)) : 0;
-            progressEl.style.width = pct.toFixed(1) + '%';
-          }
-          if (changed) scheduleLayout(40, true);
-        }
-        function setPlayUi(isOn){
-          playing = isOn;
-          if (toggleBtn) {
-            toggleBtn.textContent = isOn ? 'Pause' : 'Play';
-            toggleBtn.setAttribute('data-mo-playing', isOn ? '1' : '0');
-            toggleBtn.setAttribute('aria-label', isOn ? 'Pause motion brief' : 'Play motion brief');
-          }
-        }
-        function stopTimer(){
-          if (timer !== null) {
-            clearInterval(timer);
-            timer = null;
-          }
-        }
-        function pause(syncAudio){
-          stopTimer();
-          setPlayUi(false);
-          if (syncAudio && audioEl) {
-            try { audioEl.pause(); } catch (e) {}
-          }
-        }
-        function jumpTo(idx, keepPlaying){
-          var target = Math.max(0, Math.min(scenes.length - 1, idx));
-          var sec = starts[target] || 0;
-          renderState(sec, target);
-          if (audioEl) {
-            try { audioEl.currentTime = sec; } catch (e) {}
-          }
-          if (!keepPlaying && !playing) return;
-          if (keepPlaying && !playing) play();
-        }
-        function play(){
-          if (elapsed >= total - 0.05) {
-            renderState(0, 0);
-            if (audioEl) { try { audioEl.currentTime = 0; } catch (e) {} }
-          }
-          setPlayUi(true);
-          if (audioEl) {
-            try {
-              var pr = audioEl.play();
-              if (pr && typeof pr.catch === 'function') pr.catch(function(){});
-            } catch (e) {}
-          }
-          stopTimer();
-          lastTick = Date.now();
-          timer = setInterval(function(){
-            if (!playing) { stopTimer(); return; }
-            var nextT;
-            if (audioEl && !audioEl.paused && typeof audioEl.currentTime === 'number' && !isNaN(audioEl.currentTime)) {
-              nextT = audioEl.currentTime;
-            } else {
-              var now = Date.now();
-              var dt = Math.min(0.5, Math.max(0, (now - lastTick) / 1000));
-              lastTick = now;
-              nextT = elapsed + dt;
-            }
-            if (nextT >= total) {
-              if (loop) {
-                renderState(0, 0);
-                if (audioEl) { try { audioEl.currentTime = 0; audioEl.play(); } catch (e) {} }
-                lastTick = Date.now();
-              } else {
-                renderState(total, scenes.length - 1);
-                pause(true);
-              }
-              return;
-            }
-            renderState(nextT);
-          }, 100);
-        }
-
-        if (toggleBtn) toggleBtn.addEventListener('click', function(){ if (playing) pause(true); else play(); });
-        if (prevBtn) prevBtn.addEventListener('click', function(){ jumpTo(curIdx - 1, false); });
-        if (nextBtn) nextBtn.addEventListener('click', function(){ jumpTo(curIdx + 1, false); });
-        if (restartBtn) restartBtn.addEventListener('click', function(){ jumpTo(0, true); });
-        for (var ci = 0; ci < chapters.length; ci++) {
-          (function(idx){
-            chapters[idx].addEventListener('click', function(){ jumpTo(idx, false); });
-          })(ci);
-        }
-        if (stage) {
-          stage.addEventListener('keydown', function(ev){
-            if (!ev) return;
-            if (ev.key === ' ' || ev.key === 'Enter') {
-              ev.preventDefault();
-              if (playing) pause(true); else play();
-            } else if (ev.key === 'ArrowRight') {
-              ev.preventDefault();
-              jumpTo(curIdx + 1, false);
-            } else if (ev.key === 'ArrowLeft') {
-              ev.preventDefault();
-              jumpTo(curIdx - 1, false);
-            }
-          });
-        }
-        if (audioEl) {
-          audioEl.addEventListener('ended', function(){
-            if (loop) { jumpTo(0, true); } else { renderState(total, scenes.length - 1); pause(false); }
-          });
-        }
-        document.addEventListener('visibilitychange', function(){
-          if (document.hidden && playing) pause(true);
-        });
-        renderState(0, 0);
-        if (autoplay) play();
-      })(shells[si]);
-    }
-  }
+${PHAROS_MEDIA_RUNTIME_BODY}
   window.addEventListener('load', function(){
     wireTermAccessibility();
     wireVideoAndMotion();
@@ -4081,6 +4127,18 @@ ${doc}
       doc = `${doc.slice(0, lastBodyClose.start)}${PHAROS_BRIDGE_SCRIPT}\n${doc.slice(lastBodyClose.start)}`;
     } else {
       doc = `${doc}\n${PHAROS_BRIDGE_SCRIPT}`;
+    }
+  } else if (
+    !PHAROS_MEDIA_RUNTIME_TAG_RE.test(doc) &&
+    (hasDeclarativeMotions(doc) || /\bclass\s*=\s*["'][^"']*\bvideo-brief\b/i.test(doc))
+  ) {
+    // Reports carrying a custom bridge still need the lightweight media/motion runtime so
+    // compiled <figure data-pharos-motion> players and .video-brief [data-seek] buttons stay active.
+    const { lastBodyClose } = analyzeHtmlDocumentStructure(doc);
+    if (lastBodyClose) {
+      doc = `${doc.slice(0, lastBodyClose.start)}${PHAROS_STANDALONE_MEDIA_RUNTIME_SCRIPT}\n${doc.slice(lastBodyClose.start)}`;
+    } else {
+      doc = `${doc}\n${PHAROS_STANDALONE_MEDIA_RUNTIME_SCRIPT}`;
     }
   }
 

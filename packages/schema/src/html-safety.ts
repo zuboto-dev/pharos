@@ -2084,6 +2084,15 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
             toggleBtn.setAttribute('aria-label', isOn ? 'Pause motion brief' : 'Play motion brief');
           }
         }
+        function isPastAudio(sec){
+          return Boolean(
+            audioEl &&
+            typeof audioEl.duration === 'number' &&
+            isFinite(audioEl.duration) &&
+            audioEl.duration > 0 &&
+            sec >= audioEl.duration - 0.05
+          );
+        }
         function stopTimer(){
           if (timer !== null) {
             clearInterval(timer);
@@ -2105,9 +2114,15 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
             if (!playing) { stopTimer(); return; }
             var nextT;
             if (audioEl && !audioFinished) {
-              // Keep visual clock strictly locked to narration until narration ends; never advance while audio is paused.
-              if (audioEl.paused) return;
-              nextT = typeof audioEl.currentTime === 'number' && !isNaN(audioEl.currentTime) ? audioEl.currentTime : elapsed;
+              if (audioEl.ended) {
+                audioFinished = true;
+                lastTick = Date.now();
+                nextT = elapsed;
+              } else {
+                // Keep visual clock strictly locked to narration until narration ends; never advance while audio is paused.
+                if (audioEl.paused) return;
+                nextT = typeof audioEl.currentTime === 'number' && !isNaN(audioEl.currentTime) ? audioEl.currentTime : elapsed;
+              }
             } else {
               var now = Date.now();
               var dt = Math.min(0.5, Math.max(0, (now - lastTick) / 1000));
@@ -2131,6 +2146,9 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
             audioFinished = false;
             renderState(0, 0);
             if (audioEl) { try { audioEl.currentTime = 0; } catch (e) {} }
+          } else if (isPastAudio(elapsed)) {
+            audioFinished = true;
+            try { audioEl.pause(); } catch (e) {}
           }
           var mySeq = ++playSeq;
           setPlayUi(true);
@@ -2158,12 +2176,19 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
         function jumpTo(idx, keepPlaying){
           var target = Math.max(0, Math.min(scenes.length - 1, idx));
           var sec = starts[target] || 0;
-          audioFinished = false;
+          var shouldPlay = Boolean(keepPlaying || playing);
+          var pastAudio = isPastAudio(sec);
+          audioFinished = pastAudio;
           renderState(sec, target);
           if (audioEl) {
-            try { audioEl.currentTime = sec; } catch (e) {}
+            if (pastAudio) {
+              try { audioEl.pause(); } catch (e) {}
+              try { audioEl.currentTime = audioEl.duration; } catch (e) {}
+            } else {
+              try { audioEl.currentTime = sec; } catch (e) {}
+            }
           }
-          if (keepPlaying || playing) {
+          if (shouldPlay) {
             play();
           }
         }
@@ -2194,9 +2219,19 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
           });
         }
         if (audioEl) {
+          audioEl.addEventListener('loadedmetadata', function(){
+            if (isPastAudio(elapsed)) {
+              audioFinished = true;
+              lastTick = Date.now();
+              try { audioEl.pause(); } catch (e) {}
+            }
+          });
           audioEl.addEventListener('ended', function(){
             audioFinished = true;
             lastTick = Date.now();
+            if (typeof audioEl.currentTime === 'number' && isFinite(audioEl.currentTime) && audioEl.currentTime > elapsed) {
+              renderState(audioEl.currentTime);
+            }
             if (!playing) return;
             // If narration ended before the final visual scene, let the visual timer finish remaining scenes smoothly.
             if (elapsed >= total - 0.05) {

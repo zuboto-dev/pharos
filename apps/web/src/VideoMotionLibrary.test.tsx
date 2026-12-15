@@ -1,13 +1,19 @@
 import { cleanup, render } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router';
-import { normalizeVisualReportHtml, type PharosDocument, type WorkspaceData } from '@pharos/schema';
+import {
+  normalizeVisualReportHtml,
+  withPharosFrameStyle,
+  type PharosDocument,
+  type WorkspaceData,
+} from '@pharos/schema';
 import { inspectReportMediaPreview, reportPictureDoc } from './components/DecisionPicture';
 import { INITIAL_WORKSPACE } from './data/fixtures';
 import { ReportsLibraryPage } from './pages/ReportsLibraryPage';
 import { WorkspaceProvider } from './state/workspace';
 
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   window.localStorage.clear();
 });
@@ -212,5 +218,119 @@ describe('Library video poster thumbnails and declarative motion previews', () =
     expect(motionMedia).toBeTruthy();
     expect(motionMedia.querySelector('iframe')).toBeTruthy();
     expect(motionMedia.querySelector('[data-library-media-badge="motion"]')).toBeTruthy();
+  });
+
+  it('runs compiled motion runtime end-to-end: handles short narration, chapter jumps past audio duration, restart, and nested stage buttons', async () => {
+    vi.useFakeTimers();
+    const spec = {
+      title: 'Runtime Playback Spec',
+      audioFileId: 'file_short_narration',
+      scenes: [
+        { label: 'One', headline: 'Scene one', durationSec: 6, fileId: 'file_src_1' },
+        { label: 'Two', headline: 'Scene two', durationSec: 6 },
+        { label: 'Three', headline: 'Scene three', durationSec: 6 },
+      ],
+    };
+    const rawHtml = `<!doctype html><html><body><main class="page pharos-editorial"><h1>Runtime</h1><figure data-pharos-motion="brief"><script type="application/json">${JSON.stringify(spec)}</script></figure></main><script>/* custom bridge: pharos:open-file pharos:height */</script></body></html>`;
+    const compiled = withPharosFrameStyle(normalizeVisualReportHtml(rawHtml, 'Runtime'));
+    const runtimeMatch = compiled.match(
+      /<script[^>]*data-pharos-media-runtime="1"[^>]*>([\s\S]*?)<\/script>/i,
+    );
+    expect(runtimeMatch).toBeTruthy();
+
+    const bodyMatch = compiled.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+    expect(bodyMatch).toBeTruthy();
+    const host = document.createElement('div');
+    host.innerHTML = bodyMatch![1]!;
+    document.body.appendChild(host);
+
+    try {
+      const audioEl = host.querySelector('[data-mo-audio="1"]') as HTMLAudioElement;
+      expect(audioEl).toBeTruthy();
+
+      let curTime = 0;
+      let isPaused = true;
+      let isEnded = false;
+      const playSpy = vi.fn(() => {
+        isPaused = false;
+        isEnded = false;
+        return Promise.resolve();
+      });
+      const pauseSpy = vi.fn(() => {
+        isPaused = true;
+      });
+      Object.defineProperties(audioEl, {
+        duration: { configurable: true, get: () => 6 },
+        currentTime: {
+          configurable: true,
+          get: () => curTime,
+          set: (v: number) => {
+            curTime = Math.min(6, Math.max(0, v));
+          },
+        },
+        paused: { configurable: true, get: () => isPaused },
+        ended: { configurable: true, get: () => isEnded },
+        play: { configurable: true, value: playSpy },
+        pause: { configurable: true, value: pauseSpy },
+      });
+
+      // Execute the real compiled standalone media runtime against mounted DOM
+      new Function(runtimeMatch![1]!)();
+
+      const toggleBtn = host.querySelector('[data-mo-toggle="1"]') as HTMLButtonElement;
+      const restartBtn = host.querySelector('[data-mo-restart="1"]') as HTMLButtonElement;
+      const stage = host.querySelector('[data-mo-stage="1"]') as HTMLElement;
+      const chapters = Array.from(host.querySelectorAll('[data-mo-jump]')) as HTMLButtonElement[];
+      const scenes = Array.from(host.querySelectorAll('[data-mo-scene]')) as HTMLElement[];
+      const nestedFileBtn = host.querySelector('[data-file-id="file_src_1"]') as HTMLButtonElement;
+      expect(chapters).toHaveLength(3);
+      expect(nestedFileBtn).toBeTruthy();
+
+      // Nested interactive button Enter must NOT start playback via stage keydown
+      nestedFileBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      expect(playSpy).not.toHaveBeenCalled();
+
+      // Start playback at t=0 -> plays narration
+      toggleBtn.click();
+      await Promise.resolve();
+      expect(playSpy).toHaveBeenCalledTimes(1);
+      expect(toggleBtn.getAttribute('data-mo-playing')).toBe('1');
+
+      // Narration ends at 6s -> player stays playing and finishes remaining scenes via visual timer
+      curTime = 6;
+      isEnded = true;
+      isPaused = true;
+      audioEl.dispatchEvent(new Event('ended'));
+      vi.advanceTimersByTime(1000);
+      expect(toggleBtn.getAttribute('data-mo-playing')).toBe('1');
+      expect(scenes[1]?.getAttribute('data-mo-active')).toBe('1');
+
+      // Jump to chapter 3 (t=12s, beyond 6s narration) -> must NOT replay ended audio or rewind to 0!
+      const callsBeforeJump = playSpy.mock.calls.length;
+      chapters[2]!.click();
+      await Promise.resolve();
+      expect(playSpy).toHaveBeenCalledTimes(callsBeforeJump);
+      expect(scenes[2]?.getAttribute('data-mo-active')).toBe('1');
+      vi.advanceTimersByTime(1500);
+      expect(scenes[2]?.getAttribute('data-mo-active')).toBe('1');
+
+      // Advance to end (total=18s) -> pauses cleanly on final scene
+      vi.advanceTimersByTime(5000);
+      expect(toggleBtn.getAttribute('data-mo-playing')).toBe('0');
+      expect(scenes[2]?.getAttribute('data-mo-active')).toBe('1');
+
+      // Clicking Restart resets elapsed & audio currentTime to 0 and calls audioEl.play() again
+      restartBtn.click();
+      await Promise.resolve();
+      expect(curTime).toBe(0);
+      expect(playSpy).toHaveBeenCalledTimes(callsBeforeJump + 1);
+      expect(scenes[0]?.getAttribute('data-mo-active')).toBe('1');
+
+      // Space directly on stage pauses playback
+      stage.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      expect(toggleBtn.getAttribute('data-mo-playing')).toBe('0');
+    } finally {
+      host.remove();
+    }
   });
 });

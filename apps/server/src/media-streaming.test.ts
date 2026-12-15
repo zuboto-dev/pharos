@@ -266,7 +266,7 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
   <p class="lead">Plays authenticated video, WebVTT subtitles, and kinetic motion briefs.</p>
   <figure class="video-brief">
     <video controls playsinline poster="/api/files/file_a_poster/content">
-      <source src="/api/files/file_a_video/content?v=2#t=2" type="video/mp4" />
+      <source src="/api/files/file_a_video/content?v=2&amp;mode=hd#t=2" type="video/mp4" />
       <track kind="subtitles" srclang="en" label="English" src="/api/files/file_a_subs/content" default />
     </video>
     <figcaption>Recorded clip with captions</figcaption>
@@ -277,7 +277,8 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
   <img src="/api/files/file_a_svg/content" alt="Active svg must not be signed" />
   <video src="/api/files/file_b_secret/content"></video>
   <script>
-    const IMPULSE_DATA = { audioSrc: "/api/files/file_a_audio/content", other: "/api/files/file_b_secret/content" };
+    const IMPULSE_DATA = { audioSrc: "/api/files/file_a_audio/content?v=1&lang=en", other: "/api/files/file_b_secret/content" };
+    const CUSTOM_TEMPLATE = "<video controls><track src='/captions.vtt'></video>";
   </script>
 </main>
 </body>
@@ -306,13 +307,20 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
     expect(html).toContain(`media-src 'self' ${baseUrl} data: blob:;`);
     expect(html).toContain('data-pharos-motion-compiled="1"');
     expect(html).toContain('crossorigin="anonymous"');
+    // Custom script string containing <video><track> must stay valid JS (no crossorigin injected inside <script>)
+    expect(html).toContain(`const CUSTOM_TEMPLATE = "<video controls><track src='/captions.vtt'></video>";`);
 
-    // Extract signed URLs (including query-bearing cache-busted ?v=2&mt=...#t=2)
-    const videoMatch = html.match(/\/api\/files\/file_a_video\/content\?v=2&mt=([A-Za-z0-9._-]+)#t=2/);
+    // Extract signed URLs: HTML attribute preserves decoded & re-escaped &amp; query params; JS literal keeps raw &
+    const videoMatch = html.match(
+      /\/api\/files\/file_a_video\/content\?v=2&amp;mode=hd&amp;mt=([A-Za-z0-9._-]+)#t=2/,
+    );
     const posterMatch = html.match(/\/api\/files\/file_a_poster\/content\?mt=([A-Za-z0-9._-]+)/);
     const subsMatch = html.match(/\/api\/files\/file_a_subs\/content\?mt=([A-Za-z0-9._-]+)/);
-    const audioMatch = html.match(/audioSrc:\s*"\/api\/files\/file_a_audio\/content\?mt=([A-Za-z0-9._-]+)"/);
+    const audioMatch = html.match(
+      /audioSrc:\s*"\/api\/files\/file_a_audio\/content\?v=1&lang=en&mt=([A-Za-z0-9._-]+)"/,
+    );
     expect(videoMatch).toBeTruthy();
+    expect(html).not.toContain('amp%3Bmode');
     expect(posterMatch).toBeTruthy();
     expect(subsMatch).toBeTruthy();
     expect(audioMatch).toBeTruthy();

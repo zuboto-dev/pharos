@@ -554,6 +554,13 @@ const REPORT_MEDIA_TOKEN_RE = /^(\d{9,12})\.([A-Za-z0-9_-]{32,64})$/;
 const REPORT_MEDIA_PATH_RE =
   /^\/api\/files\/([A-Za-z0-9_%-]+)\/content(\?[^#\s"'<>]*)?(#[^\s"'<>]*)?$/;
 
+function decodeHtmlAttrUrl(raw: string): string {
+  return raw
+    .replace(/&amp;/gi, '&')
+    .replace(/&#0*38;/g, '&')
+    .replace(/&#x0*26;/gi, '&');
+}
+
 function parseReportMediaFilePath(
   rawUrl: string,
 ): { fileId: string; encodedId: string; query: string; hash: string } | null {
@@ -572,7 +579,7 @@ function parseReportMediaFilePath(
  * Rewrites verified same-project safe media URLs (`/api/files/<id>/content`) in HTML media
  * attributes (`src`, `poster`, `data-mo-poster`, `data-audio-src`, `data-poster-src`, `data-src`)
  * and non-bridge `<script>` string literals to attach short-lived HMAC-signed grants (`?mt=`),
- * preserving any existing benign query params (e.g. `?v=2`) and `#t=` fragments, and adds
+ * preserving any existing benign query params (e.g. `?v=2&amp;mode=x`) and `#t=` fragments, and adds
  * `crossorigin="anonymous"` on `<video>`/`<audio>` tags containing `<track>` captions so
  * opaque-origin sandboxed report iframes play authenticated media & WebVTT subtitles without
  * relaxing `sandbox="allow-scripts"`.
@@ -583,14 +590,16 @@ function rewriteReportHtmlMediaGrants(
 ): string {
   if (grantByFileId.size === 0) return html;
 
-  const signUrl = (rawUrl: string): string | null => {
-    const parsed = parseReportMediaFilePath(rawUrl);
+  const signUrl = (rawUrl: string, isHtmlAttr: boolean): string | null => {
+    const normalizedRaw = isHtmlAttr ? decodeHtmlAttrUrl(rawUrl) : rawUrl;
+    const parsed = parseReportMediaFilePath(normalizedRaw);
     if (!parsed) return null;
     const token = grantByFileId.get(parsed.fileId);
     if (!token) return null;
     const params = new URLSearchParams(parsed.query ? parsed.query.slice(1) : '');
     params.set('mt', token);
-    return `/api/files/${encodeURIComponent(parsed.fileId)}/content?${params.toString()}${parsed.hash}`;
+    const signed = `/api/files/${encodeURIComponent(parsed.fileId)}/content?${params.toString()}${parsed.hash}`;
+    return isHtmlAttr ? signed.replace(/&/g, '&amp;') : signed;
   };
 
   // Single-pass quote-aware scan over HTML preserving comments, style, pre, code, textarea, template, and bridge/data scripts untouched
@@ -632,7 +641,7 @@ function rewriteReportHtmlMediaGrants(
       const nextBody = body.replace(SCRIPT_LITERAL_RE, (lit) => {
         const quote = lit[0]!;
         const inner = lit.slice(1, -1);
-        const signed = signUrl(inner);
+        const signed = signUrl(inner, false);
         return signed ? `${quote}${signed}${quote}` : lit;
       });
       return `${openTag}${nextBody}${segment.slice(closeStart)}`;
@@ -643,19 +652,30 @@ function rewriteReportHtmlMediaGrants(
       (full, attrName: string, eq: string, dq: string | undefined, sq: string | undefined) => {
         const val = dq !== undefined ? dq : (sq ?? '');
         const quote = dq !== undefined ? '"' : "'";
-        const signed = signUrl(val);
+        const signed = signUrl(val, true);
         return signed ? `${attrName}${eq}${quote}${signed}${quote}` : full;
       },
     );
   });
 
-  // Ensure <video> / <audio> elements that contain <track> carry crossorigin="anonymous" so
-  // WebVTT subtitles load cleanly from the opaque sandboxed iframe origin via CORS.
+  // Ensure real HTML <video> / <audio> elements that contain <track> carry crossorigin="anonymous" so
+  // WebVTT subtitles load cleanly from the opaque sandboxed iframe origin via CORS — never rewrite
+  // strings inside <script>, <style>, <pre>, <code>, <textarea>, <template>, or HTML comments.
   if (/<track\b/i.test(rewritten)) {
+    const CROSSORIGIN_SAFE_RE =
+      /(<!--[\s\S]*?-->|<script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/script>|<(?:style|pre|code|textarea|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/(?:style|pre|code|textarea|template)>)|(<(video|audio)\b(?:[^>"']|"[^"]*"|'[^']*')*>)([\s\S]*?<\/\3>)/gi;
     rewritten = rewritten.replace(
-      /(<(video|audio)\b(?:[^>"']|"[^"]*"|'[^']*')*>)([\s\S]*?<\/\2>)/gi,
-      (full, openTag: string, _tag: string, inner: string) => {
-        if (!/<track\b/i.test(inner) || /\bcrossorigin\b/i.test(openTag)) return full;
+      CROSSORIGIN_SAFE_RE,
+      (
+        full,
+        protectedBlock: string | undefined,
+        openTag: string | undefined,
+        _tag: string | undefined,
+        inner: string | undefined,
+      ) => {
+        if (protectedBlock || !openTag || inner === undefined) return full;
+        const cleanInner = inner.replace(/<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+        if (!/<track\b/i.test(cleanInner) || /\bcrossorigin\b/i.test(openTag)) return full;
         const patchedOpen = `${openTag.slice(0, -1)} crossorigin="anonymous">`;
         return `${patchedOpen}${inner}`;
       },
@@ -669,9 +689,9 @@ function collectCandidateReportMediaFileIds(html: string): string[] {
   if (!html.includes('/api/files/')) return [];
   const out: string[] = [];
   const seen = new Set<string>();
-  const add = (rawUrl: string) => {
+  const add = (rawUrl: string, isHtmlAttr: boolean) => {
     if (out.length >= MAX_REPORT_MEDIA_GRANTS_PER_DOC) return;
-    const parsed = parseReportMediaFilePath(rawUrl);
+    const parsed = parseReportMediaFilePath(isHtmlAttr ? decodeHtmlAttrUrl(rawUrl) : rawUrl);
     if (!parsed || seen.has(parsed.fileId)) return;
     seen.add(parsed.fileId);
     out.push(parsed.fileId);
@@ -714,7 +734,7 @@ function collectCandidateReportMediaFileIds(html: string): string[] {
       SCRIPT_LITERAL_RE.lastIndex = 0;
       let sm: RegExpExecArray | null;
       while ((sm = SCRIPT_LITERAL_RE.exec(segment)) !== null) {
-        add(sm[1] ?? sm[2] ?? '');
+        add(sm[1] ?? sm[2] ?? '', false);
       }
       continue;
     }
@@ -722,7 +742,7 @@ function collectCandidateReportMediaFileIds(html: string): string[] {
     ATTR_RE.lastIndex = 0;
     let am: RegExpExecArray | null;
     while ((am = ATTR_RE.exec(segment)) !== null) {
-      add(am[1] ?? am[2] ?? '');
+      add(am[1] ?? am[2] ?? '', true);
     }
   }
   return out;

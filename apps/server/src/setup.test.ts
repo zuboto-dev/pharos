@@ -2093,7 +2093,85 @@ describe('runSetupCommand', () => {
         skillSourceDir: overrideBundle,
       });
       expect(readFileSync(roSkillMd, 'utf8')).toBe('# Override Skill v2\n');
+
+      // Read-only (0555) managed skill directory fails upfront on BOTH dry-run and live install/uninstall BEFORE mutating Antigravity!
+      const roDirHome = makeTempDir('pharos-ro-skill-dir-');
+      mkdirSync(join(roDirHome, '.gemini', 'config'), { recursive: true });
+      mkdirSync(join(roDirHome, '.claude'), { recursive: true });
+      runSetupCommand({
+        userHome: roDirHome,
+        agents: ['claude'],
+        skillSourceDir: overrideBundle,
+      });
+      const lockedClaudeSkillDir = join(roDirHome, '.claude', 'skills', 'pharos-reporter');
+      chmodSync(lockedClaudeSkillDir, 0o555);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: roDirHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: overrideBundle,
+            dryRun: true,
+          }),
+        ).toThrow();
+        expect(() =>
+          runSetupCommand({
+            userHome: roDirHome,
+            agents: ['antigravity', 'claude'],
+            skillSourceDir: overrideBundle,
+          }),
+        ).toThrow();
+        expect(existsSync(join(roDirHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+
+        // Install Antigravity alone, then multi-client uninstall aborts upfront WITHOUT removing Antigravity!
+        runSetupCommand({
+          userHome: roDirHome,
+          agents: ['antigravity'],
+          skillSourceDir: overrideBundle,
+        });
+        expect(() =>
+          runSetupCommand({
+            userHome: roDirHome,
+            agents: ['antigravity', 'claude'],
+            uninstall: true,
+            dryRun: true,
+          }),
+        ).toThrow();
+        expect(() =>
+          runSetupCommand({
+            userHome: roDirHome,
+            agents: ['antigravity', 'claude'],
+            uninstall: true,
+          }),
+        ).toThrow();
+        expect(
+          existsSync(join(roDirHome, '.gemini', 'config', 'plugins', 'pharos', 'plugin.json')),
+        ).toBe(true);
+      } finally {
+        chmodSync(lockedClaudeSkillDir, 0o700);
+      }
     }
+
+    // 11. Manifest round-trips filenames with leading/trailing spaces verbatim without deleting unrelated user files
+    const spaceNameHome = makeTempDir('pharos-manifest-space-');
+    const spaceBundle = makeTempDir('pharos-space-bundle-');
+    writeFileSync(join(spaceBundle, 'SKILL.md'), '# Space Skill\n');
+    writeFileSync(join(spaceBundle, ' notes.md'), '# Bundled leading-space file\n');
+    mkdirSync(join(spaceNameHome, '.claude'), { recursive: true });
+    runSetupCommand({
+      userHome: spaceNameHome,
+      agents: ['claude'],
+      skillSourceDir: spaceBundle,
+    });
+    const spaceSkillDir = join(spaceNameHome, '.claude', 'skills', 'pharos-reporter');
+    writeFileSync(join(spaceSkillDir, 'notes.md'), '# User untracked file\n');
+    runSetupCommand({
+      userHome: spaceNameHome,
+      agents: ['claude'],
+      uninstall: true,
+    });
+    expect(existsSync(join(spaceSkillDir, ' notes.md'))).toBe(false);
+    expect(readFileSync(join(spaceSkillDir, 'notes.md'), 'utf8')).toBe('# User untracked file\n');
 
     // 10. Antigravity hook repair (dry-run + live create + outdated update + nudge script),
     //     untracked user symlink uninstall parity + clean reinstall preservation,

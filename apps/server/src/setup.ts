@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  accessSync,
   chmodSync,
   closeSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -927,6 +929,28 @@ function assertDirectoryOrAbsent(dirPath: string, boundaryDir?: string): void {
   }
 }
 
+function assertWritableDirectory(dirPath: string, boundaryDir?: string): void {
+  assertDirectoryOrAbsent(dirPath, boundaryDir);
+  if (pathExistsNoFollow(dirPath)) {
+    accessSync(dirPath, fsConstants.W_OK | fsConstants.X_OK);
+  }
+}
+
+function assertDeepestExistingAncestorWritable(dirPath: string, boundaryDir?: string): void {
+  const absBoundary = boundaryDir ? resolve(boundaryDir) : null;
+  let cur = resolve(dirPath);
+  while (true) {
+    if (pathExistsNoFollow(cur)) {
+      assertWritableDirectory(cur, boundaryDir);
+      return;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return;
+    if (absBoundary && cur === absBoundary) return;
+    cur = parent;
+  }
+}
+
 function assertValidBackupTarget(filePath: string, boundaryDir?: string): void {
   const bakPath = `${resolve(filePath)}.pre-pharos.bak`;
   assertNotSymlink(bakPath, boundaryDir);
@@ -1208,10 +1232,14 @@ function listRelativeSkillFiles(rootDir: string, currentDir = rootDir): string[]
     if (st.isDirectory()) {
       out.push(...listRelativeSkillFiles(rootDir, full));
     } else if (st.isFile()) {
-      // Verify actual readability upfront so unreadable source files fail before any client mutation.
+      // Verify actual readability and lossless manifest round-trip upfront before any client mutation.
       const fd = openSync(full, 'r');
       closeSync(fd);
-      out.push(relative(rootDir, full).split(sep).join('/'));
+      const rel = relative(rootDir, full).split(sep).join('/');
+      if (!isSafeRelativePosixPath(rel)) {
+        throw new Error(`Unsupported relative path in bundled skill directory: ${full}`);
+      }
+      out.push(rel);
     } else {
       throw new Error(`Unsupported entry in bundled skill directory: ${full}`);
     }
@@ -1236,7 +1264,7 @@ function matchesBundledOrLegacySkillFile(
 }
 
 function isSafeRelativePosixPath(rel: string): boolean {
-  if (!rel || rel.startsWith('/') || rel.includes('\0') || rel.includes('\\')) return false;
+  if (!rel || rel.startsWith('/') || /[\0\r\n\\]/.test(rel)) return false;
   const parts = rel.split('/');
   return parts.every((p) => p.length > 0 && p !== '.' && p !== '..');
 }
@@ -1248,7 +1276,8 @@ function parseManagedSkillManifest(markerPath: string, boundaryDir?: string): st
   const files: string[] = [];
   for (const line of raw.split(/\r?\n/)) {
     if (!line.startsWith('managed-file: ')) continue;
-    const rel = line.slice('managed-file: '.length).trim();
+    // Preserve leading/trailing spaces verbatim so valid POSIX filenames round-trip without collision.
+    const rel = line.slice('managed-file: '.length);
     if (isSafeRelativePosixPath(rel)) files.push(rel);
   }
   return files.length > 0 ? files : null;
@@ -1297,7 +1326,7 @@ function assertSkillRelativePathsPrevalidated(
       cur = join(cur, parts[i]!);
       if (!checkedDirs.has(cur)) {
         checkedDirs.add(cur);
-        assertDirectoryOrAbsent(cur, boundaryDir);
+        assertWritableDirectory(cur, boundaryDir);
       }
     }
     const targetFile = resolve(skillDir, ...parts);
@@ -1319,7 +1348,12 @@ function assertSkillDirPrevalidated(
   // Always validate the complete source bundle inventory upfront even when target skillDir does not exist yet.
   const sourceFiles = sourceDir !== undefined ? listRelativeSkillFiles(sourceDir) : [];
   assertDirectoryOrAbsent(skillDir, boundaryDir);
-  if (!pathExistsNoFollow(skillDir)) return;
+  if (!pathExistsNoFollow(skillDir)) {
+    if (sourceDir !== undefined) {
+      assertDeepestExistingAncestorWritable(dirname(skillDir), boundaryDir);
+    }
+    return;
+  }
   const markerPath = join(skillDir, MANAGED_SKILL_MARKER);
   assertReadableRegularFileOrAbsent(markerPath, boundaryDir);
   const isManaged = isPharosManagedDir(skillDir, boundaryDir);
@@ -1328,6 +1362,12 @@ function assertSkillDirPrevalidated(
       ? isManaged || containsOnlyPharosBackups(skillDir, boundaryDir)
       : isManaged;
   if (!willManage) return;
+
+  // Verify the managed skill directory itself (and parent on uninstall) permits replacement/deletion.
+  assertWritableDirectory(skillDir, boundaryDir);
+  if (sourceDir === undefined) {
+    assertWritableDirectory(dirname(skillDir), boundaryDir);
+  }
 
   const pathsToCheck = new Set<string>();
   const manifest = parseManagedSkillManifest(markerPath, boundaryDir);

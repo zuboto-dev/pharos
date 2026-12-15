@@ -7,6 +7,7 @@ import {
   extractExecutableScriptBodies,
   extractReportReferences,
   hasLiveOnclickOpenFile,
+  stripCommentsAndInertHtml,
   stripJsCommentsPreservingStrings,
 } from './connections.js';
 import {
@@ -269,32 +270,51 @@ function extractBalancedClassTexts(html: string, targetClass: string): string[] 
 }
 
 /**
- * Single-pass O(n) strip of balanced `<details>...</details>` blocks so progressive
- * disclosure appendices do not trigger prose-wall warnings.
+ * Single-pass O(n) strip of nested `<details>...</details>` blocks so progressive
+ * disclosure appendices (including nested disclosures) do not trigger prose or activity-log warnings.
  */
 function stripDetailsBlocks(html: string): string {
   const lower = html.toLowerCase();
   let out = '';
   let pos = 0;
+  let depth = 0;
   while (pos < html.length) {
-    const openIdx = lower.indexOf('<details', pos);
-    if (openIdx === -1) {
-      out += html.slice(pos);
+    const nextTag = lower.indexOf('<', pos);
+    if (nextTag === -1) {
+      if (depth === 0) out += html.slice(pos);
       break;
     }
-    const nextCh = lower[openIdx + 8];
-    if (nextCh && !/[\s/>]/.test(nextCh)) {
-      out += html.slice(pos, openIdx + 8);
-      pos = openIdx + 8;
-      continue;
+    if (depth === 0 && nextTag > pos) {
+      out += html.slice(pos, nextTag);
     }
-    const closeIdx = lower.indexOf('</details>', openIdx + 8);
-    if (closeIdx === -1) {
-      out += html.slice(pos);
-      break;
+    if (lower.startsWith('<details', nextTag)) {
+      const ch = lower[nextTag + 8];
+      if (!ch || /[\s/>]/.test(ch)) {
+        const gt = lower.indexOf('>', nextTag + 8);
+        if (gt === -1) {
+          if (depth === 0) out += html.slice(nextTag);
+          break;
+        }
+        depth += 1;
+        pos = gt + 1;
+        continue;
+      }
+    } else if (lower.startsWith('</details', nextTag)) {
+      const ch = lower[nextTag + 9];
+      if (!ch || /[\s>]/.test(ch)) {
+        const gt = lower.indexOf('>', nextTag + 9);
+        if (gt === -1) {
+          if (depth === 0) out += html.slice(nextTag);
+          break;
+        }
+        if (depth > 0) depth -= 1;
+        else out += html.slice(nextTag, gt + 1);
+        pos = gt + 1;
+        continue;
+      }
     }
-    out += html.slice(pos, openIdx);
-    pos = closeIdx + 10;
+    if (depth === 0) out += '<';
+    pos = nextTag + 1;
   }
   return out;
 }
@@ -971,37 +991,74 @@ export function lintVisualReportHtml(
   }
 
   // 17. Activity-log / work-diary framing instead of a reader-first executive brief
-  const ACTIVITY_LOG_HEADLINE_RE =
-    /^(?:summary of (?:work|changes|tasks|what (?:i|we) did)|work (?:completed|done|summary|log)|what (?:i|we) (?:did|built|changed|fixed|shipped|accomplished)|session (?:summary|recap|log|notes)|tasks? (?:completed|finished|done)|progress log|activity (?:log|summary|report)|changelog|daily log)\b/i;
+  const EXPLICIT_ACTIVITY_HEADLINE_RE =
+    /^(?:summary of (?:work|changes|tasks|what (?:i|we) did)|work (?:completed|done|summary|log)|what (?:i|we) (?:did|built|changed|fixed|shipped|accomplished)|session (?:summary|recap|log|notes)|tasks? (?:completed|finished|done))\b/i;
+  const STANDALONE_LOG_HEADLINE_RE =
+    /^(?:progress log|activity (?:log|summary|report)|changelog|daily log)(?:\s*$|(?:\s*[:\u2014\u2013\-(]|\s+(?:for|of)\b|\s+\d))/i;
   const ACTIVITY_LOG_SECTION_RE =
     /^(?:\d+[.)\s-]*)?(?:what (?:i|we) (?:did|changed|built|fixed|updated|shipped)|work (?:completed|done|performed)|changes? made|files? (?:changed|modified|edited|updated|created|touched)|actions? taken|commands? run|tests? run|verification log|summary of (?:work|changes)|session (?:notes|recap)|completed tasks?)\b/i;
   const FIRST_PERSON_LOG_LINE_RE =
     /^(?:i|we)\s+(?:updated|edited|modified|created|added|removed|fixed|refactored|ran|executed|checked|inspected|verified|committed|pushed|merged|deployed|implemented|wired|wrote|changed|replaced|cleaned|touched|installed)\b/i;
 
+  const isActivityHeadline = (txt: string): boolean =>
+    EXPLICIT_ACTIVITY_HEADLINE_RE.test(txt) || STANDALONE_LOG_HEADLINE_RE.test(txt);
+
   const h1TextForLog = h1Match ? stripTagsToPlain(h1Match[1]!) : '';
   const takeawayTextForLog = (meta?.takeaway ?? '').trim();
   const hasActivityHeadline =
-    ACTIVITY_LOG_HEADLINE_RE.test(h1TextForLog) || ACTIVITY_LOG_HEADLINE_RE.test(takeawayTextForLog);
+    isActivityHeadline(h1TextForLog) || isActivityHeadline(takeawayTextForLog);
 
-  const sectionLabelsForLog = new Set<string>();
-  for (const m of bodyWithoutDetails.matchAll(/\bdata-section\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+  // Exclude HTML comments, inert <template>/<pre>/<code>, and nested <details> appendices cleanly
+  const activityBody = stripDetailsBlocks(stripCommentsAndInertHtml(body));
+
+  // Count logical sections once: data-section takes precedence over <h2> (matching Pharos outline semantics)
+  const dataSectionValues: string[] = [];
+  for (const m of activityBody.matchAll(/\bdata-section\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
     const val = (m[1] ?? m[2] ?? '').trim();
-    if (val) sectionLabelsForLog.add(val.toLowerCase());
+    if (val) dataSectionValues.push(val);
   }
-  for (const m of bodyWithoutDetails.matchAll(/<h2\b[^>]*>([\s\S]*?)<\/h2>/gi)) {
-    const val = stripTagsToPlain(m[1]!).replace(/^\d+\s+/, '').trim();
-    if (val) sectionLabelsForLog.add(val.toLowerCase());
+  const logicalSectionTitles: string[] = [];
+  if (dataSectionValues.length > 0) {
+    logicalSectionTitles.push(...dataSectionValues);
+  } else {
+    const h2OpenRe = /<h2\b[^>]*>/gi;
+    const h2EndRe = /<\/h2>|<(?:h[1-6]|section|div|p|ul|ol|table|main|body)\b/gi;
+    let hm: RegExpExecArray | null;
+    while ((hm = h2OpenRe.exec(activityBody)) !== null) {
+      const start = hm.index + hm[0].length;
+      h2EndRe.lastIndex = start;
+      const stop = h2EndRe.exec(activityBody);
+      const end = stop ? stop.index : activityBody.length;
+      const val = stripTagsToPlain(activityBody.slice(start, end))
+        .replace(/^\d+\s+/, '')
+        .trim();
+      if (val) logicalSectionTitles.push(val);
+      if (end > h2OpenRe.lastIndex) h2OpenRe.lastIndex = end;
+    }
   }
   let activitySectionCount = 0;
-  for (const label of sectionLabelsForLog) {
+  for (const label of logicalSectionTitles) {
     if (ACTIVITY_LOG_SECTION_RE.test(label)) activitySectionCount += 1;
   }
 
+  // Linear O(n) forward-only scanner over <p> and <li> blocks (supports omitted </p> / </li>)
   let firstPersonLogLines = 0;
-  for (const m of bodyWithoutDetails.matchAll(/<(?:p|li)\b[^>]*>([\s\S]*?)<\/(?:p|li)>/gi)) {
-    const plain = stripTagsToPlain(m[1]!);
-    if (plain.length >= 16 && FIRST_PERSON_LOG_LINE_RE.test(plain)) {
-      firstPersonLogLines += 1;
+  if (!hasActivityHeadline && activitySectionCount < 2) {
+    const blockOpenRe = /<(p|li)\b[^>]*>/gi;
+    const blockEndRe =
+      /<\/(?:p|li|ul|ol|div|section|article|main|body|details|aside|blockquote|td|th)>|<(?:p|li|ul|ol|div|section|article|aside|header|footer|main|nav|table|svg|dl|figure|details|h[1-6])\b/gi;
+    let bm: RegExpExecArray | null;
+    while ((bm = blockOpenRe.exec(activityBody)) !== null) {
+      const start = bm.index + bm[0].length;
+      blockEndRe.lastIndex = start;
+      const stop = blockEndRe.exec(activityBody);
+      const end = stop ? stop.index : activityBody.length;
+      const plain = stripTagsToPlain(activityBody.slice(start, end));
+      if (plain.length >= 16 && FIRST_PERSON_LOG_LINE_RE.test(plain)) {
+        firstPersonLogLines += 1;
+        if (firstPersonLogLines >= 4) break;
+      }
+      if (end > blockOpenRe.lastIndex) blockOpenRe.lastIndex = end;
     }
   }
 
@@ -2076,6 +2133,11 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
         }
         return null;
       }
+      function domDepth(el){
+        var d = 0;
+        for (var cur = el; cur && cur.parentElement; cur = cur.parentElement) d++;
+        return d;
+      }
       var candidates = [];
       function addWrap(el){
         if (!el || el.nodeType !== 1) return;
@@ -2100,12 +2162,15 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
           addWrap(sw);
         }
       }
+      // Process innermost candidate wrappers first so outer .video-wrap containers never steal or double-bind controls
+      candidates.sort(function(a, b){ return domDepth(b) - domDepth(a); });
 
       for (var ci = 0; ci < candidates.length; ci++) {
         (function(wrap){
           var frame = wrap.querySelector('[data-pharos-player-slot="stage"]') || wrap.querySelector('[id$="_frame"]') || findFirstBySuffix(wrap, '-frame');
           var ctrl = wrap.querySelector('[data-pharos-player-slot="controls"]') || findFirstBySuffix(wrap, '-ctrl');
           if (!frame || !ctrl) return;
+          if (!wrap.__pharosImpulseSkinned && (ctrl.__pharosImpulseCtrlSkinned || frame.__pharosImpulseFrameSkinned)) return;
           var tb = wrap.querySelector('[data-pharos-player-slot="toolbar"]') || findFirstBySuffix(wrap, '-tb');
           var scenes = wrap.querySelector('[data-pharos-player-slot="chapters"]') || wrap.querySelector('[id$="_scenes"]') || findFirstBySuffix(wrap, '-scenes');
           var meta = wrap.querySelector('[data-pharos-player-slot="meta"]') || findFirstBySuffix(wrap, '-meta');
@@ -2125,27 +2190,45 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
               var btns = scenes.querySelectorAll('button');
               if (btns.length >= 6) scenes.setAttribute('data-pharos-pl-cols', '2');
               else scenes.removeAttribute('data-pharos-pl-cols');
+              var usesActiveClass = false;
+              for (var ai = 0; ai < btns.length; ai++) {
+                if (btns[ai].classList && btns[ai].classList.contains('active')) {
+                  usesActiveClass = true;
+                  break;
+                }
+              }
               for (var i = 0; i < btns.length; i++) {
                 var btn = btns[i];
+                var numStr = String(i + 1);
+                var paddedNum = numStr.length < 2 ? '0' + numStr : numStr;
                 btn.setAttribute('data-pharos-player-slot', 'chapter');
-                if (btn.classList && btn.classList.contains('active')) btn.setAttribute('aria-current', 'step');
-                else btn.removeAttribute('aria-current');
-                if (btn.getAttribute('data-pharos-ch-formatted') === '1') continue;
+                if (usesActiveClass) {
+                  if (btn.classList && btn.classList.contains('active')) btn.setAttribute('aria-current', 'step');
+                  else btn.removeAttribute('aria-current');
+                }
+                var existingIdx = btn.querySelector('.pharos-pl-ch-idx');
+                var existingLab = btn.querySelector('.pharos-pl-ch-lab');
+                if (btn.getAttribute('data-pharos-ch-formatted') === '1' && existingIdx && existingLab) {
+                  if (existingIdx.textContent !== paddedNum) existingIdx.textContent = paddedNum;
+                  continue;
+                }
                 var raw = String(btn.textContent || '').replace(/\\s+/g, ' ').trim();
-                var layoutMatch = /\\s*\\[([A-Za-z0-9_-]{2,40})\\]\\s*$/.exec(raw);
+                var layoutMatch = /\\s*\\[([a-z][a-z0-9]*(?:-[a-z0-9]+)+|chambers)\\]\\s*$/.exec(raw);
                 var title = raw;
                 if (layoutMatch) {
                   btn.setAttribute('data-pharos-layout', layoutMatch[1]);
                   title = raw.slice(0, layoutMatch.index).trim();
                 }
-                title = title.replace(/^(?:0?\\d{1,2})\\s*(?:[.)\\u00b7:\\u2013\\u2014-])\\s+/, '').trim();
+                var leadNumMatch = /^(0?\\d{1,2})\\s*(?:[.)\\u00b7:\\u2013\\u2014-])\\s+/.exec(title);
+                if (leadNumMatch && Number(leadNumMatch[1]) === i + 1) {
+                  title = title.slice(leadNumMatch[0].length).trim();
+                }
                 if (!title) title = 'Scene ' + (i + 1);
                 btn.setAttribute('title', title);
                 while (btn.firstChild) btn.removeChild(btn.firstChild);
-                var numStr = String(i + 1);
                 var idxSpan = document.createElement('span');
                 idxSpan.className = 'pharos-pl-ch-idx';
-                idxSpan.textContent = numStr.length < 2 ? '0' + numStr : numStr;
+                idxSpan.textContent = paddedNum;
                 var labSpan = document.createElement('span');
                 labSpan.className = 'pharos-pl-ch-lab';
                 labSpan.textContent = title;
@@ -2163,6 +2246,8 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
             return;
           }
           wrap.__pharosImpulseSkinned = true;
+          ctrl.__pharosImpulseCtrlSkinned = true;
+          frame.__pharosImpulseFrameSkinned = true;
           wrap.setAttribute('data-pharos-player-skinned', '1');
           frame.setAttribute('data-pharos-player-slot', 'stage');
           ctrl.setAttribute('data-pharos-player-slot', 'controls');
@@ -2221,6 +2306,10 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
             } catch (e) {}
           }
 
+          function stopSpaceBubble(ev){
+            if (ev && (ev.code === 'Space' || ev.key === ' ')) ev.stopPropagation();
+          }
+
           if (tb || meta) {
             var drawer = wrap.querySelector('[data-pharos-player-slot="drawer"]');
             if (!drawer) {
@@ -2232,6 +2321,7 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
             }
             if (tb && tb.parentNode !== drawer) drawer.appendChild(tb);
             if (meta && meta.parentNode !== drawer) drawer.appendChild(meta);
+            drawer.addEventListener('keydown', stopSpaceBubble);
             var optBtn = ctrl.querySelector('[data-pharos-player-slot="options"]');
             if (!optBtn) {
               optBtn = document.createElement('button');
@@ -2242,11 +2332,15 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
               optBtn.textContent = 'Options';
               ctrl.appendChild(optBtn);
             }
-            optBtn.addEventListener('click', function(){
-              drawer.hidden = !drawer.hidden;
-              optBtn.setAttribute('aria-expanded', drawer.hidden ? 'false' : 'true');
-              if (typeof scheduleLayout === 'function') scheduleLayout(40, true);
-            });
+            if (!optBtn.__pharosOptionsBound) {
+              optBtn.__pharosOptionsBound = true;
+              optBtn.addEventListener('keydown', stopSpaceBubble);
+              optBtn.addEventListener('click', function(){
+                drawer.hidden = !drawer.hidden;
+                optBtn.setAttribute('aria-expanded', drawer.hidden ? 'false' : 'true');
+                if (typeof scheduleLayout === 'function') scheduleLayout(40, true);
+              });
+            }
           }
 
           formatChapters();
@@ -2260,9 +2354,10 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
       }
     })();
 
-    // 3. Compact, single-line-aligned reference & citation strips (auto-retrofits button-only rows without altering prose)
+    // 3. Compact, single-line-aligned reference & citation strips (auto-retrofits button-only rows without altering prose or hidden containers)
     (function enhanceCitationRows(){
       if (!document.querySelectorAll) return;
+      var INTERACTIVE_DESC_SEL = 'button,a,input,select,textarea,summary,label,[role],[tabindex],[contenteditable],[data-file-id],[data-item-id],[data-tip],[data-explain]';
       var explicitRefs = document.querySelectorAll('.refs > button[data-file-id], .refs > button[data-item-id]');
       for (var ri = 0; ri < explicitRefs.length; ri++) {
         var rb = explicitRefs[ri];
@@ -2275,6 +2370,7 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
       for (var pi = 0; pi < blocks.length; pi++) {
         var el = blocks[pi];
         if (!el || el.getAttribute('data-pharos-ref-row') === '1') continue;
+        if (el.hidden || (el.style && el.style.display === 'none')) continue;
         if (el.classList && el.classList.contains('refs')) continue;
         if (el.closest && el.closest('[data-pharos-player-skinned],.pharos-mo,.video-brief,table,pre,code')) continue;
         var directBtns = [];
@@ -2293,11 +2389,16 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
             } else if (
               !seenBtn &&
               labelCount === 0 &&
-              (tag === 'SPAN' || tag === 'STRONG' || tag === 'B' || tag === 'EM' || tag === 'LABEL') &&
-              !n.querySelector('button,[data-file-id],[data-item-id]')
+              (tag === 'SPAN' || tag === 'STRONG' || tag === 'B' || tag === 'EM') &&
+              !n.hasAttribute('role') &&
+              !n.hasAttribute('tabindex') &&
+              !n.hasAttribute('contenteditable') &&
+              !n.hasAttribute('data-tip') &&
+              !n.hasAttribute('data-explain') &&
+              !n.querySelector(INTERACTIVE_DESC_SEL)
             ) {
               var lt = String(n.textContent || '').replace(/\\s+/g, ' ').trim();
-              if (lt && lt.length <= 24) {
+              if (lt && lt.length <= 20 && !/[.!?]$/.test(lt)) {
                 labelCount++;
                 labelNode = n;
               } else {
@@ -2312,7 +2413,7 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
             var txt = String(n.nodeValue || '').trim();
             if (!txt) continue;
             if (/^[\\u00b7\\u2022,|/;:-]+$/.test(txt)) continue;
-            if (!seenBtn && labelCount === 0 && txt.length <= 24 && /:$/.test(txt)) {
+            if (!seenBtn && labelCount === 0 && txt.length <= 20 && /:$/.test(txt)) {
               labelCount++;
               continue;
             }
@@ -3507,16 +3608,33 @@ const PHAROS_BRIDGE_SCRIPT = `<script ${PHAROS_BRIDGE_MARKER}>
       sendSections();
     }, typeof delay === 'number' ? delay : 80);
   }
+  var userLayoutTimer = null;
+  var layoutQueuedAt = 0;
   function sendLayout(userAction){
     sendHeight(userAction);
     scheduleSections(80);
   }
   function scheduleLayout(delay, userAction){
+    var ms = typeof delay === 'number' ? delay : 40;
+    if (userAction === true) {
+      if (userLayoutTimer) clearTimeout(userLayoutTimer);
+      userLayoutTimer = setTimeout(function(){
+        userLayoutTimer = null;
+        sendLayout(true);
+      }, ms);
+      return;
+    }
+    var now = Date.now();
+    if (layoutTimer && layoutQueuedAt && (now - layoutQueuedAt) >= 250) {
+      return;
+    }
     if (layoutTimer) clearTimeout(layoutTimer);
+    if (!layoutQueuedAt) layoutQueuedAt = now;
     layoutTimer = setTimeout(function(){
       layoutTimer = null;
-      sendLayout(userAction);
-    }, typeof delay === 'number' ? delay : 40);
+      layoutQueuedAt = 0;
+      sendLayout(false);
+    }, ms);
   }
   function postExplain(term){
     if (typeof term !== 'string') return;
@@ -4499,16 +4617,27 @@ ${doc}
       doc = `${doc}\n${PHAROS_BRIDGE_SCRIPT}`;
     }
   } else if (
-    !PHAROS_MEDIA_RUNTIME_TAG_RE.test(doc) &&
-    (hasDeclarativeMotions(doc) || /\bclass\s*=\s*["'][^"']*\bvideo-brief\b/i.test(doc))
+    PHAROS_MEDIA_RUNTIME_TAG_RE.test(doc) ||
+    hasDeclarativeMotions(doc) ||
+    /\bclass\s*=\s*["'][^"']*\bvideo-brief\b/i.test(doc) ||
+    /\bdata-pharos-(?:impulse|player)\b/i.test(doc) ||
+    /\bdata-(?:file|item)-id\s*=/i.test(doc) ||
+    (/\bid\s*=\s*["'][^"']*_wrap["']/i.test(doc) && /\bid\s*=\s*["'][^"']*_stage["']/i.test(doc))
   ) {
-    // Reports carrying a custom bridge still need the lightweight media/motion runtime so
-    // compiled <figure data-pharos-motion> players and .video-brief [data-seek] buttons stay active.
-    const { lastBodyClose } = analyzeHtmlDocumentStructure(doc);
-    if (lastBodyClose) {
-      doc = `${doc.slice(0, lastBodyClose.start)}${PHAROS_STANDALONE_MEDIA_RUNTIME_SCRIPT}\n${doc.slice(lastBodyClose.start)}`;
+    // Reports carrying a custom bridge still need the lightweight media/motion/player/citation runtime
+    // (refreshed cleanly if an older standalone runtime was previously saved with the report).
+    if (PHAROS_MEDIA_RUNTIME_TAG_RE.test(doc)) {
+      doc = doc.replace(
+        /<script\b[^>]*\bdata-pharos-media-runtime\s*=\s*["']?1["']?[^>]*>[\s\S]*?<\/script>/i,
+        () => PHAROS_STANDALONE_MEDIA_RUNTIME_SCRIPT,
+      );
     } else {
-      doc = `${doc}\n${PHAROS_STANDALONE_MEDIA_RUNTIME_SCRIPT}`;
+      const { lastBodyClose } = analyzeHtmlDocumentStructure(doc);
+      if (lastBodyClose) {
+        doc = `${doc.slice(0, lastBodyClose.start)}${PHAROS_STANDALONE_MEDIA_RUNTIME_SCRIPT}\n${doc.slice(lastBodyClose.start)}`;
+      } else {
+        doc = `${doc}\n${PHAROS_STANDALONE_MEDIA_RUNTIME_SCRIPT}`;
+      }
     }
   }
 
@@ -4642,7 +4771,7 @@ export const PHAROS_EDITORIAL_BASE = `<style ${PHAROS_EDITORIAL_BASE_MARKER}>
 :where(.pharos-editorial button[data-file-id]:focus-visible,.pharos-editorial button[data-item-id]:focus-visible){outline:2px solid var(--accent);outline-offset:1px}
 :where(.pharos-editorial .refs){display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:10px 0 14px;padding-top:8px;border-top:1px solid var(--rule)}
 :where(.pharos-editorial .refs-label){font-size:12px;font-weight:600;color:var(--faint);margin-right:2px;white-space:nowrap}
-:where(.pharos-editorial .refs>button[data-file-id],.pharos-editorial .refs>button[data-item-id]){margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+:where(.pharos-editorial .refs>button[data-file-id],.pharos-editorial .refs>button[data-item-id]){display:inline-block;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 :where(.pharos-editorial .video-brief){margin:18px 0 12px;border:1px solid var(--rule-strong);border-radius:2px;background:transparent;overflow:hidden}
 :where(.pharos-editorial .video-brief video,.pharos-editorial .video-brief audio){display:block;width:100%;background:#111111}
 :where(.pharos-editorial .video-brief video){aspect-ratio:16/9;max-height:540px}
@@ -4703,21 +4832,21 @@ details[data-pharos-change-inside="1"]>summary{border-left:2px solid var(--ph-ch
 .pharos-change-badge{display:inline-flex;align-items:center;vertical-align:middle;margin-left:8px;padding:1px 6px;font-family:"Helvetica Neue",Helvetica,Inter,"Segoe UI",Roboto,Arial,system-ui,sans-serif;font-size:11px;font-weight:600;line-height:1.45;letter-spacing:0;border-radius:2px;white-space:nowrap}
 .pharos-change-badge-added{background:var(--ph-chg-badge-bg);color:var(--ph-chg-badge-fg);border:1px solid var(--ph-chg-badge-bg)}
 .pharos-change-badge-modified{background:var(--ph-chg-badge-mod-bg);color:var(--ph-chg-badge-mod-fg);border:1px solid var(--ph-chg-badge-mod-border)}
-[data-pharos-ref-row="1"]{display:flex!important;flex-wrap:wrap;align-items:center;gap:6px;margin:8px 0 12px}
+[data-pharos-ref-row="1"]{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:8px 0 12px}
 [data-pharos-ref-row="1"]>[data-pharos-ref-label="1"]{font-size:12px;font-weight:600;color:var(--ph-pl-faint);margin-right:2px;white-space:nowrap}
-[data-pharos-ref-row="1"]>button[data-file-id],[data-pharos-ref-row="1"]>button[data-item-id]{margin:0!important;max-width:100%;white-space:nowrap!important;overflow:hidden;text-overflow:ellipsis;text-align:left;vertical-align:middle}
-body [data-pharos-player-skinned="1"]{margin:18px 0 12px;border:1px solid var(--ph-pl-border);border-radius:2px;background:var(--ph-pl-bg);overflow:hidden;outline:none;font-family:"Helvetica Neue",Helvetica,Inter,"Segoe UI",Roboto,Arial,system-ui,sans-serif;color:var(--ph-pl-ink)}
+[data-pharos-ref-row="1"]>button[data-file-id],[data-pharos-ref-row="1"]>button[data-item-id]{display:inline-block;margin:0!important;max-width:100%;white-space:nowrap!important;overflow:hidden;text-overflow:ellipsis;text-align:left;vertical-align:middle}
+body [data-pharos-player-skinned="1"]{margin:18px 0 12px;border:1px solid var(--ph-pl-border);border-radius:2px;background:var(--ph-pl-bg);overflow:hidden;outline:none;container-type:inline-size;font-family:"Helvetica Neue",Helvetica,Inter,"Segoe UI",Roboto,Arial,system-ui,sans-serif;color:var(--ph-pl-ink)}
 body [data-pharos-player-skinned="1"]:focus-visible{box-shadow:inset 0 0 0 2px var(--ph-pl-accent)}
 body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"]{margin:0 auto;border:0;border-radius:0}
 body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"]:not(.desktop){border-left:1px solid var(--ph-pl-rule);border-right:1px solid var(--ph-pl-rule)}
 body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"] [data-pharos-player-slot="hud"]{display:none}
 body [data-pharos-player-skinned="1"][data-pharos-player-xray="1"] [data-pharos-player-slot="stage"] [data-pharos-player-slot="hud"]{display:block}
-body [data-pharos-player-skinned="1"] [data-pharos-player-slot="controls"]{display:flex;align-items:center;flex-wrap:nowrap;gap:8px;margin:0;padding:8px 14px;border:0;border-top:1px solid var(--ph-pl-rule);border-radius:0;background:var(--ph-pl-surface)}
+body [data-pharos-player-skinned="1"] [data-pharos-player-slot="controls"]{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;margin:0;padding:8px 14px;border:0;border-top:1px solid var(--ph-pl-rule);border-radius:0;background:var(--ph-pl-surface)}
 body [data-pharos-player-skinned="1"] [data-pharos-player-slot="controls"] [data-pharos-player-slot="play"]{order:1;appearance:none;display:inline-flex;align-items:center;justify-content:center;height:28px;min-width:64px;padding:0 12px;font-family:inherit;font-size:12px;font-weight:600;line-height:1;color:var(--ph-pl-bg);background:var(--ph-pl-ink);border:1px solid var(--ph-pl-ink);border-radius:2px;cursor:pointer;transition:opacity .12s ease,background-color .12s ease,color .12s ease}
 body [data-pharos-player-skinned="1"] [data-pharos-player-slot="controls"] [data-pharos-player-slot="play"]:hover{opacity:.88}
 body [data-pharos-player-skinned="1"] [data-pharos-player-slot="controls"] [data-pharos-player-slot="play"][data-pharos-playing="1"]{color:var(--ph-pl-ink);background:var(--ph-pl-bg);border-color:var(--ph-pl-ink)}
 body [data-pharos-player-skinned="1"] [data-pharos-player-slot="controls"] [data-pharos-player-slot="play"]:focus-visible{outline:2px solid var(--ph-pl-accent);outline-offset:1px}
-body [data-pharos-player-skinned="1"] [data-pharos-player-slot="controls"] [data-pharos-player-slot="scrub"]{order:2;-webkit-appearance:none;appearance:none;flex:1;min-width:110px;height:20px;margin:0;background:none;cursor:pointer;accent-color:var(--ph-pl-ink)}
+body [data-pharos-player-skinned="1"] [data-pharos-player-slot="controls"] [data-pharos-player-slot="scrub"]{order:2;-webkit-appearance:none;appearance:none;flex:1 1 80px;min-width:80px;height:20px;margin:0;background:none;cursor:pointer;accent-color:var(--ph-pl-ink)}
 body [data-pharos-player-skinned="1"] [data-pharos-player-slot="controls"] [data-pharos-player-slot="scrub"]::-webkit-slider-runnable-track{height:2px;background:var(--ph-pl-border);border-radius:0}
 body [data-pharos-player-skinned="1"] [data-pharos-player-slot="controls"] [data-pharos-player-slot="scrub"]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:10px;height:10px;margin-top:-4px;border-radius:1px;border:0;background:var(--ph-pl-ink);transition:background-color .12s ease}
 body [data-pharos-player-skinned="1"] [data-pharos-player-slot="controls"] [data-pharos-player-slot="scrub"]:hover::-webkit-slider-thumb,body [data-pharos-player-skinned="1"] [data-pharos-player-slot="controls"] [data-pharos-player-slot="scrub"]:focus-visible::-webkit-slider-thumb{background:var(--ph-pl-accent)}
@@ -4751,8 +4880,13 @@ body [data-pharos-player-skinned="1"] [data-pharos-player-slot="chapters"] [data
 body [data-pharos-player-skinned="1"] .pharos-pl-ch-idx{font-size:11.5px;font-weight:600;color:var(--ph-pl-faint);font-variant-numeric:tabular-nums}
 body [data-pharos-player-skinned="1"] [data-pharos-player-slot="chapter"].active .pharos-pl-ch-idx,body [data-pharos-player-skinned="1"] [data-pharos-player-slot="chapter"][aria-current="step"] .pharos-pl-ch-idx{color:var(--ph-pl-accent)}
 body [data-pharos-player-skinned="1"] .pharos-pl-ch-lab{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@container (max-width:560px){
+  body [data-pharos-player-skinned="1"] [data-pharos-player-slot="chapters"][data-pharos-pl-cols="2"]{grid-template-columns:minmax(0,1fr)}
+  body [data-pharos-player-skinned="1"] [data-pharos-player-slot="chapters"][data-pharos-pl-cols="2"] [data-pharos-player-slot="chapter"]:nth-child(even){border-left:0}
+  body [data-pharos-player-skinned="1"] [data-pharos-player-slot="chapters"][data-pharos-pl-cols="2"] [data-pharos-player-slot="chapter"]:nth-child(odd):nth-last-child(2){border-bottom:1px solid var(--ph-pl-rule)}
+}
 @media (max-width:640px){
-  body [data-pharos-player-skinned="1"] [data-pharos-player-slot="controls"]{flex-wrap:wrap;gap:6px;padding:8px 12px}
+  body [data-pharos-player-skinned="1"] [data-pharos-player-slot="controls"]{padding:8px 12px}
   body [data-pharos-player-skinned="1"] [data-pharos-player-slot="chapters"][data-pharos-pl-cols="2"]{grid-template-columns:minmax(0,1fr)}
   body [data-pharos-player-skinned="1"] [data-pharos-player-slot="chapters"][data-pharos-pl-cols="2"] [data-pharos-player-slot="chapter"]:nth-child(even){border-left:0}
   body [data-pharos-player-skinned="1"] [data-pharos-player-slot="chapters"][data-pharos-pl-cols="2"] [data-pharos-player-slot="chapter"]:nth-child(odd):nth-last-child(2){border-bottom:1px solid var(--ph-pl-rule)}

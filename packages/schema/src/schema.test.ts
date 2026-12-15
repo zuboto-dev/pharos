@@ -1794,6 +1794,60 @@ describe('@pharos/schema', () => {
       { takeaway: 'Embedded video players now share one calm Swiss frame and hairline chapter index.' },
     );
     expect(executiveBrief.warnings).toEqual([]);
+
+    // 5. Codex R1 regression checks:
+    // - Omitted </li> tags still caught linearly
+    const unclosedListLog = lintVisualReportHtml(
+      `<main class="page pharos-editorial">
+        <h1>Update</h1>
+        <div class="kpis"><div class="kpi"><div class="val">1</div><div class="lab">Item</div></div></div>
+        <ul>
+          <li>I updated the report player stylesheets for dark mode.
+          <li>I edited the bridge script to collapse options cleanly.
+          <li>I added unit tests for the new reference strips.
+          <li>I ran the build and verified all tests pass cleanly.
+        </ul>
+      </main>`,
+      { takeaway: 'Player styling updated cleanly.' },
+    );
+    expect(unclosedListLog.warnings.some((w) => /activity log/i.test(w))).toBe(true);
+
+    // - Single <section data-section="Verification log"><h2>1. Verification log</h2></section> must count ONCE (0 warnings)
+    // - Genuine executive headlines starting with "Activity log exports..." or "Changelog alerts..." must NOT false-positive
+    // - Nested <details> blocks containing first-person notes must stay fully excluded
+    const genuineConclusion = lintVisualReportHtml(
+      `<main class="page pharos-editorial">
+        <h1>Activity log exports now include failed sign-ins</h1>
+        <p class="lead">Security teams can audit failed login attempts directly from weekly exports.</p>
+        <div class="kpis"><div class="kpi"><div class="val">100%</div><div class="lab">Auth events captured</div></div></div>
+        <section class="sec" data-section="Verification log">
+          <h2>1. Verification log</h2>
+          <p>Export integrity verified against 12,000 synthetic auth events.</p>
+          <details>
+            <summary>Outer appendix</summary>
+            <details><summary>Inner notes</summary><p>Nested detail.</p></details>
+            <ul>
+              <li>I updated the export formatter for failed sign-in rows.</li>
+              <li>I edited the CSV writer to preserve timezone offsets.</li>
+              <li>I added fixture coverage for malformed headers.</li>
+              <li>I ran the full verification suite after rebasing.</li>
+            </ul>
+          </details>
+        </section>
+      </main>`,
+      { takeaway: 'Changelog alerts reduce missed upgrades by 40% across active workspaces.' },
+    );
+    expect(genuineConclusion.warnings).toEqual([]);
+
+    // - Custom-bridge Impulse & citation reports still receive standalone media runtime (and refresh stale ones)
+    const customBridgeImpulse = `<!doctype html><html><body><main class="page pharos-editorial">
+      <div data-pharos-impulse="1"><div id="x_wrap"><div id="x_frame"></div></div></div>
+      <script>window.parent.postMessage({type:'pharos:open-file'},'*');window.parent.postMessage({type:'pharos:height',height:300},'*');</script>
+      <script data-pharos-media-runtime="1">/* stale */</script>
+    </main></body></html>`;
+    const normalizedCustom = normalizeVisualReportHtml(customBridgeImpulse, 'Custom Impulse');
+    expect(normalizedCustom).toContain('enhanceImpulsePlayers');
+    expect(normalizedCustom).not.toContain('/* stale */');
   });
 
   it('includes Swiss player skin and compact reference strip rules in frame and editorial styles', () => {

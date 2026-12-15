@@ -576,6 +576,7 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
       css: [
         '.impv14dm-wrap { margin: 14px 0; }',
         '.impv14dm-vbadge { font-size: 0.72rem; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; padding: 3px 8px; }',
+        '.impv14dm-vbadge.hot, .impv14dm-kcap.doom { text-transform: uppercase; letter-spacing: 0.02em; }',
       ].join('\n'),
       markup:
         '<div id="impv14dm_wrap" class="impv14dm-wrap"><div class="impv14dm-tb"><span class="impv14dm-vbadge">Vibe: doomscroll</span></div><div id="impv14dm_frame" class="impv14dm-frame desktop"><div id="impv14dm_stage"></div></div></div>',
@@ -587,9 +588,10 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
       sectionTitle: 'Interactive Explainer',
     });
     expect(wrapped.css).not.toMatch(/letter-spacing\s*:\s*0\.06em/i);
-    expect(wrapped.css).not.toMatch(/text-transform\s*:\s*uppercase/i);
     expect(wrapped.css).toContain('letter-spacing:0');
     expect(wrapped.css).toContain('text-transform:none');
+    // Grouped non-badge caption selector (.impv14dm-kcap.doom) keeps its own uppercase styling intact!
+    expect(wrapped.css).toMatch(/\.impv14dm-kcap\.doom\s*\{[^}]*text-transform:\s*uppercase/i);
 
     const fullReport = wrapImpulseEmbedAsReport(v14Payload, {
       title: 'KV-Cache memory wall explained in 72 seconds',

@@ -465,6 +465,7 @@ describe('Library video poster thumbnails and declarative motion previews', () =
     const sampleHtml = `<!doctype html><html><body><main class="page pharos-editorial">
       <h1>Impulse &amp; Citation Test</h1>
       <section class="sec" data-section="Explainer" data-pharos-impulse="1">
+        <div class="outer-video-wrap">
         <div class="impv14dm-wrap" id="impv14dm_wrap" tabindex="0">
           <div class="impv14dm-tb">
             <button type="button" class="impv14dm-btn" data-impv14dm-vp="auto">Auto</button>
@@ -487,6 +488,7 @@ describe('Library video poster thumbnails and declarative motion previews', () =
           <div class="impv14dm-scenes" id="impv14dm_scenes"></div>
           <div class="impv14dm-meta">Impulse v1.4.0 · Leaks: 0/12</div>
         </div>
+        </div>
       </section>
       <p id="ref-only">
         <button type="button" data-file-id="f1">Pharos Cloud Terms of Service (Draft).md</button>
@@ -498,6 +500,15 @@ describe('Library video poster thumbnails and declarative motion previews', () =
         <button type="button" data-file-id="f1">Terms.md</button>
         <button type="button" data-item-id="itm_1">Launch Gate</button>
       </p>
+      <div id="ref-hidden" style="display:none">
+        <button type="button" data-file-id="f1">Hidden A</button>
+        <button type="button" data-file-id="f2">Hidden B</button>
+      </div>
+      <div id="ref-checkbox-label">
+        <label><input type="checkbox" /> Compare</label>
+        <button type="button" data-file-id="f1">A.md</button>
+        <button type="button" data-file-id="f2">B.md</button>
+      </div>
       <p id="prose-inline">
         Compare <button type="button" data-file-id="f1">Terms.md</button> with <button type="button" data-file-id="f2">Privacy.md</button> before signing.
       </p>
@@ -521,8 +532,8 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       const rawLabels = [
         '1. Memory Wall [editorial-poster]',
         '02 · 128K Context Growth [depth-cutaway]',
-        'PagedAttention Blocks [canvas-sim]',
-        '4: Before vs After [before-after]',
+        '10 – 20 ms latency [canvas-sim]',
+        'Revenue [USD]',
         '5) Throughput Gain [spatial-atlas]',
       ];
       rawLabels.forEach((lbl, idx) => {
@@ -537,6 +548,16 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       playBtn.onclick = () => {
         playBtn.textContent = playBtn.textContent === 'Play' ? 'Pause' : 'Play';
       };
+      // Real Impulse wrapper keyboard listener (intercepts Space unless stopped by Options/drawer controls)
+      let wrapSpaceCount = 0;
+      const wrapEl = host.querySelector('#impv14dm_wrap') as HTMLElement;
+      wrapEl.addEventListener('keydown', (ev) => {
+        if (ev.code === 'Space') {
+          ev.preventDefault();
+          wrapSpaceCount += 1;
+          playBtn.click();
+        }
+      });
 
       // Reset bridge guard in shared JSDOM window before executing
       delete (window as unknown as Record<string, unknown>).__pharosBridgeReady;
@@ -544,6 +565,8 @@ describe('Library video poster thumbnails and declarative motion previews', () =
 
       const wrap = host.querySelector('#impv14dm_wrap') as HTMLElement;
       expect(wrap.getAttribute('data-pharos-player-skinned')).toBe('1');
+      // Outer .outer-video-wrap must NOT be skinned or double-bind Options
+      expect(host.querySelector('.outer-video-wrap')?.hasAttribute('data-pharos-player-skinned')).toBe(false);
       expect(wrap.querySelector('[data-pharos-player-slot="stage"]')?.id).toBe('impv14dm_frame');
       expect(wrap.querySelector('[data-pharos-player-slot="hud"]')?.id).toBe('impv14dm_hud');
 
@@ -558,6 +581,9 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       const optBtn = wrap.querySelector('[data-pharos-player-slot="options"]') as HTMLButtonElement;
       expect(optBtn).toBeTruthy();
       expect(optBtn.getAttribute('aria-expanded')).toBe('false');
+      // Pressing Space on Options must NOT bubble to Impulse's wrapper Space playback toggle
+      optBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
+      expect(wrapSpaceCount).toBe(0);
       optBtn.click();
       expect(drawer.hidden).toBe(false);
       expect(optBtn.getAttribute('aria-expanded')).toBe('true');
@@ -574,7 +600,7 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       await Promise.resolve();
       expect(playBtn.getAttribute('data-pharos-playing')).toBe('1');
 
-      // Chapter buttons stripped of [layout] and redundant numbering while preserving "128K" & click handlers
+      // Chapter buttons strip only matching ordinal & Impulse layout tags while preserving "128K", "10 – 20 ms", "[USD]", & click handlers
       const chBtns = Array.from(scenesEl.querySelectorAll('button')) as HTMLButtonElement[];
       expect(chBtns).toHaveLength(5);
       expect(scenesEl.hasAttribute('data-pharos-pl-cols')).toBe(false);
@@ -583,21 +609,24 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       expect(chBtns[0]?.querySelector('.pharos-pl-ch-idx')?.textContent).toBe('01');
       expect(chBtns[0]?.querySelector('.pharos-pl-ch-lab')?.textContent).toBe('Memory Wall');
       expect(chBtns[1]?.querySelector('.pharos-pl-ch-lab')?.textContent).toBe('128K Context Growth');
+      expect(chBtns[2]?.querySelector('.pharos-pl-ch-lab')?.textContent).toBe('10 – 20 ms latency');
+      expect(chBtns[3]?.querySelector('.pharos-pl-ch-lab')?.textContent).toBe('Revenue [USD]');
       chBtns[2]?.click();
       expect(clickedChapters).toEqual([2]);
 
-      // Appending a 6th chapter dynamically triggers MutationObserver -> formatted + 2-column grid
-      const lateBtn = document.createElement('button');
-      lateBtn.type = 'button';
-      lateBtn.className = 'impv14dm-sc';
-      lateBtn.textContent = '6. Takeaways [editorial-poster]';
-      scenesEl.appendChild(lateBtn);
+      // Prepending a 6th chapter dynamically triggers MutationObserver -> reconciles all indices + 2-column grid
+      const prependedBtn = document.createElement('button');
+      prependedBtn.type = 'button';
+      prependedBtn.className = 'impv14dm-sc';
+      prependedBtn.textContent = '1. Opening Hook [editorial-poster]';
+      scenesEl.insertBefore(prependedBtn, scenesEl.firstChild);
       await Promise.resolve();
       expect(scenesEl.getAttribute('data-pharos-pl-cols')).toBe('2');
-      expect(lateBtn.querySelector('.pharos-pl-ch-idx')?.textContent).toBe('06');
-      expect(lateBtn.querySelector('.pharos-pl-ch-lab')?.textContent).toBe('Takeaways');
+      expect(prependedBtn.querySelector('.pharos-pl-ch-idx')?.textContent).toBe('01');
+      expect(prependedBtn.querySelector('.pharos-pl-ch-lab')?.textContent).toBe('Opening Hook');
+      expect(chBtns[0]?.querySelector('.pharos-pl-ch-idx')?.textContent).toBe('02');
 
-      // Button-only reference rows get data-pharos-ref-row="1", while prose sentences with inline buttons do NOT
+      // Button-only reference rows get data-pharos-ref-row="1", while hidden/checkbox-label/prose rows do NOT
       const refOnly = host.querySelector('#ref-only') as HTMLElement;
       expect(refOnly.getAttribute('data-pharos-ref-row')).toBe('1');
       expect(refOnly.querySelector('button[data-file-id="f1"]')?.getAttribute('title')).toBe(
@@ -606,6 +635,8 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       const refLabeled = host.querySelector('#ref-labeled') as HTMLElement;
       expect(refLabeled.getAttribute('data-pharos-ref-row')).toBe('1');
       expect(refLabeled.querySelector('strong')?.getAttribute('data-pharos-ref-label')).toBe('1');
+      expect(host.querySelector('#ref-hidden')?.hasAttribute('data-pharos-ref-row')).toBe(false);
+      expect(host.querySelector('#ref-checkbox-label')?.hasAttribute('data-pharos-ref-row')).toBe(false);
       const proseInline = host.querySelector('#prose-inline') as HTMLElement;
       expect(proseInline.hasAttribute('data-pharos-ref-row')).toBe(false);
     } finally {

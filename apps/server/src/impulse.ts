@@ -1694,19 +1694,31 @@ function patchImpulseScriptMediaUrls(
   return script;
 }
 
+const IMPULSE_VBADGE_SELECTOR_RE = /^\.[A-Za-z0-9_-]+-vbadge(?:\.[A-Za-z0-9_-]+)*$/i;
+
 function normalizeImpulseEmbedCss(css: string): string {
-  // Keep Impulse stage/caption styles intact while neutralizing spaced-caps badge rules
+  // Keep Impulse stage/caption styles intact while neutralizing standalone spaced-caps badge rules
   // (e.g. Impulse v1.4 `.imp*-vbadge`) that conflict with Pharos's sentence-case Swiss policy.
+  // If a grouped rule mixes badge and non-badge selectors, split cleanly so non-badge styles stay untouched.
   return css
     .replace(/<\/style/gi, '<\\/style')
-    .replace(
-      /(\.[A-Za-z0-9_-]*vbadge\b[^{]*\{[^}]*)\bletter-spacing\s*:\s*[^;}]+/gi,
-      '$1letter-spacing:0',
-    )
-    .replace(
-      /(\.[A-Za-z0-9_-]*vbadge\b[^{]*\{[^}]*)\btext-transform\s*:\s*uppercase\b/gi,
-      '$1text-transform:none',
-    );
+    .replace(/([^{}]+)\{([^{}]*)\}/g, (full, rawSelector: string, rawBody: string) => {
+      if (rawSelector.trim().startsWith('@')) return full;
+      const parts = rawSelector
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const badgeParts = parts.filter((p) => IMPULSE_VBADGE_SELECTOR_RE.test(p));
+      if (badgeParts.length === 0) return full;
+      const normalizedBody = rawBody
+        .replace(/\bletter-spacing\s*:\s*[^;}]+/gi, 'letter-spacing:0')
+        .replace(/\btext-transform\s*:\s*uppercase\b/gi, 'text-transform:none');
+      const otherParts = parts.filter((p) => !IMPULSE_VBADGE_SELECTOR_RE.test(p));
+      if (otherParts.length === 0) {
+        return `${rawSelector}{${normalizedBody}}`;
+      }
+      return `${otherParts.join(', ')} {${rawBody}}\n${badgeParts.join(', ')} {${normalizedBody}}`;
+    });
 }
 
 /**

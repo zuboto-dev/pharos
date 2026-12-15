@@ -849,7 +849,7 @@ function rewriteReportHtmlMediaGrants(
   };
 
   const ATTR_RE =
-    /\b(src|poster|data-mo-poster|data-pharos-poster|data-impulse-poster|data-audio-src|data-poster-src|data-src)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi;
+    /\b(src|poster|data-mo-poster|data-pharos-poster|data-pharos-poster-mobile|data-impulse-poster|data-impulse-poster-mobile|data-audio-src|data-poster-src|data-src)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi;
   const SCRIPT_LITERAL_RE =
     /("\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#"\\]*)?(?:#[^"\\]*)?"|'\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#'\\]*)?(?:#[^'\\]*)?')/g;
   const NON_EXEC_SCRIPT_TYPE_RE =
@@ -974,7 +974,7 @@ function collectCandidateReportMediaFileIds(html: string): string[] {
 
   const depths: InertContainerDepths = { template: 0, pre: 0, code: 0 };
   const ATTR_RE =
-    /\b(?:src|poster|data-mo-poster|data-pharos-poster|data-impulse-poster|data-audio-src|data-poster-src|data-src)\s*=\s*(?:"([^"]*\/api\/files\/[^"]*)"|'([^']*\/api\/files\/[^']*)')/gi;
+    /\b(?:src|poster|data-mo-poster|data-pharos-poster|data-pharos-poster-mobile|data-impulse-poster|data-impulse-poster-mobile|data-audio-src|data-poster-src|data-src)\s*=\s*(?:"([^"]*\/api\/files\/[^"]*)"|'([^']*\/api\/files\/[^']*)')/gi;
   const SCRIPT_LITERAL_RE =
     /(?:"(\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#"\\]*)?(?:#[^"\\]*)?)"|'(\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#'\\]*)?(?:#[^'\\]*)?)')/g;
   const NON_EXEC_SCRIPT_TYPE_RE =

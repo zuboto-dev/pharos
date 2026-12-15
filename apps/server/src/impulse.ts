@@ -93,8 +93,14 @@ export interface BuildImpulseEmbedOptions {
   sectionTitle?: string;
   sectionNumber?: number;
   posterFileId?: string;
+  posterMobileFileId?: string;
   audioFileId?: string;
   assetFileIds?: Record<string, string>;
+}
+
+export interface DetectedImpulseThumbnails {
+  desktop16x9: string | null;
+  mobile9x16: string | null;
 }
 
 export interface WrapImpulseReportOptions extends BuildImpulseEmbedOptions {
@@ -1746,6 +1752,10 @@ export function buildImpulseEmbedFragment(
     options.posterFileId !== undefined
       ? ` data-pharos-poster="/api/files/${encodeURIComponent(assertSafeFileId(options.posterFileId, 'posterFileId'))}/content"`
       : '';
+  const posterMobileAttr =
+    options.posterMobileFileId !== undefined
+      ? ` data-pharos-poster-mobile="/api/files/${encodeURIComponent(assertSafeFileId(options.posterMobileFileId, 'posterMobileFileId'))}/content"`
+      : '';
   const patchedScript = patchImpulseScriptMediaUrls(embed.script, {
     ...(options.audioFileId !== undefined ? { audioFileId: options.audioFileId } : {}),
     ...(options.assetFileIds !== undefined ? { assetFileIds: options.assetFileIds } : {}),
@@ -1754,7 +1764,7 @@ export function buildImpulseEmbedFragment(
   const safeCss = normalizeImpulseEmbedCss(embed.css);
   const safeScript = patchedScript.replace(/<\/script/gi, '<\\/script');
   const sectionHtml = [
-    `<section class="sec" data-section="${escapeHtml(sectionTitle)}" data-pharos-impulse="1"${posterAttr}>`,
+    `<section class="sec" data-section="${escapeHtml(sectionTitle)}" data-pharos-impulse="1"${posterAttr}${posterMobileAttr}>`,
     `  <h2><span class="sec-num">${sectionNumber}</span>${escapeHtml(sectionTitle)}</h2>`,
     embed.markup,
     `</section>`,
@@ -1800,6 +1810,32 @@ ${script}
 </body>
 </html>
 `;
+}
+
+export function detectImpulseThumbnails(dirOrFile: string): DetectedImpulseThumbnails {
+  const resolved = resolve(dirOrFile);
+  let baseDir: string;
+  try {
+    const st = statSync(resolved);
+    if (st.isDirectory()) baseDir = resolved;
+    else if (st.isFile()) baseDir = dirname(resolved);
+    else return { desktop16x9: null, mobile9x16: null };
+  } catch {
+    return { desktop16x9: null, mobile9x16: null };
+  }
+  const desktopPath = join(baseDir, 'thumbnail_16x9.jpg');
+  const mobilePath = join(baseDir, 'thumbnail_9x16.jpg');
+  const isRegularFile = (p: string): boolean => {
+    try {
+      return statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  };
+  return {
+    desktop16x9: isRegularFile(desktopPath) ? desktopPath : null,
+    mobile9x16: isRegularFile(mobilePath) ? mobilePath : null,
+  };
 }
 
 export function loadImpulseEmbedBundle(dirOrFile: string): ImpulseEmbedBundle {
@@ -1901,10 +1937,11 @@ function formatImpulseHelp(install: ImpulseInstallation): string {
     '  --title <text>          Emit a full Swiss Base Kit report with this <h1> title (otherwise prints JSON fragment)',
     '  --lead <text>           Optional 1-sentence lead under <h1> (with --title)',
     '  --section <text>        Section title (default: "Video Walkthrough")',
-    '  --poster-file-id <id>   Attach data-pharos-poster="/api/files/<id>/content" for Library thumbnails',
-    '  --audio-file-id <id>    Rewrite DATA.audioSrc to /api/files/<id>/content',
-    '  --asset-file-id <k=id>  Rewrite DATA.assets[k] to /api/files/<id>/content (repeatable)',
-    '  --out <file.html>       Write output to a file instead of stdout',
+    '  --poster-file-id <id>        Attach 16:9 data-pharos-poster="/api/files/<id>/content" (cover & Library)',
+    '  --poster-mobile-file-id <id> Attach 9:16 data-pharos-poster-mobile="/api/files/<id>/content" (mobile cover)',
+    '  --audio-file-id <id>         Rewrite DATA.audioSrc to /api/files/<id>/content',
+    '  --asset-file-id <k=id>       Rewrite DATA.assets[k] to /api/files/<id>/content (repeatable)',
+    '  --out <file.html>            Write output to a file instead of stdout',
   ].join('\n');
 }
 
@@ -2027,6 +2064,7 @@ export function runImpulseCli(
     let lead: string | undefined;
     let sectionTitle: string | undefined;
     let posterFileId: string | undefined;
+    let posterMobileFileId: string | undefined;
     let audioFileId: string | undefined;
     let outPath: string | undefined;
     const assetFileIds: Record<string, string> = {};
@@ -2045,6 +2083,8 @@ export function runImpulseCli(
       else if (tok === '--section' || tok.startsWith('--section=')) sectionTitle = readVal('--section');
       else if (tok === '--poster-file-id' || tok.startsWith('--poster-file-id=')) {
         posterFileId = readVal('--poster-file-id');
+      } else if (tok === '--poster-mobile-file-id' || tok.startsWith('--poster-mobile-file-id=')) {
+        posterMobileFileId = readVal('--poster-mobile-file-id');
       } else if (tok === '--audio-file-id' || tok.startsWith('--audio-file-id=')) {
         audioFileId = readVal('--audio-file-id');
       } else if (tok === '--asset-file-id' || tok.startsWith('--asset-file-id=')) {
@@ -2065,9 +2105,11 @@ export function runImpulseCli(
       throw new Error('Missing --dir <impulse-out-dir> for "pharos impulse embed".');
     }
     const bundle = loadImpulseEmbedBundle(dir);
+    const detectedThumbnails = detectImpulseThumbnails(dir);
     const embedOpts: BuildImpulseEmbedOptions = {
       ...(sectionTitle !== undefined ? { sectionTitle } : {}),
       ...(posterFileId !== undefined ? { posterFileId } : {}),
+      ...(posterMobileFileId !== undefined ? { posterMobileFileId } : {}),
       ...(audioFileId !== undefined ? { audioFileId } : {}),
       ...(Object.keys(assetFileIds).length > 0 ? { assetFileIds } : {}),
     };
@@ -2078,7 +2120,16 @@ export function runImpulseCli(
           title,
           ...(lead !== undefined ? { lead } : {}),
         })
-      : JSON.stringify(buildImpulseEmbedFragment(bundle, embedOpts), null, 2);
+      : JSON.stringify(
+          {
+            ...buildImpulseEmbedFragment(bundle, embedOpts),
+            ...(detectedThumbnails.desktop16x9 || detectedThumbnails.mobile9x16
+              ? { detectedThumbnails }
+              : {}),
+          },
+          null,
+          2,
+        );
 
     if (outPath) {
       writeFileSync(resolve(outPath), output, 'utf8');

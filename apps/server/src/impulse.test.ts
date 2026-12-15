@@ -606,4 +606,160 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     });
     expect(lint.warnings).toEqual([]);
   });
+
+  it('supports Impulse v1.5 desktop & mobile cover thumbnails in embed CLI, fragment attrs, and signed sandboxed report delivery', async () => {
+    const outDir = makeTempDir('pharos-impulse-v15-');
+    // Two distinct valid minimal 1x1 JPEG fixtures (red vs blue pixel)
+    const validDeskJpeg = Buffer.from(
+      '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=',
+      'base64',
+    );
+    const validMobJpeg = Buffer.from(
+      '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==',
+      'base64',
+    );
+    writeFileSync(
+      join(outDir, 'pharos_embed.json'),
+      JSON.stringify({
+        mountId: 'impv15',
+        css: '.impv15-wrap { margin: 12px 0; }',
+        markup:
+          '<div id="impv15_wrap" class="impv15-wrap"><div id="impv15_frame" class="impv15-frame desktop"><div id="impv15_stage"></div></div><div class="impv15-ctrl"><button id="impv15_play">Play</button><input id="impv15_scrub" type="range" min="0" max="10" value="0" /></div></div>',
+        script: 'const DATA = {"audioSrc":"./narration.mp3","assets":{}};',
+      }),
+      'utf8',
+    );
+    writeFileSync(join(outDir, 'thumbnail_16x9.jpg'), validDeskJpeg);
+    writeFileSync(join(outDir, 'thumbnail_9x16.jpg'), validMobJpeg);
+
+    // Missing subdirectory never falls back to searching parent directory
+    const { detectImpulseThumbnails } = await import('./impulse.js');
+    expect(detectImpulseThumbnails(join(outDir, 'does-not-exist'))).toEqual({
+      desktop16x9: null,
+      mobile9x16: null,
+    });
+
+    // CLI fragment output detects both v1.5 thumbnails and emits both poster attributes
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const code = runImpulseCli(
+      [
+        'embed',
+        '--dir',
+        outDir,
+        '--poster-file-id',
+        'file_v15_desk',
+        '--poster-mobile-file-id',
+        'file_v15_mob',
+        '--audio-file-id',
+        'file_v15_audio',
+      ],
+      {
+        stdout: (l) => stdout.push(l),
+        stderr: (l) => stderr.push(l),
+      },
+    );
+    expect(code).toBe(0);
+    expect(stderr).toEqual([]);
+    const frag = JSON.parse(stdout.join('\n')) as {
+      sectionHtml: string;
+      detectedThumbnails?: { desktop16x9: string | null; mobile9x16: string | null };
+    };
+    expect(frag.sectionHtml).toContain('data-pharos-poster="/api/files/file_v15_desk/content"');
+    expect(frag.sectionHtml).toContain('data-pharos-poster-mobile="/api/files/file_v15_mob/content"');
+    expect(frag.detectedThumbnails).toEqual({
+      desktop16x9: join(outDir, 'thumbnail_16x9.jpg'),
+      mobile9x16: join(outDir, 'thumbnail_9x16.jpg'),
+    });
+
+    // Rejects invalid posterMobileFileId
+    expect(() =>
+      buildImpulseEmbedFragment(
+        { css: '.x{}', markup: '<div></div>', script: 'const DATA = {"audioSrc":"a.mp3"};' },
+        { posterMobileFileId: '../bad' },
+      ),
+    ).toThrow(/Invalid posterMobileFileId/i);
+
+    // Sandboxed /reports/:docId signs BOTH desktop and mobile poster URLs with ?mt= grants
+    const { PharosStore } = await import('./db.js');
+    const { createPharosHttpServer } = await import('./http.js');
+    const home = makeTempDir('pharos-impulse-v15-srv-');
+    const store = new PharosStore(home);
+    const token = 'pharos_v15_thumb_token';
+    const handle = createPharosHttpServer({ store, authToken: token });
+    try {
+      const { url } = await handle.listen(0, '127.0.0.1');
+      const { project } = store.upsertProgress({
+        project: { id: 'prj_v15', name: 'Thumb Lab', summary: 'v1.5 cover check' },
+      });
+      const deskFile = store.attachFile({
+        projectId: project.id,
+        name: 'thumbnail_16x9.jpg',
+        folder: 'Briefs',
+        fileType: 'image',
+        mimeType: 'image/jpeg',
+        summary: '16:9 cover',
+        contentBase64: validDeskJpeg.toString('base64'),
+      });
+      const mobFile = store.attachFile({
+        projectId: project.id,
+        name: 'thumbnail_9x16.jpg',
+        folder: 'Briefs',
+        fileType: 'image',
+        mimeType: 'image/jpeg',
+        summary: '9:16 cover',
+        contentBase64: validMobJpeg.toString('base64'),
+      });
+      const reportHtml = wrapImpulseEmbedAsReport(
+        {
+          css: '.impv15-wrap { margin: 12px 0; }',
+          markup:
+            '<div id="impv15_wrap" class="impv15-wrap"><div id="impv15_frame" class="impv15-frame desktop"><div id="impv15_stage"></div></div><div class="impv15-ctrl"><button id="impv15_play">Play</button><input id="impv15_scrub" type="range" min="0" max="10" value="0" /></div></div>',
+          script: 'const DATA = {"audioSrc":"","assets":{}};',
+        },
+        {
+          title: 'Impulse v1.5 Cover Report',
+          posterFileId: deskFile.id,
+          posterMobileFileId: mobFile.id,
+        },
+      );
+      const { document: published } = store.publishDocument({
+        projectId: project.id,
+        folder: 'Briefs',
+        title: 'Impulse v1.5 Cover Report',
+        summary: 'Tests desktop & mobile thumbnail signing',
+        takeaway: 'Both 16:9 and 9:16 thumbnails load cleanly inside sandboxed report iframes.',
+        html: reportHtml,
+      });
+      // Both thumbnail files are auto-linked into sourceFileIds
+      expect(published.sourceFileIds).toEqual(expect.arrayContaining([deskFile.id, mobFile.id]));
+
+      const res = await fetch(`${url}/reports/${published.id}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      const deskMatch = html.match(
+        new RegExp(`data-pharos-poster="(/api/files/${deskFile.id}/content\\?mt=[^"]+)"`),
+      );
+      const mobMatch = html.match(
+        new RegExp(`data-pharos-poster-mobile="(/api/files/${mobFile.id}/content\\?mt=[^"]+)"`),
+      );
+      expect(deskMatch).toBeTruthy();
+      expect(mobMatch).toBeTruthy();
+
+      // Signed URLs fetch cleanly WITHOUT Bearer header and return exact distinct JPEG payloads
+      const fetchDesk = await fetch(`${url}${deskMatch![1]}`);
+      const fetchMob = await fetch(`${url}${mobMatch![1]}`);
+      expect(fetchDesk.status).toBe(200);
+      expect(fetchMob.status).toBe(200);
+      expect(fetchDesk.headers.get('content-type')).toContain('image/jpeg');
+      expect(fetchMob.headers.get('content-type')).toContain('image/jpeg');
+      expect(Buffer.from(await fetchDesk.arrayBuffer())).toEqual(validDeskJpeg);
+      expect(Buffer.from(await fetchMob.arrayBuffer())).toEqual(validMobJpeg);
+    } finally {
+      await handle.close();
+      store.close();
+    }
+  });
 });

@@ -821,4 +821,176 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       delete (window as unknown as Record<string, unknown>).__pharosBridgeReady;
     }
   });
+
+  it('renders Impulse v1.5 responsive 16:9 / 9:16 cover thumbnails, survives 0:00 cursor reset, dismisses cleanly, and blocks unsafe URLs', async () => {
+    // 1. Mobile-only fallback works in Library preview extractor, even when desktop attr is empty or unsafe
+    expect(
+      inspectReportMediaPreview(
+        '<section data-pharos-impulse="1" data-pharos-poster-mobile="/api/files/file_m916/content"></section>',
+      ).posterSrc,
+    ).toBe('/api/files/file_m916/content');
+    expect(
+      inspectReportMediaPreview(
+        '<section data-pharos-impulse="1" data-pharos-poster="" data-pharos-poster-mobile="/api/files/file_m916_empty/content"></section>',
+      ).posterSrc,
+    ).toBe('/api/files/file_m916_empty/content');
+    expect(
+      inspectReportMediaPreview(
+        '<section data-pharos-impulse="1" data-pharos-poster="javascript:alert(1)" data-pharos-poster-mobile="/api/files/file_m916_safe/content"></section>',
+      ).posterSrc,
+    ).toBe('/api/files/file_m916_safe/content');
+
+    // 2. Runtime cover thumbnail overlay behavior across single & multi-player scenarios
+    const html = `<!doctype html><html><body><main class="page pharos-editorial">
+      <h1>Impulse v1.5 Cover Tests</h1>
+      <section data-pharos-impulse="1" data-pharos-poster="/api/files/file_desk_16x9/content" data-pharos-poster-mobile="/api/files/file_mob_9x16/content">
+        <div class="imp1-wrap" id="imp1_wrap" tabindex="0">
+          <div id="imp1_frame" class="imp1-frame desktop"><div id="imp1_stage"></div></div>
+          <div class="imp1-ctrl">
+            <button type="button" id="imp1_play">Play</button>
+            <input type="range" id="imp1_scrub" min="0" max="60" value="0" />
+            <span id="imp1_time">0:00 / 1:00</span>
+          </div>
+        </div>
+      </section>
+      <section data-pharos-impulse="1" data-pharos-poster="/api/files/file_scrub_desk/content">
+        <div class="imp2-wrap" id="imp2_wrap" tabindex="0">
+          <div id="imp2_frame" class="imp2-frame desktop"><div id="imp2_stage"></div></div>
+          <div class="imp2-ctrl">
+            <button type="button" id="imp2_play">Play</button>
+            <input type="range" id="imp2_scrub" min="0" max="60" value="0" />
+          </div>
+          <div id="imp2_scenes" class="imp2-scenes"><button type="button">1. Hook</button></div>
+        </div>
+      </section>
+      <section data-pharos-impulse="1" data-pharos-poster="/api/files/file_fb_desk/content" data-pharos-poster-mobile="/api/files/file_fb_mob/content">
+        <div class="imp3-wrap" id="imp3_wrap" tabindex="0">
+          <div id="imp3_frame" class="imp3-frame mobile"><div id="imp3_stage"></div></div>
+          <div class="imp3-ctrl">
+            <button type="button" id="imp3_play">Play</button>
+            <input type="range" id="imp3_scrub" min="0" max="60" value="0" />
+          </div>
+        </div>
+      </section>
+      <section data-pharos-impulse="1" data-pharos-poster="javascript:alert(1)" data-pharos-poster-mobile="data:image/svg+xml;base64,PHN2Zy8+">
+        <div class="imp4-wrap" id="imp4_wrap" tabindex="0">
+          <div id="imp4_frame" class="imp4-frame desktop"><div id="imp4_stage"></div></div>
+          <div class="imp4-ctrl">
+            <button type="button" id="imp4_play">Play</button>
+            <input type="range" id="imp4_scrub" min="0" max="60" value="0" />
+          </div>
+        </div>
+      </section>
+      <section data-pharos-poster="/api/files/file_shared_section_desk/content">
+        <div class="imp5a-wrap" id="imp5a_wrap" tabindex="0" data-pharos-poster-mobile="/api/files/file_5a_mob/content">
+          <div id="imp5a_frame" class="imp5a-frame desktop"><div id="imp5a_stage"></div></div>
+          <div class="imp5a-ctrl">
+            <button type="button" id="imp5a_play">Play</button>
+            <input type="range" id="imp5a_scrub" min="0" max="60" value="0" />
+          </div>
+        </div>
+        <div class="imp5b-wrap" id="imp5b_wrap" tabindex="0">
+          <div id="imp5b_frame" class="imp5b-frame desktop"><div id="imp5b_stage"></div></div>
+          <div class="imp5b-ctrl">
+            <button type="button" id="imp5b_play">Play</button>
+            <input type="range" id="imp5b_scrub" min="0" max="60" value="0" />
+          </div>
+        </div>
+      </section>
+    </main></body></html>`;
+
+    const normalized = normalizeVisualReportHtml(html, 'Impulse v1.5 Cover Tests');
+    const runtimeMatch = normalized.match(/<script[^>]*data-pharos-bridge="1"[^>]*>([\s\S]*?)<\/script>/i);
+    const bodyMatch = normalized.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+    const host = document.createElement('div');
+    host.innerHTML = bodyMatch![1]!.replace(/<script\b[\s\S]*?<\/script>/gi, '');
+    document.body.appendChild(host);
+
+    try {
+      // Simulate Impulse booting with clock.seek(0.45) + Space wrapper shortcut on player 1
+      const scrub1 = host.querySelector('#imp1_scrub') as HTMLInputElement;
+      scrub1.value = '0.45';
+      let play1Count = 0;
+      const play1 = host.querySelector('#imp1_play') as HTMLButtonElement;
+      const wrap1 = host.querySelector('#imp1_wrap') as HTMLElement;
+      play1.addEventListener('click', () => {
+        play1Count += 1;
+        play1.textContent = play1Count % 2 === 1 ? 'Pause' : 'Play';
+      });
+      wrap1.addEventListener('keydown', (ev) => {
+        if (ev.code === 'Space' || ev.key === ' ') play1.click();
+      });
+
+      delete (window as unknown as Record<string, unknown>).__pharosBridgeReady;
+      new Function(runtimeMatch![1]!)();
+
+      // Player 1: resetInitialCursor snapped scrub 0.45 -> 0 WITHOUT dismissing the cover!
+      expect(scrub1.value).toBe('0');
+      const cover1 = host.querySelector('#imp1_frame [data-pharos-player-slot="cover"]') as HTMLButtonElement;
+      const img1 = cover1.querySelector('img') as HTMLImageElement;
+      expect(cover1).toBeTruthy();
+      expect(cover1.hidden).toBe(false);
+      expect(img1.getAttribute('src')).toBe('/api/files/file_desk_16x9/content');
+      expect(cover1.getAttribute('data-pharos-cover-variant')).toBe('desktop');
+
+      // Tabbing through scrubber must NOT dismiss the cover
+      scrub1.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+      scrub1.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      expect(cover1.hidden).toBe(false);
+
+      // Switching frame class desktop -> mobile swaps cover image live to 9:16 thumbnail!
+      const frame1 = host.querySelector('#imp1_frame') as HTMLElement;
+      frame1.className = 'imp1-frame mobile';
+      await Promise.resolve();
+      expect(img1.getAttribute('src')).toBe('/api/files/file_mob_9x16/content');
+      expect(cover1.getAttribute('data-pharos-cover-variant')).toBe('mobile');
+
+      // Switching back to desktop restores 16:9 thumbnail
+      frame1.className = 'imp1-frame desktop';
+      await Promise.resolve();
+      expect(img1.getAttribute('src')).toBe('/api/files/file_desk_16x9/content');
+
+      // Pressing Space while cover1 has focus triggers Play EXACTLY ONCE (no double toggle) and moves focus to play1
+      cover1.focus();
+      expect(document.activeElement).toBe(cover1);
+      cover1.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+      expect(cover1.hidden).toBe(true);
+      expect(cover1.getAttribute('data-pharos-cover-hidden')).toBe('1');
+      expect(play1Count).toBe(1);
+      expect(document.activeElement).toBe(play1);
+
+      // Player 2: ArrowRight while focused on cover dismisses cover AND restores focus to play2
+      const cover2 = host.querySelector('#imp2_frame [data-pharos-player-slot="cover"]') as HTMLButtonElement;
+      const play2 = host.querySelector('#imp2_play') as HTMLButtonElement;
+      expect(cover2.hidden).toBe(false);
+      cover2.focus();
+      cover2.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      expect(cover2.hidden).toBe(true);
+      expect(document.activeElement).toBe(play2);
+
+      // Player 3 (mobile start): mobile image error falls back to desktop URL, then final error dismisses cover & restores focus
+      const cover3 = host.querySelector('#imp3_frame [data-pharos-player-slot="cover"]') as HTMLButtonElement;
+      const img3 = cover3.querySelector('img') as HTMLImageElement;
+      const play3 = host.querySelector('#imp3_play') as HTMLButtonElement;
+      expect(img3.getAttribute('src')).toBe('/api/files/file_fb_mob/content');
+      cover3.focus();
+      img3.dispatchEvent(new Event('error'));
+      expect(cover3.hidden).toBe(false);
+      expect(img3.getAttribute('src')).toBe('/api/files/file_fb_desk/content');
+      img3.dispatchEvent(new Event('error'));
+      expect(cover3.hidden).toBe(true);
+      expect(document.activeElement).toBe(play3);
+
+      // Player 4: unsafe javascript: and data:image/svg+xml URLs are completely rejected (no cover rendered)
+      expect(host.querySelector('#imp4_frame [data-pharos-player-slot="cover"]')).toBeNull();
+
+      // Player 5a & 5b inside shared multi-player section: 5a uses ONLY its own mobile poster (never mixes section desktop), 5b inherits nothing
+      const img5a = host.querySelector('#imp5a_frame [data-pharos-player-slot="cover"] img') as HTMLImageElement;
+      expect(img5a.getAttribute('src')).toBe('/api/files/file_5a_mob/content');
+      expect(host.querySelector('#imp5b_frame [data-pharos-player-slot="cover"]')).toBeNull();
+    } finally {
+      host.remove();
+      delete (window as unknown as Record<string, unknown>).__pharosBridgeReady;
+    }
+  });
 });

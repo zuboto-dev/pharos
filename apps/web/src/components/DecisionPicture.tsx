@@ -94,15 +94,19 @@ export function inspectReportMediaPreview(html: string): ReportMediaPreviewInfo 
     }
   }
   if (!posterSrc) {
+    const POSTER_ATTRS = [
+      'data-pharos-poster',
+      'data-impulse-poster',
+      'data-mo-poster',
+      'data-pharos-poster-mobile',
+      'data-impulse-poster-mobile',
+    ] as const;
     for (const el of parsed.body.querySelectorAll(
-      '[data-pharos-poster], [data-impulse-poster], [data-mo-poster]',
+      '[data-pharos-poster], [data-impulse-poster], [data-mo-poster], [data-pharos-poster-mobile], [data-impulse-poster-mobile]',
     )) {
       if (el.closest('pre, code, template, textarea')) continue;
-      const customPoster =
-        el.getAttribute('data-pharos-poster') ??
-        el.getAttribute('data-impulse-poster') ??
-        el.getAttribute('data-mo-poster');
-      if (isSafePosterSrc(customPoster)) {
+      const customPoster = POSTER_ATTRS.map((name) => el.getAttribute(name)).find(isSafePosterSrc);
+      if (customPoster) {
         posterSrc = customPoster.trim();
         break;
       }

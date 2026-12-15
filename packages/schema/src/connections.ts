@@ -47,7 +47,9 @@ const MEDIA_URL_ATTR_NAMES = new Set([
   'poster',
   'data-mo-poster',
   'data-pharos-poster',
+  'data-pharos-poster-mobile',
   'data-impulse-poster',
+  'data-impulse-poster-mobile',
   'data-audio-src',
   'data-poster-src',
 ]);

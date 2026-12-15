@@ -1850,14 +1850,31 @@ describe('@pharos/schema', () => {
     expect(normalizedCustom).not.toContain('/* stale */');
   });
 
-  it('includes Swiss player skin and compact reference strip rules in frame and editorial styles', () => {
+  it('includes Swiss player skin, cover thumbnail rules, and compact reference strip rules without transparent in light-only mode', () => {
     const wrapped = withPharosFrameStyle(
       '<main class="page pharos-editorial"><h1>Check</h1><div class="refs"><span class="refs-label">References</span><button type="button" data-file-id="file_1">Terms.md</button></div></main>',
     );
     expect(wrapped).toContain('.pharos-editorial .refs');
     expect(wrapped).toContain('[data-pharos-ref-row="1"]');
     expect(wrapped).toContain('[data-pharos-player-skinned="1"]');
+    expect(wrapped).toContain('[data-pharos-player-slot="cover"]');
     expect(wrapped).toContain('--ph-pl-ink');
+
+    // Light-only frame style preserves zero literal `transparent` keywords
+    const lightWrapped = withPharosFrameStyle('<main><h1>Light Only</h1></main>');
+    const lightFrameStyle = lightWrapped.match(
+      /<style[^>]*data-pharos-light-only="1"[^>]*>([\s\S]*?)<\/style>/i,
+    );
+    expect(lightFrameStyle).toBeTruthy();
+    expect(lightFrameStyle![1]).not.toMatch(/\btransparent\b/i);
+
+    // Reference extraction captures both desktop and mobile Impulse cover poster file IDs
+    const refs = extractReportReferences(
+      '<section data-pharos-impulse="1" data-pharos-poster="/api/files/file_thumb_16x9/content" data-pharos-poster-mobile="/api/files/file_thumb_9x16/content"><div data-impulse-poster-mobile="/api/files/file_thumb_alt/content"></div></section>',
+    );
+    expect(refs.fileIds).toEqual(
+      expect.arrayContaining(['file_thumb_16x9', 'file_thumb_9x16', 'file_thumb_alt']),
+    );
   });
 
   it('strictly rejects any PII or unexpected keys on FrictionEventInputSchema', () => {

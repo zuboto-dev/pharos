@@ -2562,16 +2562,183 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
           if (meta) meta.setAttribute('data-pharos-player-slot', 'meta');
           if (hud) hud.setAttribute('data-pharos-player-slot', 'hud');
 
+          var dismissCover = function(){};
+
+          function isSafeCoverUrl(raw){
+            if (typeof raw !== 'string') return false;
+            var s = raw.trim();
+            if (!s || /[\\r\\n\\t\\x00-\\x1f]/.test(s)) return false;
+            if (/^\\/api\\/files\\/[A-Za-z0-9_%-]+\\/content(?:[?#].*)?$/.test(s)) return true;
+            if (/^https?:\\/\\/\\S+$/i.test(s)) return true;
+            if (/^data:image\\/(?:png|jpeg|jpg|webp|gif|avif);base64,[A-Za-z0-9+\\/=]+$/i.test(s)) return true;
+            return false;
+          }
+          function readFirstPoster(el, names){
+            if (!el || !el.getAttribute) return '';
+            for (var i = 0; i < names.length; i++) {
+              var v = el.getAttribute(names[i]);
+              if (isSafeCoverUrl(v)) return String(v).trim();
+            }
+            return '';
+          }
+          function isAmbiguousMultiPlayerContainer(el){
+            if (!el || el === wrap || !el.querySelectorAll) return false;
+            var controls = el.querySelectorAll('[id$="_ctrl"], [class*="-ctrl"]');
+            var playerCount = 0;
+            for (var ci2 = 0; ci2 < controls.length; ci2++) {
+              var c2 = controls[ci2];
+              if (c2 && c2.querySelector && c2.querySelector('input[type="range"]')) {
+                playerCount++;
+                if (playerCount > 1) return true;
+              }
+            }
+            return false;
+          }
+          function resolveOwnedPosters(startEl){
+            var DESKTOP_ATTRS = ['data-pharos-poster', 'data-impulse-poster', 'data-poster-src'];
+            var MOBILE_ATTRS = ['data-pharos-poster-mobile', 'data-impulse-poster-mobile'];
+            var cur = startEl;
+            var hops = 0;
+            while (cur && cur.nodeType === 1 && hops < 6) {
+              var tag = cur.tagName ? cur.tagName.toUpperCase() : '';
+              if (tag === 'BODY' || tag === 'HTML' || tag === 'MAIN') break;
+              if (cur !== startEl) {
+                if (
+                  cur.getAttribute('data-pharos-player-skinned') === '1' ||
+                  cur.getAttribute('data-pharos-player') === 'impulse'
+                ) {
+                  break;
+                }
+                if (isAmbiguousMultiPlayerContainer(cur)) break;
+              }
+              var d = readFirstPoster(cur, DESKTOP_ATTRS);
+              var m = readFirstPoster(cur, MOBILE_ATTRS);
+              if (d || m) return { desktop: d, mobile: m };
+              if ((cur.hasAttribute && cur.hasAttribute('data-pharos-impulse')) || tag === 'SECTION' || tag === 'ARTICLE' || tag === 'FIGURE') break;
+              cur = cur.parentElement;
+              hops++;
+            }
+            return { desktop: '', mobile: '' };
+          }
+          var ownedPosters = resolveOwnedPosters(wrap);
+          var posterDesktop = ownedPosters.desktop;
+          var posterMobile = ownedPosters.mobile;
+
+          if ((posterDesktop || posterMobile) && !frame.querySelector('[data-pharos-player-slot="cover"]')) {
+            var coverBtn = document.createElement('button');
+            coverBtn.type = 'button';
+            coverBtn.className = 'pharos-pl-cover';
+            coverBtn.setAttribute('data-pharos-player-slot', 'cover');
+            coverBtn.setAttribute('aria-label', 'Play video');
+            coverBtn.setAttribute('title', 'Play video');
+            var coverImg = document.createElement('img');
+            coverImg.className = 'pharos-pl-cover-img';
+            coverImg.alt = '';
+            coverImg.setAttribute('decoding', 'async');
+            var coverPlay = document.createElement('span');
+            coverPlay.className = 'pharos-pl-cover-play';
+            coverPlay.setAttribute('aria-hidden', 'true');
+            coverBtn.appendChild(coverImg);
+            coverBtn.appendChild(coverPlay);
+
+            var coverDismissed = false;
+            var failedPosterUrls = Object.create(null);
+            var activePosterUrl = '';
+
+            dismissCover = function(){
+              if (coverDismissed) return;
+              var hadFocus = Boolean(
+                document.activeElement &&
+                (document.activeElement === coverBtn || coverBtn.contains(document.activeElement)),
+              );
+              coverDismissed = true;
+              coverBtn.hidden = true;
+              coverBtn.setAttribute('data-pharos-cover-hidden', '1');
+              if (hadFocus) {
+                var focusTarget = playBtn || scrubEl || wrap;
+                if (focusTarget && typeof focusTarget.focus === 'function') {
+                  try { focusTarget.focus(); } catch (e) {}
+                }
+              }
+            };
+
+            function isMobileStage(){
+              return Boolean(
+                (frame.classList && frame.classList.contains('mobile')) ||
+                String(frame.getAttribute('data-vp') || '').toLowerCase() === 'mobile',
+              );
+            }
+            function chooseCoverUrl(){
+              var primary = isMobileStage() ? (posterMobile || posterDesktop) : (posterDesktop || posterMobile);
+              var fallback = primary === posterMobile ? posterDesktop : posterMobile;
+              if (primary && !failedPosterUrls[primary]) return primary;
+              if (fallback && !failedPosterUrls[fallback]) return fallback;
+              return '';
+            }
+            function syncCoverUrl(){
+              if (coverDismissed) return;
+              var nextUrl = chooseCoverUrl();
+              if (!nextUrl) {
+                dismissCover();
+                return;
+              }
+              if (activePosterUrl !== nextUrl) {
+                activePosterUrl = nextUrl;
+                coverImg.setAttribute('src', nextUrl);
+                coverBtn.setAttribute('data-pharos-cover-variant', nextUrl === posterMobile && posterMobile !== posterDesktop ? 'mobile' : 'desktop');
+              }
+            }
+
+            coverImg.addEventListener('error', function(){
+              if (activePosterUrl) failedPosterUrls[activePosterUrl] = true;
+              activePosterUrl = '';
+              syncCoverUrl();
+            });
+            coverBtn.addEventListener('keydown', function(ev){
+              if (!ev) return;
+              if (ev.key === ' ' || ev.code === 'Space') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                coverBtn.click();
+              }
+            });
+            coverBtn.addEventListener('click', function(){
+              dismissCover();
+              if (playBtn) {
+                var alreadyPlaying = /pause/i.test(String(playBtn.textContent || ''));
+                if (!alreadyPlaying) playBtn.click();
+                if (typeof playBtn.focus === 'function') {
+                  try { playBtn.focus(); } catch (e) {}
+                }
+              }
+            });
+
+            syncCoverUrl();
+            if (!coverDismissed) {
+              frame.appendChild(coverBtn);
+              if (typeof MutationObserver !== 'undefined') {
+                try {
+                  var coverMo = new MutationObserver(syncCoverUrl);
+                  coverMo.observe(frame, { attributes: true, attributeFilter: ['class', 'data-vp'] });
+                } catch (e) {}
+              }
+            }
+          }
+
           function syncPlayState(){
             if (!playBtn) return;
             var isOn = /pause/i.test(String(playBtn.textContent || ''));
             playBtn.setAttribute('data-pharos-playing', isOn ? '1' : '0');
             playBtn.setAttribute('aria-label', isOn ? 'Pause' : 'Play');
             playBtn.setAttribute('title', isOn ? 'Pause (Space)' : 'Play (Space)');
+            if (isOn) dismissCover();
           }
           if (playBtn) {
             syncPlayState();
-            playBtn.addEventListener('click', function(){ setTimeout(syncPlayState, 0); });
+            playBtn.addEventListener('click', function(){
+              dismissCover();
+              setTimeout(syncPlayState, 0);
+            });
             if (typeof MutationObserver !== 'undefined') {
               try {
                 var playMo = new MutationObserver(syncPlayState);
@@ -2579,33 +2746,59 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
               } catch (e) {}
             }
           }
+          if (scenes) {
+            scenes.addEventListener('click', function(){ dismissCover(); });
+          }
 
           // Impulse boots with clock.seek(0.45) for thumbnail capture, leaving the scrubber thumb
           // visibly off 0:00 and clipping the opening spoken word on first Play. Reset cleanly to
           // 0:00 when the slider declared value="0" and the user has not interacted yet.
+          var userTouchedTimeline = false;
+          var resettingCursor = false;
+          function markTimelineTouched(){
+            if (!resettingCursor) {
+              userTouchedTimeline = true;
+              dismissCover();
+            }
+          }
+          wrap.addEventListener('keydown', function(ev){
+            if (!ev) return;
+            var tgt = ev.target;
+            if (tgt && tgt.closest && tgt.closest('[data-pharos-player-slot="drawer"], [data-pharos-player-slot="options"]')) {
+              return;
+            }
+            if (ev.code === 'Space' || ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || /^[1-9]$/.test(ev.key || '')) {
+              userTouchedTimeline = true;
+              dismissCover();
+            }
+          }, true);
           if (scrubEl) {
             var initValAttr = scrubEl.getAttribute('value');
             var defaultStartZero =
               initValAttr === null ||
               initValAttr === '' ||
               Math.abs(parseFloat(initValAttr) || 0) < 0.01;
-            var userTouchedTimeline = false;
-            var resettingCursor = false;
-            function markTimelineTouched(){
-              if (!resettingCursor) userTouchedTimeline = true;
-            }
             scrubEl.addEventListener('pointerdown', markTimelineTouched);
             scrubEl.addEventListener('mousedown', markTimelineTouched);
-            scrubEl.addEventListener('keydown', markTimelineTouched);
+            scrubEl.addEventListener('keydown', function(ev){
+              if (!ev) return;
+              var k = ev.key || '';
+              if (
+                k === 'ArrowLeft' ||
+                k === 'ArrowRight' ||
+                k === 'ArrowUp' ||
+                k === 'ArrowDown' ||
+                k === 'Home' ||
+                k === 'End' ||
+                k === 'PageUp' ||
+                k === 'PageDown'
+              ) {
+                markTimelineTouched();
+              }
+            });
             scrubEl.addEventListener('input', markTimelineTouched);
             if (playBtn) playBtn.addEventListener('click', markTimelineTouched);
             if (scenes) scenes.addEventListener('click', markTimelineTouched);
-            wrap.addEventListener('keydown', function(ev){
-              if (!ev) return;
-              if (ev.code === 'Space' || ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || /^[1-9]$/.test(ev.key || '')) {
-                userTouchedTimeline = true;
-              }
-            }, true);
             function resetInitialCursor(){
               if (userTouchedTimeline || !defaultStartZero) return;
               var isOn = Boolean(playBtn && /pause/i.test(String(playBtn.textContent || '')));
@@ -5485,7 +5678,16 @@ details[data-pharos-change-inside="1"]>summary{border-left:2px solid var(--ph-ch
 [data-pharos-ref-row="1"]>button[data-file-id],[data-pharos-ref-row="1"]>button[data-item-id]{display:inline-block;margin:0!important;max-width:100%;white-space:nowrap!important;overflow:hidden;text-overflow:ellipsis;text-align:left;vertical-align:middle}
 body [data-pharos-player-skinned="1"]{box-sizing:border-box;position:relative;margin:18px 0 12px;border:1px solid var(--ph-pl-border);border-radius:2px;background:var(--ph-pl-bg);overflow:visible;outline:none;container-type:inline-size;font-family:"Helvetica Neue",Helvetica,Inter,"Segoe UI",Roboto,Arial,system-ui,sans-serif;color:var(--ph-pl-ink)}
 body [data-pharos-player-skinned="1"]:focus-visible{box-shadow:inset 0 0 0 2px var(--ph-pl-accent)}
-body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"]{margin:0 auto;border:0;border-radius:2px 2px 0 0;overflow:hidden}
+body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"]{position:relative;margin:0 auto;border:0;border-radius:2px 2px 0 0;overflow:hidden}
+body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"] [data-pharos-player-slot="cover"]{box-sizing:border-box;position:absolute;inset:0;z-index:8;appearance:none;display:flex;align-items:center;justify-content:center;width:100%;height:100%;margin:0;padding:0;border:0;border-radius:0;background:#111111;cursor:pointer;overflow:hidden}
+body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"] [data-pharos-player-slot="cover"][hidden]{display:none!important}
+body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"] [data-pharos-player-slot="cover"]::after{content:"";position:absolute;inset:0;z-index:1;background:rgba(17,17,17,.16);transition:background-color .15s ease;pointer-events:none}
+body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"] [data-pharos-player-slot="cover"]:hover::after,body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"] [data-pharos-player-slot="cover"]:focus-visible::after{background:rgba(17,17,17,.26)}
+body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"] .pharos-pl-cover-img{position:absolute;inset:0;z-index:0;width:100%;height:100%;object-fit:cover;display:block;pointer-events:none}
+body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"] .pharos-pl-cover-play{position:relative;z-index:2;display:inline-flex;align-items:center;justify-content:center;width:52px;height:52px;border-radius:2px;background:rgba(17,17,17,.88);color:#ffffff;border:1px solid rgba(255,255,255,.32);box-shadow:0 6px 20px rgba(0,0,0,.32);transition:background-color .14s ease,border-color .14s ease,transform .14s ease;pointer-events:none}
+body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"] .pharos-pl-cover-play::before{content:"";display:block;width:15px;height:18px;margin-left:3px;background:currentColor;clip-path:polygon(10% 4%,96% 50%,10% 96%)}
+body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"] [data-pharos-player-slot="cover"]:hover .pharos-pl-cover-play,body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"] [data-pharos-player-slot="cover"]:focus-visible .pharos-pl-cover-play{background:var(--ph-pl-accent);border-color:var(--ph-pl-accent);color:#ffffff;transform:scale(1.04)}
+body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"] [data-pharos-player-slot="cover"]:focus-visible{outline:2px solid var(--ph-pl-accent);outline-offset:-2px}
 body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"]:not(.desktop){border-left:1px solid var(--ph-pl-rule);border-right:1px solid var(--ph-pl-rule);border-radius:0}
 body [data-pharos-player-skinned="1"] [data-pharos-player-slot="stage"] [data-pharos-player-slot="hud"]{display:none}
 body [data-pharos-player-skinned="1"][data-pharos-player-xray="1"] [data-pharos-player-slot="stage"] [data-pharos-player-slot="hud"]{display:block}

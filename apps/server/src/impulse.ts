@@ -1,11 +1,14 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  closeSync,
+  constants as fsConstants,
   cpSync,
   existsSync,
   linkSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -988,14 +991,19 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         } catch (linkErr) {
           const code = (linkErr as NodeJS.ErrnoException | undefined)?.code;
           if (code === 'EPERM' || code === 'ENOTSUP' || code === 'EXDEV') {
-            // Non-hardlink FS fallback (e.g. FAT32/exFAT): refuse to overwrite and atomically move the
-            // already-flushed staging file so partial/truncated writes on ENOSPC are impossible.
-            if (pathExistsNoFollow(dest)) {
-              const existErr = new Error(`EEXIST: destination already exists: ${dest}`) as NodeJS.ErrnoException;
-              existErr.code = 'EEXIST';
-              throw existErr;
+            // Non-hardlink or cross-filesystem fallback: preserve O_EXCL guarantee and source permissions.
+            const mode = statSync(src).mode & 0o777;
+            const buf = readFileSync(src);
+            const fd = openSync(
+              dest,
+              fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+              mode,
+            );
+            try {
+              writeFileSync(fd, buf);
+            } finally {
+              closeSync(fd);
             }
-            renameSync(src, dest);
           } else {
             throw linkErr;
           }
@@ -1024,8 +1032,19 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           ) + '\n',
           'utf8',
         );
-        // Atomically claim target.path with mkdirSync unless reusing an already-verified empty directory.
-        if (!reuseEmptyCopyDir) {
+        // Atomically claim target.path with mkdirSync, or re-verify empty plain dir immediately after staging.
+        if (reuseEmptyCopyDir) {
+          if (!isEmptyPlainDir(target.path)) {
+            actions.push({
+              client: target.client,
+              action: 'preserve',
+              path: target.path,
+              target: null,
+              detail: 'preserved skill directory populated or replaced during staging',
+            });
+            continue;
+          }
+        } else {
           try {
             mkdirSync(target.path);
           } catch (mkdirErr) {
@@ -1042,7 +1061,7 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
             throw mkdirErr;
           }
         }
-        // Place the complete manifest ONCE FIRST via atomic linkSync (or flushed-staging rename on FAT32),
+        // Place the complete manifest ONCE FIRST via atomic linkSync (or O_EXCL fallback),
         // then place subdirs and files exclusively — every placed entry is already tracked in the manifest.
         placeFileExclusively(stagedMarker, join(target.path, IMPULSE_MANAGED_MARKER));
 

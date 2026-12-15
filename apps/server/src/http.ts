@@ -605,35 +605,32 @@ function isAsciiAlpha(code: number): boolean {
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 }
 
-function isTagNameChar(code: number): boolean {
-  return (
-    isAsciiAlpha(code) ||
-    (code >= 48 && code <= 57) ||
-    code === 45 || // '-'
-    code === 58 // ':'
-  );
-}
-
 /**
- * Character-level HTML5 open-tag scanner that parses quoted and unquoted attributes accurately,
- * distinguishing genuine standalone self-closing `/>` from an unquoted attribute ending in `/`
- * such as `<script data-base=/clips/>` or `<template data-base=/clips/>`.
+ * Character-level HTML5 open-tag scanner that parses tag names (delimited by whitespace, `/`, or `>`)
+ * and quoted/unquoted attributes accurately, distinguishing genuine standalone self-closing `/>`
+ * from an unquoted attribute ending in `/` such as `<script data-base=/clips/>`.
+ * Returns `'not-a-tag'` in O(1) when `<` is not followed by ASCII alpha, or `'eof'` when an open
+ * tag / quoted attribute reaches EOF unclosed so the caller stops immediately in O(n) worst-case.
  */
 function scanHtmlOpenTag(
   html: string,
   start: number,
-): { tagName: string; end: number; selfClosing: boolean } | null {
+): { tagName: string; end: number; selfClosing: boolean } | 'not-a-tag' | 'eof' {
   const len = html.length;
   let i = start + 1;
-  if (i >= len || !isAsciiAlpha(html.charCodeAt(i))) return null;
+  if (i >= len || !isAsciiAlpha(html.charCodeAt(i))) return 'not-a-tag';
   const nameStart = i;
   i += 1;
-  while (i < len && isTagNameChar(html.charCodeAt(i))) i += 1;
+  while (i < len) {
+    const c = html.charCodeAt(i);
+    if (isAsciiWhitespace(c) || c === 47 || c === 62) break; // '/', '>'
+    i += 1;
+  }
   const tagName = html.slice(nameStart, i).toLowerCase();
 
   while (i < len) {
     while (i < len && isAsciiWhitespace(html.charCodeAt(i))) i += 1;
-    if (i >= len) return null;
+    if (i >= len) return 'eof';
     const ch = html[i]!;
     if (ch === '>') return { tagName, end: i + 1, selfClosing: false };
     if (ch === '/') {
@@ -657,7 +654,7 @@ function scanHtmlOpenTag(
         const quote = html[i]!;
         i += 1;
         const closeQuote = html.indexOf(quote, i);
-        if (closeQuote === -1) return null;
+        if (closeQuote === -1) return 'eof';
         i = closeQuote + 1;
       } else {
         // Unquoted attribute value ends only at ASCII whitespace or '>' (never '/').
@@ -669,7 +666,7 @@ function scanHtmlOpenTag(
       }
     }
   }
-  return null;
+  return 'eof';
 }
 
 /**
@@ -722,24 +719,28 @@ function forEachReportHtmlToken(html: string, visit: (token: ReportHtmlToken) =>
       if (i < len && isAsciiAlpha(html.charCodeAt(i))) {
         const nameStart = i;
         i += 1;
-        while (i < len && isTagNameChar(html.charCodeAt(i))) i += 1;
+        while (i < len) {
+          const c = html.charCodeAt(i);
+          if (isAsciiWhitespace(c) || c === 47 || c === 62) break;
+          i += 1;
+        }
         const tagName = html.slice(nameStart, i).toLowerCase();
         const gt = html.indexOf('>', i);
-        if (gt !== -1) {
-          if ((tagName === 'svg' || tagName === 'math') && foreignDepth > 0) {
-            foreignDepth -= 1;
-          }
-          visit({ kind: 'close', tagName, start: lt, end: gt + 1 });
-          pos = gt + 1;
-          continue;
+        if (gt === -1) break;
+        if ((tagName === 'svg' || tagName === 'math') && foreignDepth > 0) {
+          foreignDepth -= 1;
         }
+        visit({ kind: 'close', tagName, start: lt, end: gt + 1 });
+        pos = gt + 1;
+        continue;
       }
       pos = lt + 1;
       continue;
     }
 
     const open = scanHtmlOpenTag(html, lt);
-    if (!open) {
+    if (open === 'eof') break;
+    if (open === 'not-a-tag') {
       pos = lt + 1;
       continue;
     }

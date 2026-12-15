@@ -265,6 +265,7 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
   <h1>Signed Video &amp; Motion Report</h1>
   <p class="lead">Plays authenticated video, WebVTT subtitles, and kinetic motion briefs.</p>
   <svg width="16" height="16"><title/></svg>
+  <title.custom-el>non-rcdata custom element</title.custom-el>
   <figure class="video-brief">
     <video controls playsinline poster="/api/files/file_a_poster/content">
       <source src="/api/files/file_a_video/content?v=2&amp;mode=hd#t=2" type="video/mp4" />

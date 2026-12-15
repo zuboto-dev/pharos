@@ -333,4 +333,92 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       host.remove();
     }
   });
+
+  it('keeps visual playback alive when loadedmetadata arrives after jumping past short audio and aborts pending play()', async () => {
+    vi.useFakeTimers();
+    const spec = {
+      title: 'Delayed Metadata Spec',
+      audioFileId: 'file_delayed_meta',
+      scenes: [
+        { label: 'One', headline: 'Scene one', durationSec: 6 },
+        { label: 'Two', headline: 'Scene two', durationSec: 6 },
+        { label: 'Three', headline: 'Scene three', durationSec: 6 },
+      ],
+    };
+    const rawHtml = `<!doctype html><html><body><main class="page pharos-editorial"><h1>Delayed</h1><figure data-pharos-motion="brief"><script type="application/json">${JSON.stringify(spec)}</script></figure></main><script>/* custom bridge: pharos:open-file pharos:height */</script></body></html>`;
+    const compiled = withPharosFrameStyle(normalizeVisualReportHtml(rawHtml, 'Delayed'));
+    const runtimeMatch = compiled.match(
+      /<script[^>]*data-pharos-media-runtime="1"[^>]*>([\s\S]*?)<\/script>/i,
+    );
+    const bodyMatch = compiled.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+    const host = document.createElement('div');
+    host.innerHTML = bodyMatch![1]!;
+    document.body.appendChild(host);
+
+    try {
+      const audioEl = host.querySelector('[data-mo-audio="1"]') as HTMLAudioElement;
+      let durationVal = Number.NaN;
+      let curTime = 0;
+      let isPaused = true;
+      let rejectPendingPlay: ((err: Error) => void) | null = null;
+      const playSpy = vi.fn(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            isPaused = false;
+            rejectPendingPlay = reject;
+          }),
+      );
+      const pauseSpy = vi.fn(() => {
+        isPaused = true;
+        if (rejectPendingPlay) {
+          const rej = rejectPendingPlay;
+          rejectPendingPlay = null;
+          rej(new Error('AbortError: paused while play pending'));
+        }
+      });
+      Object.defineProperties(audioEl, {
+        duration: { configurable: true, get: () => durationVal },
+        currentTime: {
+          configurable: true,
+          get: () => curTime,
+          set: (v: number) => {
+            curTime = v;
+          },
+        },
+        paused: { configurable: true, get: () => isPaused },
+        ended: { configurable: true, get: () => false },
+        play: { configurable: true, value: playSpy },
+        pause: { configurable: true, value: pauseSpy },
+      });
+
+      new Function(runtimeMatch![1]!)();
+
+      const toggleBtn = host.querySelector('[data-mo-toggle="1"]') as HTMLButtonElement;
+      const chapters = Array.from(host.querySelectorAll('[data-mo-jump]')) as HTMLButtonElement[];
+      const scenes = Array.from(host.querySelectorAll('[data-mo-scene]')) as HTMLElement[];
+
+      // Jump to chapter 3 (12s) BEFORE audio metadata loads, then click Play
+      chapters[2]!.click();
+      toggleBtn.click();
+      expect(playSpy).toHaveBeenCalledTimes(1);
+      expect(toggleBtn.getAttribute('data-mo-playing')).toBe('1');
+
+      // Metadata now arrives showing narration is only 6s -> pauses audio (aborting pending play() promise)
+      durationVal = 6;
+      audioEl.dispatchEvent(new Event('loadedmetadata'));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Visual playback MUST remain active despite the aborted play() promise and finish to 18s cleanly
+      expect(pauseSpy).toHaveBeenCalledTimes(1);
+      expect(toggleBtn.getAttribute('data-mo-playing')).toBe('1');
+      expect(scenes[2]?.getAttribute('data-mo-active')).toBe('1');
+
+      vi.advanceTimersByTime(6200);
+      expect(toggleBtn.getAttribute('data-mo-playing')).toBe('0');
+      expect(scenes[2]?.getAttribute('data-mo-active')).toBe('1');
+    } finally {
+      host.remove();
+    }
+  });
 });

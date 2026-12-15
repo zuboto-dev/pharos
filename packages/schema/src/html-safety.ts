@@ -2223,7 +2223,10 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
             if (isPastAudio(elapsed)) {
               audioFinished = true;
               lastTick = Date.now();
+              // Invalidate any pending audioEl.play() promise before pausing so AbortError does not halt visuals.
+              playSeq += 1;
               try { audioEl.pause(); } catch (e) {}
+              if (playing && timer === null) startTimer();
             }
           });
           audioEl.addEventListener('ended', function(){

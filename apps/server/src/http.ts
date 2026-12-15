@@ -659,27 +659,75 @@ function rewriteReportHtmlMediaGrants(
   });
 
   // Ensure real HTML <video> / <audio> elements that contain <track> carry crossorigin="anonymous" so
-  // WebVTT subtitles load cleanly from the opaque sandboxed iframe origin via CORS — never rewrite
-  // strings inside <script>, <style>, <pre>, <code>, <textarea>, <template>, or HTML comments.
+  // WebVTT subtitles load cleanly from the opaque sandboxed iframe origin via CORS.
+  // Use a linear token scan with a media-tag stack so comments, <script>, <style>, <pre>, <code>,
+  // <textarea>, and <template> (including any literal "</video>" inside scripts) are never parsed or mutated.
   if (/<track\b/i.test(rewritten)) {
-    const CROSSORIGIN_SAFE_RE =
-      /(<!--[\s\S]*?-->|<script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/script>|<(?:style|pre|code|textarea|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/(?:style|pre|code|textarea|template)>)|(<(video|audio)\b(?:[^>"']|"[^"]*"|'[^']*')*>)([\s\S]*?<\/\3>)/gi;
-    rewritten = rewritten.replace(
-      CROSSORIGIN_SAFE_RE,
-      (
-        full,
-        protectedBlock: string | undefined,
-        openTag: string | undefined,
-        _tag: string | undefined,
-        inner: string | undefined,
-      ) => {
-        if (protectedBlock || !openTag || inner === undefined) return full;
-        const cleanInner = inner.replace(/<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
-        if (!/<track\b/i.test(cleanInner) || /\bcrossorigin\b/i.test(openTag)) return full;
-        const patchedOpen = `${openTag.slice(0, -1)} crossorigin="anonymous">`;
-        return `${patchedOpen}${inner}`;
-      },
-    );
+    const TAG_TOKEN_RE =
+      /<!--[\s\S]*?-->|<script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/script>|<(?:style|pre|code|textarea|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/(?:style|pre|code|textarea|template)>|<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>/gi;
+    const parts: string[] = [];
+    const stack: Array<{ tag: 'video' | 'audio'; partIdx: number; hasTrack: boolean; hasCrossorigin: boolean }> = [];
+    let cursor = 0;
+    let m: RegExpExecArray | null;
+    while ((m = TAG_TOKEN_RE.exec(rewritten)) !== null) {
+      if (m.index > cursor) parts.push(rewritten.slice(cursor, m.index));
+      const tok = m[0];
+      const partIdx = parts.length;
+      parts.push(tok);
+      cursor = m.index + tok.length;
+
+      if (tok.startsWith('<!--')) continue;
+      const lower = tok.slice(0, 12).toLowerCase();
+      if (
+        lower.startsWith('<script') ||
+        lower.startsWith('<style') ||
+        lower.startsWith('<pre') ||
+        lower.startsWith('<code') ||
+        lower.startsWith('<textarea') ||
+        lower.startsWith('<template')
+      ) {
+        continue;
+      }
+
+      const openMatch = /^<(video|audio)(?=[\s/>])/i.exec(tok);
+      if (openMatch && !tok.endsWith('/>')) {
+        stack.push({
+          tag: openMatch[1]!.toLowerCase() as 'video' | 'audio',
+          partIdx,
+          hasTrack: false,
+          hasCrossorigin: /\bcrossorigin\b/i.test(tok),
+        });
+        continue;
+      }
+
+      if (stack.length > 0 && /^<track(?=[\s/>])/i.test(tok)) {
+        stack[stack.length - 1]!.hasTrack = true;
+        continue;
+      }
+
+      const closeMatch = /^<\/(video|audio)\s*>$/i.exec(tok);
+      if (closeMatch && stack.length > 0) {
+        const closeTag = closeMatch[1]!.toLowerCase();
+        for (let i = stack.length - 1; i >= 0; i -= 1) {
+          if (stack[i]!.tag === closeTag) {
+            const frame = stack.splice(i, 1)[0]!;
+            if (frame.hasTrack && !frame.hasCrossorigin) {
+              const orig = parts[frame.partIdx]!;
+              parts[frame.partIdx] = `${orig.slice(0, -1)} crossorigin="anonymous">`;
+            }
+            break;
+          }
+        }
+      }
+    }
+    if (cursor < rewritten.length) parts.push(rewritten.slice(cursor));
+    for (const frame of stack) {
+      if (frame.hasTrack && !frame.hasCrossorigin) {
+        const orig = parts[frame.partIdx]!;
+        parts[frame.partIdx] = `${orig.slice(0, -1)} crossorigin="anonymous">`;
+      }
+    }
+    rewritten = parts.join('');
   }
 
   return rewritten;

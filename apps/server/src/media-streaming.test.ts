@@ -267,6 +267,7 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
   <figure class="video-brief">
     <video controls playsinline poster="/api/files/file_a_poster/content">
       <source src="/api/files/file_a_video/content?v=2&amp;mode=hd#t=2" type="video/mp4" />
+      <script>const NESTED_TRAP = "</video><video controls><track src='/nested.vtt'></video>";</script>
       <track kind="subtitles" srclang="en" label="English" src="/api/files/file_a_subs/content" default />
     </video>
     <figcaption>Recorded clip with captions</figcaption>
@@ -307,8 +308,9 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
     expect(html).toContain(`media-src 'self' ${baseUrl} data: blob:;`);
     expect(html).toContain('data-pharos-motion-compiled="1"');
     expect(html).toContain('crossorigin="anonymous"');
-    // Custom script string containing <video><track> must stay valid JS (no crossorigin injected inside <script>)
+    // Custom script strings containing </video> or <video><track> (even nested inside <video>) must stay valid JS
     expect(html).toContain(`const CUSTOM_TEMPLATE = "<video controls><track src='/captions.vtt'></video>";`);
+    expect(html).toContain(`const NESTED_TRAP = "</video><video controls><track src='/nested.vtt'></video>";`);
 
     // Extract signed URLs: HTML attribute preserves decoded & re-escaped &amp; query params; JS literal keeps raw &
     const videoMatch = html.match(

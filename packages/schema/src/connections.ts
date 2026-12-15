@@ -66,15 +66,35 @@ function extractFileIdFromMediaUrl(rawUrl: string): string | null {
   }
 }
 
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return',
+  'case',
+  'throw',
+  'in',
+  'of',
+  'typeof',
+  'void',
+  'delete',
+  'yield',
+  'await',
+  'else',
+  'do',
+]);
+
 /**
  * Removes JS `//` line comments and `/* ... *\/` block comments while preserving string literals
- * (`"..."`, `'...'`, and simple `` `...` ``) so commented-out `/api/files/...` paths never create
- * phantom source links.
+ * (`"..."`, `'...'`, `` `...` ``) and JS regex literals (`/.../`) so commented-out URLs never
+ * create phantom links and regex literals like `/'/` never confuse string scanning.
  */
-function stripJsCommentsPreservingStrings(code: string): string {
+export function stripJsCommentsPreservingStrings(code: string): string {
   let out = '';
   const len = code.length;
   let i = 0;
+  let expectRegex = true;
+
+  const isIdentChar = (c: number) =>
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36;
+
   while (i < len) {
     const ch = code[i]!;
     if (ch === '"' || ch === "'" || ch === '`') {
@@ -92,6 +112,7 @@ function stripJsCommentsPreservingStrings(code: string): string {
         i += 1;
         if (c === quote) break;
       }
+      expectRegex = false;
       continue;
     }
     if (ch === '/' && i + 1 < len) {
@@ -107,8 +128,41 @@ function stripJsCommentsPreservingStrings(code: string): string {
         i = close + 2;
         continue;
       }
+      if (expectRegex) {
+        // Consume regex literal /.../ including character classes [...] and escaped chars
+        out += ch;
+        i += 1;
+        let inClass = false;
+        while (i < len) {
+          const c = code[i]!;
+          out += c;
+          if (c === '\\' && i + 1 < len) {
+            out += code[i + 1]!;
+            i += 2;
+            continue;
+          }
+          if (c === '[') inClass = true;
+          else if (c === ']') inClass = false;
+          i += 1;
+          if (!inClass && c === '/') break;
+          if (c === '\n' || c === '\r') break;
+        }
+        expectRegex = false;
+        continue;
+      }
+    }
+    if (isIdentChar(code.charCodeAt(i))) {
+      const start = i;
+      while (i < len && isIdentChar(code.charCodeAt(i))) i += 1;
+      const word = code.slice(start, i);
+      out += word;
+      expectRegex = REGEX_PRECEDING_KEYWORDS.has(word);
+      continue;
     }
     out += ch;
+    if (!/\s/.test(ch)) {
+      expectRegex = '=(,[{:;!&|?+-*%^~<>'.includes(ch);
+    }
     i += 1;
   }
   return out;

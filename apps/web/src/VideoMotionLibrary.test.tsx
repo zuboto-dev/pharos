@@ -203,6 +203,7 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       <pre><code><section data-pharos-impulse="1"></section>&lt;button data-imp-vp="desktop"&gt;&lt;/button&gt;</code></pre>
       <template><div data-pharos-impulse="1" data-pharos-poster="/api/files/file_tpl/content"></div></template>
       <button type="button" data-preview-vp="desktop">Generic Responsive Demo</button>
+      <div id="fake_wrap"><button type="button" data-fake-vp="desktop">D</button><div id="fake_stage"></div><div id="fake_audio"></div></div>
     </main></body></html>`;
     expect(inspectReportMediaPreview(inertCodeDoc)).toEqual({
       posterSrc: null,

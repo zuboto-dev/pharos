@@ -3,7 +3,7 @@ import {
   hasDeclarativeCharts,
   stripDeclarativeChartPayloads,
 } from './charts/html.js';
-import { extractReportReferences } from './connections.js';
+import { extractReportReferences, stripJsCommentsPreservingStrings } from './connections.js';
 import {
   compileReportDiagrams,
   hasDeclarativeDiagrams,
@@ -702,8 +702,14 @@ export function lintVisualReportHtml(
   // Reuse extractReportReferences as the single source of truth so linter and auto-linker never disagree
   // on double/single-quoted script media URLs, posters, data-file-id buttons, or commented-out code.
   const extractedRefs = extractReportReferences(withoutInjected);
-  const hasSourceLinks =
-    extractedRefs.fileIds.length > 0 || /pharos\.openFile\s*\(/i.test(withoutInjected);
+  const hasOpenFileInScript = [
+    ...withoutInjected.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi),
+  ].some((m) => /\bpharos\.openFile\s*\(/i.test(stripJsCommentsPreservingStrings(m[1] ?? '')));
+  const hasOpenFileInAttr =
+    /\bonclick\s*=\s*(?:"[^"]*\bpharos\.openFile\s*\([^"]*"|'[^']*\bpharos\.openFile\s*\([^']*')/i.test(
+      body,
+    );
+  const hasSourceLinks = extractedRefs.fileIds.length > 0 || hasOpenFileInScript || hasOpenFileInAttr;
 
   const firstVisualIdx = body.search(
     /<(?:svg|table|figure|canvas|video|audio)\b|\bdata-pharos-impulse\b|class\s*=\s*["'][^"']*\b(?:kpi|kpis|meter|bar|metric|signal)\b/i,

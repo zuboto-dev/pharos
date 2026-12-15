@@ -284,6 +284,7 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
       <script>
         // Commented-out URL must NOT create a phantom source link: "/api/files/file_line_comment/content"
         /* Block comment must NOT link: '/api/files/file_block_comment/content' */
+        const QUOTE_RE = /'/g; // "/api/files/file_after_regex_comment/content"
         const DATA = {"audioSrc":"/api/files/file_imp_audio/content","assets":{"hero":"/api/files/file_imp_shot/content"}};
         const SINGLE_QUOTED = { audioSrc: '/api/files/file_sq_audio/content' };
         const HTML_IN_JS = "<pre><code>ok</code></pre>";
@@ -321,5 +322,18 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
         sourceFileIds: sqRefs.fileIds,
       }).warnings,
     ).toEqual([]);
+
+    // Commented-out pharos.openFile() must NOT satisfy source citation checks
+    const commentedOpenFile = `<!doctype html><html><body><main class="page pharos-editorial">
+      <h1>Uncited</h1>
+      <div class="kpis"><div class="kpi"><div class="val">1</div><div class="lab">Metric</div></div></div>
+      <script>// pharos.openFile('file_1');</script>
+    </main></body></html>`;
+    expect(
+      lintVisualReportHtml(commentedOpenFile, {
+        takeaway: 'Commented openFile calls must not hide uncited sources.',
+        sourceFileIds: ['file_1'],
+      }).metrics.hasSourceLinks,
+    ).toBe(false);
   });
 });

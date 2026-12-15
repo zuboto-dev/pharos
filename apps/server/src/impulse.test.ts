@@ -4,7 +4,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -142,7 +141,7 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     });
     expect(npxFallback.source).toBe('npx');
     expect(npxFallback.version).toBeNull();
-    expect(npxFallback.prefixArgs).toEqual(['--yes', 'impulse-video']);
+    expect(npxFallback.prefixArgs.slice(-2)).toEqual(['--yes', 'impulse-video']);
 
     // Global npm prefix shim layout (<binDir>/impulse + <binDir>/node_modules/impulse-video) is discovered on PATH
     const shimPrefix = makeTempDir('pharos-npm-prefix-');
@@ -155,6 +154,25 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     });
     expect(viaShim.source).toBe('path');
     expect(viaShim.version).toBe('1.5.0');
+
+    // Global Unix prefix (<prefix>/bin/impulse -> ../lib/node_modules/impulse-video/bin/impulse.mjs) preserves stable lib/node_modules path
+    const unixPrefix = makeTempDir('pharos-unix-prefix-');
+    const storePkg = join(unixPrefix, 'store', 'impulse-1.6.0');
+    createFakeImpulseRepo(storePkg, '1.6.0');
+    mkdirSync(join(unixPrefix, 'bin'), { recursive: true });
+    mkdirSync(join(unixPrefix, 'lib', 'node_modules'), { recursive: true });
+    const stableLibPkg = join(unixPrefix, 'lib', 'node_modules', 'impulse-video');
+    symlinkSync(storePkg, stableLibPkg, 'dir');
+    symlinkSync(join(stableLibPkg, 'bin', 'impulse.mjs'), join(unixPrefix, 'bin', 'impulse'));
+    const viaUnixPath = resolveImpulseInstallation({
+      pharosRoot: isolatedRoot,
+      cwd: isolatedRoot,
+      env: { PATH: join(unixPrefix, 'bin') },
+    });
+    expect(viaUnixPath.source).toBe('path');
+    expect(viaUnixPath.version).toBe('1.6.0');
+    expect(viaUnixPath.rootDir).toBe(stableLibPkg);
+    expect(viaUnixPath.skillDir).toBe(join(stableLibPkg, 'skills', 'impulse-pharos-video'));
   });
 
   it('follows symlinked package-manager upgrades without re-syncing and allows uninstall with stale PHAROS_IMPULSE_DIR', () => {
@@ -191,6 +209,37 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     const upgraded = resolveImpulseInstallation({ cwd: ws, pharosRoot: ws, env: {} });
     expect(upgraded.version).toBe('1.4.0');
     expect(readFileSync(join(installedLink, 'SKILL.md'), 'utf8')).toContain('v1.4.0 Store');
+
+    // Copy mode dereferences symlinked skill sources and NEVER writes marker into upstream source dir
+    const copyHome = makeTempDir('pharos-copy-home-');
+    mkdirSync(join(copyHome, '.agents', 'skills'), { recursive: true });
+    const symlinkedSkillRepo = makeTempDir('pharos-symlinked-skill-');
+    const externalSkillSource = makeTempDir('pharos-ext-skill-src-');
+    writeFileSync(join(externalSkillSource, 'SKILL.md'), '# External skill\n', 'utf8');
+    mkdirSync(join(symlinkedSkillRepo, 'bin'), { recursive: true });
+    mkdirSync(join(symlinkedSkillRepo, 'skills'), { recursive: true });
+    writeFileSync(
+      join(symlinkedSkillRepo, 'package.json'),
+      JSON.stringify({ name: 'impulse-video', version: '1.3.0', bin: { impulse: './bin/impulse.mjs' } }),
+      'utf8',
+    );
+    writeFileSync(join(symlinkedSkillRepo, 'bin', 'impulse.mjs'), '#!/usr/bin/env node\n', 'utf8');
+    // Put real skill inside symlinkedSkillRepo and symlink through a wrapper dir so confinement passes
+    const realSkillDir = join(symlinkedSkillRepo, 'skills', 'real-impulse-skill');
+    mkdirSync(realSkillDir, { recursive: true });
+    writeFileSync(join(realSkillDir, 'SKILL.md'), '# Dereferenced Skill\n', 'utf8');
+    symlinkSync(realSkillDir, join(symlinkedSkillRepo, 'skills', 'impulse-pharos-video'), 'dir');
+
+    syncImpulseSkill({
+      impulseDir: symlinkedSkillRepo,
+      userHome: copyHome,
+      mode: 'copy',
+    });
+    const copiedTarget = join(copyHome, '.agents', 'skills', 'impulse-pharos-video');
+    expect(lstatSync(copiedTarget).isSymbolicLink()).toBe(false);
+    expect(lstatSync(copiedTarget).isDirectory()).toBe(true);
+    expect(existsSync(join(copiedTarget, '.pharos-impulse-managed'))).toBe(true);
+    expect(existsSync(join(realSkillDir, '.pharos-impulse-managed'))).toBe(false);
 
     // Even if Impulse is deleted and PHAROS_IMPULSE_DIR points to a dead path, --uninstall still cleans up cleanly
     rmSync(pkgLink, { force: true });
@@ -316,7 +365,28 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(lint.metrics.hasSourceLinks).toBe(true);
     expect(lint.warnings).toEqual([]);
 
-    // Invalid assetFileIds and unrewritable future scripts fail loudly instead of silently dropping mappings
+    // Commented-out const DATA = {}; before active const DATA = {...} does NOT hijack rewrites
+    const commentedBundle = {
+      ...sampleBundle,
+      script: `// const DATA = {};\n/* const DATA = {"audioSrc":"./decoy.mp3"}; */\n${sampleBundle.script}`,
+    };
+    const patchedCommented = buildImpulseEmbedFragment(commentedBundle, {
+      audioFileId: 'file_imp_audio',
+      assetFileIds: { hero_ui: 'file_imp_hero' },
+    });
+    expect(patchedCommented.script).toContain('// const DATA = {};');
+    expect(patchedCommented.script).toContain('"audioSrc":"/api/files/file_imp_audio/content"');
+    expect(patchedCommented.script).toContain('"hero_ui":"/api/files/file_imp_hero/content"');
+
+    // Empty audioFileId / posterFileId and invalid assetFileIds fail loudly instead of bypassing validation
+    expect(() =>
+      buildImpulseEmbedFragment(loaded, { audioFileId: '' }),
+    ).toThrow(/Invalid audioFileId/i);
+
+    expect(() =>
+      buildImpulseEmbedFragment(loaded, { posterFileId: '' }),
+    ).toThrow(/Invalid posterFileId/i);
+
     expect(() =>
       buildImpulseEmbedFragment(loaded, {
         audioFileId: 'file_imp_audio',

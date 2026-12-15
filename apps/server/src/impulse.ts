@@ -231,9 +231,37 @@ function findImpulseOnPath(env: NodeJS.ProcessEnv): ImpulseInstallation | null {
     for (const binName of binNames) {
       const candidate = join(dir, binName);
       if (!existsSync(candidate)) continue;
-      // Check global npm prefix layout first (<prefix>/impulse.cmd + <prefix>/node_modules/impulse-video)
-      const fromShimPrefix = inspectImpulseRoot(join(dir, 'node_modules', IMPULSE_PACKAGE_NAME), 'path');
-      if (fromShimPrefix) return fromShimPrefix;
+      // Check stable global npm prefix layouts first (Windows `<prefix>/node_modules/impulse-video`
+      // and Unix `<prefix>/bin/impulse` -> `<prefix>/lib/node_modules/impulse-video`) so live skill
+      // symlinks stay anchored to the package-manager reference rather than a versioned store path.
+      const stablePrefixCandidates = [
+        join(dir, 'node_modules', IMPULSE_PACKAGE_NAME),
+        resolve(dir, '..', 'lib', 'node_modules', IMPULSE_PACKAGE_NAME),
+        resolve(dir, '..', 'node_modules', IMPULSE_PACKAGE_NAME),
+      ];
+      for (const prefixRoot of stablePrefixCandidates) {
+        const fromStable = inspectImpulseRoot(prefixRoot, 'path');
+        if (fromStable) return fromStable;
+      }
+
+      // If the binary itself is a symlink (e.g. ~/.local/bin/impulse -> ../share/impulse/bin/impulse.mjs),
+      // inspect its unresolved symlink target ancestors before dereferencing into physical store paths.
+      try {
+        if (lstatSync(candidate).isSymbolicLink()) {
+          const rawLink = readlinkSync(candidate);
+          const stableLinkBin = isAbsolute(rawLink) ? resolve(rawLink) : resolve(dir, rawLink);
+          let curLink = dirname(stableLinkBin);
+          for (let up = 0; up < 3; up += 1) {
+            const found = inspectImpulseRoot(curLink, 'path');
+            if (found) return found;
+            const parent = dirname(curLink);
+            if (parent === curLink) break;
+            curLink = parent;
+          }
+        }
+      } catch {
+        // Fall through to realpath inspection
+      }
 
       const realBin = safeRealpath(candidate);
       if (!realBin) continue;
@@ -625,7 +653,9 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
     }
 
     if (usedMode === 'copy' && !dryRun) {
-      cpSync(targetSkillDir, target.path, { recursive: true });
+      // Dereference symlinks when copying so target.path is always a real standalone directory
+      // and writing IMPULSE_MANAGED_MARKER never mutates the upstream Impulse source tree.
+      cpSync(targetSkillDir, target.path, { recursive: true, dereference: true });
       writeFileSync(
         join(target.path, IMPULSE_MANAGED_MARKER),
         JSON.stringify(
@@ -675,17 +705,87 @@ function assertSafeFileId(fileId: string, label: string): string {
 }
 
 /**
+ * Finds the opening `{` index of an active (non-commented, non-string) `const DATA = {` declaration.
+ */
+function findActiveConstDataObjectStart(script: string): number {
+  const len = script.length;
+  let i = 0;
+  const isIdentStart = (c: number) =>
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+  const isIdentChar = (c: number) => isIdentStart(c) || (c >= 48 && c <= 57);
+  const isWs = (c: number) => c === 32 || c === 9 || c === 10 || c === 13 || c === 12;
+
+  while (i < len) {
+    const ch = script[i]!;
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const q = ch;
+      i += 1;
+      while (i < len) {
+        if (script[i] === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        const cur = script[i]!;
+        i += 1;
+        if (cur === q) break;
+      }
+      continue;
+    }
+    if (ch === '/' && i + 1 < len) {
+      const next = script[i + 1]!;
+      if (next === '/') {
+        i += 2;
+        while (i < len && script[i] !== '\n' && script[i] !== '\r') i += 1;
+        continue;
+      }
+      if (next === '*') {
+        const end = script.indexOf('*/', i + 2);
+        if (end === -1) return -1;
+        i = end + 2;
+        continue;
+      }
+    }
+    if (
+      script.startsWith('const', i) &&
+      (i === 0 || !isIdentChar(script.charCodeAt(i - 1))) &&
+      i + 5 < len &&
+      !isIdentChar(script.charCodeAt(i + 5))
+    ) {
+      let j = i + 5;
+      while (j < len && isWs(script.charCodeAt(j))) j += 1;
+      if (
+        script.startsWith('DATA', j) &&
+        j + 4 < len &&
+        !isIdentChar(script.charCodeAt(j + 4))
+      ) {
+        let k = j + 4;
+        while (k < len && isWs(script.charCodeAt(k))) k += 1;
+        if (k < len && script[k] === '=') {
+          k += 1;
+          while (k < len && isWs(script.charCodeAt(k))) k += 1;
+          if (k < len && script[k] === '{') return k;
+        }
+      }
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
  * Safely patches `DATA.audioSrc` and/or `DATA.assets[key]` inside an Impulse player script without
- * disturbing any Impulse engine logic. Validates all requested file IDs upfront and fails loudly
- * whenever any requested media rewrite cannot be applied (never silently drops asset mappings).
+ * disturbing any Impulse engine logic. Validates all requested file IDs upfront (including empty
+ * strings), ignores commented-out `const DATA` examples, and fails loudly whenever any requested
+ * media rewrite cannot be applied.
  */
 function patchImpulseScriptMediaUrls(
   script: string,
   options: { audioFileId?: string; assetFileIds?: Record<string, string> },
 ): string {
-  const safeAudioId = options.audioFileId
-    ? assertSafeFileId(options.audioFileId, 'audioFileId')
-    : undefined;
+  const safeAudioId =
+    options.audioFileId !== undefined
+      ? assertSafeFileId(options.audioFileId, 'audioFileId')
+      : undefined;
   const validatedAssets: Array<[string, string]> = [];
   if (options.assetFileIds) {
     for (const [key, fid] of Object.entries(options.assetFileIds)) {
@@ -700,67 +800,64 @@ function patchImpulseScriptMediaUrls(
     return script;
   }
 
-  // Prefer structured parse/patch of `const DATA = {...};` when present
-  const markerMatch = /\bconst\s+DATA\s*=\s*/.exec(script);
-  if (markerMatch) {
-    const jsonStart = markerMatch.index + markerMatch[0].length;
-    if (script[jsonStart] === '{') {
-      let depth = 0;
-      let inStr = false;
-      let escaped = false;
-      let jsonEnd = -1;
-      for (let i = jsonStart; i < script.length; i += 1) {
-        const ch = script[i]!;
-        if (inStr) {
-          if (escaped) {
-            escaped = false;
-          } else if (ch === '\\') {
-            escaped = true;
-          } else if (ch === '"') {
-            inStr = false;
-          }
-          continue;
+  // Prefer structured parse/patch of an active (non-commented) `const DATA = {...};` when present
+  const jsonStart = findActiveConstDataObjectStart(script);
+  if (jsonStart >= 0 && script[jsonStart] === '{') {
+    let depth = 0;
+    let inStr = false;
+    let escaped = false;
+    let jsonEnd = -1;
+    for (let i = jsonStart; i < script.length; i += 1) {
+      const ch = script[i]!;
+      if (inStr) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inStr = false;
         }
-        if (ch === '"') {
-          inStr = true;
-        } else if (ch === '{') {
-          depth += 1;
-        } else if (ch === '}') {
-          depth -= 1;
-          if (depth === 0) {
-            jsonEnd = i + 1;
-            break;
-          }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          jsonEnd = i + 1;
+          break;
         }
       }
+    }
 
-      if (jsonEnd > jsonStart) {
-        let parsed: unknown = null;
-        try {
-          parsed = JSON.parse(script.slice(jsonStart, jsonEnd));
-        } catch {
-          parsed = null;
+    if (jsonEnd > jsonStart) {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(script.slice(jsonStart, jsonEnd));
+      } catch {
+        parsed = null;
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const dataObj = parsed as Record<string, unknown>;
+        if (safeAudioId) {
+          dataObj['audioSrc'] = `/api/files/${encodeURIComponent(safeAudioId)}/content`;
         }
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          const dataObj = parsed as Record<string, unknown>;
-          if (safeAudioId) {
-            dataObj['audioSrc'] = `/api/files/${encodeURIComponent(safeAudioId)}/content`;
+        if (validatedAssets.length > 0) {
+          const existingAssets =
+            dataObj['assets'] &&
+            typeof dataObj['assets'] === 'object' &&
+            !Array.isArray(dataObj['assets'])
+              ? { ...(dataObj['assets'] as Record<string, unknown>) }
+              : {};
+          for (const [key, safeId] of validatedAssets) {
+            existingAssets[key] = `/api/files/${encodeURIComponent(safeId)}/content`;
           }
-          if (validatedAssets.length > 0) {
-            const existingAssets =
-              dataObj['assets'] &&
-              typeof dataObj['assets'] === 'object' &&
-              !Array.isArray(dataObj['assets'])
-                ? { ...(dataObj['assets'] as Record<string, unknown>) }
-                : {};
-            for (const [key, safeId] of validatedAssets) {
-              existingAssets[key] = `/api/files/${encodeURIComponent(safeId)}/content`;
-            }
-            dataObj['assets'] = existingAssets;
-          }
-          const serialized = JSON.stringify(dataObj).replace(/<\/script/gi, '<\\/script');
-          return `${script.slice(0, jsonStart)}${serialized}${script.slice(jsonEnd)}`;
+          dataObj['assets'] = existingAssets;
         }
+        const serialized = JSON.stringify(dataObj).replace(/<\/script/gi, '<\\/script');
+        return `${script.slice(0, jsonStart)}${serialized}${script.slice(jsonEnd)}`;
       }
     }
   }
@@ -805,9 +902,10 @@ export function buildImpulseEmbedFragment(
   }
   const sectionTitle = (options.sectionTitle ?? 'Video Walkthrough').trim() || 'Video Walkthrough';
   const sectionNumber = options.sectionNumber ?? 1;
-  const posterAttr = options.posterFileId
-    ? ` data-pharos-poster="/api/files/${encodeURIComponent(assertSafeFileId(options.posterFileId, 'posterFileId'))}/content"`
-    : '';
+  const posterAttr =
+    options.posterFileId !== undefined
+      ? ` data-pharos-poster="/api/files/${encodeURIComponent(assertSafeFileId(options.posterFileId, 'posterFileId'))}/content"`
+      : '';
   const patchedScript = patchImpulseScriptMediaUrls(embed.script, {
     ...(options.audioFileId !== undefined ? { audioFileId: options.audioFileId } : {}),
     ...(options.assetFileIds !== undefined ? { assetFileIds: options.assetFileIds } : {}),

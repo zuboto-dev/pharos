@@ -73,7 +73,7 @@ export function inspectReportMediaPreview(html: string): ReportMediaPreviewInfo 
     if (!wrap || wrap.closest('pre, code, template, textarea')) return false;
     return (
       wrap.querySelector(`[id="${mountId}_stage"]`) !== null &&
-      wrap.querySelector(`[id="${mountId}_audio"], audio`) !== null
+      wrap.querySelector('audio') !== null
     );
   });
   const hasImpulsePlayer = hasExplicitImpulse || hasImpulsePlayerDom;

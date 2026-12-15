@@ -1799,42 +1799,128 @@ describe('runSetupCommand', () => {
     ).toThrow(/non-regular backup file/i);
     expect(existsSync(join(badDistinctHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
 
-    // 4. Claude hook health distinguishes startup applicability from non-startup matchers (e.g. "resume")
+    // 4. Claude hook health distinguishes startup applicability (including anchored regexes) from non-startup matchers
     const matcherHome = makeTempDir('pharos-claude-matcher-health-');
     const hooksDir = join(matcherHome, '.claude', 'hooks');
     mkdirSync(hooksDir, { recursive: true });
     const scriptPath = join(hooksDir, 'pharos-session-orient.mjs');
     const settingsPath = join(matcherHome, '.claude', 'settings.json');
     writeFileSync(scriptPath, '#!/usr/bin/env node\n// pharos-managed-hook\n');
-    writeFileSync(
-      settingsPath,
-      JSON.stringify({
-        hooks: {
-          SessionStart: [
-            {
-              matcher: 'resume',
-              hooks: [{ type: 'command', command: formatShellNodeCommand(scriptPath), timeout: 5 }],
-            },
-          ],
-        },
-      }),
-    );
-    expect(inspectLocalAgentSetup(matcherHome).hooks.claude?.status).toBe('unregistered');
 
-    // Alternating matcher including startup reports installed
-    writeFileSync(
-      settingsPath,
-      JSON.stringify({
-        hooks: {
-          SessionStart: [
-            {
-              matcher: 'startup|resume',
-              hooks: [{ type: 'command', command: formatShellNodeCommand(scriptPath), timeout: 5 }],
-            },
-          ],
-        },
-      }),
-    );
-    expect(inspectLocalAgentSetup(matcherHome).hooks.claude?.status).toBe('installed');
+    for (const nonStartupMatcher of ['resume', '^resume$', 'compact|clear']) {
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({
+          hooks: {
+            SessionStart: [
+              {
+                matcher: nonStartupMatcher,
+                hooks: [{ type: 'command', command: formatShellNodeCommand(scriptPath), timeout: 5 }],
+              },
+            ],
+          },
+        }),
+      );
+      expect(inspectLocalAgentSetup(matcherHome).hooks.claude?.status).toBe('unregistered');
+    }
+
+    for (const startupMatcher of ['startup', 'startup|resume', '^startup$', '^(startup|resume)$', '.*', '*']) {
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({
+          hooks: {
+            SessionStart: [
+              {
+                matcher: startupMatcher,
+                hooks: [{ type: 'command', command: formatShellNodeCommand(scriptPath), timeout: 5 }],
+              },
+            ],
+          },
+        }),
+      );
+      expect(inspectLocalAgentSetup(matcherHome).hooks.claude?.status).toBe('installed');
+    }
+
+    // 5. Unreadable source file fails upfront BEFORE any client mutation (including --dry-run)
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const unreadableBundle = makeTempDir('pharos-unreadable-bundle-');
+      writeFileSync(join(unreadableBundle, 'SKILL.md'), '# Skill\n');
+      const secretAsset = join(unreadableBundle, 'unreadable.md');
+      writeFileSync(secretAsset, '# Locked\n');
+      chmodSync(secretAsset, 0o000);
+      const unreadHome = makeTempDir('pharos-unreadable-home-');
+      mkdirSync(join(unreadHome, '.gemini', 'config'), { recursive: true });
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: unreadHome,
+            agents: ['antigravity'],
+            skillSourceDir: unreadableBundle,
+            dryRun: true,
+          }),
+        ).toThrow();
+        expect(() =>
+          runSetupCommand({
+            userHome: unreadHome,
+            agents: ['antigravity'],
+            skillSourceDir: unreadableBundle,
+          }),
+        ).toThrow();
+        expect(existsSync(join(unreadHome, '.gemini', 'config', 'plugins', 'pharos'))).toBe(false);
+      } finally {
+        chmodSync(secretAsset, 0o600);
+      }
+    }
+
+    // 6. Failed legacy inventory resolution preserves .pharos-managed instead of losing management state
+    const legacyBrokenHome = makeTempDir('pharos-legacy-broken-inv-');
+    const legacySkillDir = join(legacyBrokenHome, '.claude', 'skills', 'pharos-reporter');
+    mkdirSync(legacySkillDir, { recursive: true });
+    writeFileSync(join(legacySkillDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
+    writeFileSync(join(legacySkillDir, 'SKILL.md'), mainSkillMd);
+    const legacyUnRes = runSetupCommand({
+      userHome: legacyBrokenHome,
+      agents: ['claude'],
+      skillSourceDir: join(legacyBrokenHome, 'missing-bundle-dir'),
+      uninstall: true,
+    });
+    expect(legacyUnRes.actions.find((a) => a.path === legacySkillDir)?.action).toBe('preserve');
+    expect(existsSync(join(legacySkillDir, '.pharos-managed'))).toBe(true);
+    expect(existsSync(join(legacySkillDir, 'SKILL.md'))).toBe(true);
+
+    // 7. Uninstall --dry-run predicts exact directory preservation vs removal consistently with live uninstall
+    const dryParityHome = makeTempDir('pharos-uninstall-dry-parity-');
+    mkdirSync(join(dryParityHome, '.gemini', 'config'), { recursive: true });
+    runSetupCommand({
+      userHome: dryParityHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    const dryPluginDir = join(dryParityHome, '.gemini', 'config', 'plugins', 'pharos');
+    const drySkillDir = join(dryPluginDir, 'skills', 'pharos-reporter');
+
+    // Clean install: --dry-run predicts 'remove' for both skill and plugin dir
+    const cleanDry = runSetupCommand({
+      userHome: dryParityHome,
+      agents: ['antigravity'],
+      uninstall: true,
+      dryRun: true,
+    });
+    expect(cleanDry.actions.find((a) => a.path === drySkillDir)?.action).toBe('remove');
+    expect(cleanDry.actions.find((a) => a.path === dryPluginDir)?.action).toBe('remove');
+
+    // With user file inside skill dir: --dry-run predicts 'preserve' for both skill and plugin dir
+    writeFileSync(join(drySkillDir, 'user-note.md'), '# keep\n');
+    const preservedDry = runSetupCommand({
+      userHome: dryParityHome,
+      agents: ['antigravity'],
+      uninstall: true,
+      dryRun: true,
+    });
+    expect(preservedDry.actions.find((a) => a.path === drySkillDir)?.action).toBe('preserve');
+    expect(preservedDry.actions.find((a) => a.path === dryPluginDir)?.action).toBe('preserve');
+    // Dry-run mutated nothing on disk
+    expect(existsSync(join(drySkillDir, 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(dryPluginDir, 'plugin.json'))).toBe(true);
   });
 });

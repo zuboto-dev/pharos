@@ -1,10 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
   copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -577,11 +579,12 @@ function inspectAntigravityHookHealth(userHome: string): LocalAgentHookHealth {
 
 function isStartupClaudeMatcher(matcher: unknown): boolean {
   if (matcher === undefined || matcher === '' || matcher === '*') return true;
-  if (typeof matcher !== 'string') return false;
-  return matcher
-    .split('|')
-    .map((part) => part.trim())
-    .includes('startup');
+  if (typeof matcher !== 'string' || matcher.length > 200) return false;
+  try {
+    return new RegExp(matcher).test('startup');
+  } catch {
+    return false;
+  }
 }
 
 function hasStartupPharosClaudeHook(
@@ -1152,6 +1155,26 @@ function isPharosManagedDir(dir: string, boundaryDir?: string): boolean {
   return lstatSync(marker).isFile();
 }
 
+function dirWouldBeEmptyAfterDeleting(
+  dirPath: string,
+  deletedPaths: ReadonlySet<string>,
+  boundaryDir?: string,
+): boolean {
+  assertNotSymlink(dirPath, boundaryDir);
+  if (!pathExistsNoFollow(dirPath) || !lstatSync(dirPath).isDirectory()) return true;
+  for (const name of readdirSync(dirPath)) {
+    const child = resolve(dirPath, name);
+    assertNotSymlink(child, boundaryDir);
+    const st = lstatSync(child);
+    if (st.isDirectory()) {
+      if (!dirWouldBeEmptyAfterDeleting(child, deletedPaths, boundaryDir)) return false;
+    } else if (!deletedPaths.has(child)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function listRelativeSkillFiles(rootDir: string, currentDir = rootDir): string[] {
   const out: string[] = [];
   for (const name of readdirSync(currentDir)) {
@@ -1161,6 +1184,9 @@ function listRelativeSkillFiles(rootDir: string, currentDir = rootDir): string[]
     if (st.isDirectory()) {
       out.push(...listRelativeSkillFiles(rootDir, full));
     } else if (st.isFile()) {
+      // Verify actual readability upfront so unreadable source files fail before any client mutation.
+      const fd = openSync(full, 'r');
+      closeSync(fd);
       out.push(relative(rootDir, full).split(sep).join('/'));
     } else {
       throw new Error(`Unsupported entry in bundled skill directory: ${full}`);
@@ -1379,9 +1405,10 @@ function removeManagedSkillDir(
   actions: SetupActionRecord[],
   label: string,
   boundaryDir?: string,
-): void {
+  skillSourceOverride?: string,
+): { plannedDeletedPaths: string[]; removedDir: boolean } {
   assertSkillDirPrevalidated(targetDir, boundaryDir);
-  if (!pathExistsNoFollow(targetDir)) return;
+  if (!pathExistsNoFollow(targetDir)) return { plannedDeletedPaths: [], removedDir: true };
   if (!isPharosManagedDir(targetDir, boundaryDir)) {
     actions.push({
       client,
@@ -1389,7 +1416,7 @@ function removeManagedSkillDir(
       path: targetDir,
       detail: `kept ${label} (not managed by pharos setup)`,
     });
-    return;
+    return { plannedDeletedPaths: [], removedDir: false };
   }
   const markerPath = join(targetDir, MANAGED_SKILL_MARKER);
   const manifestFiles = parseManagedSkillManifest(markerPath, boundaryDir);
@@ -1399,37 +1426,61 @@ function removeManagedSkillDir(
     managedFiles = manifestFiles;
   } else {
     try {
-      fallbackBundledDir = resolveBundledSkillDir();
+      fallbackBundledDir = resolveBundledSkillDir(skillSourceOverride);
       managedFiles = listRelativeSkillFiles(fallbackBundledDir);
     } catch {
-      managedFiles = [];
+      // Never delete .pharos-managed if legacy inventory resolution fails — keep management state intact.
+      actions.push({
+        client,
+        action: 'preserve',
+        path: targetDir,
+        detail: `kept ${label} (unable to verify legacy managed files; .pharos-managed preserved)`,
+      });
+      return { plannedDeletedPaths: [], removedDir: false };
     }
   }
-  let removedDir = dryRun;
-  if (!dryRun) {
-    const resolvedTarget = resolve(targetDir);
-    const dirsToPrune = new Set<string>();
-    for (const rel of managedFiles) {
-      if (!isSafeRelativePosixPath(rel)) continue;
-      const filePath = resolve(targetDir, ...rel.split('/'));
-      if (!filePath.startsWith(`${resolvedTarget}${sep}`)) continue;
-      assertNotSymlink(filePath, boundaryDir);
-      if (pathExistsNoFollow(filePath) && lstatSync(filePath).isFile()) {
-        // Without a manifest (legacy 1-line marker), only remove files matching current bundled
-        // bytes or an exact previous-release bundled digest so user-edited files are never deleted.
-        if (fallbackBundledDir !== null) {
-          const bundledFile = join(fallbackBundledDir, ...rel.split('/'));
-          if (!matchesBundledOrLegacySkillFile(rel, filePath, bundledFile)) {
-            continue;
-          }
+
+  const resolvedTarget = resolve(targetDir);
+  const filesToDelete: string[] = [];
+  const dirsToPrune = new Set<string>();
+  for (const rel of managedFiles) {
+    if (!isSafeRelativePosixPath(rel)) continue;
+    const filePath = resolve(targetDir, ...rel.split('/'));
+    if (!filePath.startsWith(`${resolvedTarget}${sep}`)) continue;
+    assertNotSymlink(filePath, boundaryDir);
+    if (pathExistsNoFollow(filePath) && lstatSync(filePath).isFile()) {
+      // Without a manifest (legacy 1-line marker), only remove files matching current bundled
+      // bytes or an exact previous-release bundled digest so user-edited files are never deleted.
+      if (fallbackBundledDir !== null) {
+        const bundledFile = join(fallbackBundledDir, ...rel.split('/'));
+        if (!matchesBundledOrLegacySkillFile(rel, filePath, bundledFile)) {
+          continue;
         }
-        rmSync(filePath, { force: true });
       }
-      let cur = dirname(filePath);
-      while (cur !== resolvedTarget && cur.startsWith(`${resolvedTarget}${sep}`)) {
-        dirsToPrune.add(cur);
-        cur = dirname(cur);
-      }
+      filesToDelete.push(filePath);
+    }
+    let cur = dirname(filePath);
+    while (cur !== resolvedTarget && cur.startsWith(`${resolvedTarget}${sep}`)) {
+      dirsToPrune.add(cur);
+      cur = dirname(cur);
+    }
+  }
+
+  const plannedDeletedPaths = [
+    ...filesToDelete,
+    ...(pathExistsNoFollow(markerPath) ? [resolve(markerPath)] : []),
+  ];
+
+  let removedDir: boolean;
+  if (dryRun) {
+    removedDir = dirWouldBeEmptyAfterDeleting(
+      targetDir,
+      new Set(plannedDeletedPaths),
+      boundaryDir,
+    );
+  } else {
+    for (const filePath of filesToDelete) {
+      rmSync(filePath, { force: true });
     }
     for (const dir of [...dirsToPrune].sort((a, b) => b.length - a.length)) {
       rmdirIfEmpty(dir, boundaryDir);
@@ -1454,6 +1505,7 @@ function removeManagedSkillDir(
       detail: `removed Pharos-managed files from ${label}; kept folder containing user-added files or backups`,
     });
   }
+  return { plannedDeletedPaths, removedDir };
 }
 
 function upsertMcpJsonConfig(options: {
@@ -2159,7 +2211,7 @@ function syncAntigravityHooks(
   userHome: string,
   opts: { includeHook: boolean; dryRun: boolean; uninstall?: boolean },
   actions: SetupActionRecord[],
-): void {
+): { plannedDeletedPaths: string[]; keepsNonEmptyFiles: boolean } {
   const hooksJsonPath = join(pluginDir, 'hooks.json');
   const hooksDir = join(pluginDir, 'hooks');
   const sessionHookPath = join(hooksDir, 'session-orient.mjs');
@@ -2300,13 +2352,15 @@ function syncAntigravityHooks(
       restoreScriptsOnFailure();
       throw err;
     }
-    return;
+    return { plannedDeletedPaths: [], keepsNonEmptyFiles: true };
   }
 
   // Cleanup (--no-hook or --uninstall): strip ONLY exact Pharos handlers from hooks.json FIRST,
   // preserving sibling handlers and unrelated keys, then delete ONLY verified managed scripts.
   const hooksJsonSnapshot = captureFileSnapshot(hooksJsonPath, userHome);
   let hooksJsonMutated = false;
+  const plannedDeletedPaths: string[] = [];
+  let keepsNonEmptyFiles = false;
 
   if (hooksJsonSnapshot !== null) {
     const hooksDoc = safeParseJsonConfig(hooksJsonPath, userHome);
@@ -2354,6 +2408,7 @@ function syncAntigravityHooks(
 
     if (changed) {
       if (Object.keys(nextDoc).length > 0) {
+        keepsNonEmptyFiles = true;
         writeAtomicTextFile(hooksJsonPath, `${JSON.stringify(nextDoc, null, 2)}\n`, opts.dryRun, {
           preserveDistinctBackup: true,
           boundaryDir: userHome,
@@ -2371,8 +2426,10 @@ function syncAntigravityHooks(
         // Backup customized hooks.json before removing when content differs from unmodified stock Pharos output.
         if (hooksJsonSnapshot.content !== STOCK_ANTIGRAVITY_HOOKS_JSON) {
           assertValidPreservingBackupTarget(hooksJsonPath, userHome);
+          keepsNonEmptyFiles = true;
           if (!opts.dryRun) createPreservingBackup(hooksJsonPath, userHome);
         }
+        plannedDeletedPaths.push(resolve(hooksJsonPath));
         if (!opts.dryRun) rmSync(hooksJsonPath, { force: true });
         hooksJsonMutated = true;
         actions.push({
@@ -2382,6 +2439,8 @@ function syncAntigravityHooks(
           detail: opts.uninstall ? 'removed Pharos hooks.json' : 'removed Pharos hooks (--no-hook)',
         });
       }
+    } else {
+      keepsNonEmptyFiles = true;
     }
   }
 
@@ -2393,6 +2452,7 @@ function syncAntigravityHooks(
     ]) {
       if (!entry.existed) continue;
       if (!entry.managed) {
+        keepsNonEmptyFiles = true;
         actions.push({
           client: 'antigravity',
           action: 'preserve',
@@ -2401,6 +2461,7 @@ function syncAntigravityHooks(
         });
         continue;
       }
+      plannedDeletedPaths.push(resolve(entry.path));
       const prevSnap = captureFileSnapshot(entry.path, userHome);
       if (!opts.dryRun) {
         rmSync(entry.path, { force: true });
@@ -2437,6 +2498,7 @@ function syncAntigravityHooks(
     }
     throw err;
   }
+  return { plannedDeletedPaths, keepsNonEmptyFiles };
 }
 
 function setupAntigravity(
@@ -2536,7 +2598,12 @@ function setupAntigravity(
   });
 }
 
-function uninstallAntigravity(userHome: string, dryRun: boolean, actions: SetupActionRecord[]): void {
+function uninstallAntigravity(
+  userHome: string,
+  dryRun: boolean,
+  actions: SetupActionRecord[],
+  skillSourceOverride?: string,
+): void {
   const configDir = join(userHome, '.gemini', 'config');
   const pluginDir = join(configDir, 'plugins', 'pharos');
   assertDirectoryOrAbsent(pluginDir, userHome);
@@ -2550,32 +2617,47 @@ function uninstallAntigravity(userHome: string, dryRun: boolean, actions: SetupA
       });
     } else {
       // Remove ONLY Pharos-managed hooks, skill, rules, manifest, and marker (never wipe user files or backups).
-      syncAntigravityHooks(
+      const hookCleanup = syncAntigravityHooks(
         pluginDir,
         userHome,
         { includeHook: false, dryRun, uninstall: true },
         actions,
       );
-      removeManagedSkillDir(
+      const skillCleanup = removeManagedSkillDir(
         join(pluginDir, 'skills', 'pharos-reporter'),
         'antigravity',
         dryRun,
         actions,
         'Antigravity pharos-reporter skill',
         userHome,
+        skillSourceOverride,
       );
-      if (!dryRun) {
+      const rulesPath = join(pluginDir, 'rules', 'AGENTS.md');
+      const manifestPath = join(pluginDir, 'plugin.json');
+      const markerPath = join(pluginDir, MANAGED_SKILL_MARKER);
+      const plannedDeleted = new Set<string>([
+        ...hookCleanup.plannedDeletedPaths,
+        ...skillCleanup.plannedDeletedPaths,
+        resolve(rulesPath),
+        resolve(manifestPath),
+        resolve(markerPath),
+      ]);
+
+      let removedPluginDir: boolean;
+      if (dryRun) {
+        removedPluginDir =
+          !hookCleanup.keepsNonEmptyFiles &&
+          skillCleanup.removedDir &&
+          dirWouldBeEmptyAfterDeleting(pluginDir, plannedDeleted, userHome);
+      } else {
         rmdirIfEmpty(join(pluginDir, 'skills'), userHome);
-        const rulesPath = join(pluginDir, 'rules', 'AGENTS.md');
         if (pathExistsNoFollow(rulesPath)) rmSync(rulesPath, { force: true });
         rmdirIfEmpty(join(pluginDir, 'rules'), userHome);
-        const manifestPath = join(pluginDir, 'plugin.json');
         if (pathExistsNoFollow(manifestPath)) rmSync(manifestPath, { force: true });
-        const markerPath = join(pluginDir, MANAGED_SKILL_MARKER);
         if (pathExistsNoFollow(markerPath)) rmSync(markerPath, { force: true });
+        removedPluginDir = rmdirIfEmpty(pluginDir, userHome);
       }
-      const removedPluginDir = dryRun ? false : rmdirIfEmpty(pluginDir, userHome);
-      if (dryRun || removedPluginDir) {
+      if (removedPluginDir) {
         actions.push({
           client: 'antigravity',
           action: 'remove',
@@ -2926,7 +3008,12 @@ function setupClaude(
   });
 }
 
-function uninstallClaude(userHome: string, dryRun: boolean, actions: SetupActionRecord[]): void {
+function uninstallClaude(
+  userHome: string,
+  dryRun: boolean,
+  actions: SetupActionRecord[],
+  skillSourceOverride?: string,
+): void {
   removeManagedSkillDir(
     join(userHome, '.claude', 'skills', 'pharos-reporter'),
     'claude',
@@ -2934,6 +3021,7 @@ function uninstallClaude(userHome: string, dryRun: boolean, actions: SetupAction
     actions,
     'Claude pharos-reporter skill',
     userHome,
+    skillSourceOverride,
   );
   syncClaudeSessionHook(userHome, { includeHook: false, dryRun, uninstall: true }, actions);
   const claudeMdPath = join(userHome, '.claude', 'CLAUDE.md');
@@ -3023,6 +3111,7 @@ function uninstallCodex(
   dryRun: boolean,
   removeSharedSkill: boolean,
   actions: SetupActionRecord[],
+  skillSourceOverride?: string,
 ): void {
   const agentsMdPath = join(userHome, '.codex', 'AGENTS.md');
   assertNotSymlink(agentsMdPath, userHome);
@@ -3051,6 +3140,7 @@ function uninstallCodex(
       actions,
       'shared pharos-reporter skill',
       userHome,
+      skillSourceOverride,
     );
   } else {
     const sharedSkill = join(userHome, '.agents', 'skills', 'pharos-reporter');
@@ -3141,6 +3231,7 @@ function uninstallCursor(
   dryRun: boolean,
   removeSharedSkill: boolean,
   actions: SetupActionRecord[],
+  skillSourceOverride?: string,
 ): void {
   const rulePath = join(userHome, '.cursor', 'rules', 'pharos.mdc');
   assertNotSymlink(rulePath, userHome);
@@ -3161,6 +3252,7 @@ function uninstallCursor(
       actions,
       'shared pharos-reporter skill',
       userHome,
+      skillSourceOverride,
     );
   } else {
     const sharedSkill = join(userHome, '.agents', 'skills', 'pharos-reporter');
@@ -3293,16 +3385,16 @@ export function runSetupCommand(options: SetupCommandOptions = {}): SetupResult 
   for (const client of targetClients) {
     if (uninstall) {
       if (client === 'antigravity') {
-        uninstallAntigravity(userHome, dryRun, actions);
+        uninstallAntigravity(userHome, dryRun, actions, options.skillSourceDir);
       } else if (client === 'claude') {
-        uninstallClaude(userHome, dryRun, actions);
+        uninstallClaude(userHome, dryRun, actions, options.skillSourceDir);
       } else if (client === 'codex') {
         const shouldRemoveShared = !sharedSkillHandled && !cursorRemainsActive;
-        uninstallCodex(userHome, dryRun, shouldRemoveShared, actions);
+        uninstallCodex(userHome, dryRun, shouldRemoveShared, actions, options.skillSourceDir);
         if (shouldRemoveShared) sharedSkillHandled = true;
       } else if (client === 'cursor') {
         const shouldRemoveShared = !sharedSkillHandled && !codexRemainsActive;
-        uninstallCursor(userHome, dryRun, shouldRemoveShared, actions);
+        uninstallCursor(userHome, dryRun, shouldRemoveShared, actions, options.skillSourceDir);
         if (shouldRemoveShared) sharedSkillHandled = true;
       }
       continue;

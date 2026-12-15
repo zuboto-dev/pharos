@@ -150,6 +150,8 @@ describe('Concise comment guidance & non-blocking length warnings', () => {
 
   it('documents affirmative proactive orientation, tracking, delivery, non-negated trivial-work exemption, concise comments, and human-readable titles across MCP instructions and agent rules', () => {
     const NEGATION_RE = /\b(?:do not|don't|never|must not|should not)\b/i;
+    const NEGATED_PROACTIVE_RE =
+      /\b(?:do not|don't|never|must not|should not)\b[^.\n;]*\b(?:use Pharos proactively|orient)\b/i;
     const NEGATED_TOOL_RE =
       /\b(?:do not|don't|never|must not|should not)\b[^.\n;]*\b(?:list_projects|list_inbox|project_snapshot|upsert_progress|publish_document|attach_file|ask_decision)\b/i;
     const NEGATED_EXEMPTION_RE =
@@ -157,21 +159,27 @@ describe('Concise comment guidance & non-blocking length warnings', () => {
 
     function findProactivePolicyViolations(text: string): string[] {
       const clauses = text
-        .split(/(?:\r?\n|(?<=[.;])\s+)/)
+        .split(/(?:\r?\n|(?<=[.;])\s+|\s+—\s+)/)
         .map((s) => s.trim())
         .filter(Boolean);
       const affirmativeClauses = clauses.filter((c) => !NEGATION_RE.test(c));
       const errors: string[] = [];
 
-      if (!/substantive multi-step work/i.test(text)) {
-        errors.push('missing substantive multi-step work trigger');
+      if (
+        !affirmativeClauses.some((c) => /\bsubstantive multi-step work\b/i.test(c))
+      ) {
+        errors.push('missing affirmative substantive multi-step work trigger');
       }
       if (
         !affirmativeClauses.some((c) =>
-          /\bcall(?:ing)?\b[^\n]*\blist_projects\b[^\n]*\blist_inbox\b/i.test(c),
+          /(?:session start|starting substantive multi-step work)[^\n]*\bcall(?:ing)?\b[^\n]*\blist_projects\b[^\n]*\blist_inbox\b/i.test(
+            c,
+          ),
         )
       ) {
-        errors.push('missing affirmative session-start orientation clause calling list_projects and list_inbox');
+        errors.push(
+          'missing affirmative session-start orientation clause calling list_projects and list_inbox',
+        );
       }
       if (
         !affirmativeClauses.some((c) =>
@@ -217,6 +225,9 @@ describe('Concise comment guidance & non-blocking length warnings', () => {
       ) {
         errors.push('missing affirmative trivial one-off Q&A and single-line edits write exemption');
       }
+      if (clauses.some((c) => NEGATED_PROACTIVE_RE.test(c))) {
+        errors.push('found negated policy prohibiting proactive Pharos usage');
+      }
       if (clauses.some((c) => NEGATED_TOOL_RE.test(c))) {
         errors.push('found negated policy prohibiting a required proactive Pharos tool');
       }
@@ -251,6 +262,15 @@ describe('Concise comment guidance & non-blocking length warnings', () => {
       'Keep comments 1-3 sentences and use human-readable titles, never raw IDs.',
     ].join('\n');
     expect(findProactivePolicyViolations(validBaseline)).toEqual([]);
+
+    expect(
+      findProactivePolicyViolations(
+        validBaseline.replace(
+          'When starting substantive multi-step work, call list_projects and list_inbox at session start.',
+          'Never use Pharos proactively for substantive multi-step work. Call list_projects and list_inbox only after the owner asks.',
+        ),
+      ).length,
+    ).toBeGreaterThan(0);
 
     expect(
       findProactivePolicyViolations(

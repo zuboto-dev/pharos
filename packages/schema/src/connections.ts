@@ -42,17 +42,148 @@ export interface ExtractedReportReferences {
   itemIds: string[];
 }
 
-const DATA_FILE_ID_RE = /\bdata-file-id\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
-const DATA_ITEM_ID_RE = /\bdata-item-id\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+const DATA_FILE_ID_RE = /\bdata-file-id\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi;
+const DATA_ITEM_ID_RE = /\bdata-item-id\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi;
 const MEDIA_FILE_URL_ATTR_RE =
-  /\b(?:src|poster|data-mo-poster|data-pharos-poster|data-impulse-poster|data-audio-src|data-poster-src)\s*=\s*(?:"([^"]*\/api\/files\/[^"]+)"|'([^']*\/api\/files\/[^']+)')/gi;
-const REF_SEGMENT_RE =
-  /<!--[\s\S]*?-->|<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>|<(style|pre|code|textarea|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\3\s*>|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>/gi;
+  /\b(?:src|poster|data-mo-poster|data-pharos-poster|data-impulse-poster|data-audio-src|data-poster-src)\s*=\s*(?:"([^"]*\/api\/files\/[^"]+)"|'([^']*\/api\/files\/[^']+)'|([^\s"'=<>`]*\/api\/files\/[^\s"'=<>`]+))/gi;
 const NON_EXEC_SCRIPT_TYPE_RE =
-  /\btype\s*=\s*(?:"(?!text\/javascript\b|application\/javascript\b|module\b)[^"]+"|'(?!text\/javascript\b|application\/javascript\b|module\b)[^']+')/i;
+  /\btype\s*=\s*(?:"(?!text\/javascript\b|application\/javascript\b|module\b)[^"]+"|'(?!text\/javascript\b|application\/javascript\b|module\b)[^']+'|(?!text\/javascript\b|application\/javascript\b|module\b)[^\s"'=<>`]+)/i;
 const SCRIPT_MEDIA_LITERAL_RE =
   /(?:"(\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#"\\]*)?(?:#[^"\\]*)?)"|'(\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#'\\]*)?(?:#[^'\\]*)?)')/g;
 const PHAROS_FILE_CONTENT_PATH_RE = /^\/api\/files\/([A-Za-z0-9_%-]+)\/content(?:[?#].*)?$/;
+
+function findHtmlTagEnd(html: string, start: number): number {
+  let i = start;
+  let quote: '"' | "'" | null = null;
+  while (i < html.length) {
+    const ch = html[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function findRawTextElementClose(html: string, tagName: string, from: number): { bodyEnd: number; closeEnd: number } | null {
+  const re = new RegExp(`<\\/${tagName}\\s*>`, 'gi');
+  re.lastIndex = from;
+  const m = re.exec(html);
+  if (!m) return null;
+  return { bodyEnd: m.index, closeEnd: m.index + m[0].length };
+}
+
+/**
+ * Single-pass O(n) HTML5 stripper that removes HTML comments (`<!-- ... -->`) and inert
+ * content inside `<template>`, `<pre>`, `<code>`, and `<textarea>` — tracking nesting depth
+ * for nested `<template>`, `<pre>`, and `<code>` tags so nested elements never terminate
+ * filtering early, while preserving `<script>` and `<style>` blocks verbatim when live.
+ */
+export function stripCommentsAndInertHtml(html: string): string {
+  const out: string[] = [];
+  const len = html.length;
+  let i = 0;
+  let templateDepth = 0;
+  let preDepth = 0;
+  let codeDepth = 0;
+  let svgDepth = 0;
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      if (templateDepth === 0 && preDepth === 0 && codeDepth === 0) {
+        out.push(html.slice(i));
+      }
+      break;
+    }
+    if (lt > i && templateDepth === 0 && preDepth === 0 && codeDepth === 0) {
+      out.push(html.slice(i, lt));
+    }
+
+    if (html.startsWith('<!--', lt)) {
+      const close = html.indexOf('-->', lt + 4);
+      i = close === -1 ? len : close + 3;
+      continue;
+    }
+
+    const tagEnd = findHtmlTagEnd(html, lt + 1);
+    if (tagEnd === -1) {
+      if (templateDepth === 0 && preDepth === 0 && codeDepth === 0) {
+        out.push(html.slice(lt));
+      }
+      break;
+    }
+
+    const rawTag = html.slice(lt, tagEnd + 1);
+    const nameMatch = /^<\s*(\/?)\s*([a-zA-Z][^\s/>]*)/.exec(rawTag);
+    if (!nameMatch) {
+      if (templateDepth === 0 && preDepth === 0 && codeDepth === 0) {
+        out.push(rawTag);
+      }
+      i = tagEnd + 1;
+      continue;
+    }
+
+    const isClosing = nameMatch[1] === '/';
+    const isSelfClosing = !isClosing && /\/\s*>$/.test(rawTag);
+    const tagName = nameMatch[2]!.toLowerCase();
+    const isInert = templateDepth > 0 || preDepth > 0 || codeDepth > 0;
+
+    if (tagName === 'svg') {
+      if (isClosing) svgDepth = Math.max(0, svgDepth - 1);
+      else if (!isSelfClosing) svgDepth += 1;
+      if (!isInert) out.push(rawTag);
+      i = tagEnd + 1;
+      continue;
+    }
+
+    if (tagName === 'template') {
+      if (isClosing) templateDepth = Math.max(0, templateDepth - 1);
+      else templateDepth += 1;
+      i = tagEnd + 1;
+      continue;
+    }
+    if (tagName === 'pre') {
+      if (isClosing) preDepth = Math.max(0, preDepth - 1);
+      else preDepth += 1;
+      i = tagEnd + 1;
+      continue;
+    }
+    if (tagName === 'code') {
+      if (isClosing) codeDepth = Math.max(0, codeDepth - 1);
+      else codeDepth += 1;
+      i = tagEnd + 1;
+      continue;
+    }
+
+    if (
+      !isClosing &&
+      (tagName === 'textarea' ||
+        tagName === 'script' ||
+        tagName === 'style' ||
+        (tagName === 'title' && svgDepth === 0))
+    ) {
+      const closed = findRawTextElementClose(html, tagName, tagEnd + 1);
+      const nextPos = closed ? closed.closeEnd : len;
+      if (!isInert && tagName !== 'textarea') {
+        out.push(html.slice(lt, nextPos));
+      }
+      i = nextPos;
+      continue;
+    }
+
+    if (!isInert) {
+      out.push(rawTag);
+    }
+    i = tagEnd + 1;
+  }
+
+  return out.join('');
+}
 
 function extractFileIdFromMediaUrl(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
@@ -80,20 +211,34 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'else',
   'do',
 ]);
+const EXPR_OBJECT_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'in',
+  'of',
+  'typeof',
+  'void',
+  'delete',
+  'yield',
+  'await',
+]);
 const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
 /**
  * Replaces JS `//` line comments and `/* ... *\/` block comments with same-length spaces (preserving
  * line breaks and exact character offsets!) while preserving string literals (`"..."`, `'...'`,
- * `` `...` ``) and JS regex literals (`/.../`, including after control-flow `if (...) /'/`).
+ * `` `...` ``) and JS regex literals (`/.../`, including after control-flow `if (...) /'/` and
+ * closed statement blocks `if (ok) {} /'/`).
  */
 export function stripJsCommentsPreservingStrings(code: string): string {
   const parts: string[] = [];
   const len = code.length;
   let i = 0;
   let expectRegex = true;
+  let prevKind: 'stmt' | 'expr-op' | 'value' | 'control-close' | 'arrow' | 'colon' = 'stmt';
   let pendingControlParen = false;
   const parenAfterControl: boolean[] = [];
+  const braceIsBlock: boolean[] = [];
 
   const isIdentChar = (c: number) =>
     (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36;
@@ -115,6 +260,7 @@ export function stripJsCommentsPreservingStrings(code: string): string {
       }
       parts.push(code.slice(start, i));
       expectRegex = false;
+      prevKind = 'value';
       pendingControlParen = false;
       continue;
     }
@@ -152,6 +298,7 @@ export function stripJsCommentsPreservingStrings(code: string): string {
         }
         parts.push(code.slice(start, i));
         expectRegex = false;
+        prevKind = 'value';
         pendingControlParen = false;
         continue;
       }
@@ -163,6 +310,15 @@ export function stripJsCommentsPreservingStrings(code: string): string {
       parts.push(word);
       expectRegex = REGEX_PRECEDING_KEYWORDS.has(word);
       pendingControlParen = CONTROL_PAREN_KEYWORDS.has(word);
+      prevKind = EXPR_OBJECT_KEYWORDS.has(word) ? 'expr-op' : word === 'else' || word === 'do' ? 'stmt' : 'value';
+      continue;
+    }
+    if (ch === '=' && i + 1 < len && code[i + 1] === '>') {
+      parts.push('=>');
+      expectRegex = true;
+      prevKind = 'arrow';
+      pendingControlParen = false;
+      i += 2;
       continue;
     }
     parts.push(ch);
@@ -170,13 +326,39 @@ export function stripJsCommentsPreservingStrings(code: string): string {
       parenAfterControl.push(pendingControlParen);
       pendingControlParen = false;
       expectRegex = true;
+      prevKind = 'expr-op';
     } else if (ch === ')') {
       const wasControl = parenAfterControl.pop() ?? false;
       pendingControlParen = false;
       expectRegex = wasControl;
+      prevKind = wasControl ? 'control-close' : 'value';
+    } else if (ch === '{') {
+      const insideObject = braceIsBlock.length > 0 && braceIsBlock[braceIsBlock.length - 1] === false;
+      const isObjectLiteral: boolean = prevKind === 'expr-op' || (prevKind === 'colon' && insideObject);
+      braceIsBlock.push(!isObjectLiteral);
+      pendingControlParen = false;
+      expectRegex = true;
+      prevKind = isObjectLiteral ? 'expr-op' : 'stmt';
+    } else if (ch === '}') {
+      const wasBlock = braceIsBlock.pop() ?? true;
+      pendingControlParen = false;
+      expectRegex = wasBlock;
+      prevKind = wasBlock ? 'stmt' : 'value';
     } else if (!/\s/.test(ch)) {
       pendingControlParen = false;
-      expectRegex = '=,[:;{!&|?+-*%^~<>'.includes(ch);
+      if (ch === ';') {
+        expectRegex = true;
+        prevKind = 'stmt';
+      } else if (ch === ':') {
+        expectRegex = true;
+        prevKind = 'colon';
+      } else if ('=,[!&|?+-*%^~<>'.includes(ch)) {
+        expectRegex = true;
+        prevKind = 'expr-op';
+      } else {
+        expectRegex = false;
+        prevKind = 'value';
+      }
     }
     i += 1;
   }
@@ -188,10 +370,11 @@ export function stripJsCommentsPreservingStrings(code: string): string {
  * attributes (`src`, `poster`, `data-mo-poster`, `data-pharos-poster`, `data-impulse-poster`),
  * embedded executable-script media URL literals (e.g. Impulse `DATA.audioSrc` & `DATA.assets`),
  * and declarative `data-pharos-motion` file references while ignoring comments, `<style>`,
- * `<pre>`, `<code>`, `<textarea>`, `<template>`, and Pharos bridge/runtime scripts.
+ * `<pre>`, `<code>`, `<textarea>`, nested `<template>`, and Pharos bridge/runtime scripts.
  */
 export function extractReportReferences(html: string): ExtractedReportReferences {
-  const motionFileIds = extractDeclarativeMotionFileIds(html);
+  const liveHtml = stripCommentsAndInertHtml(html);
+  const motionFileIds = extractDeclarativeMotionFileIds(liveHtml);
   const fileIds: string[] = [];
   const itemIds: string[] = [];
   const seenFiles = new Set<string>();
@@ -207,21 +390,37 @@ export function extractReportReferences(html: string): ExtractedReportReferences
     re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(tag)) !== null) {
-      const val = (m[1] ?? m[2] ?? '').trim();
+      const val = (m[1] ?? m[2] ?? m[3] ?? '').trim();
       if (!val || seen.has(val)) continue;
       seen.add(val);
       target.push(val);
     }
   };
 
-  REF_SEGMENT_RE.lastIndex = 0;
-  let segMatch: RegExpExecArray | null;
-  while ((segMatch = REF_SEGMENT_RE.exec(html)) !== null) {
-    const seg = segMatch[0];
-    if (seg.startsWith('<!--') || segMatch[3] !== undefined) continue;
-    if (segMatch[1] !== undefined || segMatch[2] !== undefined) {
-      const attrs = segMatch[1] ?? '';
-      const body = segMatch[2] ?? '';
+  const len = liveHtml.length;
+  let i = 0;
+  while (i < len) {
+    const lt = liveHtml.indexOf('<', i);
+    if (lt === -1) break;
+    const tagEnd = findHtmlTagEnd(liveHtml, lt + 1);
+    if (tagEnd === -1) break;
+    const rawTag = liveHtml.slice(lt, tagEnd + 1);
+    const nameMatch = /^<\s*(\/?)\s*([a-zA-Z][^\s/>]*)/.exec(rawTag);
+    if (!nameMatch || nameMatch[1] === '/') {
+      i = tagEnd + 1;
+      continue;
+    }
+    const tagName = nameMatch[2]!.toLowerCase();
+    if (tagName === 'style') {
+      const closed = findRawTextElementClose(liveHtml, 'style', tagEnd + 1);
+      i = closed ? closed.closeEnd : len;
+      continue;
+    }
+    if (tagName === 'script') {
+      const attrs = rawTag.slice(nameMatch[0].length, -1);
+      const closed = findRawTextElementClose(liveHtml, 'script', tagEnd + 1);
+      const body = closed ? liveHtml.slice(tagEnd + 1, closed.bodyEnd) : liveHtml.slice(tagEnd + 1);
+      i = closed ? closed.closeEnd : len;
       if (
         /data-pharos-(?:bridge|media-runtime)\s*=\s*["']?1["']?/i.test(attrs) ||
         NON_EXEC_SCRIPT_TYPE_RE.test(attrs) ||
@@ -239,22 +438,69 @@ export function extractReportReferences(html: string): ExtractedReportReferences
       }
       continue;
     }
-    collectInTag(seg, DATA_FILE_ID_RE, fileIds, seenFiles);
-    collectInTag(seg, DATA_ITEM_ID_RE, itemIds, seenItems);
-    if (seg.includes('/api/files/')) {
+    collectInTag(rawTag, DATA_FILE_ID_RE, fileIds, seenFiles);
+    collectInTag(rawTag, DATA_ITEM_ID_RE, itemIds, seenItems);
+    if (rawTag.includes('/api/files/')) {
       MEDIA_FILE_URL_ATTR_RE.lastIndex = 0;
       let mediaMatch: RegExpExecArray | null;
-      while ((mediaMatch = MEDIA_FILE_URL_ATTR_RE.exec(seg)) !== null) {
-        const rawUrl = (mediaMatch[1] ?? mediaMatch[2] ?? '').trim();
+      while ((mediaMatch = MEDIA_FILE_URL_ATTR_RE.exec(rawTag)) !== null) {
+        const rawUrl = (mediaMatch[1] ?? mediaMatch[2] ?? mediaMatch[3] ?? '').trim();
         const fid = extractFileIdFromMediaUrl(rawUrl);
         if (fid) addFile(fid);
       }
     }
+    i = tagEnd + 1;
   }
 
   for (const fid of motionFileIds) addFile(fid);
 
   return { fileIds, itemIds };
+}
+
+/**
+ * Extracts active executable `<script>` bodies from HTML while ignoring HTML comments,
+ * `<pre>`, `<code>`, `<textarea>`, nested `<template>`, non-executable script types,
+ * and Pharos injected runtime scripts.
+ */
+export function extractExecutableScriptBodies(html: string): string[] {
+  const liveHtml = stripCommentsAndInertHtml(html);
+  const bodies: string[] = [];
+  const len = liveHtml.length;
+  let i = 0;
+  while (i < len) {
+    const lt = liveHtml.indexOf('<', i);
+    if (lt === -1) break;
+    const tagEnd = findHtmlTagEnd(liveHtml, lt + 1);
+    if (tagEnd === -1) break;
+    const rawTag = liveHtml.slice(lt, tagEnd + 1);
+    const nameMatch = /^<\s*(\/?)\s*([a-zA-Z][^\s/>]*)/.exec(rawTag);
+    if (!nameMatch || nameMatch[1] === '/') {
+      i = tagEnd + 1;
+      continue;
+    }
+    const tagName = nameMatch[2]!.toLowerCase();
+    if (tagName === 'style') {
+      const closed = findRawTextElementClose(liveHtml, 'style', tagEnd + 1);
+      i = closed ? closed.closeEnd : len;
+      continue;
+    }
+    if (tagName === 'script') {
+      const attrs = rawTag.slice(nameMatch[0].length, -1);
+      const closed = findRawTextElementClose(liveHtml, 'script', tagEnd + 1);
+      const body = closed ? liveHtml.slice(tagEnd + 1, closed.bodyEnd) : liveHtml.slice(tagEnd + 1);
+      i = closed ? closed.closeEnd : len;
+      if (
+        /data-pharos-(?:bridge|media-runtime)\s*=\s*["']?1["']?/i.test(attrs) ||
+        NON_EXEC_SCRIPT_TYPE_RE.test(attrs)
+      ) {
+        continue;
+      }
+      bodies.push(body);
+      continue;
+    }
+    i = tagEnd + 1;
+  }
+  return bodies;
 }
 
 function uniqueById<T extends { id: string }>(entries: readonly T[]): T[] {

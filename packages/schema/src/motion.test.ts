@@ -280,12 +280,13 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
         <div class="imp-wrap"><audio id="imp_audio"></audio></div>
       </section>
       <pre><code>const FAKE = "/api/files/file_doc_example/content";</code></pre>
-      <template><img src="/api/files/file_tpl_example/content" /></template>
+      <template><div><template>inner</template><img src="/api/files/file_tpl_example/content" /><button data-file-id="file_tpl_nested">Ghost</button></div></template>
       <script>
         // Commented-out URL must NOT create a phantom source link: "/api/files/file_line_comment/content"
         /* Block comment must NOT link: '/api/files/file_block_comment/content' */
         const QUOTE_RE = /'/g; // "/api/files/file_after_regex_comment/content"
         if (QUOTE_RE) /'/.test("x"); // "/api/files/file_after_control_regex_comment/content"
+        if (QUOTE_RE) {} /'/.test("x"); // "/api/files/file_after_block_regex_comment/content"
         const DATA = {"audioSrc":"/api/files/file_imp_audio/content","assets":{"hero":"/api/files/file_imp_shot/content"}};
         const SINGLE_QUOTED = { audioSrc: '/api/files/file_sq_audio/content' };
         const HTML_IN_JS = "<pre><code>ok</code></pre>";
@@ -324,18 +325,34 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
       }).warnings,
     ).toEqual([]);
 
-    // Commented-out pharos.openFile() in <script> or HTML comment must NOT satisfy source citation checks
+    // Commented-out or template-contained pharos.openFile() must NOT satisfy source citation checks
     const commentedOpenFile = `<!doctype html><html><body><main class="page pharos-editorial">
       <h1>Uncited</h1>
       <div class="kpis"><div class="kpi"><div class="val">1</div><div class="lab">Metric</div></div></div>
       <!-- <button onclick="pharos.openFile('file_1')">Open</button> -->
+      <!-- <script>pharos.openFile('file_1');</script> -->
+      <template><div><template>inner</template><script>pharos.openFile('file_1');</script><button data-file-id="file_1">Ghost</button></div></template>
       <script>// pharos.openFile('file_1');</script>
     </main></body></html>`;
     expect(
       lintVisualReportHtml(commentedOpenFile, {
-        takeaway: 'Commented openFile calls must not hide uncited sources.',
+        takeaway: 'Commented and template-contained openFile calls must not hide uncited sources.',
         sourceFileIds: ['file_1'],
       }).metrics.hasSourceLinks,
     ).toBe(false);
+
+    // Valid unquoted HTML5 data-file-id=file_1 buttons MUST be recognized by both extractor and linter
+    const unquotedCitation = `<!doctype html><html><body><main class="page pharos-editorial">
+      <h1>Unquoted Citation</h1>
+      <div class="kpis"><div class="kpi"><div class="val">1</div><div class="lab">Metric</div></div></div>
+      <p><button type=button data-file-id=file_unquoted_1>Open evidence</button></p>
+    </main></body></html>`;
+    expect(extractReportReferences(unquotedCitation).fileIds).toEqual(['file_unquoted_1']);
+    expect(
+      lintVisualReportHtml(unquotedCitation, {
+        takeaway: 'Unquoted HTML5 data-file-id attributes link and lint cleanly.',
+        sourceFileIds: ['file_unquoted_1'],
+      }).warnings,
+    ).toEqual([]);
   });
 });

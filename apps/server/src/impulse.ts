@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   cpSync,
   existsSync,
@@ -8,14 +9,14 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
-  rmSync,
+  rmdirSync,
   statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripJsCommentsPreservingStrings } from '@pharos/schema';
 
@@ -233,27 +234,56 @@ function findImpulseOnPath(env: NodeJS.ProcessEnv): ImpulseInstallation | null {
       const candidate = join(dir, binName);
       if (!existsSync(candidate)) continue;
 
-      // 1. If the binary on PATH is a symlink (standard Unix npm -g, Homebrew, or custom user symlink),
-      //    follow its unresolved symlink target FIRST so we resolve the exact package this binary runs
-      //    while preserving stable non-dereferenced paths like `<prefix>/lib/node_modules/impulse-video`.
+      // 1. If the binary on PATH is a symlink (standard Unix npm -g, Homebrew, or multi-hop user symlink),
+      //    follow the symlink chain AND its canonical realpath BEFORE checking prefix node_modules shims,
+      //    so an unrelated prefix installation can never shadow what the symlink actually executes.
+      let isSymlink = false;
       try {
-        if (lstatSync(candidate).isSymbolicLink()) {
-          const rawLink = readlinkSync(candidate);
-          const stableLinkBin = isAbsolute(rawLink) ? resolve(rawLink) : resolve(dir, rawLink);
-          let curLink = dirname(stableLinkBin);
-          for (let up = 0; up < 3; up += 1) {
-            const found = inspectImpulseRoot(curLink, 'path');
-            if (found) return found;
-            const parent = dirname(curLink);
-            if (parent === curLink) break;
-            curLink = parent;
-          }
-        }
+        isSymlink = lstatSync(candidate).isSymbolicLink();
       } catch {
-        // Fall through to shim/realpath inspection
+        isSymlink = false;
       }
 
-      // 2. For non-symlink shims (e.g. Windows npm `impulse.cmd`), check global prefix node_modules layouts.
+      if (isSymlink) {
+        try {
+          let curLink = candidate;
+          const visitedLinks = new Set<string>([resolve(curLink)]);
+          for (let hop = 0; hop < 16; hop += 1) {
+            const rawLink = readlinkSync(curLink);
+            const nextLink = isAbsolute(rawLink) ? resolve(rawLink) : resolve(dirname(curLink), rawLink);
+            let curDir = dirname(nextLink);
+            for (let up = 0; up < 3; up += 1) {
+              const found = inspectImpulseRoot(curDir, 'path');
+              if (found) return found;
+              const parent = dirname(curDir);
+              if (parent === curDir) break;
+              curDir = parent;
+            }
+            if (visitedLinks.has(nextLink)) break;
+            visitedLinks.add(nextLink);
+            if (!lstatSync(nextLink).isSymbolicLink()) break;
+            curLink = nextLink;
+          }
+        } catch {
+          // Fall through to canonical realpath inspection
+        }
+
+        const realBin = safeRealpath(candidate);
+        if (realBin) {
+          let cur = dirname(realBin);
+          for (let up = 0; up < 3; up += 1) {
+            const found = inspectImpulseRoot(cur, 'path');
+            if (found) return found;
+            const parent = dirname(cur);
+            if (parent === cur) break;
+            cur = parent;
+          }
+        }
+        continue;
+      }
+
+      // 2. For non-symlink shims (e.g. Windows npm `impulse.cmd` or POSIX wrapper scripts),
+      //    check global prefix node_modules layouts first, then walk up from the binary's realpath.
       const stablePrefixCandidates = [
         join(dir, 'node_modules', IMPULSE_PACKAGE_NAME),
         resolve(dir, '..', 'lib', 'node_modules', IMPULSE_PACKAGE_NAME),
@@ -264,7 +294,6 @@ function findImpulseOnPath(env: NodeJS.ProcessEnv): ImpulseInstallation | null {
         if (fromStable) return fromStable;
       }
 
-      // 3. Final fallback: walk up from the canonical realpath of the binary.
       const realBin = safeRealpath(candidate);
       if (!realBin) continue;
       const fromRealPrefix = inspectImpulseRoot(
@@ -396,25 +425,133 @@ function isImpulseSkillSymlink(linkPath: string): { isLink: boolean; pointsToImp
     const rawTarget = readlinkSync(linkPath);
     const absTarget = isAbsolute(rawTarget) ? resolve(rawTarget) : resolve(dirname(linkPath), rawTarget);
     const normalized = absTarget.replace(/\\/g, '/');
-    const pointsToImpulse =
-      normalized.endsWith(`/skills/${IMPULSE_SKILL_NAME}`) ||
-      normalized.endsWith(`/${IMPULSE_SKILL_NAME}`);
     const real = safeRealpath(linkPath);
+
+    let pointsToImpulse = false;
+    if (normalized.endsWith(`/skills/${IMPULSE_SKILL_NAME}`)) {
+      const candidateRoot = dirname(dirname(absTarget));
+      if (real !== null) {
+        const normalizedReal = real.replace(/\\/g, '/');
+        pointsToImpulse =
+          inspectImpulseRoot(candidateRoot, 'flag') !== null ||
+          (normalizedReal.endsWith(`/skills/${IMPULSE_SKILL_NAME}`) &&
+            inspectImpulseRoot(dirname(dirname(real)), 'flag') !== null);
+      } else {
+        // Broken symlink (e.g. Impulse checkout moved/removed): only treat as Impulse-managed
+        // if it targeted `<impulse|impulse-video>/skills/impulse-pharos-video`.
+        const rootBase = basename(candidateRoot).toLowerCase();
+        pointsToImpulse = rootBase === 'impulse' || rootBase === IMPULSE_PACKAGE_NAME;
+      }
+    }
     return { isLink: true, pointsToImpulse, resolvedTarget: real ?? absTarget };
   } catch {
     return { isLink: false, pointsToImpulse: false, resolvedTarget: null };
   }
 }
 
-function isManagedImpulseCopyDir(dirPath: string): boolean {
+interface ManagedCopySnapshot {
+  ok: true;
+  files: Record<string, string>;
+  dirs: string[];
+}
+
+function scanManagedCopyTree(rootDir: string): ManagedCopySnapshot | { ok: false } {
+  const files: Record<string, string> = {};
+  const dirs: string[] = [];
+
+  const walk = (dir: string): boolean => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    for (const entry of entries) {
+      const abs = join(dir, entry.name);
+      const rel = relative(rootDir, abs).replace(/\\/g, '/');
+      if (dir === rootDir && entry.name === IMPULSE_MANAGED_MARKER) {
+        if (!entry.isFile() || entry.isSymbolicLink()) return false;
+        continue;
+      }
+      if (entry.isSymbolicLink()) return false;
+      if (entry.isDirectory()) {
+        dirs.push(rel);
+        if (!walk(abs)) return false;
+      } else if (entry.isFile()) {
+        const digest = createHash('sha256').update(readFileSync(abs)).digest('hex');
+        files[rel] = digest;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  if (!walk(rootDir)) return { ok: false };
+  return { ok: true, files, dirs };
+}
+
+function inspectManagedImpulseCopyDir(dirPath: string): 'not-managed' | 'clean' | 'modified' {
   try {
     const st = lstatSync(dirPath);
-    if (!st.isDirectory()) return false;
+    if (!st.isDirectory()) return 'not-managed';
     const marker = join(dirPath, IMPULSE_MANAGED_MARKER);
-    return existsSync(marker) && lstatSync(marker).isFile();
+    if (!existsSync(marker) || !lstatSync(marker).isFile()) return 'not-managed';
+
+    const parsed = JSON.parse(readFileSync(marker, 'utf8')) as {
+      manifestVersion?: unknown;
+      files?: unknown;
+    };
+    if (
+      parsed.manifestVersion !== 1 ||
+      !parsed.files ||
+      typeof parsed.files !== 'object' ||
+      Array.isArray(parsed.files)
+    ) {
+      return 'modified';
+    }
+    const expectedFiles = parsed.files as Record<string, unknown>;
+    const allowedDirs = new Set<string>();
+    for (const [relPath, hash] of Object.entries(expectedFiles)) {
+      if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return 'modified';
+      const parts = relPath.split('/');
+      for (let i = 1; i < parts.length; i += 1) {
+        allowedDirs.add(parts.slice(0, i).join('/'));
+      }
+    }
+
+    const actual = scanManagedCopyTree(dirPath);
+    if (!actual.ok) return 'modified';
+
+    for (const d of actual.dirs) {
+      if (!allowedDirs.has(d)) return 'modified';
+    }
+    for (const [relPath, digest] of Object.entries(actual.files)) {
+      if (expectedFiles[relPath] !== digest) return 'modified';
+    }
+    return 'clean';
   } catch {
-    return false;
+    return 'modified';
   }
+}
+
+function removeCleanManagedImpulseCopyDir(dirPath: string): void {
+  const actual = scanManagedCopyTree(dirPath);
+  if (!actual.ok) {
+    throw new Error(`Refusing to remove non-clean Impulse skill directory: ${dirPath}`);
+  }
+  for (const relPath of Object.keys(actual.files)) {
+    unlinkSync(join(dirPath, relPath));
+  }
+  const marker = join(dirPath, IMPULSE_MANAGED_MARKER);
+  if (pathExistsNoFollow(marker)) {
+    unlinkSync(marker);
+  }
+  const dirsDeepestFirst = [...actual.dirs].sort((a, b) => b.split('/').length - a.split('/').length);
+  for (const relDir of dirsDeepestFirst) {
+    rmdirSync(join(dirPath, relDir));
+  }
+  rmdirSync(dirPath);
 }
 
 function resolveSkillTargets(
@@ -475,13 +612,17 @@ export function inspectLinkedImpulseSkills(
     if (linkInfo.isLink) {
       const targetReal = safeRealpath(p);
       const matches = Boolean(expectedReal && targetReal && expectedReal === targetReal);
+      if (matches) {
+        return { path: p, state: 'live-link', target: linkInfo.resolvedTarget };
+      }
       return {
         path: p,
-        state: matches ? 'live-link' : 'stale-link',
+        state: linkInfo.pointsToImpulse ? 'stale-link' : 'unmanaged',
         target: linkInfo.resolvedTarget,
       };
     }
-    if (isManagedImpulseCopyDir(p)) {
+    const managedState = inspectManagedImpulseCopyDir(p);
+    if (managedState !== 'not-managed') {
       return { path: p, state: 'managed-copy', target: null };
     }
     return { path: p, state: 'unmanaged', target: null };
@@ -551,14 +692,25 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         });
         continue;
       }
-      if (isManagedImpulseCopyDir(target.path)) {
-        if (!dryRun) rmSync(target.path, { recursive: true, force: true });
+      const managedState = inspectManagedImpulseCopyDir(target.path);
+      if (managedState === 'clean') {
+        if (!dryRun) removeCleanManagedImpulseCopyDir(target.path);
         actions.push({
           client: target.client,
           action: 'remove',
           path: target.path,
           target: null,
           detail: 'removed Pharos-managed Impulse skill copy',
+        });
+        continue;
+      }
+      if (managedState === 'modified') {
+        actions.push({
+          client: target.client,
+          action: 'preserve',
+          path: target.path,
+          target: null,
+          detail: 'preserved Pharos-managed Impulse skill copy with local additions or edits',
         });
         continue;
       }
@@ -589,7 +741,7 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
 
     if (exists) {
       const linkInfo = isImpulseSkillSymlink(target.path);
-      const isManagedCopy = isManagedImpulseCopyDir(target.path);
+      const managedState = inspectManagedImpulseCopyDir(target.path);
 
       if (linkInfo.isLink && !linkInfo.pointsToImpulse) {
         actions.push({
@@ -601,13 +753,23 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         });
         continue;
       }
-      if (!linkInfo.isLink && !isManagedCopy) {
+      if (!linkInfo.isLink && managedState === 'not-managed') {
         actions.push({
           client: target.client,
           action: 'preserve',
           path: target.path,
           target: null,
           detail: 'preserved unmanaged existing skill directory',
+        });
+        continue;
+      }
+      if (!linkInfo.isLink && managedState === 'modified') {
+        actions.push({
+          client: target.client,
+          action: 'preserve',
+          path: target.path,
+          target: null,
+          detail: 'preserved Pharos-managed Impulse skill copy with local additions or edits',
         });
         continue;
       }
@@ -629,7 +791,7 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
       }
       if (!dryRun) {
         if (linkInfo.isLink) unlinkSync(target.path);
-        else rmSync(target.path, { recursive: true, force: true });
+        else removeCleanManagedImpulseCopyDir(target.path);
       }
     }
 
@@ -657,13 +819,16 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
       // Dereference symlinks when copying so target.path is always a real standalone directory
       // and writing IMPULSE_MANAGED_MARKER never mutates the upstream Impulse source tree.
       cpSync(targetSkillDir, target.path, { recursive: true, dereference: true });
+      const copiedTree = scanManagedCopyTree(target.path);
       writeFileSync(
         join(target.path, IMPULSE_MANAGED_MARKER),
         JSON.stringify(
           {
+            manifestVersion: 1,
             source: targetSkillDir,
             version: installation.version,
             syncedAt: new Date().toISOString(),
+            files: copiedTree.ok ? copiedTree.files : {},
           },
           null,
           2,
@@ -713,8 +878,10 @@ function findActiveConstDataObjectStart(blankedScript: string): number {
   const len = blankedScript.length;
   let i = 0;
   let expectRegex = true;
+  let prevKind: 'stmt' | 'expr-op' | 'value' | 'control-close' | 'arrow' | 'colon' = 'stmt';
   let pendingControlParen = false;
   const parenAfterControl: boolean[] = [];
+  const braceIsBlock: boolean[] = [];
   const isIdentStart = (c: number) =>
     (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
   const isIdentChar = (c: number) => isIdentStart(c) || (c >= 48 && c <= 57);
@@ -734,6 +901,17 @@ function findActiveConstDataObjectStart(blankedScript: string): number {
     'else',
     'do',
   ]);
+  const exprObjectKeywords = new Set([
+    'return',
+    'throw',
+    'in',
+    'of',
+    'typeof',
+    'void',
+    'delete',
+    'yield',
+    'await',
+  ]);
 
   while (i < len) {
     const ch = blankedScript[i]!;
@@ -750,6 +928,7 @@ function findActiveConstDataObjectStart(blankedScript: string): number {
         if (cur === q) break;
       }
       expectRegex = false;
+      prevKind = 'value';
       pendingControlParen = false;
       continue;
     }
@@ -769,6 +948,7 @@ function findActiveConstDataObjectStart(blankedScript: string): number {
         if (cur === '\n' || cur === '\r') break;
       }
       expectRegex = false;
+      prevKind = 'value';
       pendingControlParen = false;
       continue;
     }
@@ -795,23 +975,245 @@ function findActiveConstDataObjectStart(blankedScript: string): number {
       }
       expectRegex = regexKeywords.has(word);
       pendingControlParen = controlKeywords.has(word);
+      prevKind = exprObjectKeywords.has(word)
+        ? 'expr-op'
+        : word === 'else' || word === 'do'
+          ? 'stmt'
+          : 'value';
+      continue;
+    }
+    if (ch === '=' && i + 1 < len && blankedScript[i + 1] === '>') {
+      expectRegex = true;
+      prevKind = 'arrow';
+      pendingControlParen = false;
+      i += 2;
       continue;
     }
     if (ch === '(') {
       parenAfterControl.push(pendingControlParen);
       pendingControlParen = false;
       expectRegex = true;
+      prevKind = 'expr-op';
     } else if (ch === ')') {
       const wasControl = parenAfterControl.pop() ?? false;
       pendingControlParen = false;
       expectRegex = wasControl;
+      prevKind = wasControl ? 'control-close' : 'value';
+    } else if (ch === '{') {
+      const insideObject = braceIsBlock.length > 0 && braceIsBlock[braceIsBlock.length - 1] === false;
+      const isObjectLiteral: boolean = prevKind === 'expr-op' || (prevKind === 'colon' && insideObject);
+      braceIsBlock.push(!isObjectLiteral);
+      pendingControlParen = false;
+      expectRegex = true;
+      prevKind = isObjectLiteral ? 'expr-op' : 'stmt';
+    } else if (ch === '}') {
+      const wasBlock = braceIsBlock.pop() ?? true;
+      pendingControlParen = false;
+      expectRegex = wasBlock;
+      prevKind = wasBlock ? 'stmt' : 'value';
     } else if (!isWs(blankedScript.charCodeAt(i))) {
       pendingControlParen = false;
-      expectRegex = '=,[:;{!&|?+-*%^~<>'.includes(ch);
+      if (ch === ';') {
+        expectRegex = true;
+        prevKind = 'stmt';
+      } else if (ch === ':') {
+        expectRegex = true;
+        prevKind = 'colon';
+      } else if ('=,[!&|?+-*%^~<>'.includes(ch)) {
+        expectRegex = true;
+        prevKind = 'expr-op';
+      } else {
+        expectRegex = false;
+        prevKind = 'value';
+      }
     }
     i += 1;
   }
   return -1;
+}
+
+/**
+ * Finds the exact span of an active object-literal `"<propName>": "..."` entry while skipping
+ * single-quoted/template/double-quoted string values and regex literals, so example snippets inside
+ * strings (e.g. `const note = '{"audioSrc": "example.mp3"}';`) are never mistaken for live config.
+ */
+function findActiveJsonStringPropertyRange(
+  blankedScript: string,
+  propName: string,
+): { start: number; end: number } | null {
+  const len = blankedScript.length;
+  const targetKey = JSON.stringify(propName);
+  let i = 0;
+  let expectRegex = true;
+  let prevKind: 'stmt' | 'expr-op' | 'value' | 'control-close' | 'arrow' | 'colon' = 'stmt';
+  let prevSigChar = '';
+  let pendingControlParen = false;
+  const parenAfterControl: boolean[] = [];
+  const braceIsBlock: boolean[] = [];
+  const isIdentStart = (c: number) =>
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+  const isIdentChar = (c: number) => isIdentStart(c) || (c >= 48 && c <= 57);
+  const isWs = (c: number) => c === 32 || c === 9 || c === 10 || c === 13 || c === 12;
+  const controlKeywords = new Set(['if', 'while', 'for', 'with']);
+  const regexKeywords = new Set([
+    'return',
+    'case',
+    'throw',
+    'in',
+    'of',
+    'typeof',
+    'void',
+    'delete',
+    'yield',
+    'await',
+    'else',
+    'do',
+  ]);
+  const exprObjectKeywords = new Set([
+    'return',
+    'throw',
+    'in',
+    'of',
+    'typeof',
+    'void',
+    'delete',
+    'yield',
+    'await',
+  ]);
+
+  const scanStringEnd = (startIdx: number, quote: string): number => {
+    let p = startIdx + 1;
+    while (p < len) {
+      if (blankedScript[p] === '\\' && p + 1 < len) {
+        p += 2;
+        continue;
+      }
+      const cur = blankedScript[p]!;
+      p += 1;
+      if (cur === quote) return p;
+    }
+    return len;
+  };
+
+  while (i < len) {
+    const ch = blankedScript[i]!;
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const strStart = i;
+      const strEnd = scanStringEnd(i, ch);
+      if (
+        ch === '"' &&
+        (prevSigChar === '{' || prevSigChar === ',') &&
+        blankedScript.slice(strStart, strEnd) === targetKey
+      ) {
+        let p = strEnd;
+        while (p < len && isWs(blankedScript.charCodeAt(p))) p += 1;
+        if (p < len && blankedScript[p] === ':') {
+          p += 1;
+          while (p < len && isWs(blankedScript.charCodeAt(p))) p += 1;
+          if (p < len && blankedScript[p] === '"') {
+            const valEnd = scanStringEnd(p, '"');
+            if (valEnd > p + 1 && blankedScript[valEnd - 1] === '"') {
+              return { start: strStart, end: valEnd };
+            }
+          }
+        }
+      }
+      i = strEnd;
+      expectRegex = false;
+      prevKind = 'value';
+      prevSigChar = ch;
+      pendingControlParen = false;
+      continue;
+    }
+    if (ch === '/' && expectRegex) {
+      i += 1;
+      let inClass = false;
+      while (i < len) {
+        const cur = blankedScript[i]!;
+        if (cur === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (cur === '[') inClass = true;
+        else if (cur === ']') inClass = false;
+        i += 1;
+        if (!inClass && cur === '/') break;
+        if (cur === '\n' || cur === '\r') break;
+      }
+      expectRegex = false;
+      prevKind = 'value';
+      prevSigChar = '/';
+      pendingControlParen = false;
+      continue;
+    }
+    if (isIdentStart(blankedScript.charCodeAt(i))) {
+      const start = i;
+      while (i < len && isIdentChar(blankedScript.charCodeAt(i))) i += 1;
+      const word = blankedScript.slice(start, i);
+      expectRegex = regexKeywords.has(word);
+      pendingControlParen = controlKeywords.has(word);
+      prevKind = exprObjectKeywords.has(word)
+        ? 'expr-op'
+        : word === 'else' || word === 'do'
+          ? 'stmt'
+          : 'value';
+      prevSigChar = 'a';
+      continue;
+    }
+    if (ch === '=' && i + 1 < len && blankedScript[i + 1] === '>') {
+      expectRegex = true;
+      prevKind = 'arrow';
+      prevSigChar = '>';
+      pendingControlParen = false;
+      i += 2;
+      continue;
+    }
+    if (ch === '(') {
+      parenAfterControl.push(pendingControlParen);
+      pendingControlParen = false;
+      expectRegex = true;
+      prevKind = 'expr-op';
+      prevSigChar = '(';
+    } else if (ch === ')') {
+      const wasControl = parenAfterControl.pop() ?? false;
+      pendingControlParen = false;
+      expectRegex = wasControl;
+      prevKind = wasControl ? 'control-close' : 'value';
+      prevSigChar = ')';
+    } else if (ch === '{') {
+      const insideObject = braceIsBlock.length > 0 && braceIsBlock[braceIsBlock.length - 1] === false;
+      const isObjectLiteral: boolean = prevKind === 'expr-op' || (prevKind === 'colon' && insideObject);
+      braceIsBlock.push(!isObjectLiteral);
+      pendingControlParen = false;
+      expectRegex = true;
+      prevKind = isObjectLiteral ? 'expr-op' : 'stmt';
+      prevSigChar = '{';
+    } else if (ch === '}') {
+      const wasBlock = braceIsBlock.pop() ?? true;
+      pendingControlParen = false;
+      expectRegex = wasBlock;
+      prevKind = wasBlock ? 'stmt' : 'value';
+      prevSigChar = '}';
+    } else if (!isWs(blankedScript.charCodeAt(i))) {
+      pendingControlParen = false;
+      prevSigChar = ch;
+      if (ch === ';') {
+        expectRegex = true;
+        prevKind = 'stmt';
+      } else if (ch === ':') {
+        expectRegex = true;
+        prevKind = 'colon';
+      } else if ('=,[!&|?+-*%^~<>'.includes(ch)) {
+        expectRegex = true;
+        prevKind = 'expr-op';
+      } else {
+        expectRegex = false;
+        prevKind = 'value';
+      }
+    }
+    i += 1;
+  }
+  return null;
 }
 
 /**
@@ -915,15 +1317,13 @@ function patchImpulseScriptMediaUrls(
   }
   if (safeAudioId) {
     const targetUrl = `/api/files/${encodeURIComponent(safeAudioId)}/content`;
-    const audioMatch = /"audioSrc"\s*:\s*"[^"]*"/.exec(blanked);
-    if (!audioMatch) {
+    const audioRange = findActiveJsonStringPropertyRange(blanked, 'audioSrc');
+    if (!audioRange) {
       throw new Error(
         'Unable to rewrite --audio-file-id: Impulse embed script does not contain an active `"audioSrc": "..."` entry. Pass `--audio-src /api/files/<id>/content` directly to `pharos impulse build` instead.',
       );
     }
-    const start = audioMatch.index;
-    const end = start + audioMatch[0].length;
-    return `${script.slice(0, start)}"audioSrc":${JSON.stringify(targetUrl)}${script.slice(end)}`;
+    return `${script.slice(0, audioRange.start)}"audioSrc":${JSON.stringify(targetUrl)}${script.slice(audioRange.end)}`;
   }
   return script;
 }

@@ -187,6 +187,21 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(viaCustomLink.source).toBe('path');
     expect(viaCustomLink.version).toBe('1.9.0');
     expect(viaCustomLink.rootDir).toBe(customTarget);
+
+    // Multi-hop symlink chain on PATH (bin/impulse -> midLink -> customTarget/bin/impulse.mjs) must also beat prefix lib/node_modules
+    const hopDir = makeTempDir('pharos-path-hops-');
+    const midLink = join(hopDir, 'impulse-hop');
+    symlinkSync(join(customTarget, 'bin', 'impulse.mjs'), midLink);
+    rmSync(join(unixPrefix, 'bin', 'impulse'), { force: true });
+    symlinkSync(midLink, join(unixPrefix, 'bin', 'impulse'));
+    const viaMultiHop = resolveImpulseInstallation({
+      pharosRoot: isolatedRoot,
+      cwd: isolatedRoot,
+      env: { PATH: join(unixPrefix, 'bin') },
+    });
+    expect(viaMultiHop.source).toBe('path');
+    expect(viaMultiHop.version).toBe('1.9.0');
+    expect(viaMultiHop.rootDir).toBe(customTarget);
   });
 
   it('follows symlinked package-manager upgrades without re-syncing and allows uninstall with stale PHAROS_IMPULSE_DIR', () => {
@@ -255,6 +270,35 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(existsSync(join(copiedTarget, '.pharos-impulse-managed'))).toBe(true);
     expect(existsSync(join(realSkillDir, '.pharos-impulse-managed'))).toBe(false);
 
+    // Adding a custom user file inside a managed copy prevents deletion on update AND uninstall
+    const userNote = join(copiedTarget, 'USER-NOTES.md');
+    writeFileSync(userNote, '# Do not delete my notes\n', 'utf8');
+    const preservedOnUpdate = syncImpulseSkill({
+      impulseDir: symlinkedSkillRepo,
+      userHome: copyHome,
+      mode: 'copy',
+    });
+    expect(preservedOnUpdate.actions.find((a) => a.path === copiedTarget)?.action).toBe('preserve');
+    expect(existsSync(userNote)).toBe(true);
+
+    const preservedOnUninstall = syncImpulseSkill({
+      impulseDir: symlinkedSkillRepo,
+      userHome: copyHome,
+      uninstall: true,
+    });
+    expect(preservedOnUninstall.actions.find((a) => a.path === copiedTarget)?.action).toBe('preserve');
+    expect(existsSync(userNote)).toBe(true);
+
+    // Once user-added file is removed, clean managed copy uninstalls cleanly
+    rmSync(userNote, { force: true });
+    const removedCleanCopy = syncImpulseSkill({
+      impulseDir: symlinkedSkillRepo,
+      userHome: copyHome,
+      uninstall: true,
+    });
+    expect(removedCleanCopy.actions.find((a) => a.path === copiedTarget)?.action).toBe('remove');
+    expect(existsSync(copiedTarget)).toBe(false);
+
     // Even if Impulse is deleted and PHAROS_IMPULSE_DIR points to a dead path, --uninstall still cleans up cleanly
     rmSync(pkgLink, { force: true });
     const cleaned = syncImpulseSkill({
@@ -320,12 +364,15 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(existsSync(claudeLink)).toBe(false);
     expect(existsSync(join(impulseRepo, 'skills', 'impulse-pharos-video', 'SKILL.md'))).toBe(true);
 
-    // Unmanaged directory & custom external symlink are NEVER clobbered
+    // Unmanaged directory & custom symlinks (even ones ending in /impulse-pharos-video outside Impulse) are NEVER clobbered
     const customDir = join(fakeHome, '.claude', 'skills', 'impulse-pharos-video');
     mkdirSync(customDir, { recursive: true });
     writeFileSync(join(customDir, 'SKILL.md'), '# My custom user skill\n', 'utf8');
-    const unrelatedTarget = makeTempDir('unrelated-skill-');
-    symlinkSync(unrelatedTarget, sharedLink, 'dir');
+    const unrelatedBase = makeTempDir('unrelated-skill-');
+    const customNamedSkill = join(unrelatedBase, 'skills', 'impulse-pharos-video');
+    mkdirSync(customNamedSkill, { recursive: true });
+    writeFileSync(join(customNamedSkill, 'SKILL.md'), '# Custom fork\n', 'utf8');
+    symlinkSync(customNamedSkill, sharedLink, 'dir');
 
     const preserved = syncImpulseSkill({
       impulseDir: impulseRepo,
@@ -334,6 +381,15 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     });
     expect(preserved.actions.every((a) => a.action === 'preserve')).toBe(true);
     expect(readFileSync(join(customDir, 'SKILL.md'), 'utf8')).toContain('My custom user skill');
+    expect(lstatSync(sharedLink).isSymbolicLink()).toBe(true);
+
+    const preservedUninstall = syncImpulseSkill({
+      impulseDir: impulseRepo,
+      userHome: fakeHome,
+      uninstall: true,
+    });
+    expect(preservedUninstall.actions.every((a) => a.action === 'preserve')).toBe(true);
+    expect(lstatSync(sharedLink).isSymbolicLink()).toBe(true);
   });
 
   it('wraps pharos_embed.json with patched audio/asset/poster URLs that pass 0-warning lint and auto-link extraction', () => {
@@ -379,10 +435,10 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(lint.metrics.hasSourceLinks).toBe(true);
     expect(lint.warnings).toEqual([]);
 
-    // Regex literal /'/ and commented-out const DATA = {}; before active const DATA = {...} do NOT break rewrites
+    // Regex literal after closing block (`if (ok) {} /'/.test(s);`) and commented-out const DATA = {}; do NOT break rewrites
     const commentedBundle = {
       ...sampleBundle,
-      script: `const R = /'/g;\n// const DATA = {};\n/* const DATA = {"audioSrc":"./decoy.mp3"}; */\n${sampleBundle.script}`,
+      script: `const R = /'/g;\nif (R) {} /'/.test("x");\n// const DATA = {};\n/* const DATA = {"audioSrc":"./decoy.mp3"}; */\n${sampleBundle.script}`,
     };
     const patchedCommented = buildImpulseEmbedFragment(commentedBundle, {
       audioFileId: 'file_imp_audio',
@@ -392,13 +448,24 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(patchedCommented.script).toContain('"audioSrc":"/api/files/file_imp_audio/content"');
     expect(patchedCommented.script).toContain('"hero_ui":"/api/files/file_imp_hero/content"');
 
-    // Audio-only fallback ignores commented-out "audioSrc" and rewrites only active entry (or throws if none active)
+    // Audio-only fallback ignores commented-out AND string-embedded "audioSrc" examples, rewriting only active config
     expect(() =>
       buildImpulseEmbedFragment(
-        { css: '.x{}', markup: '<div></div>', script: '// {"audioSrc":"./old.mp3"}\nconsole.log(1);' },
+        { css: '.x{}', markup: '<div></div>', script: '// {"audioSrc":"./old.mp3"}\nconst doc = \'{"audioSrc":"./example.mp3"}\';\nconsole.log(doc);' },
         { audioFileId: 'file_imp_audio' },
       ),
     ).toThrow(/Unable to rewrite --audio-file-id/i);
+
+    const patchedFallback = buildImpulseEmbedFragment(
+      {
+        css: '.x{}',
+        markup: '<div></div>',
+        script: 'const doc = \'{"audioSrc":"./example.mp3"}\'; const cfg = {"audioSrc":"./live.mp3"};',
+      },
+      { audioFileId: 'file_imp_audio' },
+    );
+    expect(patchedFallback.script).toContain('const doc = \'{"audioSrc":"./example.mp3"}\';');
+    expect(patchedFallback.script).toContain('const cfg = {"audioSrc":"/api/files/file_imp_audio/content"};');
 
     // Empty audioFileId / posterFileId and invalid assetFileIds fail loudly instead of bypassing validation
     expect(() =>

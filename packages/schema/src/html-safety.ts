@@ -3,7 +3,12 @@ import {
   hasDeclarativeCharts,
   stripDeclarativeChartPayloads,
 } from './charts/html.js';
-import { extractReportReferences, stripJsCommentsPreservingStrings } from './connections.js';
+import {
+  extractExecutableScriptBodies,
+  extractReportReferences,
+  stripCommentsAndInertHtml,
+  stripJsCommentsPreservingStrings,
+} from './connections.js';
 import {
   compileReportDiagrams,
   hasDeclarativeDiagrams,
@@ -700,16 +705,14 @@ export function lintVisualReportHtml(
   const hasVisual =
     hasSvg || hasTable || hasKpi || hasMedia || /<(?:figure|canvas)\b/i.test(body);
   // Reuse extractReportReferences as the single source of truth so linter and auto-linker never disagree
-  // on double/single-quoted script media URLs, posters, data-file-id buttons, or commented-out code.
+  // on quoted/unquoted data-file-id buttons, script media URLs, posters, comments, or nested templates.
   const extractedRefs = extractReportReferences(withoutInjected);
-  const hasOpenFileInScript = [
-    ...withoutInjected.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi),
-  ].some((m) => /\bpharos\.openFile\s*\(/i.test(stripJsCommentsPreservingStrings(m[1] ?? '')));
-  const liveBodyWithoutCommentsOrInert = body
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<(pre|code|textarea|template)\b[\s\S]*?<\/\1\s*>/gi, '');
+  const hasOpenFileInScript = extractExecutableScriptBodies(withoutInjected).some((code) =>
+    /\bpharos\.openFile\s*\(/i.test(stripJsCommentsPreservingStrings(code)),
+  );
+  const liveBodyWithoutCommentsOrInert = stripCommentsAndInertHtml(body);
   const hasOpenFileInAttr =
-    /\bonclick\s*=\s*(?:"[^"]*\bpharos\.openFile\s*\([^"]*"|'[^']*\bpharos\.openFile\s*\([^']*')/i.test(
+    /<[a-zA-Z][a-zA-Z0-9:-]*\b[^>]*\bonclick\s*=\s*(?:"[^"]*\bpharos\.openFile\s*\([^"]*"|'[^']*\bpharos\.openFile\s*\([^']*'|[^\s"'=<>`]*\bpharos\.openFile\s*\([^\s"'=<>`]*)/i.test(
       liveBodyWithoutCommentsOrInert,
     );
   const hasSourceLinks = extractedRefs.fileIds.length > 0 || hasOpenFileInScript || hasOpenFileInAttr;

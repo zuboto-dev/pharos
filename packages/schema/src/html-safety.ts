@@ -694,14 +694,20 @@ export function lintVisualReportHtml(
   const hasSvg = /<svg\b/i.test(body) || hasDeclarativeDiagram || hasDeclarativeChart;
   const hasTable = /<table\b/i.test(body);
   const hasKpi = /class\s*=\s*["'][^"']*\b(?:kpi|kpis|meter|bar|metric|signal)\b/i.test(body);
-  const hasMedia = /<(?:video|audio)\b/i.test(body) || hasDeclarativeMotion;
+  const hasMedia =
+    /<(?:video|audio)\b/i.test(body) ||
+    /\bdata-pharos-impulse\b/i.test(body) ||
+    hasDeclarativeMotion;
   const hasVisual =
     hasSvg || hasTable || hasKpi || hasMedia || /<(?:figure|canvas)\b/i.test(body);
   const hasEmbeddedApiFiles =
-    /\b(?:src|poster|data-mo-poster|data-audio-src|data-poster-src)\s*=\s*(?:"\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^"]*)?"|'\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^']*)?')/i.test(
+    /\b(?:src|poster|data-mo-poster|data-pharos-poster|data-impulse-poster|data-audio-src|data-poster-src)\s*=\s*(?:"\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^"]*)?"|'\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^']*)?')/i.test(
       body,
     ) ||
     /"(?:audioSrc|posterSrc|src)"\s*:\s*"\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^"]*)?"/i.test(
+      withoutInjected,
+    ) ||
+    /"assets"\s*:\s*\{[^}]*"\/api\/files\/[A-Za-z0-9_%-]+\/content(?:[?#][^"]*)?"/i.test(
       withoutInjected,
     ) ||
     motionFileRefs.length > 0;
@@ -709,7 +715,7 @@ export function lintVisualReportHtml(
     /data-file-id\s*=|pharos\.openFile\s*\(/i.test(withoutInjected) || hasEmbeddedApiFiles;
 
   const firstVisualIdx = body.search(
-    /<(?:svg|table|figure|canvas|video|audio)\b|class\s*=\s*["'][^"']*\b(?:kpi|kpis|meter|bar|metric|signal)\b/i,
+    /<(?:svg|table|figure|canvas|video|audio)\b|\bdata-pharos-impulse\b|class\s*=\s*["'][^"']*\b(?:kpi|kpis|meter|bar|metric|signal)\b/i,
   );
   const beforeVisual = firstVisualIdx === -1 ? body : body.slice(0, firstVisualIdx);
   const wordsBeforeVisual = stripTagsToWords(beforeVisual);

@@ -270,4 +270,32 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
     expect(() => buildReportCspMeta('https://evil.example/path')).toThrow();
     expect(() => buildReportCspMeta('javascript:alert(1)')).toThrow();
   });
+
+  it('extracts Impulse script DATA.audioSrc/assets and data-pharos-poster while ignoring inert pre/code/template examples', () => {
+    const html = `<!doctype html><html><body><main class="page pharos-editorial">
+      <h1>Impulse Explainer</h1>
+      <p class="lead">Narrated multi-aspect walkthrough.</p>
+      <section class="sec" data-section="Walkthrough" data-pharos-impulse="1" data-pharos-poster="/api/files/file_imp_poster/content">
+        <h2><span class="sec-num">1</span>Walkthrough</h2>
+        <div class="imp-wrap"><audio id="imp_audio"></audio></div>
+      </section>
+      <pre><code>const FAKE = "/api/files/file_doc_example/content";</code></pre>
+      <template><img src="/api/files/file_tpl_example/content" /></template>
+      <script>
+        const DATA = {"audioSrc":"/api/files/file_imp_audio/content","assets":{"hero":"/api/files/file_imp_shot/content"}};
+        const HTML_IN_JS = "<pre><code>ok</code></pre>";
+      </script>
+    </main></body></html>`;
+
+    const refs = extractReportReferences(html);
+    expect(refs.fileIds).toEqual(['file_imp_poster', 'file_imp_audio', 'file_imp_shot']);
+
+    const lint = lintVisualReportHtml(html, {
+      takeaway: 'Impulse explainer streams narration and spotlight assets cleanly inside sandboxed reports.',
+      sourceFileIds: refs.fileIds,
+    });
+    expect(lint.metrics.hasMedia).toBe(true);
+    expect(lint.metrics.hasSourceLinks).toBe(true);
+    expect(lint.warnings).toEqual([]);
+  });
 });

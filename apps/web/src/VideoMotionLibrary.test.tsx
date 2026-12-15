@@ -183,6 +183,32 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       hasVideo: false,
       hasMotion: false,
     });
+
+    // Impulse embeds expose safe data-pharos-poster and Video indicator while rejecting unsafe URLs and pre/code samples
+    const impulseReport = `<!doctype html><html><body><main class="page pharos-editorial">
+      <h1>Impulse Walkthrough</h1>
+      <section class="sec" data-pharos-impulse="1" data-pharos-poster="https://evil.example/p.jpg">
+        <div data-impulse-poster="/api/files/file_imp_poster/content"><button type="button" data-imp-vp="desktop">Desktop</button></div>
+      </section>
+    </main></body></html>`;
+    expect(inspectReportMediaPreview(impulseReport)).toEqual({
+      posterSrc: '/api/files/file_imp_poster/content',
+      videoSrc: null,
+      hasVideo: true,
+      hasMotion: false,
+    });
+
+    const inertCodeDoc = `<!doctype html><html><body><main class="page pharos-editorial">
+      <h1>Docs</h1>
+      <pre><code>&lt;button data-imp-vp="desktop"&gt;&lt;/button&gt;</code></pre>
+      <template><div data-pharos-poster="/api/files/file_tpl/content"></div></template>
+    </main></body></html>`;
+    expect(inspectReportMediaPreview(inertCodeDoc)).toEqual({
+      posterSrc: null,
+      videoSrc: null,
+      hasVideo: false,
+      hasMotion: false,
+    });
   });
 
   it('renders video poster images, first-frame video fallbacks, motion previews, and quiet Video/Motion badges in Library', () => {

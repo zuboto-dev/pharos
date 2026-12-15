@@ -42,11 +42,16 @@ export interface ExtractedReportReferences {
   itemIds: string[];
 }
 
-const HTML_OPEN_TAG_RE = /<[a-zA-Z][a-zA-Z0-9:-]*(?:\s[^>]*)?>/g;
 const DATA_FILE_ID_RE = /\bdata-file-id\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
 const DATA_ITEM_ID_RE = /\bdata-item-id\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
 const MEDIA_FILE_URL_ATTR_RE =
-  /\b(?:src|poster|data-mo-poster|data-audio-src|data-poster-src)\s*=\s*(?:"([^"]*\/api\/files\/[^"]+)"|'([^']*\/api\/files\/[^']+)')/gi;
+  /\b(?:src|poster|data-mo-poster|data-pharos-poster|data-impulse-poster|data-audio-src|data-poster-src)\s*=\s*(?:"([^"]*\/api\/files\/[^"]+)"|'([^']*\/api\/files\/[^']+)')/gi;
+const REF_SEGMENT_RE =
+  /<!--[\s\S]*?-->|<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>|<(style|pre|code|textarea|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\3\s*>|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>/gi;
+const NON_EXEC_SCRIPT_TYPE_RE =
+  /\btype\s*=\s*(?:"(?!text\/javascript\b|application\/javascript\b|module\b)[^"]+"|'(?!text\/javascript\b|application\/javascript\b|module\b)[^']+')/i;
+const SCRIPT_MEDIA_LITERAL_RE =
+  /(?:"(\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#"\\]*)?(?:#[^"\\]*)?)"|'(\/api\/files\/[A-Za-z0-9_%-]+\/content(?:\?[^#'\\]*)?(?:#[^'\\]*)?)')/g;
 const PHAROS_FILE_CONTENT_PATH_RE = /^\/api\/files\/([A-Za-z0-9_%-]+)\/content(?:[?#].*)?$/;
 
 function extractFileIdFromMediaUrl(rawUrl: string): string | null {
@@ -63,16 +68,13 @@ function extractFileIdFromMediaUrl(rawUrl: string): string | null {
 
 /**
  * Extracts explicit `data-file-id`, `data-item-id`, embedded `/api/files/<id>/content` media/image
- * attributes (`src`, `poster`, `data-mo-poster`), and declarative `data-pharos-motion` file references
- * from real HTML tags (ignoring comments, `<script>`, `<style>`, `<pre>`, `<code>`, `<textarea>`,
- * and `<template>` so documentation examples or prose never create phantom links).
+ * attributes (`src`, `poster`, `data-mo-poster`, `data-pharos-poster`, `data-impulse-poster`),
+ * embedded executable-script media URL literals (e.g. Impulse `DATA.audioSrc` & `DATA.assets`),
+ * and declarative `data-pharos-motion` file references while ignoring comments, `<style>`,
+ * `<pre>`, `<code>`, `<textarea>`, `<template>`, and Pharos bridge/runtime scripts.
  */
 export function extractReportReferences(html: string): ExtractedReportReferences {
   const motionFileIds = extractDeclarativeMotionFileIds(html);
-  const cleaned = html
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<(script|style|pre|code|textarea|template)\b[\s\S]*?<\/\1>/gi, '');
-
   const fileIds: string[] = [];
   const itemIds: string[] = [];
   const seenFiles = new Set<string>();
@@ -95,18 +97,39 @@ export function extractReportReferences(html: string): ExtractedReportReferences
     }
   };
 
-  HTML_OPEN_TAG_RE.lastIndex = 0;
-  let tagMatch: RegExpExecArray | null;
-  while ((tagMatch = HTML_OPEN_TAG_RE.exec(cleaned)) !== null) {
-    const tag = tagMatch[0];
-    collectInTag(tag, DATA_FILE_ID_RE, fileIds, seenFiles);
-    collectInTag(tag, DATA_ITEM_ID_RE, itemIds, seenItems);
-    MEDIA_FILE_URL_ATTR_RE.lastIndex = 0;
-    let mediaMatch: RegExpExecArray | null;
-    while ((mediaMatch = MEDIA_FILE_URL_ATTR_RE.exec(tag)) !== null) {
-      const rawUrl = (mediaMatch[1] ?? mediaMatch[2] ?? '').trim();
-      const fid = extractFileIdFromMediaUrl(rawUrl);
-      if (fid) addFile(fid);
+  REF_SEGMENT_RE.lastIndex = 0;
+  let segMatch: RegExpExecArray | null;
+  while ((segMatch = REF_SEGMENT_RE.exec(html)) !== null) {
+    const seg = segMatch[0];
+    if (seg.startsWith('<!--') || segMatch[3] !== undefined) continue;
+    if (segMatch[1] !== undefined || segMatch[2] !== undefined) {
+      const attrs = segMatch[1] ?? '';
+      const body = segMatch[2] ?? '';
+      if (
+        /data-pharos-(?:bridge|media-runtime)\s*=\s*["']?1["']?/i.test(attrs) ||
+        NON_EXEC_SCRIPT_TYPE_RE.test(attrs) ||
+        !body.includes('/api/files/')
+      ) {
+        continue;
+      }
+      SCRIPT_MEDIA_LITERAL_RE.lastIndex = 0;
+      let lm: RegExpExecArray | null;
+      while ((lm = SCRIPT_MEDIA_LITERAL_RE.exec(body)) !== null) {
+        const fid = extractFileIdFromMediaUrl(lm[1] ?? lm[2] ?? '');
+        if (fid) addFile(fid);
+      }
+      continue;
+    }
+    collectInTag(seg, DATA_FILE_ID_RE, fileIds, seenFiles);
+    collectInTag(seg, DATA_ITEM_ID_RE, itemIds, seenItems);
+    if (seg.includes('/api/files/')) {
+      MEDIA_FILE_URL_ATTR_RE.lastIndex = 0;
+      let mediaMatch: RegExpExecArray | null;
+      while ((mediaMatch = MEDIA_FILE_URL_ATTR_RE.exec(seg)) !== null) {
+        const rawUrl = (mediaMatch[1] ?? mediaMatch[2] ?? '').trim();
+        const fid = extractFileIdFromMediaUrl(rawUrl);
+        if (fid) addFile(fid);
+      }
     }
   }
 

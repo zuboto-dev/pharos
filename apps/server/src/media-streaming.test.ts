@@ -401,4 +401,91 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
       }),
     ).toThrow(/Invalid declarative motion brief/i);
   });
+
+  it('auto-links, signs, and streams Impulse pharos_embed.json narration audio, assets, and poster with 0 quality warnings', async () => {
+    const { store, baseUrl } = await startServer('secret-impulse-token');
+    const authHeaders = { Authorization: 'Bearer secret-impulse-token' };
+    store.upsertProgress({
+      project: { id: 'prj_imp', name: 'Impulse Demo', summary: 'Live Impulse embed test' },
+    });
+    store.attachFile({
+      id: 'file_imp_narration',
+      projectId: 'prj_imp',
+      name: 'narration.mp3',
+      topic: 'Videos',
+      fileType: 'audio',
+      contentBase64: Buffer.from('IMPULSE-MP3-STREAM-0123456789').toString('base64'),
+      summary: 'Impulse narration MP3',
+    });
+    store.attachFile({
+      id: 'file_imp_poster',
+      projectId: 'prj_imp',
+      name: 'desktop_3up.jpg',
+      topic: 'Videos',
+      fileType: 'image',
+      contentBase64: Buffer.from('JPG-POSTER-BYTES').toString('base64'),
+      summary: 'Impulse visual proof poster',
+    });
+    store.attachFile({
+      id: 'file_imp_spotlight',
+      projectId: 'prj_imp',
+      name: 'ui_shot.png',
+      topic: 'Videos',
+      fileType: 'image',
+      contentBase64: Buffer.from('PNG-SPOTLIGHT-BYTES').toString('base64'),
+      summary: 'Media spotlight asset',
+    });
+
+    const { wrapImpulseEmbedAsReport } = await import('./impulse.js');
+    const html = wrapImpulseEmbedAsReport(
+      {
+        mountId: 'imp',
+        css: '.imp-wrap{margin:12px 0}.imp-frame{aspect-ratio:16/9}',
+        markup:
+          '<div class="imp-wrap" id="imp_wrap"><button type="button" data-imp-vp="desktop">Desktop 16:9</button><div id="imp_stage"></div><audio id="imp_audio"></audio></div>',
+        script:
+          '(function(){ const DATA = {"audioSrc":"./narration.mp3","assets":{"hero":"./shot.png"},"durationSec":35,"scenes":[]}; })();',
+      },
+      {
+        title: 'Impulse v1.3 Live Walkthrough',
+        lead: 'Narrated 60fps walkthrough embedded directly inside a Swiss Base Kit report.',
+        posterFileId: 'file_imp_poster',
+        audioFileId: 'file_imp_narration',
+        assetFileIds: { hero: 'file_imp_spotlight' },
+      },
+    );
+
+    const pub = store.publishDocument({
+      id: 'doc_imp_live',
+      projectId: 'prj_imp',
+      topic: 'Videos',
+      title: 'Impulse v1.3 Live Walkthrough',
+      kind: 'brief',
+      summary: 'Tests full Impulse embed publish and signed media serving.',
+      takeaway: 'Impulse embeds auto-link and stream narration, posters, and spotlight assets inside sandboxed reports.',
+      html,
+    });
+    expect(pub.qualityWarnings).toEqual([]);
+    expect(pub.document.sourceFileIds).toEqual(
+      expect.arrayContaining(['file_imp_poster', 'file_imp_narration', 'file_imp_spotlight']),
+    );
+
+    const res = await fetch(`${baseUrl}/reports/doc_imp_live`, { headers: authHeaders });
+    expect(res.status).toBe(200);
+    const served = await res.text();
+    const audioMatch = served.match(/"audioSrc":"\/api\/files\/file_imp_narration\/content\?mt=([A-Za-z0-9._-]+)"/);
+    const assetMatch = served.match(/"hero":"\/api\/files\/file_imp_spotlight\/content\?mt=([A-Za-z0-9._-]+)"/);
+    const posterMatch = served.match(/data-pharos-poster="\/api\/files\/file_imp_poster\/content\?mt=([A-Za-z0-9._-]+)"/);
+    expect(audioMatch).toBeTruthy();
+    expect(assetMatch).toBeTruthy();
+    expect(posterMatch).toBeTruthy();
+
+    const rangeRes = await fetch(
+      `${baseUrl}/api/files/file_imp_narration/content?mt=${audioMatch![1]}`,
+      { headers: { Range: 'bytes=0-10', Origin: 'null' } },
+    );
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get('access-control-allow-origin')).toBe('*');
+    expect(await rangeRes.text()).toBe('IMPULSE-MP3');
+  });
 });

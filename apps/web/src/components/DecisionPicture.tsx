@@ -39,7 +39,11 @@ export function inspectReportMediaPreview(html: string): ReportMediaPreviewInfo 
   const outsideScripts = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
   const hasVideoHint = /<video\b/i.test(outsideScripts);
   const hasMotionHint = /\bdata-pharos-motion\b|\bdata-pharos-mo\s*=/i.test(outsideScripts);
-  if (!hasVideoHint && !hasMotionHint) {
+  const hasImpulseHint =
+    /\bdata-pharos-impulse\b|\bdata-(?:pharos|impulse)-poster\b|\bdata-[a-z0-9_-]*vp\s*=\s*["']desktop["']/i.test(
+      outsideScripts,
+    );
+  if (!hasVideoHint && !hasMotionHint && !hasImpulseHint) {
     return { posterSrc: null, videoSrc: null, hasVideo: false, hasMotion: false };
   }
   let parsed: Document;
@@ -53,7 +57,16 @@ export function inspectReportMediaPreview(html: string): ReportMediaPreviewInfo 
   }
 
   const videos = [...parsed.body.querySelectorAll('video')];
-  const hasVideo = videos.length > 0;
+  const hasImpulsePlayer =
+    parsed.body.querySelector('[data-pharos-impulse]') !== null ||
+    [...parsed.body.querySelectorAll('button')].some(
+      (btn) =>
+        !btn.closest('pre, code, template, textarea') &&
+        [...btn.attributes].some(
+          (a) => /^data-[a-z0-9_-]*vp$/i.test(a.name) && a.value.trim().toLowerCase() === 'desktop',
+        ),
+    );
+  const hasVideo = videos.length > 0 || hasImpulsePlayer;
   const hasMotion =
     parsed.body.querySelector('[data-pharos-mo="1"], figure[data-pharos-motion]') !== null;
 
@@ -70,10 +83,19 @@ export function inspectReportMediaPreview(html: string): ReportMediaPreviewInfo 
     }
   }
   if (!posterSrc) {
-    const moPoster = parsed.body
-      .querySelector('[data-mo-poster]')
-      ?.getAttribute('data-mo-poster');
-    if (isSafePosterSrc(moPoster)) posterSrc = moPoster.trim();
+    for (const el of parsed.body.querySelectorAll(
+      '[data-pharos-poster], [data-impulse-poster], [data-mo-poster]',
+    )) {
+      if (el.closest('pre, code, template, textarea')) continue;
+      const customPoster =
+        el.getAttribute('data-pharos-poster') ??
+        el.getAttribute('data-impulse-poster') ??
+        el.getAttribute('data-mo-poster');
+      if (isSafePosterSrc(customPoster)) {
+        posterSrc = customPoster.trim();
+        break;
+      }
+    }
   }
 
   return { posterSrc, videoSrc, hasVideo, hasMotion };

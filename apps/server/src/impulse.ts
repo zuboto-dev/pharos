@@ -1,0 +1,1108 @@
+import { spawnSync } from 'node:child_process';
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export type ImpulseInstallSource = 'flag' | 'env' | 'sibling' | 'node_modules' | 'path' | 'npx';
+
+export interface ImpulseInstallation {
+  source: ImpulseInstallSource;
+  packageName: string;
+  /** Live version read from Impulse's package.json, or null when falling back to npx. */
+  version: string | null;
+  /** Resolved canonical root directory of the Impulse package/repo, or null for npx fallback. */
+  rootDir: string | null;
+  /** Resolved path to Impulse's CLI entrypoint (e.g. bin/impulse.mjs), or null for npx fallback. */
+  binPath: string | null;
+  /** Resolved path to Impulse's live skill directory (skills/impulse-pharos-video), or null if absent. */
+  skillDir: string | null;
+  /** Executable command used to invoke Impulse (`process.execPath` for local, `npx` for fallback). */
+  command: string;
+  /** Prefix arguments passed before Impulse subcommands (`[binPath]` or `['--yes', 'impulse-video']`). */
+  prefixArgs: string[];
+}
+
+export interface ResolveImpulseOptions {
+  impulseDir?: string;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  pharosRoot?: string;
+}
+
+export type ImpulseSkillClient = 'antigravity' | 'claude' | 'codex' | 'cursor';
+
+export interface ImpulseSkillAction {
+  client: ImpulseSkillClient | 'shared';
+  action: 'link' | 'copy' | 'update' | 'preserve' | 'remove' | 'skip';
+  path: string;
+  target: string | null;
+  detail: string;
+}
+
+export interface SyncImpulseSkillOptions {
+  impulseDir?: string;
+  agents?: ImpulseSkillClient[];
+  mode?: 'link' | 'copy';
+  dryRun?: boolean;
+  uninstall?: boolean;
+  userHome?: string;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  pharosRoot?: string;
+}
+
+export interface SyncImpulseSkillResult {
+  installation: ImpulseInstallation;
+  mode: 'link' | 'copy';
+  dryRun: boolean;
+  uninstall: boolean;
+  actions: ImpulseSkillAction[];
+}
+
+export interface ImpulseEmbedBundle {
+  mountId?: string;
+  css: string;
+  markup: string;
+  script: string;
+  [extra: string]: unknown;
+}
+
+export interface BuildImpulseEmbedOptions {
+  sectionTitle?: string;
+  sectionNumber?: number;
+  posterFileId?: string;
+  audioFileId?: string;
+  assetFileIds?: Record<string, string>;
+}
+
+export interface WrapImpulseReportOptions extends BuildImpulseEmbedOptions {
+  title: string;
+  lead?: string;
+  honestyNote?: string;
+}
+
+const IMPULSE_PACKAGE_NAME = 'impulse-video';
+const IMPULSE_SKILL_NAME = 'impulse-pharos-video';
+const IMPULSE_SKILL_REL = join('skills', IMPULSE_SKILL_NAME);
+const IMPULSE_MANAGED_MARKER = '.pharos-impulse-managed';
+const SAFE_FILE_ID_RE = /^[A-Za-z0-9_-]{2,80}$/;
+
+function resolvePharosRepoRoot(override?: string): string {
+  if (override) return resolve(override);
+  const here = dirname(fileURLToPath(import.meta.url));
+  // apps/server/src or apps/server/dist -> repo root is 3 levels up
+  return resolve(here, '../../..');
+}
+
+function readJsonFileSafe(filePath: string): Record<string, unknown> | null {
+  try {
+    const raw = readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function resolveImpulseBinFromPackage(rootDir: string, pkg: Record<string, unknown>): string | null {
+  const candidates: string[] = [];
+  const binField = pkg['bin'];
+  if (typeof binField === 'string' && binField.trim()) {
+    candidates.push(resolve(rootDir, binField.trim()));
+  } else if (binField && typeof binField === 'object' && !Array.isArray(binField)) {
+    const record = binField as Record<string, unknown>;
+    const preferred = record['impulse'];
+    if (typeof preferred === 'string' && preferred.trim()) {
+      candidates.push(resolve(rootDir, preferred.trim()));
+    }
+    for (const val of Object.values(record)) {
+      if (typeof val === 'string' && val.trim()) {
+        candidates.push(resolve(rootDir, val.trim()));
+      }
+    }
+  }
+  candidates.push(resolve(rootDir, 'bin', 'impulse.mjs'));
+
+  const canonicalRoot = safeRealpath(rootDir) ?? resolve(rootDir);
+  for (const candidate of candidates) {
+    const real = safeRealpath(candidate);
+    if (!real) continue;
+    if (real !== canonicalRoot && !real.startsWith(`${canonicalRoot}${sep}`)) continue;
+    try {
+      if (statSync(real).isFile()) return real;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function safeRealpath(targetPath: string): string | null {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function inspectImpulseRoot(
+  candidateDir: string,
+  source: Exclude<ImpulseInstallSource, 'npx'>,
+): ImpulseInstallation | null {
+  const realRoot = safeRealpath(candidateDir);
+  if (!realRoot) return null;
+  try {
+    if (!statSync(realRoot).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+
+  const pkgPath = join(realRoot, 'package.json');
+  const pkg = readJsonFileSafe(pkgPath);
+  if (!pkg) return null;
+
+  const pkgName = typeof pkg['name'] === 'string' ? pkg['name'].trim() : '';
+  const binPath = resolveImpulseBinFromPackage(realRoot, pkg);
+  if (!binPath) return null;
+
+  // Require either matching package name (`impulse-video`) or explicit flag/env override with impulse bin
+  if (pkgName !== IMPULSE_PACKAGE_NAME && source !== 'flag' && source !== 'env') {
+    return null;
+  }
+
+  const version =
+    typeof pkg['version'] === 'string' && pkg['version'].trim() ? pkg['version'].trim() : null;
+  const skillCandidate = join(realRoot, IMPULSE_SKILL_REL);
+  const realSkill = safeRealpath(skillCandidate);
+  const hasSkill =
+    realSkill !== null &&
+    (realSkill === realRoot || realSkill.startsWith(`${realRoot}${sep}`)) &&
+    existsSync(join(realSkill, 'SKILL.md')) &&
+    statSync(join(realSkill, 'SKILL.md')).isFile();
+
+  return {
+    source,
+    packageName: pkgName || IMPULSE_PACKAGE_NAME,
+    version,
+    rootDir: realRoot,
+    binPath,
+    skillDir: hasSkill ? realSkill : null,
+    command: process.execPath,
+    prefixArgs: [binPath],
+  };
+}
+
+function findNodeModulesImpulse(startDir: string): ImpulseInstallation | null {
+  let cur = resolve(startDir);
+  for (let depth = 0; depth < 10; depth += 1) {
+    const found = inspectImpulseRoot(join(cur, 'node_modules', IMPULSE_PACKAGE_NAME), 'node_modules');
+    if (found) return found;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function findImpulseOnPath(env: NodeJS.ProcessEnv): ImpulseInstallation | null {
+  const rawPath = env['PATH'] ?? env['Path'] ?? '';
+  if (!rawPath) return null;
+  const binNames = process.platform === 'win32' ? ['impulse.cmd', 'impulse.exe', 'impulse'] : ['impulse'];
+  for (const dir of rawPath.split(delimiter).filter(Boolean)) {
+    for (const binName of binNames) {
+      const candidate = join(dir, binName);
+      if (!existsSync(candidate)) continue;
+      const realBin = safeRealpath(candidate);
+      if (!realBin) continue;
+      // Walk up at most 3 levels from the resolved binary to locate Impulse's package root
+      let cur = dirname(realBin);
+      for (let up = 0; up < 3; up += 1) {
+        const found = inspectImpulseRoot(cur, 'path');
+        if (found) return found;
+        const parent = dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Dynamically discovers the live Impulse installation without vendoring code or pinning versions:
+ * 1. Explicit `--impulse-dir` flag
+ * 2. `PHAROS_IMPULSE_DIR` environment variable
+ * 3. Sibling workspace checkout (`../impulse` next to Pharos or cwd)
+ * 4. `node_modules/impulse-video`
+ * 5. Global `impulse` binary on `PATH`
+ * 6. `npx --yes impulse-video` fallback (always pulls latest published release)
+ */
+export function resolveImpulseInstallation(
+  options: ResolveImpulseOptions = {},
+): ImpulseInstallation {
+  const env = options.env ?? process.env;
+  const cwd = resolve(options.cwd ?? process.cwd());
+  const pharosRoot = resolvePharosRepoRoot(options.pharosRoot);
+
+  if (options.impulseDir) {
+    const found = inspectImpulseRoot(options.impulseDir, 'flag');
+    if (!found) {
+      throw new Error(
+        `Invalid --impulse-dir "${options.impulseDir}": expected an Impulse package directory with package.json and CLI entrypoint (e.g. bin/impulse.mjs).`,
+      );
+    }
+    return found;
+  }
+
+  const envDir = env['PHAROS_IMPULSE_DIR']?.trim();
+  if (envDir) {
+    const found = inspectImpulseRoot(envDir, 'env');
+    if (!found) {
+      throw new Error(
+        `Invalid PHAROS_IMPULSE_DIR "${envDir}": expected an Impulse package directory with package.json and CLI entrypoint (e.g. bin/impulse.mjs).`,
+      );
+    }
+    return found;
+  }
+
+  const siblingCandidates = [
+    resolve(pharosRoot, '..', 'impulse'),
+    resolve(cwd, '..', 'impulse'),
+    resolve(cwd, 'impulse'),
+  ];
+  const seenCandidates = new Set<string>();
+  for (const dir of siblingCandidates) {
+    if (seenCandidates.has(dir)) continue;
+    seenCandidates.add(dir);
+    const found = inspectImpulseRoot(dir, 'sibling');
+    if (found) return found;
+  }
+
+  const fromCwdModules = findNodeModulesImpulse(cwd);
+  if (fromCwdModules) return fromCwdModules;
+
+  const fromPharosModules = findNodeModulesImpulse(pharosRoot);
+  if (fromPharosModules) return fromPharosModules;
+
+  const fromPath = findImpulseOnPath(env);
+  if (fromPath) return fromPath;
+
+  return {
+    source: 'npx',
+    packageName: IMPULSE_PACKAGE_NAME,
+    version: null,
+    rootDir: null,
+    binPath: null,
+    skillDir: null,
+    command: process.platform === 'win32' ? 'npx.cmd' : 'npx',
+    prefixArgs: ['--yes', IMPULSE_PACKAGE_NAME],
+  };
+}
+
+function pathExistsNoFollow(p: string): boolean {
+  try {
+    lstatSync(p);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+function isImpulseSkillSymlink(linkPath: string): { isLink: boolean; pointsToImpulse: boolean; resolvedTarget: string | null } {
+  try {
+    const st = lstatSync(linkPath);
+    if (!st.isSymbolicLink()) return { isLink: false, pointsToImpulse: false, resolvedTarget: null };
+    const rawTarget = readlinkSync(linkPath);
+    const absTarget = isAbsolute(rawTarget) ? resolve(rawTarget) : resolve(dirname(linkPath), rawTarget);
+    const normalized = absTarget.replace(/\\/g, '/');
+    const pointsToImpulse =
+      normalized.endsWith(`/skills/${IMPULSE_SKILL_NAME}`) ||
+      normalized.endsWith(`/${IMPULSE_SKILL_NAME}`);
+    const real = safeRealpath(linkPath);
+    return { isLink: true, pointsToImpulse, resolvedTarget: real ?? absTarget };
+  } catch {
+    return { isLink: false, pointsToImpulse: false, resolvedTarget: null };
+  }
+}
+
+function isManagedImpulseCopyDir(dirPath: string): boolean {
+  try {
+    const st = lstatSync(dirPath);
+    if (!st.isDirectory()) return false;
+    const marker = join(dirPath, IMPULSE_MANAGED_MARKER);
+    return existsSync(marker) && lstatSync(marker).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveSkillTargets(
+  userHome: string,
+  agents?: readonly ImpulseSkillClient[],
+): Array<{ client: ImpulseSkillClient | 'shared'; path: string }> {
+  const targets: Array<{ client: ImpulseSkillClient | 'shared'; path: string }> = [];
+  const seen = new Set<string>();
+  const add = (client: ImpulseSkillClient | 'shared', p: string) => {
+    const resolved = resolve(p);
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    targets.push({ client, path: resolved });
+  };
+
+  if (agents && agents.length > 0) {
+    for (const agent of agents) {
+      if (agent === 'claude') {
+        add('claude', join(userHome, '.claude', 'skills', IMPULSE_SKILL_NAME));
+      } else {
+        // Antigravity, Codex, and Cursor all read ~/.agents/skills/<name>/SKILL.md
+        add('shared', join(userHome, '.agents', 'skills', IMPULSE_SKILL_NAME));
+      }
+    }
+    return targets;
+  }
+
+  // Auto-detect installed agent homes without touching Cursor configs unless requested
+  const hasSharedAgentHome =
+    existsSync(join(userHome, '.agents')) ||
+    existsSync(join(userHome, '.gemini')) ||
+    existsSync(join(userHome, '.codex'));
+  if (hasSharedAgentHome) {
+    add('shared', join(userHome, '.agents', 'skills', IMPULSE_SKILL_NAME));
+  }
+  if (existsSync(join(userHome, '.claude'))) {
+    add('claude', join(userHome, '.claude', 'skills', IMPULSE_SKILL_NAME));
+  }
+  return targets;
+}
+
+/**
+ * Inspects current agent skill directories to see whether `impulse-pharos-video` is live-linked
+ * or synced to the active Impulse checkout.
+ */
+export function inspectLinkedImpulseSkills(
+  userHome = homedir(),
+  expectedSkillDir?: string | null,
+): Array<{ path: string; state: 'live-link' | 'stale-link' | 'managed-copy' | 'unmanaged' | 'missing'; target: string | null }> {
+  const candidates = [
+    join(resolve(userHome), '.agents', 'skills', IMPULSE_SKILL_NAME),
+    join(resolve(userHome), '.claude', 'skills', IMPULSE_SKILL_NAME),
+  ];
+  const expectedReal = expectedSkillDir ? safeRealpath(expectedSkillDir) : null;
+  return candidates.map((p) => {
+    if (!pathExistsNoFollow(p)) return { path: p, state: 'missing', target: null };
+    const linkInfo = isImpulseSkillSymlink(p);
+    if (linkInfo.isLink) {
+      const targetReal = safeRealpath(p);
+      const matches = Boolean(expectedReal && targetReal && expectedReal === targetReal);
+      return {
+        path: p,
+        state: matches ? 'live-link' : 'stale-link',
+        target: linkInfo.resolvedTarget,
+      };
+    }
+    if (isManagedImpulseCopyDir(p)) {
+      return { path: p, state: 'managed-copy', target: null };
+    }
+    return { path: p, state: 'unmanaged', target: null };
+  });
+}
+
+/**
+ * Links (default on POSIX) or copies Impulse's live `skills/impulse-pharos-video` directory into
+ * local agent skill directories so Antigravity, Claude Code, and Codex always read the latest
+ * Impulse skill instructions automatically as Impulse evolves.
+ */
+export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImpulseSkillResult {
+  const userHome = resolve(options.userHome ?? homedir());
+  const dryRun = Boolean(options.dryRun);
+  const uninstall = Boolean(options.uninstall);
+  const requestedMode: 'link' | 'copy' =
+    options.mode ?? (process.platform === 'win32' ? 'copy' : 'link');
+
+  const installation = resolveImpulseInstallation({
+    ...(options.impulseDir !== undefined ? { impulseDir: options.impulseDir } : {}),
+    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+    ...(options.env !== undefined ? { env: options.env } : {}),
+    ...(options.pharosRoot !== undefined ? { pharosRoot: options.pharosRoot } : {}),
+  });
+
+  const targets = resolveSkillTargets(userHome, options.agents);
+  const actions: ImpulseSkillAction[] = [];
+
+  if (uninstall) {
+    for (const target of targets) {
+      if (!pathExistsNoFollow(target.path)) {
+        actions.push({
+          client: target.client,
+          action: 'skip',
+          path: target.path,
+          target: null,
+          detail: 'not installed',
+        });
+        continue;
+      }
+      const linkInfo = isImpulseSkillSymlink(target.path);
+      if (linkInfo.isLink && linkInfo.pointsToImpulse) {
+        if (!dryRun) unlinkSync(target.path);
+        actions.push({
+          client: target.client,
+          action: 'remove',
+          path: target.path,
+          target: linkInfo.resolvedTarget,
+          detail: 'removed live Impulse skill symlink',
+        });
+        continue;
+      }
+      if (isManagedImpulseCopyDir(target.path)) {
+        if (!dryRun) rmSync(target.path, { recursive: true, force: true });
+        actions.push({
+          client: target.client,
+          action: 'remove',
+          path: target.path,
+          target: null,
+          detail: 'removed Pharos-managed Impulse skill copy',
+        });
+        continue;
+      }
+      actions.push({
+        client: target.client,
+        action: 'preserve',
+        path: target.path,
+        target: linkInfo.resolvedTarget,
+        detail: 'preserved unmanaged existing skill entry',
+      });
+    }
+    return { installation, mode: requestedMode, dryRun, uninstall: true, actions };
+  }
+
+  if (!installation.skillDir) {
+    throw new Error(
+      `No local Impulse skill directory (${IMPULSE_SKILL_REL}) found (resolved source: ${installation.source}). Pass --impulse-dir <path> or set PHAROS_IMPULSE_DIR.`,
+    );
+  }
+
+  const canonicalSkillDir = safeRealpath(installation.skillDir) ?? resolve(installation.skillDir);
+  const versionLabel = installation.version ? `v${installation.version}` : 'local';
+
+  for (const target of targets) {
+    const parentDir = dirname(target.path);
+    const exists = pathExistsNoFollow(target.path);
+
+    if (exists) {
+      const linkInfo = isImpulseSkillSymlink(target.path);
+      const isManagedCopy = isManagedImpulseCopyDir(target.path);
+
+      if (linkInfo.isLink && !linkInfo.pointsToImpulse) {
+        actions.push({
+          client: target.client,
+          action: 'preserve',
+          path: target.path,
+          target: linkInfo.resolvedTarget,
+          detail: 'preserved custom symlink pointing outside Impulse',
+        });
+        continue;
+      }
+      if (!linkInfo.isLink && !isManagedCopy) {
+        actions.push({
+          client: target.client,
+          action: 'preserve',
+          path: target.path,
+          target: null,
+          detail: 'preserved unmanaged existing skill directory',
+        });
+        continue;
+      }
+      if (requestedMode === 'link' && linkInfo.isLink && safeRealpath(target.path) === canonicalSkillDir) {
+        actions.push({
+          client: target.client,
+          action: 'preserve',
+          path: target.path,
+          target: canonicalSkillDir,
+          detail: `already live-linked to Impulse ${versionLabel}`,
+        });
+        continue;
+      }
+      if (!dryRun) {
+        if (linkInfo.isLink) unlinkSync(target.path);
+        else rmSync(target.path, { recursive: true, force: true });
+      }
+    }
+
+    if (!dryRun) {
+      mkdirSync(parentDir, { recursive: true });
+    }
+
+    let usedMode: 'link' | 'copy' = requestedMode;
+    if (requestedMode === 'link') {
+      if (!dryRun) {
+        try {
+          symlinkSync(canonicalSkillDir, target.path, process.platform === 'win32' ? 'junction' : 'dir');
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if (code === 'EPERM' || code === 'EACCES' || code === 'ENOTSUP') {
+            usedMode = 'copy';
+          } else {
+            throw err;
+          }
+        }
+      }
+    }
+
+    if (usedMode === 'copy' && !dryRun) {
+      cpSync(canonicalSkillDir, target.path, { recursive: true });
+      writeFileSync(
+        join(target.path, IMPULSE_MANAGED_MARKER),
+        JSON.stringify(
+          {
+            source: canonicalSkillDir,
+            version: installation.version,
+            syncedAt: new Date().toISOString(),
+          },
+          null,
+          2,
+        ) + '\n',
+        'utf8',
+      );
+    }
+
+    actions.push({
+      client: target.client,
+      action: exists ? 'update' : usedMode,
+      path: target.path,
+      target: canonicalSkillDir,
+      detail:
+        usedMode === 'link'
+          ? `live-linked to Impulse ${versionLabel} (tracks future updates automatically)`
+          : `copied from Impulse ${versionLabel} (re-run pharos impulse sync-skill after updates)`,
+    });
+  }
+
+  return { installation, mode: requestedMode, dryRun, uninstall: false, actions };
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function assertSafeFileId(fileId: string, label: string): string {
+  const trimmed = fileId.trim();
+  if (!SAFE_FILE_ID_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid ${label} "${fileId}": expected 2-80 characters matching [A-Za-z0-9_-].`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Safely patches `DATA.audioSrc` and/or `DATA.assets[key]` inside an Impulse player script without
+ * disturbing any Impulse engine logic (version-tolerant across v1.0–v2.x).
+ */
+function patchImpulseScriptMediaUrls(
+  script: string,
+  options: { audioFileId?: string; assetFileIds?: Record<string, string> },
+): string {
+  const { audioFileId, assetFileIds } = options;
+  if (!audioFileId && (!assetFileIds || Object.keys(assetFileIds).length === 0)) {
+    return script;
+  }
+
+  // Prefer structured parse/patch of `const DATA = {...};` when present
+  const markerMatch = /\bconst\s+DATA\s*=\s*/.exec(script);
+  if (markerMatch) {
+    const jsonStart = markerMatch.index + markerMatch[0].length;
+    if (script[jsonStart] === '{') {
+      let depth = 0;
+      let inStr = false;
+      let escaped = false;
+      let jsonEnd = -1;
+      for (let i = jsonStart; i < script.length; i += 1) {
+        const ch = script[i]!;
+        if (inStr) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === '{') {
+          depth += 1;
+        } else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            jsonEnd = i + 1;
+            break;
+          }
+        }
+      }
+
+      if (jsonEnd > jsonStart) {
+        try {
+          const parsed = JSON.parse(script.slice(jsonStart, jsonEnd)) as Record<string, unknown>;
+          if (audioFileId) {
+            const safeId = assertSafeFileId(audioFileId, 'audioFileId');
+            parsed['audioSrc'] = `/api/files/${encodeURIComponent(safeId)}/content`;
+          }
+          if (assetFileIds && Object.keys(assetFileIds).length > 0) {
+            const existingAssets =
+              parsed['assets'] && typeof parsed['assets'] === 'object' && !Array.isArray(parsed['assets'])
+                ? { ...(parsed['assets'] as Record<string, unknown>) }
+                : {};
+            for (const [key, fid] of Object.entries(assetFileIds)) {
+              const safeId = assertSafeFileId(fid, `assetFileIds.${key}`);
+              existingAssets[key] = `/api/files/${encodeURIComponent(safeId)}/content`;
+            }
+            parsed['assets'] = existingAssets;
+          }
+          const serialized = JSON.stringify(parsed).replace(/<\/script/gi, '<\\/script');
+          return `${script.slice(0, jsonStart)}${serialized}${script.slice(jsonEnd)}`;
+        } catch {
+          // Fall through to targeted regex fallback below
+        }
+      }
+    }
+  }
+
+  let out = script;
+  if (audioFileId) {
+    const safeId = assertSafeFileId(audioFileId, 'audioFileId');
+    const targetUrl = `/api/files/${encodeURIComponent(safeId)}/content`;
+    out = out.replace(/"audioSrc"\s*:\s*"[^"]*"/, () => `"audioSrc":${JSON.stringify(targetUrl)}`);
+  }
+  return out;
+}
+
+/**
+ * Builds a version-agnostic Swiss Base Kit section fragment from an Impulse `pharos_embed.json`
+ * bundle (`{ css, markup, script }`). Preserves all Impulse styles and behavior across versions
+ * and annotates `data-pharos-impulse="1"` + optional `data-pharos-poster` for Library thumbnails.
+ */
+export function buildImpulseEmbedFragment(
+  embed: ImpulseEmbedBundle,
+  options: BuildImpulseEmbedOptions = {},
+): { css: string; sectionHtml: string; script: string } {
+  if (
+    !embed ||
+    typeof embed.css !== 'string' ||
+    typeof embed.markup !== 'string' ||
+    typeof embed.script !== 'string'
+  ) {
+    throw new Error(
+      'Invalid Impulse pharos_embed.json: expected string fields "css", "markup", and "script".',
+    );
+  }
+  const sectionTitle = (options.sectionTitle ?? 'Video Walkthrough').trim() || 'Video Walkthrough';
+  const sectionNumber = options.sectionNumber ?? 1;
+  const posterAttr = options.posterFileId
+    ? ` data-pharos-poster="/api/files/${encodeURIComponent(assertSafeFileId(options.posterFileId, 'posterFileId'))}/content"`
+    : '';
+  const patchedScript = patchImpulseScriptMediaUrls(embed.script, {
+    ...(options.audioFileId !== undefined ? { audioFileId: options.audioFileId } : {}),
+    ...(options.assetFileIds !== undefined ? { assetFileIds: options.assetFileIds } : {}),
+  });
+
+  const safeCss = embed.css.replace(/<\/style/gi, '<\\/style');
+  const safeScript = patchedScript.replace(/<\/script/gi, '<\\/script');
+  const sectionHtml = [
+    `<section class="sec" data-section="${escapeHtml(sectionTitle)}" data-pharos-impulse="1"${posterAttr}>`,
+    `  <h2><span class="sec-num">${sectionNumber}</span>${escapeHtml(sectionTitle)}</h2>`,
+    embed.markup,
+    `</section>`,
+  ].join('\n');
+
+  return { css: safeCss, sectionHtml, script: safeScript };
+}
+
+/**
+ * Wraps an Impulse `pharos_embed.json` bundle in a complete, 0-warning Swiss Base Kit HTML report
+ * ready for `pharos:publish_document`.
+ */
+export function wrapImpulseEmbedAsReport(
+  embed: ImpulseEmbedBundle,
+  options: WrapImpulseReportOptions,
+): string {
+  const { css, sectionHtml, script } = buildImpulseEmbedFragment(embed, options);
+  const lead =
+    options.lead?.trim() ||
+    'Interactive multi-aspect narrated walkthrough compiled by Impulse and embedded inside Pharos.';
+  const honestyBlock = options.honestyNote?.trim()
+    ? `\n  <div class="honesty"><strong>Notes:</strong> ${escapeHtml(options.honestyNote.trim())}</div>`
+    : '';
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtml(options.title)}</title>
+  <style>
+${css}
+  </style>
+</head>
+<body>
+<main class="page pharos-editorial">
+  <h1>${escapeHtml(options.title)}</h1>
+  <p class="lead">${escapeHtml(lead)}</p>
+${sectionHtml}${honestyBlock}
+</main>
+<script>
+${script}
+</script>
+</body>
+</html>
+`;
+}
+
+export function loadImpulseEmbedBundle(dirOrFile: string): ImpulseEmbedBundle {
+  const resolved = resolve(dirOrFile);
+  const filePath =
+    existsSync(resolved) && statSync(resolved).isDirectory()
+      ? join(resolved, 'pharos_embed.json')
+      : resolved;
+  if (!existsSync(filePath)) {
+    throw new Error(`Impulse embed bundle not found at ${filePath}.`);
+  }
+  const parsed = readJsonFileSafe(filePath);
+  if (
+    !parsed ||
+    typeof parsed['css'] !== 'string' ||
+    typeof parsed['markup'] !== 'string' ||
+    typeof parsed['script'] !== 'string'
+  ) {
+    throw new Error(
+      `Invalid Impulse pharos_embed.json at ${filePath}: expected string fields "css", "markup", and "script".`,
+    );
+  }
+  return parsed as ImpulseEmbedBundle;
+}
+
+export interface RunImpulseCliOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  userHome?: string;
+  pharosRoot?: string;
+  capturePassthroughOutput?: boolean;
+  stdout: (line: string) => void;
+  stderr: (line: string) => void;
+}
+
+function parseImpulseFlag(
+  args: readonly string[],
+  flag: string,
+): { value: string | undefined; rest: string[] } {
+  const rest: string[] = [];
+  let value: string | undefined;
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i]!;
+    if (tok === flag) {
+      const next = args[i + 1];
+      if (!next || next.startsWith('-')) {
+        throw new Error(`Missing value for ${flag}.`);
+      }
+      value = next;
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith(`${flag}=`)) {
+      const inline = tok.slice(flag.length + 1);
+      if (!inline.trim()) throw new Error(`Missing value for ${flag}.`);
+      value = inline;
+      continue;
+    }
+    rest.push(tok);
+  }
+  return { value, rest };
+}
+
+function formatImpulseHelp(install: ImpulseInstallation): string {
+  const detectedLine = install.rootDir
+    ? `Live Impulse detected: ${install.packageName} ${install.version ? `v${install.version}` : '(local)'} via ${install.source} (${install.rootDir})`
+    : `No local Impulse checkout detected; commands will invoke ${install.command} ${install.prefixArgs.join(' ')}`;
+
+  return [
+    'Pharos Impulse Bridge — version-following integration for Impulse video explainers',
+    detectedLine,
+    '',
+    'Usage:',
+    '  pharos impulse status [--impulse-dir <dir>]         Show resolved Impulse version, paths, and skill links',
+    '  pharos impulse sync-skill [options]                 Live-link impulse-pharos-video skill for local agents',
+    '  pharos impulse embed --dir <out> [options]          Wrap pharos_embed.json in a Swiss Base Kit report/section',
+    '  pharos impulse <cmd> [impulse args...]              Forward any command verbatim to live Impulse CLI',
+    '                                                      (e.g. doctor, formats, build, render, or future v1.4+ commands)',
+    '',
+    'Sync-skill options:',
+    '  --impulse-dir <path>    Override Impulse repo/package path (or set PHAROS_IMPULSE_DIR)',
+    '  --agent <list>          antigravity, claude, codex, cursor (default: auto-detect)',
+    '  --mode <link|copy>      Symlink live skill (default on POSIX) or copy',
+    '  --dry-run               Show planned changes without modifying files',
+    '  --uninstall             Remove Pharos-managed Impulse skill links/copies',
+    '',
+    'Embed options:',
+    '  --dir <path>            Impulse output directory containing pharos_embed.json (or file path)',
+    '  --title <text>          Emit a full Swiss Base Kit report with this <h1> title (otherwise prints JSON fragment)',
+    '  --lead <text>           Optional 1-sentence lead under <h1> (with --title)',
+    '  --section <text>        Section title (default: "Video Walkthrough")',
+    '  --poster-file-id <id>   Attach data-pharos-poster="/api/files/<id>/content" for Library thumbnails',
+    '  --audio-file-id <id>    Rewrite DATA.audioSrc to /api/files/<id>/content',
+    '  --asset-file-id <k=id>  Rewrite DATA.assets[k] to /api/files/<id>/content (repeatable)',
+    '  --out <file.html>       Write output to a file instead of stdout',
+  ].join('\n');
+}
+
+export function runImpulseCli(
+  rawArgs: readonly string[],
+  io: RunImpulseCliOptions,
+): number {
+  const { value: impulseDir, rest } = parseImpulseFlag(rawArgs, '--impulse-dir');
+  const sub = rest[0] ?? 'help';
+  const subArgs = rest.slice(1);
+
+  if (sub === 'help' || sub === '--help' || sub === '-h') {
+    const install = resolveImpulseInstallation({
+      ...(impulseDir !== undefined ? { impulseDir } : {}),
+      ...(io.cwd !== undefined ? { cwd: io.cwd } : {}),
+      ...(io.env !== undefined ? { env: io.env } : {}),
+      ...(io.pharosRoot !== undefined ? { pharosRoot: io.pharosRoot } : {}),
+    });
+    io.stdout(formatImpulseHelp(install));
+    return 0;
+  }
+
+  if (sub === 'status') {
+    const install = resolveImpulseInstallation({
+      ...(impulseDir !== undefined ? { impulseDir } : {}),
+      ...(io.cwd !== undefined ? { cwd: io.cwd } : {}),
+      ...(io.env !== undefined ? { env: io.env } : {}),
+      ...(io.pharosRoot !== undefined ? { pharosRoot: io.pharosRoot } : {}),
+    });
+    const skillLinks = inspectLinkedImpulseSkills(io.userHome ?? homedir(), install.skillDir);
+    io.stdout(
+      JSON.stringify(
+        {
+          packageName: install.packageName,
+          version: install.version,
+          source: install.source,
+          rootDir: install.rootDir,
+          binPath: install.binPath,
+          skillDir: install.skillDir,
+          command: install.command,
+          prefixArgs: install.prefixArgs,
+          skillLinks,
+        },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  }
+
+  if (sub === 'sync-skill') {
+    let mode: 'link' | 'copy' | undefined;
+    let dryRun = false;
+    let uninstall = false;
+    let agents: ImpulseSkillClient[] | undefined;
+
+    for (let i = 0; i < subArgs.length; i += 1) {
+      const tok = subArgs[i]!;
+      if (tok === '--dry-run') {
+        dryRun = true;
+      } else if (tok === '--uninstall') {
+        uninstall = true;
+      } else if (tok === '--mode' || tok.startsWith('--mode=')) {
+        const val = tok === '--mode' ? subArgs[++i] : tok.slice('--mode='.length);
+        if (val !== 'link' && val !== 'copy') {
+          throw new Error(`Invalid --mode "${val ?? ''}": expected "link" or "copy".`);
+        }
+        mode = val;
+      } else if (tok === '--agent' || tok.startsWith('--agent=')) {
+        const val = tok === '--agent' ? subArgs[++i] : tok.slice('--agent='.length);
+        if (!val) throw new Error('Missing value for --agent.');
+        const parts = val
+          .split(',')
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean);
+        const parsed: ImpulseSkillClient[] = [];
+        for (const p of parts) {
+          if (p === 'all') {
+            parsed.push('antigravity', 'claude', 'codex', 'cursor');
+          } else if (p === 'antigravity' || p === 'claude' || p === 'codex' || p === 'cursor') {
+            parsed.push(p);
+          } else {
+            throw new Error(`Unknown agent "${p}". Expected antigravity, claude, codex, cursor, or all.`);
+          }
+        }
+        agents = [...new Set(parsed)];
+      } else {
+        throw new Error(`Unknown option "${tok}" for "pharos impulse sync-skill".`);
+      }
+    }
+
+    const res = syncImpulseSkill({
+      ...(impulseDir !== undefined ? { impulseDir } : {}),
+      ...(agents !== undefined ? { agents } : {}),
+      ...(mode !== undefined ? { mode } : {}),
+      dryRun,
+      uninstall,
+      ...(io.userHome !== undefined ? { userHome: io.userHome } : {}),
+      ...(io.cwd !== undefined ? { cwd: io.cwd } : {}),
+      ...(io.env !== undefined ? { env: io.env } : {}),
+      ...(io.pharosRoot !== undefined ? { pharosRoot: io.pharosRoot } : {}),
+    });
+
+    io.stdout(
+      `Pharos Impulse Skill ${uninstall ? 'Uninstall' : 'Sync'}${dryRun ? ' (dry run)' : ''} (${res.installation.packageName}${res.installation.version ? ` v${res.installation.version}` : ''})`,
+    );
+    if (res.actions.length === 0) {
+      io.stdout('  No agent skill directories detected (~/.agents, ~/.gemini, ~/.codex, ~/.claude). Pass --agent to specify explicitly.');
+    } else {
+      for (const act of res.actions) {
+        io.stdout(`  [${act.action}] (${act.client}) ${act.path} — ${act.detail}`);
+      }
+    }
+    return 0;
+  }
+
+  if (sub === 'embed') {
+    let dir: string | undefined;
+    let title: string | undefined;
+    let lead: string | undefined;
+    let sectionTitle: string | undefined;
+    let posterFileId: string | undefined;
+    let audioFileId: string | undefined;
+    let outPath: string | undefined;
+    const assetFileIds: Record<string, string> = {};
+
+    for (let i = 0; i < subArgs.length; i += 1) {
+      const tok = subArgs[i]!;
+      const readVal = (flag: string): string => {
+        if (tok.startsWith(`${flag}=`)) return tok.slice(flag.length + 1);
+        const next = subArgs[++i];
+        if (!next) throw new Error(`Missing value for ${flag}.`);
+        return next;
+      };
+      if (tok === '--dir' || tok.startsWith('--dir=')) dir = readVal('--dir');
+      else if (tok === '--title' || tok.startsWith('--title=')) title = readVal('--title');
+      else if (tok === '--lead' || tok.startsWith('--lead=')) lead = readVal('--lead');
+      else if (tok === '--section' || tok.startsWith('--section=')) sectionTitle = readVal('--section');
+      else if (tok === '--poster-file-id' || tok.startsWith('--poster-file-id=')) {
+        posterFileId = readVal('--poster-file-id');
+      } else if (tok === '--audio-file-id' || tok.startsWith('--audio-file-id=')) {
+        audioFileId = readVal('--audio-file-id');
+      } else if (tok === '--asset-file-id' || tok.startsWith('--asset-file-id=')) {
+        const raw = readVal('--asset-file-id');
+        for (const pair of raw.split(',')) {
+          const eq = pair.indexOf('=');
+          if (eq <= 0) throw new Error(`Invalid --asset-file-id "${raw}": expected key=fileId.`);
+          assetFileIds[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+        }
+      } else if (tok === '--out' || tok.startsWith('--out=')) {
+        outPath = readVal('--out');
+      } else {
+        throw new Error(`Unknown option "${tok}" for "pharos impulse embed".`);
+      }
+    }
+
+    if (!dir) {
+      throw new Error('Missing --dir <impulse-out-dir> for "pharos impulse embed".');
+    }
+    const bundle = loadImpulseEmbedBundle(dir);
+    const embedOpts: BuildImpulseEmbedOptions = {
+      ...(sectionTitle !== undefined ? { sectionTitle } : {}),
+      ...(posterFileId !== undefined ? { posterFileId } : {}),
+      ...(audioFileId !== undefined ? { audioFileId } : {}),
+      ...(Object.keys(assetFileIds).length > 0 ? { assetFileIds } : {}),
+    };
+
+    const output = title
+      ? wrapImpulseEmbedAsReport(bundle, {
+          ...embedOpts,
+          title,
+          ...(lead !== undefined ? { lead } : {}),
+        })
+      : JSON.stringify(buildImpulseEmbedFragment(bundle, embedOpts), null, 2);
+
+    if (outPath) {
+      writeFileSync(resolve(outPath), output, 'utf8');
+      io.stdout(`Wrote Impulse embed output to ${resolve(outPath)}`);
+    } else {
+      io.stdout(output);
+    }
+    return 0;
+  }
+
+  // Transparent version-agnostic passthrough to live Impulse CLI (doctor, formats, build, render, or any future command)
+  const install = resolveImpulseInstallation({
+    ...(impulseDir !== undefined ? { impulseDir } : {}),
+    ...(io.cwd !== undefined ? { cwd: io.cwd } : {}),
+    ...(io.env !== undefined ? { env: io.env } : {}),
+    ...(io.pharosRoot !== undefined ? { pharosRoot: io.pharosRoot } : {}),
+  });
+
+  const child = spawnSync(install.command, [...install.prefixArgs, sub, ...subArgs], {
+    cwd: io.cwd ?? process.cwd(),
+    env: io.env ?? process.env,
+    stdio: io.capturePassthroughOutput ? 'pipe' : 'inherit',
+    encoding: 'utf8',
+    shell: false,
+  });
+
+  if (io.capturePassthroughOutput) {
+    const outText = typeof child.stdout === 'string' ? child.stdout.replace(/\r?\n$/, '') : '';
+    const errText = typeof child.stderr === 'string' ? child.stderr.replace(/\r?\n$/, '') : '';
+    if (outText) io.stdout(outText);
+    if (errText) io.stderr(errText);
+  }
+
+  if (child.error) {
+    io.stderr(
+      `Failed to launch Impulse (${install.command}): ${child.error.message}. Set PHAROS_IMPULSE_DIR or install impulse-video.`,
+    );
+    return 1;
+  }
+  return typeof child.status === 'number' ? child.status : 1;
+}
+
+/**
+ * Lists files inside a directory recursively only for diagnostics if needed — kept unused here
+ * to avoid unnecessary filesystem walks.
+ */
+export function listImpulseSkillFiles(skillDir: string): string[] {
+  const real = safeRealpath(skillDir);
+  if (!real || !existsSync(real)) return [];
+  const out: string[] = [];
+  const walk = (dir: string, prefix: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full, rel);
+      else if (entry.isFile()) out.push(rel);
+    }
+  };
+  walk(real, '');
+  return out.sort();
+}

@@ -84,6 +84,7 @@ const LEGACY_ANTIGRAVITY_NUDGE_SHA256 =
  */
 const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> = {
   'SKILL.md': [
+    '64888bc6d64d471ffc0d30adc398ee68aafbd7aaad34a8372ed1ed96faf0180b',
     '8c4a6dc22aa433d8ccae8475e654295eedb68763316e631684b8b4f757947e48',
     '3ad66032215a836b8e317ece44bca6de1d31738202e426ea088057e8518d0d21',
     '118c280d1aa08c513dd34cd1bf06c072a30a3d18ca34817bca0c4755e5f63dfd',
@@ -113,6 +114,7 @@ const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> =
     '6a74a8d5a78eeb21992ddf15b11e08c1ff41670a807bbe50b92df5af06b3d0af',
   ],
   'references/VISUAL-REPORT-STYLE-GUIDE.md': [
+    '8c6fc3632be7e5ef4c4ee9cb4072090d2ed04661269dd1eb788326947b21c788',
     'e1cbe7baa3a8b5ff9f38ed8fe2333377185b0a84e5ae0cdac69f670c71119e8e',
     'caf463d5e19f28492f2b75d62c963ef9a1e227da4407f308d2d55c818308b1c5',
     '80e8797aab3fcd57eaeca29644f1c351da75d23fbabcabc2743fab3de83701dd',

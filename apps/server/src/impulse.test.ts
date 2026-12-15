@@ -1,0 +1,267 @@
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { extractReportReferences, lintVisualReportHtml } from '@pharos/schema';
+import { afterEach, describe, expect, it } from 'vitest';
+import { parseCliArgs } from './cli.js';
+import {
+  buildImpulseEmbedFragment,
+  inspectLinkedImpulseSkills,
+  loadImpulseEmbedBundle,
+  resolveImpulseInstallation,
+  runImpulseCli,
+  syncImpulseSkill,
+  wrapImpulseEmbedAsReport,
+} from './impulse.js';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createFakeImpulseRepo(root: string, version: string, skillBody?: string): void {
+  mkdirSync(join(root, 'bin'), { recursive: true });
+  mkdirSync(join(root, 'skills', 'impulse-pharos-video'), { recursive: true });
+  writeFileSync(
+    join(root, 'package.json'),
+    JSON.stringify(
+      {
+        name: 'impulse-video',
+        version,
+        type: 'module',
+        bin: { impulse: './bin/impulse.mjs' },
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+  writeFileSync(
+    join(root, 'bin', 'impulse.mjs'),
+    `#!/usr/bin/env node
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+const pkg = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8'));
+console.log(JSON.stringify({ version: pkg.version, argv: process.argv.slice(2) }));
+`,
+    'utf8',
+  );
+  writeFileSync(
+    join(root, 'skills', 'impulse-pharos-video', 'SKILL.md'),
+    skillBody ?? `---\nname: impulse-pharos-video\ndescription: Impulse ${version}\n---\n# Impulse v${version}\n`,
+    'utf8',
+  );
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('Impulse version-following discovery, passthrough CLI, skill sync, and embed wrapper', () => {
+  it('follows live Impulse version upgrades dynamically without hardcoded versions', () => {
+    const workspace = makeTempDir('pharos-impulse-ws-');
+    const fakePharosRoot = join(workspace, 'pharos');
+    const fakeImpulseRoot = join(workspace, 'impulse');
+    mkdirSync(fakePharosRoot, { recursive: true });
+    createFakeImpulseRepo(fakeImpulseRoot, '1.3.0');
+
+    // Sibling discovery finds ../impulse at v1.3.0
+    const v13 = resolveImpulseInstallation({
+      pharosRoot: fakePharosRoot,
+      cwd: fakePharosRoot,
+      env: {},
+    });
+    expect(v13.source).toBe('sibling');
+    expect(v13.version).toBe('1.3.0');
+    expect(v13.rootDir).toBe(realpathSync(fakeImpulseRoot));
+    expect(v13.skillDir).toBe(realpathSync(join(fakeImpulseRoot, 'skills', 'impulse-pharos-video')));
+
+    // When Impulse upgrades in place to v1.4.2, Pharos picks it up immediately with zero Pharos changes
+    createFakeImpulseRepo(fakeImpulseRoot, '1.4.2');
+    const v14 = resolveImpulseInstallation({
+      pharosRoot: fakePharosRoot,
+      cwd: fakePharosRoot,
+      env: {},
+    });
+    expect(v14.version).toBe('1.4.2');
+
+    // Transparent passthrough forwards arbitrary future subcommands and flags verbatim
+    const out: string[] = [];
+    const err: string[] = [];
+    const exitCode = runImpulseCli(
+      ['future-export', '--format', 'mp4', '--critic', 'agy', '--quality', 'high'],
+      {
+        pharosRoot: fakePharosRoot,
+        cwd: fakePharosRoot,
+        env: {},
+        capturePassthroughOutput: true,
+        stdout: (line) => out.push(line),
+        stderr: (line) => err.push(line),
+      },
+    );
+    expect(exitCode).toBe(0);
+    expect(err).toEqual([]);
+    const parsedOut = JSON.parse(out.join('\n')) as { version: string; argv: string[] };
+    expect(parsedOut).toEqual({
+      version: '1.4.2',
+      argv: ['future-export', '--format', 'mp4', '--critic', 'agy', '--quality', 'high'],
+    });
+
+    // PHAROS_IMPULSE_DIR overrides sibling checkout, and missing local install falls back to npx
+    const overrideRepo = makeTempDir('pharos-impulse-override-');
+    createFakeImpulseRepo(overrideRepo, '2.0.0-alpha.1');
+    const viaEnv = resolveImpulseInstallation({
+      pharosRoot: fakePharosRoot,
+      cwd: fakePharosRoot,
+      env: { PHAROS_IMPULSE_DIR: overrideRepo },
+    });
+    expect(viaEnv.source).toBe('env');
+    expect(viaEnv.version).toBe('2.0.0-alpha.1');
+
+    const isolatedRoot = makeTempDir('pharos-no-impulse-');
+    const npxFallback = resolveImpulseInstallation({
+      pharosRoot: isolatedRoot,
+      cwd: isolatedRoot,
+      env: { PATH: '' },
+    });
+    expect(npxFallback.source).toBe('npx');
+    expect(npxFallback.version).toBeNull();
+    expect(npxFallback.prefixArgs).toEqual(['--yes', 'impulse-video']);
+  });
+
+  it('live-links impulse-pharos-video skill so edits in Impulse appear instantly, preserves unmanaged dirs, and uninstalls cleanly', () => {
+    const fakeHome = makeTempDir('pharos-imp-home-');
+    const impulseRepo = makeTempDir('pharos-imp-repo-');
+    mkdirSync(join(fakeHome, '.agents', 'skills'), { recursive: true });
+    mkdirSync(join(fakeHome, '.claude', 'skills'), { recursive: true });
+    createFakeImpulseRepo(impulseRepo, '1.3.0', '# Impulse v1.3.0 Live Skill\n');
+
+    const first = syncImpulseSkill({
+      impulseDir: impulseRepo,
+      userHome: fakeHome,
+      mode: 'link',
+    });
+    expect(first.installation.version).toBe('1.3.0');
+    expect(first.actions).toHaveLength(2);
+    expect(first.actions.every((a) => a.action === 'link')).toBe(true);
+
+    const sharedLink = join(fakeHome, '.agents', 'skills', 'impulse-pharos-video');
+    const claudeLink = join(fakeHome, '.claude', 'skills', 'impulse-pharos-video');
+    expect(lstatSync(sharedLink).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(sharedLink, 'SKILL.md'), 'utf8')).toContain('Impulse v1.3.0');
+
+    // Impulse updates its SKILL.md to v1.4.0 -> agents immediately read v1.4.0 through the live symlink!
+    writeFileSync(
+      join(impulseRepo, 'skills', 'impulse-pharos-video', 'SKILL.md'),
+      '# Impulse v1.4.0 Live Skill\n',
+      'utf8',
+    );
+    expect(readFileSync(join(sharedLink, 'SKILL.md'), 'utf8')).toContain('Impulse v1.4.0');
+    expect(readFileSync(join(claudeLink, 'SKILL.md'), 'utf8')).toContain('Impulse v1.4.0');
+
+    const inspected = inspectLinkedImpulseSkills(fakeHome, first.installation.skillDir);
+    expect(inspected.every((s) => s.state === 'live-link')).toBe(true);
+
+    // Re-running sync is idempotent (preserve)
+    const second = syncImpulseSkill({
+      impulseDir: impulseRepo,
+      userHome: fakeHome,
+      mode: 'link',
+    });
+    expect(second.actions.every((a) => a.action === 'preserve')).toBe(true);
+
+    // Uninstall removes only managed symlinks and leaves Impulse repo intact
+    const removed = syncImpulseSkill({
+      impulseDir: impulseRepo,
+      userHome: fakeHome,
+      uninstall: true,
+    });
+    expect(removed.actions.every((a) => a.action === 'remove')).toBe(true);
+    expect(existsSync(sharedLink)).toBe(false);
+    expect(existsSync(claudeLink)).toBe(false);
+    expect(existsSync(join(impulseRepo, 'skills', 'impulse-pharos-video', 'SKILL.md'))).toBe(true);
+
+    // Unmanaged directory & custom external symlink are NEVER clobbered
+    const customDir = join(fakeHome, '.claude', 'skills', 'impulse-pharos-video');
+    mkdirSync(customDir, { recursive: true });
+    writeFileSync(join(customDir, 'SKILL.md'), '# My custom user skill\n', 'utf8');
+    const unrelatedTarget = makeTempDir('unrelated-skill-');
+    symlinkSync(unrelatedTarget, sharedLink, 'dir');
+
+    const preserved = syncImpulseSkill({
+      impulseDir: impulseRepo,
+      userHome: fakeHome,
+      mode: 'link',
+    });
+    expect(preserved.actions.every((a) => a.action === 'preserve')).toBe(true);
+    expect(readFileSync(join(customDir, 'SKILL.md'), 'utf8')).toContain('My custom user skill');
+  });
+
+  it('wraps pharos_embed.json with patched audio/asset/poster URLs that pass 0-warning lint and auto-link extraction', () => {
+    const outDir = makeTempDir('pharos-imp-embed-');
+    const sampleBundle = {
+      mountId: 'imp',
+      css: '.imp-wrap{margin:12px 0}.imp-frame{aspect-ratio:16/9}',
+      markup:
+        '<div class="imp-wrap" id="imp_wrap"><button type="button" data-imp-vp="desktop">Desktop 16:9</button><div id="imp_stage"></div><audio id="imp_audio"></audio></div>',
+      script:
+        '(function(){ const DATA = {"audioSrc":"./narration.mp3","assets":{"hero_ui":"./shot.png"},"durationSec":42,"scenes":[{"s":0,"e":42}]}; console.log(DATA.audioSrc); })();',
+    };
+    writeFileSync(join(outDir, 'pharos_embed.json'), JSON.stringify(sampleBundle), 'utf8');
+
+    const loaded = loadImpulseEmbedBundle(outDir);
+    const fragment = buildImpulseEmbedFragment(loaded, {
+      sectionTitle: 'Interactive Walkthrough',
+      posterFileId: 'file_imp_poster',
+      audioFileId: 'file_imp_audio',
+      assetFileIds: { hero_ui: 'file_imp_hero' },
+    });
+    expect(fragment.sectionHtml).toContain('data-pharos-impulse="1"');
+    expect(fragment.sectionHtml).toContain('data-pharos-poster="/api/files/file_imp_poster/content"');
+    expect(fragment.script).toContain('"audioSrc":"/api/files/file_imp_audio/content"');
+    expect(fragment.script).toContain('"hero_ui":"/api/files/file_imp_hero/content"');
+
+    const reportHtml = wrapImpulseEmbedAsReport(loaded, {
+      title: 'PagedAttention Architecture Walkthrough',
+      lead: 'A 42-second Impulse walkthrough explaining paged KV cache allocation.',
+      posterFileId: 'file_imp_poster',
+      audioFileId: 'file_imp_audio',
+      assetFileIds: { hero_ui: 'file_imp_hero' },
+    });
+
+    const refs = extractReportReferences(reportHtml);
+    expect(refs.fileIds).toEqual(['file_imp_poster', 'file_imp_audio', 'file_imp_hero']);
+
+    const lint = lintVisualReportHtml(reportHtml, {
+      takeaway: 'Paged KV cache blocks eliminate 60-80% memory waste across concurrent requests.',
+      sourceFileIds: refs.fileIds,
+    });
+    expect(lint.metrics.hasMedia).toBe(true);
+    expect(lint.metrics.hasSourceLinks).toBe(true);
+    expect(lint.warnings).toEqual([]);
+
+    // CLI parser forwards arbitrary Impulse flags without rejecting unknown options
+    expect(
+      parseCliArgs(['impulse', 'build', '--input', 'topic.json', '--critic', 'agy', '--future-flag']),
+    ).toEqual({
+      command: 'impulse',
+      args: ['build', '--input', 'topic.json', '--critic', 'agy', '--future-flag'],
+    });
+  });
+});

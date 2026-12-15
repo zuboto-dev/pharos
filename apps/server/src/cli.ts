@@ -4,6 +4,7 @@ import { basename, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PharosStore } from './db.js';
 import { readServerPackageVersion } from './http.js';
+import { runImpulseCli } from './impulse.js';
 import { startPharosServer } from './index.js';
 import { startPharosMcpStdio } from './mcp-stdio.js';
 import { formatBytes, isDirectExecution, resolvePharosPaths } from './paths.js';
@@ -45,6 +46,7 @@ export type ParsedCliCommand =
       dryRun?: boolean;
       uninstall?: boolean;
     }
+  | { command: 'impulse'; args: string[] }
   | { command: 'help' }
   | { command: 'version' };
 
@@ -72,6 +74,7 @@ const KNOWN_COMMANDS = new Set([
   'start',
   'mcp',
   'setup',
+  'impulse',
   'status',
   'backup',
   'backups',
@@ -161,6 +164,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   }
   if (first === '--version' || first === '-v' || first === '-V' || first === 'version') {
     return { command: 'version' };
+  }
+  if (first === 'impulse') {
+    return { command: 'impulse', args: argv.slice(1) };
   }
 
   if (!first.startsWith('-')) {
@@ -398,6 +404,7 @@ export function formatCliHelp(version = readServerPackageVersion()): string {
     'Usage:',
     '  pharos [start] [options]        Start the local web viewer, API, SSE, and /mcp server',
     '  pharos setup [options]          Install Pharos rules, pharos-reporter skill & MCP config for AI agents',
+    '  pharos impulse <cmd> [args]     Run live Impulse video CLI (status, sync-skill, embed, formats, build, ...)',
     '  pharos mcp [--home <dir>]       Start the 7-tool stdio MCP server (for Claude Desktop & IDEs)',
     '  pharos status [--home <dir>]    Show workspace paths, database size, and counts',
     '  pharos backup [--home <dir>]    Create a safe SQLite snapshot via VACUUM INTO',
@@ -432,6 +439,7 @@ export function formatCliHelp(version = readServerPackageVersion()): string {
     '  PHAROS_IMPORT_ROOTS             Optional delimiter-separated server directories allowed for sourcePath imports',
     '  PHAROS_ALLOW_UNAUTHENTICATED_LAN Set to 1 to explicitly permit non-loopback binds without full built-in auth',
     '  PHAROS_ENV_LABEL                Optional environment tag shown on /api/health and <title>',
+    '  PHAROS_IMPULSE_DIR              Optional path to a local Impulse repo/package (auto-detects ../impulse)',
     '',
     'Quick Start:',
     '  pnpm pharos setup               Configure Antigravity, Claude Code, Codex, and Cursor',
@@ -674,6 +682,12 @@ export async function runCli(
           writeOut: io.stdout,
         });
         return 0;
+
+      case 'impulse':
+        return runImpulseCli(parsed.args, {
+          stdout: io.stdout,
+          stderr: io.stderr,
+        });
 
       case 'start':
         await startPharosServer({

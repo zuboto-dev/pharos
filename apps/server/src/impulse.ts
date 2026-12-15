@@ -982,173 +982,114 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         ino: bigint;
       }> = [];
       const createdTargetDirs: string[] = [];
-      const restoreRollbackDir = (rollbackDir: string) => {
-        // Atomically claim target.path via mkdirSync so we NEVER overwrite a concurrently created empty dir on POSIX.
+      const matchesClaimedDirectory = (dirToCheck: string): boolean => {
+        if (!claimedRoot) return false;
+        let rootSt;
         try {
-          mkdirSync(target.path);
-        } catch (mkdirErr) {
-          throw new Error(
-            `Rollback preserved modified skill files at "${rollbackDir}" because "${target.path}" already exists.`,
-            { cause: mkdirErr },
-          );
+          rootSt = lstatSync(dirToCheck, { bigint: true });
+        } catch {
+          return false;
         }
-        for (const name of readdirSync(rollbackDir)) {
-          renameSync(join(rollbackDir, name), join(target.path, name));
+        if (
+          rootSt.isSymbolicLink() ||
+          !rootSt.isDirectory() ||
+          rootSt.dev !== claimedRoot.dev ||
+          rootSt.ino !== claimedRoot.ino
+        ) {
+          return false;
         }
-        rmdirSync(rollbackDir);
+        const expectedFiles = new Map(createdTargetFiles.map((entry) => [entry.relPath, entry]));
+        const expectedDirs = new Set(createdTargetDirs);
+        const snap = scanManagedCopyTree(dirToCheck);
+        if (!snap.ok) return false;
+        if (snap.dirs.some((d) => !expectedDirs.has(d))) return false;
+        for (const [relPath, actualHash] of Object.entries(snap.files)) {
+          const entry = expectedFiles.get(relPath);
+          if (!entry) return false;
+          const absPath = join(dirToCheck, relPath);
+          const st = lstatSync(absPath, { bigint: true });
+          if (
+            st.isSymbolicLink() ||
+            !st.isFile() ||
+            st.dev !== entry.dev ||
+            st.ino !== entry.ino
+          ) {
+            return false;
+          }
+          if (entry.sha256 !== null) {
+            if (actualHash !== entry.sha256) return false;
+          } else if (entry.sourceBuf !== null) {
+            const actualBuf = readFileSync(absPath);
+            if (
+              actualBuf.length > entry.sourceBuf.length ||
+              !actualBuf.equals(entry.sourceBuf.subarray(0, actualBuf.length))
+            ) {
+              return false;
+            }
+          } else {
+            return false;
+          }
+        }
+        const markerPath = join(dirToCheck, IMPULSE_MANAGED_MARKER);
+        if (pathExistsNoFollow(markerPath)) {
+          const entry = expectedFiles.get(IMPULSE_MANAGED_MARKER);
+          const st = lstatSync(markerPath, { bigint: true });
+          if (
+            !entry ||
+            st.isSymbolicLink() ||
+            !st.isFile() ||
+            st.dev !== entry.dev ||
+            st.ino !== entry.ino
+          ) {
+            return false;
+          }
+          if (entry.sha256 !== null) {
+            if (createHash('sha256').update(readFileSync(markerPath)).digest('hex') !== entry.sha256) {
+              return false;
+            }
+          } else if (entry.sourceBuf !== null) {
+            const actualBuf = readFileSync(markerPath);
+            if (
+              actualBuf.length > entry.sourceBuf.length ||
+              !actualBuf.equals(entry.sourceBuf.subarray(0, actualBuf.length))
+            ) {
+              return false;
+            }
+          } else {
+            return false;
+          }
+        }
+        return true;
       };
       const rollbackClaimedTarget = () => {
         if (!claimedRoot || !pathExistsNoFollow(target.path)) return;
+        // Pre-check BEFORE moving so any user modification or replacement is preserved in place untouched.
+        if (!matchesClaimedDirectory(target.path)) return;
         const rollbackDir = join(
           parentDir,
           `.${basename(target.path)}.pharos-rb-${process.pid}-${randomBytes(6).toString('hex')}`,
         );
         try {
-          // Atomically move claimed target off the live path BEFORE verifying root/file inodes & hashes.
+          // Atomically move claimed target off the live path BEFORE final verification & unlinking.
           renameSync(target.path, rollbackDir);
         } catch {
           return;
         }
-        let deletedAny = false;
-        let preservationError: Error | null = null;
-        try {
-          const rbRoot = lstatSync(rollbackDir, { bigint: true });
-          const rootMatches =
-            !rbRoot.isSymbolicLink() &&
-            rbRoot.isDirectory() &&
-            rbRoot.dev === claimedRoot.dev &&
-            rbRoot.ino === claimedRoot.ino;
-          if (!rootMatches) {
-            // Live path was replaced (e.g. by a symlink or different directory); restore without scanning or deleting.
-            if (rbRoot.isSymbolicLink() || !rbRoot.isDirectory()) {
-              if (!pathExistsNoFollow(target.path)) {
-                renameSync(rollbackDir, target.path);
-              } else {
-                preservationError = new Error(
-                  `Rollback preserved replaced skill entry at "${rollbackDir}" because "${target.path}" already exists.`,
-                );
-              }
-            } else {
-              restoreRollbackDir(rollbackDir);
-            }
-            return;
-          }
-
-          const expectedFiles = new Map(createdTargetFiles.map((entry) => [entry.relPath, entry]));
-          const expectedDirs = new Set(createdTargetDirs);
-          const snap = scanManagedCopyTree(rollbackDir);
-          let allOurs = snap.ok;
-          if (snap.ok) {
-            if (snap.dirs.some((d) => !expectedDirs.has(d))) allOurs = false;
-            for (const [relPath, actualHash] of Object.entries(snap.files)) {
-              const entry = expectedFiles.get(relPath);
-              if (!entry) {
-                allOurs = false;
-                break;
-              }
-              const absPath = join(rollbackDir, relPath);
-              const st = lstatSync(absPath, { bigint: true });
-              if (
-                st.isSymbolicLink() ||
-                !st.isFile() ||
-                st.dev !== entry.dev ||
-                st.ino !== entry.ino
-              ) {
-                allOurs = false;
-                break;
-              }
-              if (entry.sha256 !== null) {
-                if (actualHash !== entry.sha256) {
-                  allOurs = false;
-                  break;
-                }
-              } else if (entry.sourceBuf !== null) {
-                const actualBuf = readFileSync(absPath);
-                if (
-                  actualBuf.length > entry.sourceBuf.length ||
-                  !actualBuf.equals(entry.sourceBuf.subarray(0, actualBuf.length))
-                ) {
-                  allOurs = false;
-                  break;
-                }
-              } else {
-                allOurs = false;
-                break;
-              }
-            }
-          }
-          // Check marker too if it was placed in rollbackDir
-          const markerPath = join(rollbackDir, IMPULSE_MANAGED_MARKER);
-          if (allOurs && pathExistsNoFollow(markerPath)) {
-            const entry = expectedFiles.get(IMPULSE_MANAGED_MARKER);
-            const st = lstatSync(markerPath, { bigint: true });
-            if (
-              !entry ||
-              st.isSymbolicLink() ||
-              !st.isFile() ||
-              st.dev !== entry.dev ||
-              st.ino !== entry.ino
-            ) {
-              allOurs = false;
-            } else if (entry.sha256 !== null) {
-              if (createHash('sha256').update(readFileSync(markerPath)).digest('hex') !== entry.sha256) {
-                allOurs = false;
-              }
-            } else if (entry.sourceBuf !== null) {
-              const actualBuf = readFileSync(markerPath);
-              if (
-                actualBuf.length > entry.sourceBuf.length ||
-                !actualBuf.equals(entry.sourceBuf.subarray(0, actualBuf.length))
-              ) {
-                allOurs = false;
-              }
-            } else {
-              allOurs = false;
-            }
-          }
-          if (!allOurs) {
-            restoreRollbackDir(rollbackDir);
-            return;
-          }
-          for (let k = createdTargetFiles.length - 1; k >= 0; k -= 1) {
-            const p = join(rollbackDir, createdTargetFiles[k]!.relPath);
-            if (pathExistsNoFollow(p)) {
-              unlinkSync(p);
-              deletedAny = true;
-            }
-          }
-          for (let k = createdTargetDirs.length - 1; k >= 0; k -= 1) {
-            const p = join(rollbackDir, createdTargetDirs[k]!);
-            if (pathExistsNoFollow(p)) {
-              rmdirSync(p);
-              deletedAny = true;
-            }
-          }
-          rmdirSync(rollbackDir);
-          deletedAny = true;
-        } catch (rbErr) {
-          if (!deletedAny && pathExistsNoFollow(rollbackDir)) {
-            try {
-              const rbStat = lstatSync(rollbackDir);
-              if (rbStat.isDirectory() && !rbStat.isSymbolicLink()) {
-                restoreRollbackDir(rollbackDir);
-              } else if (!pathExistsNoFollow(target.path)) {
-                renameSync(rollbackDir, target.path);
-              } else {
-                preservationError = new Error(
-                  `Rollback preserved skill files at "${rollbackDir}" because "${target.path}" already exists.`,
-                  { cause: rbErr },
-                );
-              }
-            } catch (restoreErr) {
-              preservationError =
-                restoreErr instanceof Error
-                  ? restoreErr
-                  : new Error(`Rollback preserved skill files at "${rollbackDir}".`);
-            }
-          }
+        if (!matchesClaimedDirectory(rollbackDir)) {
+          // Concurrent modification landed between pre-check and renameSync; never delete or overwrite live paths.
+          throw new Error(
+            `Rollback preserved concurrently modified skill entry at "${rollbackDir}" without overwriting "${target.path}".`,
+          );
         }
-        if (preservationError) throw preservationError;
+        for (let k = createdTargetFiles.length - 1; k >= 0; k -= 1) {
+          const p = join(rollbackDir, createdTargetFiles[k]!.relPath);
+          if (pathExistsNoFollow(p)) unlinkSync(p);
+        }
+        for (let k = createdTargetDirs.length - 1; k >= 0; k -= 1) {
+          const p = join(rollbackDir, createdTargetDirs[k]!);
+          if (pathExistsNoFollow(p)) rmdirSync(p);
+        }
+        rmdirSync(rollbackDir);
       };
       const placeFileExclusively = (src: string, relPath: string, expectedSha256: string) => {
         const dest = join(target.path, relPath);
@@ -1223,11 +1164,8 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         // Atomically claim target.path with mkdirSync (fails with EEXIST even if an empty dir was created concurrently).
         try {
           mkdirSync(target.path);
-          const rootSt = lstatSync(target.path, { bigint: true });
-          claimedRoot = { dev: rootSt.dev, ino: rootSt.ino };
         } catch (mkdirErr) {
           if ((mkdirErr as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') {
-            cleanupCopyStaging();
             actions.push({
               client: target.client,
               action: 'preserve',
@@ -1238,6 +1176,18 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
             continue;
           }
           throw mkdirErr;
+        }
+        try {
+          const rootSt = lstatSync(target.path, { bigint: true });
+          claimedRoot = { dev: rootSt.dev, ino: rootSt.ino };
+        } catch (statErr) {
+          try {
+            // Safe: rmdirSync only removes an empty directory.
+            rmdirSync(target.path);
+          } catch {
+            // Leave intact if concurrently populated
+          }
+          throw statErr;
         }
         const dirsShallowFirst = [...copiedTree.dirs].sort(
           (a, b) => a.split(sep).length - b.split(sep).length,
@@ -1254,11 +1204,11 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           IMPULSE_MANAGED_MARKER,
           markerSha256,
         );
-        cleanupCopyStaging();
       } catch (err) {
         rollbackClaimedTarget();
-        cleanupCopyStaging();
         throw err;
+      } finally {
+        cleanupCopyStaging();
       }
     }
 

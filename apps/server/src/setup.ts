@@ -1231,8 +1231,11 @@ function resolvePhysicalRelativePath(rootDir: string, targetPath: string): strin
           matched = sameInodeEntries[0]!;
         } else if (sameInodeEntries.length > 1) {
           // Disambiguate when an unrelated hardlink in the same directory shares the inode.
+          const normalizedPart = part.normalize('NFC');
           const foldedMatches = sameInodeEntries.filter(
-            (entry) => entry.localeCompare(part, 'und', { sensitivity: 'accent' }) === 0,
+            (entry) =>
+              entry.normalize('NFC').localeCompare(normalizedPart, 'und', { sensitivity: 'accent' }) ===
+              0,
           );
           if (foldedMatches.length === 1) {
             matched = foldedMatches[0]!;
@@ -1639,51 +1642,13 @@ export function isCaseFoldedAlias(
 ): boolean {
   if (rel === prevRel) return false;
   if (!sameFilesystemEntry(destFile, prevPath)) return false;
-  const relParts = rel.split('/');
-  const prevParts = prevRel.split('/');
-  if (relParts.length !== prevParts.length) return false;
-  let curDir = targetDir;
-  let sawDifference = false;
-  for (let i = 0; i < relParts.length; i += 1) {
-    const relSeg = relParts[i]!;
-    const prevSeg = prevParts[i]!;
-    if (relSeg !== prevSeg) {
-      const entries = readdirSync(curDir);
-      // Distinct directory entries (e.g. a user hardlink Guide.md -> guide.md or other.md -> guide.md)
-      // appear as two separate names in readdirSync; a kernel-aliased name never has both entries present.
-      if (entries.includes(relSeg) && entries.includes(prevSeg)) {
-        return false;
-      }
-      const relPath = join(curDir, relSeg);
-      const prevSegPath = join(curDir, prevSeg);
-      if (!sameFilesystemEntry(relPath, prevSegPath)) {
-        return false;
-      }
-      let physicalSeg: string | undefined;
-      if (entries.includes(prevSeg)) {
-        physicalSeg = prevSeg;
-      } else if (entries.includes(relSeg)) {
-        physicalSeg = relSeg;
-      } else {
-        const sameInodeEntries = entries.filter((entry) =>
-          sameFilesystemEntry(join(curDir, entry), prevSegPath),
-        );
-        if (sameInodeEntries.length === 1) {
-          physicalSeg = sameInodeEntries[0]!;
-        }
-      }
-      if (physicalSeg === undefined) return false;
-      const nextPath = join(curDir, physicalSeg);
-      if (lstatSync(nextPath).isSymbolicLink()) return false;
-      sawDifference = true;
-      curDir = nextPath;
-    } else {
-      const nextPath = join(curDir, prevSeg);
-      if (lstatSync(nextPath).isSymbolicLink()) return false;
-      curDir = nextPath;
-    }
-  }
-  return sawDifference;
+  // Two paths alias the exact same physical directory entry if and only if both resolve
+  // to the exact same physical relative path under targetDir (rejecting distinct hardlinks
+  // such as other.md/Other.md vs guide.md while preserving valid renames even alongside hardlinks).
+  const physicalDest = resolvePhysicalRelativePath(targetDir, destFile);
+  if (physicalDest === null) return false;
+  const physicalPrev = resolvePhysicalRelativePath(targetDir, prevPath);
+  return physicalPrev !== null && physicalDest === physicalPrev;
 }
 
 function findCaseRenamedPrevEntry(

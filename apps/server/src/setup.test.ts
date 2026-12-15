@@ -2430,6 +2430,40 @@ describe('runSetupCommand', () => {
         join(aliasProbeDir, 'guide.md'),
       ),
     ).toBe(false);
+    // On case-insensitive FS, incoming Other.md resolves to untracked hardlink other.md, NEVER managed guide.md,
+    // while GUIDE.md (physical) still aliases guide.md <-> Guide.md even alongside hardlink other.md!
+    expect(
+      isCaseFoldedAlias(
+        aliasProbeDir,
+        'Other.md',
+        'guide.md',
+        join(aliasProbeDir, 'Other.md'),
+        join(aliasProbeDir, 'guide.md'),
+      ),
+    ).toBe(false);
+    if (isCaseInsensitiveFs) {
+      const upperProbeDir = makeTempDir('pharos-upper-hardlink-probe-');
+      writeFileSync(join(upperProbeDir, 'GUIDE.md'), '# upper disk spelling\n');
+      linkSync(join(upperProbeDir, 'GUIDE.md'), join(upperProbeDir, 'other.md'));
+      expect(
+        isCaseFoldedAlias(
+          upperProbeDir,
+          'Guide.md',
+          'guide.md',
+          join(upperProbeDir, 'Guide.md'),
+          join(upperProbeDir, 'guide.md'),
+        ),
+      ).toBe(true);
+      expect(
+        isCaseFoldedAlias(
+          upperProbeDir,
+          'Other.md',
+          'guide.md',
+          join(upperProbeDir, 'Other.md'),
+          join(upperProbeDir, 'guide.md'),
+        ),
+      ).toBe(false);
+    }
 
     // 1c. Directory-only case rename round-trip (docs/a.md -> Docs/a.md -> docs/a.md) AND uninstall
     //     when manifest casing (Docs/a.md) differs from on-disk casing (docs/a.md)

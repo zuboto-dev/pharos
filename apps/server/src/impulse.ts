@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   cpSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -453,16 +454,21 @@ function isImpulseSkillSymlink(
       }
     }
     if (!pointsToImpulse && normalized.endsWith(`/skills/${IMPULSE_SKILL_NAME}`)) {
+      const candidateRoot = dirname(dirname(absTarget));
       if (real !== null) {
         const normalizedReal = real.replace(/\\/g, '/');
-        // Always check canonical target when resolvable so lexical paths never override a conflicting realpath.
-        pointsToImpulse =
+        const directPkg = inspectImpulseRoot(candidateRoot, 'path');
+        const directRealRoot = directPkg ? safeRealpath(candidateRoot) : null;
+        const confinedToDirectPkg =
+          directRealRoot !== null &&
+          (real === directRealRoot || real.startsWith(`${directRealRoot}${sep}`));
+        const canonicalPkgMatches =
           normalizedReal.endsWith(`/skills/${IMPULSE_SKILL_NAME}`) &&
           inspectImpulseRoot(dirname(dirname(real)), 'path') !== null;
+        pointsToImpulse = confinedToDirectPkg || canonicalPkgMatches;
       } else {
         // Broken symlink (e.g. Impulse checkout moved/removed): only treat as Impulse-managed
         // if it targeted `<impulse|impulse-video>/skills/impulse-pharos-video`.
-        const candidateRoot = dirname(dirname(absTarget));
         const rootBase = basename(candidateRoot).toLowerCase();
         pointsToImpulse = rootBase === 'impulse' || rootBase === IMPULSE_PACKAGE_NAME;
       }
@@ -963,6 +969,44 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           // Best-effort cleanup of private staging directory
         }
       };
+      let claimedTarget = false;
+      const createdTargetFiles: string[] = [];
+      const createdTargetDirs: string[] = [];
+      const rollbackClaimedTarget = () => {
+        if (!claimedTarget) return;
+        for (let k = createdTargetFiles.length - 1; k >= 0; k -= 1) {
+          try {
+            unlinkSync(createdTargetFiles[k]!);
+          } catch {
+            // Best-effort rollback of files created by this install
+          }
+        }
+        for (let k = createdTargetDirs.length - 1; k >= 0; k -= 1) {
+          try {
+            rmdirSync(createdTargetDirs[k]!);
+          } catch {
+            // Leave directory intact if non-empty
+          }
+        }
+        try {
+          rmdirSync(target.path);
+        } catch {
+          // Leave directory intact if concurrently populated
+        }
+      };
+      const placeFileExclusively = (src: string, dest: string) => {
+        try {
+          linkSync(src, dest);
+        } catch (linkErr) {
+          const code = (linkErr as NodeJS.ErrnoException | undefined)?.code;
+          if (code === 'EPERM' || code === 'ENOTSUP' || code === 'EXDEV') {
+            writeFileSync(dest, readFileSync(src), { flag: 'wx' });
+          } else {
+            throw linkErr;
+          }
+        }
+        createdTargetFiles.push(dest);
+      };
       try {
         cpSync(targetSkillDir, copyStagingDir, { recursive: true, dereference: true });
         const copiedTree = scanManagedCopyTree(copyStagingDir);
@@ -985,6 +1029,7 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         // Atomically claim target.path with mkdirSync (fails with EEXIST even if an empty dir was created concurrently).
         try {
           mkdirSync(target.path);
+          claimedTarget = true;
         } catch (mkdirErr) {
           if ((mkdirErr as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') {
             cleanupCopyStaging();
@@ -1003,21 +1048,22 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           ? [...copiedTree.dirs].sort((a, b) => a.split(sep).length - b.split(sep).length)
           : [];
         for (const relDir of dirsShallowFirst) {
-          mkdirSync(join(target.path, relDir));
+          const destDir = join(target.path, relDir);
+          mkdirSync(destDir);
+          createdTargetDirs.push(destDir);
         }
         if (copiedTree.ok) {
           for (const relPath of Object.keys(copiedTree.files)) {
-            renameSync(join(copyStagingDir, relPath), join(target.path, relPath));
+            placeFileExclusively(join(copyStagingDir, relPath), join(target.path, relPath));
           }
         }
-        renameSync(join(copyStagingDir, IMPULSE_MANAGED_MARKER), join(target.path, IMPULSE_MANAGED_MARKER));
-        const dirsDeepestFirst = [...dirsShallowFirst].reverse();
-        for (const relDir of dirsDeepestFirst) {
-          rmdirSync(join(copyStagingDir, relDir));
-        }
-        rmdirSync(copyStagingDir);
-        stagedCleaned = true;
+        placeFileExclusively(
+          join(copyStagingDir, IMPULSE_MANAGED_MARKER),
+          join(target.path, IMPULSE_MANAGED_MARKER),
+        );
+        cleanupCopyStaging();
       } catch (err) {
+        rollbackClaimedTarget();
         cleanupCopyStaging();
         throw err;
       }

@@ -453,15 +453,21 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       expect(toggleBtn.getAttribute('data-mo-playing')).toBe('1');
       expect(scenes[2]?.getAttribute('data-mo-active')).toBe('1');
 
-      // Speed dropdown opens, switches rate to 1.5x (accelerating visual timer), and closes cleanly
+      // Speed dropdown opens, switches rate to 1.5x (accelerating visual timer), closes, and restores focus to trigger
       const menuBtn = host.querySelector('[data-mo-menu-btn="1"]') as HTMLButtonElement;
       const menuEl = host.querySelector('[data-mo-menu="1"]') as HTMLElement;
       expect(menuBtn).toBeTruthy();
+      expect(menuEl.getAttribute('role')).toBe('group');
+      expect(menuBtn.hasAttribute('aria-haspopup')).toBe(false);
+      expect(menuBtn.getAttribute('aria-controls')).toBe(menuEl.id);
       expect(menuEl.hidden).toBe(true);
       menuBtn.click();
       expect(menuEl.hidden).toBe(false);
-      (menuEl.querySelector('[data-mo-rate="1.5"]') as HTMLButtonElement).click();
+      const rate15Btn = menuEl.querySelector('[data-mo-rate="1.5"]') as HTMLButtonElement;
+      rate15Btn.focus();
+      rate15Btn.click();
       expect(menuEl.hidden).toBe(true);
+      expect(document.activeElement).toBe(menuBtn);
       expect(menuBtn.getAttribute('data-mo-has-custom')).toBe('1');
 
       vi.advanceTimersByTime(4200);
@@ -572,16 +578,22 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       playBtn.onclick = () => {
         playBtn.textContent = playBtn.textContent === 'Play' ? 'Pause' : 'Play';
       };
-      // Real Impulse wrapper keyboard listener (intercepts Space unless stopped by Options/drawer controls)
-      let wrapSpaceCount = 0;
+      // Real Impulse wrapper keyboard listener (intercepts Space, arrows, and 1-9 unless stopped by Options/drawer)
+      let wrapShortcutCount = 0;
       const wrapEl = host.querySelector('#impv14dm_wrap') as HTMLElement;
       wrapEl.addEventListener('keydown', (ev) => {
-        if (ev.code === 'Space') {
+        if (ev.code === 'Space' || ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || /^[1-9]$/.test(ev.key)) {
           ev.preventDefault();
-          wrapSpaceCount += 1;
-          playBtn.click();
+          wrapShortcutCount += 1;
+          if (ev.code === 'Space') playBtn.click();
         }
       });
+      const autoVpBtn = host.querySelector('[data-impv14dm-vp="auto"]') as HTMLButtonElement;
+      const desktopVpBtn = host.querySelector('[data-impv14dm-vp="desktop"]') as HTMLButtonElement;
+      autoVpBtn.onclick = () => {
+        autoVpBtn.classList.add('active');
+        desktopVpBtn.classList.remove('active');
+      };
 
       // Reset bridge guard in shared JSDOM window before executing
       delete (window as unknown as Record<string, unknown>).__pharosBridgeReady;
@@ -604,23 +616,37 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       expect(drawer.querySelector('[data-pharos-player-slot="meta"]')).toBeTruthy();
       expect(drawer.querySelector('[data-pharos-player-vibe="1"]')).toBeTruthy();
 
-      // Icon-first controls: settings trigger, viewport buttons, SFX, and X-Ray all carry crisp inline SVG symbols
+      // Icon-first controls: disclosure ARIA semantics, natural Tab order (optBtn before drawer), crisp inline SVG symbols
       const optBtn = wrap.querySelector('[data-pharos-player-slot="options"]') as HTMLButtonElement;
       expect(optBtn).toBeTruthy();
       expect(optBtn.querySelector('svg.pharos-pl-ic')).toBeTruthy();
-      expect(optBtn.getAttribute('aria-haspopup')).toBe('menu');
+      expect(optBtn.hasAttribute('aria-haspopup')).toBe(false);
       expect(optBtn.getAttribute('aria-expanded')).toBe('false');
+      expect(optBtn.getAttribute('aria-controls')).toBe(drawer.id);
+      expect(drawer.getAttribute('role')).toBe('group');
+      expect(optBtn.nextElementSibling).toBe(drawer);
       expect(wrap.querySelector('[data-impv14dm-vp="desktop"] svg.pharos-pl-ic')).toBeTruthy();
       expect(wrap.querySelector('[data-impv14dm-vp="desktop"]')?.textContent).toBe('16:9');
+      expect(desktopVpBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(autoVpBtn.getAttribute('aria-pressed')).toBe('false');
       expect(sfxBtn.querySelector('svg.pharos-pl-ic')).toBeTruthy();
       expect(xrayBtn.querySelector('svg.pharos-pl-ic')).toBeTruthy();
 
-      // Pressing Space on Options must NOT bubble to Impulse's wrapper Space playback toggle
+      // Pressing Space/arrows/1-9 on Options or inside drawer must NOT bubble to Impulse's wrapper shortcuts
       optBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
-      expect(wrapSpaceCount).toBe(0);
       optBtn.click();
       expect(drawer.hidden).toBe(false);
       expect(optBtn.getAttribute('aria-expanded')).toBe('true');
+      drawer.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+      drawer.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      drawer.dispatchEvent(new KeyboardEvent('keydown', { key: '1', bubbles: true }));
+      expect(wrapShortcutCount).toBe(0);
+
+      // Switching viewport updates aria-pressed via MutationObserver
+      autoVpBtn.click();
+      await Promise.resolve();
+      expect(autoVpBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(desktopVpBtn.getAttribute('aria-pressed')).toBe('false');
 
       // Speed selector inside dropdown drives Impulse's live rateBtn and marks custom indicator on settings icon
       const speed15Btn = drawer.querySelector('[data-pharos-rate-opt="1.5"]') as HTMLButtonElement;
@@ -702,6 +728,84 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       expect(host.querySelector('#ref-checkbox-label')?.hasAttribute('data-pharos-ref-row')).toBe(false);
       const proseInline = host.querySelector('#prose-inline') as HTMLElement;
       expect(proseInline.hasAttribute('data-pharos-ref-row')).toBe(false);
+    } finally {
+      host.remove();
+      delete (window as unknown as Record<string, unknown>).__pharosBridgeReady;
+    }
+  });
+
+  it('closes sibling player dropdowns when opening another and falls back cleanly on non-standard rate cycles', async () => {
+    const dualHtml = `<!doctype html><html><body><main class="page pharos-editorial">
+      <h1>Dual Player Test</h1>
+      <div class="impA-wrap" id="impA_wrap" tabindex="0">
+        <div id="impA_frame" class="impA-frame desktop"><div id="impA_stage"></div></div>
+        <div class="impA-ctrl">
+          <button type="button" id="impA_play">Play</button>
+          <button type="button" id="impA_rate">1x</button>
+          <input type="range" id="impA_scrub" min="0" max="10" value="0" />
+          <span id="impA_time">0:00 / 0:10</span>
+        </div>
+      </div>
+      <div class="impB-wrap" id="impB_wrap" tabindex="0">
+        <div id="impB_frame" class="impB-frame desktop"><div id="impB_stage"></div></div>
+        <div class="impB-ctrl">
+          <button type="button" id="impB_play">Play</button>
+          <button type="button" id="impB_rate">1x</button>
+          <input type="range" id="impB_scrub" min="0" max="10" value="0" />
+          <span id="impB_time">0:00 / 0:10</span>
+        </div>
+      </div>
+    </main></body></html>`;
+
+    const normalized = normalizeVisualReportHtml(dualHtml, 'Dual Player Test');
+    const runtimeMatch = normalized.match(/<script[^>]*data-pharos-bridge="1"[^>]*>([\s\S]*?)<\/script>/i);
+    const bodyMatch = normalized.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+    const host = document.createElement('div');
+    host.innerHTML = bodyMatch![1]!.replace(/<script\b[\s\S]*?<\/script>/gi, '');
+    document.body.appendChild(host);
+
+    try {
+      // Player A only supports non-standard cycle [1, 1.5, 2] (no 1.25x!)
+      const rateA = host.querySelector('#impA_rate') as HTMLButtonElement;
+      const customRates = [1, 1.5, 2];
+      let idxA = 0;
+      rateA.onclick = () => {
+        idxA = (idxA + 1) % customRates.length;
+        rateA.textContent = `${customRates[idxA]}x`;
+      };
+
+      delete (window as unknown as Record<string, unknown>).__pharosBridgeReady;
+      new Function(runtimeMatch![1]!)();
+
+      const optA = host.querySelector('#impA_wrap [data-pharos-player-slot="options"]') as HTMLButtonElement;
+      const drawerA = host.querySelector('#impA_wrap [data-pharos-player-slot="drawer"]') as HTMLElement;
+      const optB = host.querySelector('#impB_wrap [data-pharos-player-slot="options"]') as HTMLButtonElement;
+      const drawerB = host.querySelector('#impB_wrap [data-pharos-player-slot="drawer"]') as HTMLElement;
+
+      expect(drawerA.id).not.toBe(drawerB.id);
+
+      // Opening player A, then opening player B must close player A automatically
+      optA.click();
+      expect(drawerA.hidden).toBe(false);
+      expect(drawerB.hidden).toBe(true);
+      optB.click();
+      expect(drawerA.hidden).toBe(true);
+      expect(drawerB.hidden).toBe(false);
+
+      // Clicking unsupported 1.25x on player A disables 1.25x and keeps native rateBtn visible persistently
+      optA.click();
+      expect(drawerA.hidden).toBe(false);
+      expect(drawerB.hidden).toBe(true);
+      expect(rateA.hidden).toBe(true);
+      const unsupported125 = drawerA.querySelector('[data-pharos-rate-opt="1.25"]') as HTMLButtonElement;
+      unsupported125.click();
+      await Promise.resolve();
+      expect(unsupported125.disabled).toBe(true);
+      expect(rateA.hidden).toBe(false);
+      // Native rateBtn stays visible even when cycling back to 1x
+      rateA.click();
+      await Promise.resolve();
+      expect(rateA.hidden).toBe(false);
     } finally {
       host.remove();
       delete (window as unknown as Record<string, unknown>).__pharosBridgeReady;

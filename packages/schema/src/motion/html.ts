@@ -23,6 +23,62 @@ const MOTION_ATTR = 'data-pharos-motion';
 const MOTION_COMPILED_ATTR = 'data-pharos-motion-compiled';
 const MOTION_STYLE_TAG_RE = /<style\b[^>]*\bdata-pharos-motion-style\s*=\s*["']?1["']?[^>]*>/i;
 
+/**
+ * Refreshes an existing `<style data-pharos-motion-style="1">...</style>` block in-place
+ * (skipping HTML comments and `<script>` bodies so literal text is never mutated) or injects
+ * `PHAROS_MOTION_STYLE` once if absent. Strictly idempotent.
+ */
+function refreshOrInjectMotionStyle(html: string): string {
+  const len = html.length;
+  let i = 0;
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) break;
+    if (html.startsWith('<!--', lt)) {
+      const endComment = html.indexOf('-->', lt + 4);
+      if (endComment === -1) break;
+      i = endComment + 3;
+      continue;
+    }
+    const tagMatch = /^<([a-z][a-z0-9-]*)(?=[\s/>])/i.exec(html.slice(lt, lt + 24));
+    if (!tagMatch) {
+      i = lt + 1;
+      continue;
+    }
+    const tagName = tagMatch[1]!.toLowerCase();
+    let pos = lt + 1 + tagName.length;
+    let quote: '"' | "'" | null = null;
+    while (pos < len) {
+      const ch = html[pos]!;
+      if (quote) {
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        break;
+      }
+      pos += 1;
+    }
+    if (pos >= len) break;
+    const tagEnd = pos + 1;
+    const openTag = html.slice(lt, tagEnd);
+    if (tagName === 'script' || tagName === 'style') {
+      const closeRe = new RegExp(`</${tagName}(?:[\\s/>]|$)`, 'gi');
+      closeRe.lastIndex = tagEnd;
+      const closeMatch = closeRe.exec(html);
+      const closeGt = closeMatch ? html.indexOf('>', closeMatch.index + 2 + tagName.length) : -1;
+      const blockEnd = closeGt === -1 ? len : closeGt + 1;
+      if (tagName === 'style' && MOTION_STYLE_TAG_RE.test(openTag)) {
+        return `${html.slice(0, lt)}${PHAROS_MOTION_STYLE}${html.slice(blockEnd)}`;
+      }
+      i = blockEnd;
+      continue;
+    }
+    i = tagEnd;
+  }
+  return injectDeclarativeStyle(html, /(?!)/, PHAROS_MOTION_STYLE);
+}
+
 function parseBlock(
   block: ScannedFigureBlock,
   ordinal: number,
@@ -178,9 +234,12 @@ export function compileReportMotions(html: string): string {
     compiledAny = true;
   }
 
-  if (!compiledAny) return html;
+  if (!compiledAny) {
+    if (!blocks.some((b) => b.compiled)) return html;
+    return refreshOrInjectMotionStyle(html);
+  }
   out += html.slice(cursor);
-  return injectDeclarativeStyle(out, MOTION_STYLE_TAG_RE, PHAROS_MOTION_STYLE);
+  return refreshOrInjectMotionStyle(out);
 }
 
 /**

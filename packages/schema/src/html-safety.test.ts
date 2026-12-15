@@ -143,4 +143,21 @@ describe('Report CSP sandbox header (H4) and unbypassable offline CSP meta (M2)'
     const styled2 = withPharosFrameStyle(out2);
     expect(styled2.indexOf(trustedTag)).toBeLessThan(styled2.indexOf('</head>'));
   });
+
+  it('refreshes stale saved data-pharos-frame stylesheets idempotently while keeping light-only protection', () => {
+    const staleDarkAware = `<!doctype html><html><head><style data-pharos-frame="1">.old-frame{color:red}</style></head><body><main class="page pharos-editorial"><h1>Saved</h1></main></body></html>`;
+    const refreshedDark = withPharosFrameStyle(staleDarkAware);
+    expect(refreshedDark).not.toContain('.old-frame{color:red}');
+    expect(refreshedDark).toContain('@container (max-width:280px)');
+    expect(refreshedDark).toContain('box-sizing:border-box');
+    expect(refreshedDark).not.toContain('data-pharos-light-only="1"');
+    expect(withPharosFrameStyle(refreshedDark)).toBe(refreshedDark);
+
+    const staleLightOnly = `<!doctype html><html><head><style data-pharos-frame="1" data-pharos-light-only="1">.old-light{color:red}</style></head><body><main><h1>Light Saved</h1></main></body></html>`;
+    const refreshedLight = withPharosFrameStyle(staleLightOnly);
+    expect(refreshedLight).not.toContain('.old-light{color:red}');
+    expect(refreshedLight).toContain('data-pharos-light-only="1"');
+    expect(refreshedLight).toContain('@container (max-width:280px)');
+    expect(withPharosFrameStyle(refreshedLight)).toBe(refreshedLight);
+  });
 });

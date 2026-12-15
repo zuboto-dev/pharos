@@ -389,11 +389,29 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
     expect(sixScenes).toContain('class="pharos-mo-chapters" data-mo-cols="2"');
     expect(sixScenes).toContain('class="pharos-mo-ch-idx">06</span>');
     expect(sixScenes).toContain('title="Stage 6"');
-    // Icon-first transport bar + floating speed dropdown
+    // Icon-first transport bar + floating speed dropdown (disclosure semantics)
     expect(sixScenes).toContain('class="pharos-mo-ic-play"');
     expect(sixScenes).toContain('class="pharos-mo-ic-pause"');
     expect(sixScenes).toContain('data-mo-menu-btn="1"');
-    expect(sixScenes).toContain('data-mo-menu="1"');
+    expect(sixScenes).toContain('data-mo-menu="1" role="group"');
+    expect(sixScenes).not.toContain('aria-haspopup="menu"');
     expect(sixScenes).toContain('data-mo-rate="1.25"');
+  });
+
+  it('refreshes stale saved data-pharos-motion-style stylesheets idempotently on pre-compiled reports', () => {
+    const compiled = compileReportMotions(wrapMotionHtml(SAMPLE_BRIEF_SPEC, 'brief'));
+    const staleSaved = compiled.replace(
+      /<style\b[^>]*data-pharos-motion-style="1"[^>]*>[\s\S]*?<\/style>/i,
+      '<style data-pharos-motion-style="1">.pharos-mo{color:red}</style>',
+    );
+    expect(staleSaved).toContain('.pharos-mo{color:red}');
+
+    const refreshed = compileReportMotions(staleSaved);
+    expect(refreshed).not.toContain('.pharos-mo{color:red}');
+    expect(refreshed).toContain('.pharos-mo-btn[data-mo-toggle="1"] .pharos-mo-ic-pause{display:none}');
+    expect(refreshed).toContain(':where(.pharos-mo-btn:not(:has(svg))){width:auto;padding:0 10px}');
+    expect(refreshed).toContain('@container (max-width:280px)');
+    // Strictly idempotent
+    expect(compileReportMotions(refreshed)).toBe(refreshed);
   });
 });

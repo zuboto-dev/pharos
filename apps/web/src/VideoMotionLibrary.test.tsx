@@ -547,7 +547,12 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       const sfxBtn = host.querySelector('#impv14dm_sfxBtn') as HTMLButtonElement;
       const playBtn = host.querySelector('#impv14dm_play') as HTMLButtonElement;
       const rateBtn = host.querySelector('#impv14dm_rate') as HTMLButtonElement;
+      const scrubEl = host.querySelector('#impv14dm_scrub') as HTMLInputElement;
       const clickedChapters: number[] = [];
+      // Simulate Impulse's default boot seek(0.45) and oninput timeline binding
+      const seekHistory: number[] = [];
+      scrubEl.value = '0.45';
+      scrubEl.oninput = () => seekHistory.push(Number(scrubEl.value));
       const rawLabels = [
         '1. Memory Wall [editorial-poster]',
         '02 · 128K Context Growth [depth-cutaway]',
@@ -601,6 +606,9 @@ describe('Library video poster thumbnails and declarative motion previews', () =
 
       const wrap = host.querySelector('#impv14dm_wrap') as HTMLElement;
       expect(wrap.getAttribute('data-pharos-player-skinned')).toBe('1');
+      // Impulse's 0.45s thumbnail seek is reset back to 0:00 cleanly so the cursor starts flush at 00:00
+      expect(scrubEl.value).toBe('0');
+      expect(seekHistory).toEqual([0]);
       // Outer .outer-video-wrap must NOT be skinned or double-bind Options
       expect(host.querySelector('.outer-video-wrap')?.hasAttribute('data-pharos-player-skinned')).toBe(false);
       expect(wrap.querySelector('[data-pharos-player-slot="stage"]')?.id).toBe('impv14dm_frame');
@@ -751,8 +759,8 @@ describe('Library video poster thumbnails and declarative motion previews', () =
         <div class="impB-ctrl">
           <button type="button" id="impB_play">Play</button>
           <button type="button" id="impB_rate">1x</button>
-          <input type="range" id="impB_scrub" min="0" max="10" value="0" />
-          <span id="impB_time">0:00 / 0:10</span>
+          <input type="range" id="impB_scrub" min="0" max="10" value="6.8" />
+          <span id="impB_time">0:06 / 0:10</span>
         </div>
       </div>
     </main></body></html>`;
@@ -783,6 +791,8 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       const drawerB = host.querySelector('#impB_wrap [data-pharos-player-slot="drawer"]') as HTMLElement;
 
       expect(drawerA.id).not.toBe(drawerB.id);
+      // Explicit non-zero default timestamp slider (value="6.8") stays untouched
+      expect((host.querySelector('#impB_scrub') as HTMLInputElement).value).toBe('6.8');
 
       // Opening player A, then opening player B must close player A automatically
       optA.click();

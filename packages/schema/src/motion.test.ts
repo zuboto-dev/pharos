@@ -397,6 +397,8 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
     expect(sixScenes).toContain('data-mo-menu="1" role="group"');
     expect(sixScenes).not.toContain('aria-haspopup="menu"');
     expect(sixScenes).toContain('data-mo-rate="1.25"');
+    // Progress bar starts strictly at 0% (matching 0:00) on initial paint
+    expect(sixScenes).toContain('data-mo-progress="1" style="width:0%"');
   });
 
   it('refreshes stale saved data-pharos-motion-style stylesheets idempotently on pre-compiled reports', () => {

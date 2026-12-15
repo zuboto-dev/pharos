@@ -2580,6 +2580,52 @@ const PHAROS_MEDIA_RUNTIME_BODY = `
             }
           }
 
+          // Impulse boots with clock.seek(0.45) for thumbnail capture, leaving the scrubber thumb
+          // visibly off 0:00 and clipping the opening spoken word on first Play. Reset cleanly to
+          // 0:00 when the slider declared value="0" and the user has not interacted yet.
+          if (scrubEl) {
+            var initValAttr = scrubEl.getAttribute('value');
+            var defaultStartZero =
+              initValAttr === null ||
+              initValAttr === '' ||
+              Math.abs(parseFloat(initValAttr) || 0) < 0.01;
+            var userTouchedTimeline = false;
+            var resettingCursor = false;
+            function markTimelineTouched(){
+              if (!resettingCursor) userTouchedTimeline = true;
+            }
+            scrubEl.addEventListener('pointerdown', markTimelineTouched);
+            scrubEl.addEventListener('mousedown', markTimelineTouched);
+            scrubEl.addEventListener('keydown', markTimelineTouched);
+            scrubEl.addEventListener('input', markTimelineTouched);
+            if (playBtn) playBtn.addEventListener('click', markTimelineTouched);
+            if (scenes) scenes.addEventListener('click', markTimelineTouched);
+            wrap.addEventListener('keydown', function(ev){
+              if (!ev) return;
+              if (ev.code === 'Space' || ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || /^[1-9]$/.test(ev.key || '')) {
+                userTouchedTimeline = true;
+              }
+            }, true);
+            function resetInitialCursor(){
+              if (userTouchedTimeline || !defaultStartZero) return;
+              var isOn = Boolean(playBtn && /pause/i.test(String(playBtn.textContent || '')));
+              if (isOn) return;
+              var minVal = parseFloat(scrubEl.getAttribute('min') || '0') || 0;
+              var curVal = parseFloat(scrubEl.value || '0');
+              if (isFinite(curVal) && curVal > minVal && curVal <= minVal + 1.0) {
+                resettingCursor = true;
+                try {
+                  scrubEl.value = String(minVal);
+                  scrubEl.dispatchEvent(new Event('input', { bubbles: true }));
+                } catch (e) {} finally {
+                  resettingCursor = false;
+                }
+              }
+            }
+            resetInitialCursor();
+            setTimeout(resetInitialCursor, 0);
+          }
+
           var optBtnRef = null;
           var activeRateVal = 1;
           var activeXrayOn = false;

@@ -259,7 +259,6 @@ export function renderMotionBrief(typed: TypedMotionSpec, opts?: RenderMotionOpt
   }
 
   const totalCount = spec.scenes.length;
-  const initialPct = totalSec > 0 ? Math.min(100, Math.round(((timings[0]?.duration ?? 0) / totalSec) * 100)) : 0;
 
   const sceneHtml = spec.scenes
     .map((sc, idx) => {
@@ -316,7 +315,7 @@ export function renderMotionBrief(typed: TypedMotionSpec, opts?: RenderMotionOpt
     `<div class="pharos-mo-stage" data-mo-stage="1" data-mo-aspect="${escapeXml(aspect)}" tabindex="0">`,
     sceneHtml,
     `</div>`,
-    `<div class="pharos-mo-progress" aria-hidden="true"><div class="pharos-mo-progress-fill" data-mo-progress="1" style="width:${initialPct}%"></div></div>`,
+    `<div class="pharos-mo-progress" aria-hidden="true"><div class="pharos-mo-progress-fill" data-mo-progress="1" style="width:0%"></div></div>`,
     `<div class="pharos-mo-ctrl">`,
     `<button type="button" class="pharos-mo-btn" data-mo-toggle="1" data-mo-playing="0" aria-label="Play motion brief" title="Play (Space)"><svg class="pharos-mo-ic-play" viewBox="0 0 16 16" aria-hidden="true"><polygon points="4,2.5 13.5,8 4,13.5" fill="currentColor"/></svg><svg class="pharos-mo-ic-pause" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="2.5" width="3" height="11" fill="currentColor"/><rect x="9.5" y="2.5" width="3" height="11" fill="currentColor"/></svg></button>`,
     `<button type="button" class="pharos-mo-btn" data-mo-prev="1" aria-label="Previous scene" title="Previous scene"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="3" width="1.8" height="10" fill="currentColor"/><polygon points="13,3 5.8,8 13,13" fill="currentColor"/></svg></button>`,

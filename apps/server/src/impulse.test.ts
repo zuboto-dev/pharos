@@ -173,6 +173,20 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(viaUnixPath.version).toBe('1.6.0');
     expect(viaUnixPath.rootDir).toBe(stableLibPkg);
     expect(viaUnixPath.skillDir).toBe(join(stableLibPkg, 'skills', 'impulse-pharos-video'));
+
+    // Symlinked custom binary on PATH pointing elsewhere must NOT be shadowed by an unrelated prefix lib/node_modules install
+    const customTarget = makeTempDir('pharos-custom-path-target-');
+    createFakeImpulseRepo(customTarget, '1.9.0');
+    rmSync(join(unixPrefix, 'bin', 'impulse'), { force: true });
+    symlinkSync(join(customTarget, 'bin', 'impulse.mjs'), join(unixPrefix, 'bin', 'impulse'));
+    const viaCustomLink = resolveImpulseInstallation({
+      pharosRoot: isolatedRoot,
+      cwd: isolatedRoot,
+      env: { PATH: join(unixPrefix, 'bin') },
+    });
+    expect(viaCustomLink.source).toBe('path');
+    expect(viaCustomLink.version).toBe('1.9.0');
+    expect(viaCustomLink.rootDir).toBe(customTarget);
   });
 
   it('follows symlinked package-manager upgrades without re-syncing and allows uninstall with stale PHAROS_IMPULSE_DIR', () => {
@@ -365,10 +379,10 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(lint.metrics.hasSourceLinks).toBe(true);
     expect(lint.warnings).toEqual([]);
 
-    // Commented-out const DATA = {}; before active const DATA = {...} does NOT hijack rewrites
+    // Regex literal /'/ and commented-out const DATA = {}; before active const DATA = {...} do NOT break rewrites
     const commentedBundle = {
       ...sampleBundle,
-      script: `// const DATA = {};\n/* const DATA = {"audioSrc":"./decoy.mp3"}; */\n${sampleBundle.script}`,
+      script: `const R = /'/g;\n// const DATA = {};\n/* const DATA = {"audioSrc":"./decoy.mp3"}; */\n${sampleBundle.script}`,
     };
     const patchedCommented = buildImpulseEmbedFragment(commentedBundle, {
       audioFileId: 'file_imp_audio',
@@ -377,6 +391,14 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(patchedCommented.script).toContain('// const DATA = {};');
     expect(patchedCommented.script).toContain('"audioSrc":"/api/files/file_imp_audio/content"');
     expect(patchedCommented.script).toContain('"hero_ui":"/api/files/file_imp_hero/content"');
+
+    // Audio-only fallback ignores commented-out "audioSrc" and rewrites only active entry (or throws if none active)
+    expect(() =>
+      buildImpulseEmbedFragment(
+        { css: '.x{}', markup: '<div></div>', script: '// {"audioSrc":"./old.mp3"}\nconsole.log(1);' },
+        { audioFileId: 'file_imp_audio' },
+      ),
+    ).toThrow(/Unable to rewrite --audio-file-id/i);
 
     // Empty audioFileId / posterFileId and invalid assetFileIds fail loudly instead of bypassing validation
     expect(() =>

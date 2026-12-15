@@ -17,6 +17,7 @@ import {
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stripJsCommentsPreservingStrings } from '@pharos/schema';
 
 export type ImpulseInstallSource = 'flag' | 'env' | 'sibling' | 'node_modules' | 'path' | 'npx';
 
@@ -231,21 +232,10 @@ function findImpulseOnPath(env: NodeJS.ProcessEnv): ImpulseInstallation | null {
     for (const binName of binNames) {
       const candidate = join(dir, binName);
       if (!existsSync(candidate)) continue;
-      // Check stable global npm prefix layouts first (Windows `<prefix>/node_modules/impulse-video`
-      // and Unix `<prefix>/bin/impulse` -> `<prefix>/lib/node_modules/impulse-video`) so live skill
-      // symlinks stay anchored to the package-manager reference rather than a versioned store path.
-      const stablePrefixCandidates = [
-        join(dir, 'node_modules', IMPULSE_PACKAGE_NAME),
-        resolve(dir, '..', 'lib', 'node_modules', IMPULSE_PACKAGE_NAME),
-        resolve(dir, '..', 'node_modules', IMPULSE_PACKAGE_NAME),
-      ];
-      for (const prefixRoot of stablePrefixCandidates) {
-        const fromStable = inspectImpulseRoot(prefixRoot, 'path');
-        if (fromStable) return fromStable;
-      }
 
-      // If the binary itself is a symlink (e.g. ~/.local/bin/impulse -> ../share/impulse/bin/impulse.mjs),
-      // inspect its unresolved symlink target ancestors before dereferencing into physical store paths.
+      // 1. If the binary on PATH is a symlink (standard Unix npm -g, Homebrew, or custom user symlink),
+      //    follow its unresolved symlink target FIRST so we resolve the exact package this binary runs
+      //    while preserving stable non-dereferenced paths like `<prefix>/lib/node_modules/impulse-video`.
       try {
         if (lstatSync(candidate).isSymbolicLink()) {
           const rawLink = readlinkSync(candidate);
@@ -260,9 +250,21 @@ function findImpulseOnPath(env: NodeJS.ProcessEnv): ImpulseInstallation | null {
           }
         }
       } catch {
-        // Fall through to realpath inspection
+        // Fall through to shim/realpath inspection
       }
 
+      // 2. For non-symlink shims (e.g. Windows npm `impulse.cmd`), check global prefix node_modules layouts.
+      const stablePrefixCandidates = [
+        join(dir, 'node_modules', IMPULSE_PACKAGE_NAME),
+        resolve(dir, '..', 'lib', 'node_modules', IMPULSE_PACKAGE_NAME),
+        resolve(dir, '..', 'node_modules', IMPULSE_PACKAGE_NAME),
+      ];
+      for (const prefixRoot of stablePrefixCandidates) {
+        const fromStable = inspectImpulseRoot(prefixRoot, 'path');
+        if (fromStable) return fromStable;
+      }
+
+      // 3. Final fallback: walk up from the canonical realpath of the binary.
       const realBin = safeRealpath(candidate);
       if (!realBin) continue;
       const fromRealPrefix = inspectImpulseRoot(
@@ -271,7 +273,6 @@ function findImpulseOnPath(env: NodeJS.ProcessEnv): ImpulseInstallation | null {
       );
       if (fromRealPrefix) return fromRealPrefix;
 
-      // Walk up at most 3 levels from the resolved binary to locate Impulse's package root
       let cur = dirname(realBin);
       for (let up = 0; up < 3; up += 1) {
         const found = inspectImpulseRoot(cur, 'path');
@@ -705,67 +706,108 @@ function assertSafeFileId(fileId: string, label: string): string {
 }
 
 /**
- * Finds the opening `{` index of an active (non-commented, non-string) `const DATA = {` declaration.
+ * Finds the opening `{` index of an active (non-commented, non-string, non-regex) `const DATA = {`
+ * declaration using the index-preserving comment-blanked script copy.
  */
-function findActiveConstDataObjectStart(script: string): number {
-  const len = script.length;
+function findActiveConstDataObjectStart(blankedScript: string): number {
+  const len = blankedScript.length;
   let i = 0;
+  let expectRegex = true;
+  let pendingControlParen = false;
+  const parenAfterControl: boolean[] = [];
   const isIdentStart = (c: number) =>
     (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
   const isIdentChar = (c: number) => isIdentStart(c) || (c >= 48 && c <= 57);
   const isWs = (c: number) => c === 32 || c === 9 || c === 10 || c === 13 || c === 12;
+  const controlKeywords = new Set(['if', 'while', 'for', 'with']);
+  const regexKeywords = new Set([
+    'return',
+    'case',
+    'throw',
+    'in',
+    'of',
+    'typeof',
+    'void',
+    'delete',
+    'yield',
+    'await',
+    'else',
+    'do',
+  ]);
 
   while (i < len) {
-    const ch = script[i]!;
+    const ch = blankedScript[i]!;
     if (ch === '"' || ch === "'" || ch === '`') {
       const q = ch;
       i += 1;
       while (i < len) {
-        if (script[i] === '\\' && i + 1 < len) {
+        if (blankedScript[i] === '\\' && i + 1 < len) {
           i += 2;
           continue;
         }
-        const cur = script[i]!;
+        const cur = blankedScript[i]!;
         i += 1;
         if (cur === q) break;
       }
+      expectRegex = false;
+      pendingControlParen = false;
       continue;
     }
-    if (ch === '/' && i + 1 < len) {
-      const next = script[i + 1]!;
-      if (next === '/') {
-        i += 2;
-        while (i < len && script[i] !== '\n' && script[i] !== '\r') i += 1;
-        continue;
+    if (ch === '/' && expectRegex) {
+      i += 1;
+      let inClass = false;
+      while (i < len) {
+        const cur = blankedScript[i]!;
+        if (cur === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (cur === '[') inClass = true;
+        else if (cur === ']') inClass = false;
+        i += 1;
+        if (!inClass && cur === '/') break;
+        if (cur === '\n' || cur === '\r') break;
       }
-      if (next === '*') {
-        const end = script.indexOf('*/', i + 2);
-        if (end === -1) return -1;
-        i = end + 2;
-        continue;
-      }
+      expectRegex = false;
+      pendingControlParen = false;
+      continue;
     }
-    if (
-      script.startsWith('const', i) &&
-      (i === 0 || !isIdentChar(script.charCodeAt(i - 1))) &&
-      i + 5 < len &&
-      !isIdentChar(script.charCodeAt(i + 5))
-    ) {
-      let j = i + 5;
-      while (j < len && isWs(script.charCodeAt(j))) j += 1;
-      if (
-        script.startsWith('DATA', j) &&
-        j + 4 < len &&
-        !isIdentChar(script.charCodeAt(j + 4))
-      ) {
-        let k = j + 4;
-        while (k < len && isWs(script.charCodeAt(k))) k += 1;
-        if (k < len && script[k] === '=') {
-          k += 1;
-          while (k < len && isWs(script.charCodeAt(k))) k += 1;
-          if (k < len && script[k] === '{') return k;
+    if (isIdentStart(blankedScript.charCodeAt(i))) {
+      const start = i;
+      while (i < len && isIdentChar(blankedScript.charCodeAt(i))) i += 1;
+      const word = blankedScript.slice(start, i);
+      if (word === 'const') {
+        let j = i;
+        while (j < len && isWs(blankedScript.charCodeAt(j))) j += 1;
+        if (
+          blankedScript.startsWith('DATA', j) &&
+          j + 4 < len &&
+          !isIdentChar(blankedScript.charCodeAt(j + 4))
+        ) {
+          let k = j + 4;
+          while (k < len && isWs(blankedScript.charCodeAt(k))) k += 1;
+          if (k < len && blankedScript[k] === '=') {
+            k += 1;
+            while (k < len && isWs(blankedScript.charCodeAt(k))) k += 1;
+            if (k < len && blankedScript[k] === '{') return k;
+          }
         }
       }
+      expectRegex = regexKeywords.has(word);
+      pendingControlParen = controlKeywords.has(word);
+      continue;
+    }
+    if (ch === '(') {
+      parenAfterControl.push(pendingControlParen);
+      pendingControlParen = false;
+      expectRegex = true;
+    } else if (ch === ')') {
+      const wasControl = parenAfterControl.pop() ?? false;
+      pendingControlParen = false;
+      expectRegex = wasControl;
+    } else if (!isWs(blankedScript.charCodeAt(i))) {
+      pendingControlParen = false;
+      expectRegex = '=,[:;{!&|?+-*%^~<>'.includes(ch);
     }
     i += 1;
   }
@@ -775,8 +817,8 @@ function findActiveConstDataObjectStart(script: string): number {
 /**
  * Safely patches `DATA.audioSrc` and/or `DATA.assets[key]` inside an Impulse player script without
  * disturbing any Impulse engine logic. Validates all requested file IDs upfront (including empty
- * strings), ignores commented-out `const DATA` examples, and fails loudly whenever any requested
- * media rewrite cannot be applied.
+ * strings), ignores commented-out `const DATA` / `"audioSrc"` entries, and fails loudly whenever
+ * any requested media rewrite cannot be applied.
  */
 function patchImpulseScriptMediaUrls(
   script: string,
@@ -800,8 +842,11 @@ function patchImpulseScriptMediaUrls(
     return script;
   }
 
+  // Index-preserving comment blanking guarantees comments never hijack DATA or audioSrc rewrites.
+  const blanked = stripJsCommentsPreservingStrings(script);
+
   // Prefer structured parse/patch of an active (non-commented) `const DATA = {...};` when present
-  const jsonStart = findActiveConstDataObjectStart(script);
+  const jsonStart = findActiveConstDataObjectStart(blanked);
   if (jsonStart >= 0 && script[jsonStart] === '{') {
     let depth = 0;
     let inStr = false;
@@ -862,7 +907,7 @@ function patchImpulseScriptMediaUrls(
     }
   }
 
-  // Only fall back to targeted audioSrc replacement when no assetFileIds rewrite was requested.
+  // Only fall back to targeted non-commented audioSrc replacement when no assetFileIds rewrite was requested.
   if (validatedAssets.length > 0) {
     throw new Error(
       'Unable to rewrite --asset-file-id mappings: Impulse embed script does not contain a parseable `const DATA = {...}` JSON payload. Pass `--asset-url key=/api/files/<id>/content` directly to `pharos impulse build` instead.',
@@ -870,13 +915,15 @@ function patchImpulseScriptMediaUrls(
   }
   if (safeAudioId) {
     const targetUrl = `/api/files/${encodeURIComponent(safeAudioId)}/content`;
-    const audioRe = /"audioSrc"\s*:\s*"[^"]*"/;
-    if (!audioRe.test(script)) {
+    const audioMatch = /"audioSrc"\s*:\s*"[^"]*"/.exec(blanked);
+    if (!audioMatch) {
       throw new Error(
-        'Unable to rewrite --audio-file-id: Impulse embed script does not contain an `"audioSrc": "..."` entry. Pass `--audio-src /api/files/<id>/content` directly to `pharos impulse build` instead.',
+        'Unable to rewrite --audio-file-id: Impulse embed script does not contain an active `"audioSrc": "..."` entry. Pass `--audio-src /api/files/<id>/content` directly to `pharos impulse build` instead.',
       );
     }
-    return script.replace(audioRe, () => `"audioSrc":${JSON.stringify(targetUrl)}`);
+    const start = audioMatch.index;
+    const end = start + audioMatch[0].length;
+    return `${script.slice(0, start)}"audioSrc":${JSON.stringify(targetUrl)}${script.slice(end)}`;
   }
   return script;
 }

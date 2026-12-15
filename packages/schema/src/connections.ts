@@ -80,17 +80,20 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'else',
   'do',
 ]);
+const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
 /**
- * Removes JS `//` line comments and `/* ... *\/` block comments while preserving string literals
- * (`"..."`, `'...'`, `` `...` ``) and JS regex literals (`/.../`) so commented-out URLs never
- * create phantom links and regex literals like `/'/` never confuse string scanning.
+ * Replaces JS `//` line comments and `/* ... *\/` block comments with same-length spaces (preserving
+ * line breaks and exact character offsets!) while preserving string literals (`"..."`, `'...'`,
+ * `` `...` ``) and JS regex literals (`/.../`, including after control-flow `if (...) /'/`).
  */
 export function stripJsCommentsPreservingStrings(code: string): string {
-  let out = '';
+  const parts: string[] = [];
   const len = code.length;
   let i = 0;
   let expectRegex = true;
+  let pendingControlParen = false;
+  const parenAfterControl: boolean[] = [];
 
   const isIdentChar = (c: number) =>
     (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36;
@@ -98,46 +101,46 @@ export function stripJsCommentsPreservingStrings(code: string): string {
   while (i < len) {
     const ch = code[i]!;
     if (ch === '"' || ch === "'" || ch === '`') {
+      const start = i;
       const quote = ch;
-      out += ch;
       i += 1;
       while (i < len) {
         const c = code[i]!;
-        out += c;
         if (c === '\\' && i + 1 < len) {
-          out += code[i + 1]!;
           i += 2;
           continue;
         }
         i += 1;
         if (c === quote) break;
       }
+      parts.push(code.slice(start, i));
       expectRegex = false;
+      pendingControlParen = false;
       continue;
     }
     if (ch === '/' && i + 1 < len) {
       const next = code[i + 1]!;
       if (next === '/') {
+        const start = i;
         i += 2;
         while (i < len && code[i] !== '\n' && code[i] !== '\r') i += 1;
+        parts.push(' '.repeat(i - start));
         continue;
       }
       if (next === '*') {
         const close = code.indexOf('*/', i + 2);
-        if (close === -1) break;
-        i = close + 2;
+        const end = close === -1 ? len : close + 2;
+        parts.push(code.slice(i, end).replace(/[^\r\n]/g, ' '));
+        i = end;
         continue;
       }
       if (expectRegex) {
-        // Consume regex literal /.../ including character classes [...] and escaped chars
-        out += ch;
+        const start = i;
         i += 1;
         let inClass = false;
         while (i < len) {
           const c = code[i]!;
-          out += c;
           if (c === '\\' && i + 1 < len) {
-            out += code[i + 1]!;
             i += 2;
             continue;
           }
@@ -147,7 +150,9 @@ export function stripJsCommentsPreservingStrings(code: string): string {
           if (!inClass && c === '/') break;
           if (c === '\n' || c === '\r') break;
         }
+        parts.push(code.slice(start, i));
         expectRegex = false;
+        pendingControlParen = false;
         continue;
       }
     }
@@ -155,17 +160,27 @@ export function stripJsCommentsPreservingStrings(code: string): string {
       const start = i;
       while (i < len && isIdentChar(code.charCodeAt(i))) i += 1;
       const word = code.slice(start, i);
-      out += word;
+      parts.push(word);
       expectRegex = REGEX_PRECEDING_KEYWORDS.has(word);
+      pendingControlParen = CONTROL_PAREN_KEYWORDS.has(word);
       continue;
     }
-    out += ch;
-    if (!/\s/.test(ch)) {
-      expectRegex = '=(,[{:;!&|?+-*%^~<>'.includes(ch);
+    parts.push(ch);
+    if (ch === '(') {
+      parenAfterControl.push(pendingControlParen);
+      pendingControlParen = false;
+      expectRegex = true;
+    } else if (ch === ')') {
+      const wasControl = parenAfterControl.pop() ?? false;
+      pendingControlParen = false;
+      expectRegex = wasControl;
+    } else if (!/\s/.test(ch)) {
+      pendingControlParen = false;
+      expectRegex = '=,[:;{!&|?+-*%^~<>'.includes(ch);
     }
     i += 1;
   }
-  return out;
+  return parts.join('');
 }
 
 /**

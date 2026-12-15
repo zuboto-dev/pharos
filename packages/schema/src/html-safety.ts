@@ -705,9 +705,12 @@ export function lintVisualReportHtml(
   const hasOpenFileInScript = [
     ...withoutInjected.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi),
   ].some((m) => /\bpharos\.openFile\s*\(/i.test(stripJsCommentsPreservingStrings(m[1] ?? '')));
+  const liveBodyWithoutCommentsOrInert = body
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(pre|code|textarea|template)\b[\s\S]*?<\/\1\s*>/gi, '');
   const hasOpenFileInAttr =
     /\bonclick\s*=\s*(?:"[^"]*\bpharos\.openFile\s*\([^"]*"|'[^']*\bpharos\.openFile\s*\([^']*')/i.test(
-      body,
+      liveBodyWithoutCommentsOrInert,
     );
   const hasSourceLinks = extractedRefs.fileIds.length > 0 || hasOpenFileInScript || hasOpenFileInAttr;
 

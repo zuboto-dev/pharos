@@ -594,20 +594,16 @@ function inspectManagedImpulseCopyDir(dirPath: string): ManagedCopyInspection {
     const actual = scanManagedCopyTree(dirPath);
     if (!actual.ok) return { state: 'modified' };
 
-    // Exact set equality for both files (detects additions, edits, AND deletions) and dirs (supports original empty dirs)
-    const actualFileKeys = Object.keys(actual.files);
-    const expectedFileKeys = Object.keys(verifiedFiles);
-    if (actualFileKeys.length !== expectedFileKeys.length) return { state: 'modified' };
-    for (const relPath of expectedFileKeys) {
-      if (actual.files[relPath] !== verifiedFiles[relPath]) return { state: 'modified' };
+    // Every present file and directory must belong to the manifest with exact SHA-256 parity.
+    // A subset (e.g. after an interrupted install) contains zero user additions/edits and stays cleanly repairable.
+    for (const [relPath, digest] of Object.entries(actual.files)) {
+      if (verifiedFiles[relPath] !== digest) return { state: 'modified' };
     }
-
-    if (actual.dirs.length !== verifiedDirSet.size) return { state: 'modified' };
     for (const d of actual.dirs) {
       if (!verifiedDirSet.has(d)) return { state: 'modified' };
     }
 
-    return { state: 'clean', files: verifiedFiles, dirs: [...verifiedDirSet] };
+    return { state: 'clean', files: actual.files, dirs: actual.dirs };
   } catch {
     return { state: 'modified' };
   }
@@ -973,45 +969,9 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           // Best-effort cleanup of private staging directory; never mask install errors
         }
       };
-      const syncedAt = new Date().toISOString();
-      const markerDest = join(target.path, IMPULSE_MANAGED_MARKER);
-      const writeJournalManifest = (
-        placedFiles: Record<string, string>,
-        placedDirs: readonly string[],
-        isInitial: boolean,
-      ) => {
-        const content =
-          JSON.stringify(
-            {
-              manifestVersion: 2,
-              source: targetSkillDir,
-              version: installation.version,
-              syncedAt,
-              files: placedFiles,
-              dirs: placedDirs,
-            },
-            null,
-            2,
-          ) + '\n';
-        if (isInitial) {
-          const fd = openSync(
-            markerDest,
-            fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
-            0o644,
-          );
-          try {
-            writeFileSync(fd, content, 'utf8');
-          } finally {
-            closeSync(fd);
-          }
-          return;
-        }
-        const tmpManifest = join(copyStagingDir, IMPULSE_MANAGED_MARKER);
-        writeFileSync(tmpManifest, content, 'utf8');
-        renameSync(tmpManifest, markerDest);
-      };
       const placeFileExclusively = (src: string, dest: string) => {
         try {
+          // Single atomic hard-link on the same filesystem: fails with EEXIST if dest exists and never truncates.
           linkSync(src, dest);
         } catch (linkErr) {
           const code = (linkErr as NodeJS.ErrnoException | undefined)?.code;
@@ -1039,6 +999,23 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         if (!copiedTree.ok) {
           throw new Error(`Failed to verify staged Impulse skill copy from "${targetSkillDir}".`);
         }
+        const stagedMarker = join(copyStagingDir, IMPULSE_MANAGED_MARKER);
+        writeFileSync(
+          stagedMarker,
+          JSON.stringify(
+            {
+              manifestVersion: 2,
+              source: targetSkillDir,
+              version: installation.version,
+              syncedAt: new Date().toISOString(),
+              files: copiedTree.files,
+              dirs: copiedTree.dirs,
+            },
+            null,
+            2,
+          ) + '\n',
+          'utf8',
+        );
         // Atomically claim target.path with mkdirSync (fails with EEXIST even if an empty dir was created concurrently).
         try {
           mkdirSync(target.path);
@@ -1055,25 +1032,19 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           }
           throw mkdirErr;
         }
-        // Journal an empty manifest FIRST (via O_CREAT|O_EXCL) and update it after every placed dir/file,
-        // so any mid-install error leaves a valid, cleanly repairable/uninstallable managed directory with
-        // ZERO destructive rollback operations on target.path.
-        const placedFiles: Record<string, string> = {};
-        const placedDirs: string[] = [];
-        writeJournalManifest(placedFiles, placedDirs, true);
+        // Place the complete manifest ONCE FIRST via atomic linkSync (never overwrites, never truncates),
+        // then place subdirs and files exclusively — every placed entry is already tracked in the manifest,
+        // so any mid-install error stays cleanly repairable/uninstallable with zero destructive rollback.
+        placeFileExclusively(stagedMarker, join(target.path, IMPULSE_MANAGED_MARKER));
 
         const dirsShallowFirst = [...copiedTree.dirs].sort(
           (a, b) => a.split(sep).length - b.split(sep).length,
         );
         for (const relDir of dirsShallowFirst) {
           mkdirSync(join(target.path, relDir));
-          placedDirs.push(relDir);
-          writeJournalManifest(placedFiles, placedDirs, false);
         }
-        for (const [relPath, expectedHash] of Object.entries(copiedTree.files)) {
+        for (const relPath of Object.keys(copiedTree.files)) {
           placeFileExclusively(join(copyStagingDir, relPath), join(target.path, relPath));
-          placedFiles[relPath] = expectedHash;
-          writeJournalManifest(placedFiles, placedDirs, false);
         }
       } finally {
         cleanupCopyStaging();

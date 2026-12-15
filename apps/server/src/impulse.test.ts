@@ -288,16 +288,26 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(existsSync(join(copiedTarget, 'empty-assets'))).toBe(true);
     expect(existsSync(join(realSkillDir, '.pharos-impulse-managed'))).toBe(false);
 
-    // Deleting a manifest-tracked file marks the managed copy modified and preserves it
+    // Editing a manifest-tracked file marks the managed copy modified and preserves it
     const extraCopy = join(copiedTarget, 'EXTRA.md');
-    rmSync(extraCopy, { force: true });
-    const preservedOnDelete = syncImpulseSkill({
+    writeFileSync(extraCopy, '# User customized edit\n', 'utf8');
+    const preservedOnEdit = syncImpulseSkill({
       impulseDir: symlinkedSkillRepo,
       userHome: copyHome,
       uninstall: true,
     });
-    expect(preservedOnDelete.actions.find((a) => a.path === copiedTarget)?.action).toBe('preserve');
+    expect(preservedOnEdit.actions.find((a) => a.path === copiedTarget)?.action).toBe('preserve');
     writeFileSync(extraCopy, '# Extra tracked file\n', 'utf8');
+
+    // A partial/subset managed copy (e.g. missing EXTRA.md with zero user edits) repairs cleanly on sync
+    rmSync(extraCopy, { force: true });
+    const repairedSubset = syncImpulseSkill({
+      impulseDir: symlinkedSkillRepo,
+      userHome: copyHome,
+      mode: 'copy',
+    });
+    expect(repairedSubset.actions.find((a) => a.path === copiedTarget)?.action).toBe('update');
+    expect(existsSync(extraCopy)).toBe(true);
 
     // Adding a custom user file inside a managed copy prevents deletion on update AND uninstall
     const userNote = join(copiedTarget, 'USER-NOTES.md');

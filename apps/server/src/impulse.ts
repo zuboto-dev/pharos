@@ -957,9 +957,10 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
       );
       let stagedCleaned = false;
       const cleanupCopyStaging = () => {
-        if (stagedCleaned || !pathExistsNoFollow(copyStagingDir)) return;
+        if (stagedCleaned) return;
         stagedCleaned = true;
         try {
+          if (!pathExistsNoFollow(copyStagingDir)) return;
           const snap = scanManagedCopyTree(copyStagingDir);
           if (snap.ok) {
             for (const relPath of Object.keys(snap.files)) unlinkSync(join(copyStagingDir, relPath));
@@ -970,7 +971,7 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
             rmdirSync(copyStagingDir);
           }
         } catch {
-          // Best-effort cleanup of private staging directory
+          // Best-effort cleanup of private staging directory; never mask install/rollback errors
         }
       };
       let claimedRoot: { dev: bigint; ino: bigint } | null = null;
@@ -981,7 +982,7 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         dev: bigint;
         ino: bigint;
       }> = [];
-      const createdTargetDirs: string[] = [];
+      const createdTargetDirs: Array<{ relDir: string; dev: bigint; ino: bigint }> = [];
       const matchesClaimedDirectory = (dirToCheck: string): boolean => {
         if (!claimedRoot) return false;
         let rootSt;
@@ -999,10 +1000,22 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           return false;
         }
         const expectedFiles = new Map(createdTargetFiles.map((entry) => [entry.relPath, entry]));
-        const expectedDirs = new Set(createdTargetDirs);
+        const expectedDirs = new Map(createdTargetDirs.map((entry) => [entry.relDir, entry]));
         const snap = scanManagedCopyTree(dirToCheck);
         if (!snap.ok) return false;
-        if (snap.dirs.some((d) => !expectedDirs.has(d))) return false;
+        for (const relDir of snap.dirs) {
+          const dirEntry = expectedDirs.get(relDir);
+          if (!dirEntry) return false;
+          const dirSt = lstatSync(join(dirToCheck, relDir), { bigint: true });
+          if (
+            dirSt.isSymbolicLink() ||
+            !dirSt.isDirectory() ||
+            dirSt.dev !== dirEntry.dev ||
+            dirSt.ino !== dirEntry.ino
+          ) {
+            return false;
+          }
+        }
         for (const [relPath, actualHash] of Object.entries(snap.files)) {
           const entry = expectedFiles.get(relPath);
           if (!entry) return false;
@@ -1086,7 +1099,7 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           if (pathExistsNoFollow(p)) unlinkSync(p);
         }
         for (let k = createdTargetDirs.length - 1; k >= 0; k -= 1) {
-          const p = join(rollbackDir, createdTargetDirs[k]!);
+          const p = join(rollbackDir, createdTargetDirs[k]!.relDir);
           if (pathExistsNoFollow(p)) rmdirSync(p);
         }
         rmdirSync(rollbackDir);
@@ -1177,24 +1190,17 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           }
           throw mkdirErr;
         }
-        try {
-          const rootSt = lstatSync(target.path, { bigint: true });
-          claimedRoot = { dev: rootSt.dev, ino: rootSt.ino };
-        } catch (statErr) {
-          try {
-            // Safe: rmdirSync only removes an empty directory.
-            rmdirSync(target.path);
-          } catch {
-            // Leave intact if concurrently populated
-          }
-          throw statErr;
-        }
+        // Record claimed root inode; if lstatSync fails, do NOT blindly rmdir without verified ownership.
+        const rootSt = lstatSync(target.path, { bigint: true });
+        claimedRoot = { dev: rootSt.dev, ino: rootSt.ino };
         const dirsShallowFirst = [...copiedTree.dirs].sort(
           (a, b) => a.split(sep).length - b.split(sep).length,
         );
         for (const relDir of dirsShallowFirst) {
-          mkdirSync(join(target.path, relDir));
-          createdTargetDirs.push(relDir);
+          const destDir = join(target.path, relDir);
+          mkdirSync(destDir);
+          const dirSt = lstatSync(destDir, { bigint: true });
+          createdTargetDirs.push({ relDir, dev: dirSt.dev, ino: dirSt.ino });
         }
         for (const [relPath, expectedHash] of Object.entries(copiedTree.files)) {
           placeFileExclusively(join(copyStagingDir, relPath), relPath, expectedHash);

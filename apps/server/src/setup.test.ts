@@ -2007,41 +2007,97 @@ describe('runSetupCommand', () => {
         chmodSync(lockedHook, 0o600);
       }
 
-      // Unreadable legacy SKILL.md (1-line marker) aborts upfront on BOTH install and uninstall before mutating Antigravity
+      // Unreadable legacy SKILL.md (including override-only bundle files) aborts upfront on BOTH install and uninstall
+      // BEFORE mutating or removing an already-installed Antigravity plugin!
       const lockedLegacyHome = makeTempDir('pharos-locked-legacy-skill-');
+      const overrideBundle = makeTempDir('pharos-override-bundle-');
+      writeFileSync(join(overrideBundle, 'SKILL.md'), '# Override Skill\n');
+      writeFileSync(join(overrideBundle, 'override-only.md'), '# Override Only\n');
       mkdirSync(join(lockedLegacyHome, '.gemini', 'config'), { recursive: true });
       const lockedSkillDir = join(lockedLegacyHome, '.claude', 'skills', 'pharos-reporter');
       mkdirSync(lockedSkillDir, { recursive: true });
       writeFileSync(join(lockedSkillDir, '.pharos-managed'), 'Managed by `pharos setup`.\n');
-      const lockedSkillMd = join(lockedSkillDir, 'SKILL.md');
-      writeFileSync(lockedSkillMd, mainSkillMd);
-      chmodSync(lockedSkillMd, 0o000);
+      const lockedOverrideFile = join(lockedSkillDir, 'override-only.md');
+      writeFileSync(lockedOverrideFile, '# Override Only\n');
+      chmodSync(lockedOverrideFile, 0o000);
       try {
+        // Install fails upfront before mutating Antigravity
         expect(() =>
           runSetupCommand({
             userHome: lockedLegacyHome,
             agents: ['antigravity', 'claude'],
-            skillSourceDir: skillDir,
+            skillSourceDir: overrideBundle,
           }),
         ).toThrow();
         expect(
           existsSync(join(lockedLegacyHome, '.gemini', 'config', 'plugins', 'pharos')),
         ).toBe(false);
+
+        // Install Antigravity alone, then multi-client uninstall must fail upfront WITHOUT removing Antigravity!
+        runSetupCommand({
+          userHome: lockedLegacyHome,
+          agents: ['antigravity'],
+          skillSourceDir: overrideBundle,
+        });
         expect(() =>
           runSetupCommand({
             userHome: lockedLegacyHome,
             agents: ['antigravity', 'claude'],
+            skillSourceDir: overrideBundle,
             uninstall: true,
           }),
         ).toThrow();
+        expect(
+          existsSync(join(lockedLegacyHome, '.gemini', 'config', 'plugins', 'pharos', 'plugin.json')),
+        ).toBe(true);
       } finally {
-        chmodSync(lockedSkillMd, 0o600);
+        chmodSync(lockedOverrideFile, 0o600);
       }
+
+      // Unreadable Cursor pharos.mdc aborts upfront BEFORE mutating earlier clients
+      const lockedCursorHome = makeTempDir('pharos-locked-cursor-rule-');
+      mkdirSync(join(lockedCursorHome, '.gemini', 'config'), { recursive: true });
+      mkdirSync(join(lockedCursorHome, '.cursor', 'rules'), { recursive: true });
+      const lockedRule = join(lockedCursorHome, '.cursor', 'rules', 'pharos.mdc');
+      writeFileSync(lockedRule, '# locked\n');
+      chmodSync(lockedRule, 0o000);
+      try {
+        expect(() =>
+          runSetupCommand({
+            userHome: lockedCursorHome,
+            agents: ['antigravity', 'cursor'],
+            skillSourceDir: skillDir,
+          }),
+        ).toThrow();
+        expect(
+          existsSync(join(lockedCursorHome, '.gemini', 'config', 'plugins', 'pharos')),
+        ).toBe(false);
+      } finally {
+        chmodSync(lockedRule, 0o600);
+      }
+
+      // Read-only (0444) tracked managed SKILL.md updates cleanly via atomic replacement
+      const roSkillHome = makeTempDir('pharos-ro-skill-update-');
+      mkdirSync(join(roSkillHome, '.claude'), { recursive: true });
+      runSetupCommand({
+        userHome: roSkillHome,
+        agents: ['claude'],
+        skillSourceDir: overrideBundle,
+      });
+      const roSkillMd = join(roSkillHome, '.claude', 'skills', 'pharos-reporter', 'SKILL.md');
+      chmodSync(roSkillMd, 0o444);
+      writeFileSync(join(overrideBundle, 'SKILL.md'), '# Override Skill v2\n');
+      runSetupCommand({
+        userHome: roSkillHome,
+        agents: ['claude'],
+        skillSourceDir: overrideBundle,
+      });
+      expect(readFileSync(roSkillMd, 'utf8')).toBe('# Override Skill v2\n');
     }
 
-    // 10. Untracked user symlink inside managed skill dir preserves directory identically on --dry-run and live uninstall,
-    //     Antigravity hook repair emits script action in --dry-run even when hooks.json is already canonical,
-    //     and Claude disableAllHooks: true reports 'disabled' instead of 'installed'!
+    // 10. Antigravity hook repair (dry-run + live create + outdated update + nudge script),
+    //     untracked user symlink uninstall parity + clean reinstall preservation,
+    //     and Claude disableAllHooks: true health!
     const parityExtrasHome = makeTempDir('pharos-parity-extras-');
     const externalNoteDir = makeTempDir('pharos-ext-note-');
     const externalNote = join(externalNoteDir, 'note.md');
@@ -2055,9 +2111,11 @@ describe('runSetupCommand', () => {
     const extraPluginDir = join(parityExtrasHome, '.gemini', 'config', 'plugins', 'pharos');
     const extraSkillDir = join(extraPluginDir, 'skills', 'pharos-reporter');
     const extraSessionScript = join(extraPluginDir, 'hooks', 'session-orient.mjs');
+    const extraNudgeScript = join(extraPluginDir, 'hooks', 'report-nudge.mjs');
 
-    // Delete managed session script while leaving canonical hooks.json intact -> --dry-run must report planned repair!
+    // Delete managed session script & downgrade managed nudge script while hooks.json stays canonical
     rmSync(extraSessionScript);
+    writeFileSync(extraNudgeScript, '#!/usr/bin/env node\n// pharos-managed-hook\n// outdated\n');
     const repairDry = runSetupCommand({
       userHome: parityExtrasHome,
       agents: ['antigravity'],
@@ -2065,9 +2123,21 @@ describe('runSetupCommand', () => {
       dryRun: true,
     });
     expect(repairDry.actions.find((a) => a.path === extraSessionScript)?.action).toBe('create');
+    expect(repairDry.actions.find((a) => a.path === extraNudgeScript)?.action).toBe('update');
     expect(existsSync(extraSessionScript)).toBe(false);
 
-    // Add an untracked user symlink inside skill dir -> BOTH --dry-run and live uninstall preserve skill & plugin dirs
+    const repairLive = runSetupCommand({
+      userHome: parityExtrasHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(repairLive.actions.find((a) => a.path === extraSessionScript)?.action).toBe('create');
+    expect(repairLive.actions.find((a) => a.path === extraNudgeScript)?.action).toBe('update');
+    expect(existsSync(extraSessionScript)).toBe(true);
+    expect(readFileSync(extraNudgeScript, 'utf8')).toContain('pharos:publish_document');
+
+    // Add an untracked user symlink inside skill dir -> BOTH --dry-run and live uninstall preserve dirs,
+    // AND subsequent reinstall preserves the user-owned folder without throwing on the symlink!
     symlinkSync(externalNote, join(extraSkillDir, 'my-link.md'));
     const symDry = runSetupCommand({
       userHome: parityExtrasHome,
@@ -2084,6 +2154,14 @@ describe('runSetupCommand', () => {
     });
     expect(symLive.actions.find((a) => a.path === extraSkillDir)?.action).toBe('preserve');
     expect(symLive.actions.find((a) => a.path === extraPluginDir)?.action).toBe('preserve');
+
+    const symReinstall = runSetupCommand({
+      userHome: parityExtrasHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+    expect(symReinstall.actions.find((a) => a.path === extraPluginDir)?.action).toBe('preserve');
+    expect(existsSync(join(extraSkillDir, 'my-link.md'))).toBe(true);
 
     // Claude settings.json with disableAllHooks: true reports 'disabled' even when startup hook & script are present
     writeFileSync(

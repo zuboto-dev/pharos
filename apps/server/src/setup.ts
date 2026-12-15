@@ -2,7 +2,6 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
-  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -1021,8 +1020,11 @@ function containsOnlyPharosBackups(dirPath: string, boundaryDir?: string): boole
   const entries = readdirSync(dirPath);
   for (const name of entries) {
     const child = join(dirPath, name);
-    assertNotSymlink(child, boundaryDir);
     const st = lstatSync(child);
+    if (st.isSymbolicLink()) {
+      // Unrelated user symlinks indicate user-owned content; preserve rather than failing reinstall.
+      return false;
+    }
     if (st.isDirectory()) {
       if (!containsOnlyPharosBackups(child, boundaryDir)) return false;
     } else if (st.isFile()) {
@@ -1252,11 +1254,30 @@ function parseManagedSkillManifest(markerPath: string, boundaryDir?: string): st
   return files.length > 0 ? files : null;
 }
 
-function resolveFallbackManagedSkillFiles(): string[] {
+function resolveFallbackManagedSkillFiles(skillSourceOverride?: string): string[] {
   try {
-    return listRelativeSkillFiles(resolveBundledSkillDir());
+    return listRelativeSkillFiles(resolveBundledSkillDir(skillSourceOverride));
   } catch {
     return [];
+  }
+}
+
+function copyFileAtomic(srcFile: string, destFile: string, boundaryDir?: string): void {
+  const targetPath = resolve(destFile);
+  assertRegularFileOrAbsent(targetPath, boundaryDir);
+  const data = readFileSync(srcFile);
+  const tmpPath = `${targetPath}.pharos-tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
+  try {
+    writeFileSync(tmpPath, data, { flag: 'wx' });
+    assertNotSymlink(targetPath, boundaryDir);
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (pathExistsNoFollow(tmpPath)) rmSync(tmpPath, { force: true });
+    } catch {
+      /* ignore temp cleanup failure */
+    }
+    throw err;
   }
 }
 
@@ -1293,6 +1314,7 @@ function assertSkillDirPrevalidated(
   skillDir: string,
   boundaryDir?: string,
   sourceDir?: string,
+  legacySourceOverride?: string,
 ): void {
   // Always validate the complete source bundle inventory upfront even when target skillDir does not exist yet.
   const sourceFiles = sourceDir !== undefined ? listRelativeSkillFiles(sourceDir) : [];
@@ -1315,7 +1337,7 @@ function assertSkillDirPrevalidated(
       for (const rel of manifest) pathsToCheck.add(rel);
     }
   } else {
-    for (const rel of manifest ?? resolveFallbackManagedSkillFiles()) {
+    for (const rel of manifest ?? resolveFallbackManagedSkillFiles(legacySourceOverride)) {
       pathsToCheck.add(rel);
     }
   }
@@ -1383,8 +1405,7 @@ function syncManagedSkillCopy(
     }
     if (!dryRun) {
       ensureDir(dirname(destFile), false, boundaryDir);
-      assertRegularFileOrAbsent(destFile, boundaryDir);
-      copyFileSync(srcFile, destFile);
+      copyFileAtomic(srcFile, destFile, boundaryDir);
     }
     managedFilesWritten.push(rel);
   }
@@ -1440,7 +1461,7 @@ function removeManagedSkillDir(
   removedDir: boolean;
   inventoryFailed: boolean;
 } {
-  assertSkillDirPrevalidated(targetDir, boundaryDir);
+  assertSkillDirPrevalidated(targetDir, boundaryDir, undefined, skillSourceOverride);
   if (!pathExistsNoFollow(targetDir)) {
     return { plannedDeletedPaths: [], prunedDirs: [], removedDir: true, inventoryFailed: false };
   }
@@ -2089,10 +2110,10 @@ function prevalidateTargets(
           options.skillSourceDir,
         );
         const rulePath = join(userHome, '.cursor', 'rules', 'pharos.mdc');
-        assertRegularFileOrAbsent(rulePath, userHome);
+        assertReadableRegularFileOrAbsent(rulePath, userHome);
         assertValidBackupTarget(rulePath, userHome);
         const mcpPath = join(userHome, '.cursor', 'mcp.json');
-        assertRegularFileOrAbsent(mcpPath, userHome);
+        assertReadableRegularFileOrAbsent(mcpPath, userHome);
         const doc = safeParseJsonConfig(mcpPath, userHome);
         assertValidBackupTarget(mcpPath, userHome);
         prevalidateJsonMcpCredTransport(doc, options);
@@ -2108,7 +2129,12 @@ function prevalidateTargets(
           assertDirectoryOrAbsent(join(pluginDir, 'rules'), userHome);
           assertRegularFileOrAbsent(join(pluginDir, 'rules', 'AGENTS.md'), userHome);
           assertDirectoryOrAbsent(join(pluginDir, 'skills'), userHome);
-          assertSkillDirPrevalidated(join(pluginDir, 'skills', 'pharos-reporter'), userHome);
+          assertSkillDirPrevalidated(
+            join(pluginDir, 'skills', 'pharos-reporter'),
+            userHome,
+            undefined,
+            options.skillSourceDir,
+          );
           assertDirectoryOrAbsent(join(pluginDir, 'hooks'), userHome);
           assertReadableRegularFileOrAbsent(join(pluginDir, 'hooks', 'session-orient.mjs'), userHome);
           assertReadableRegularFileOrAbsent(join(pluginDir, 'hooks', 'report-nudge.mjs'), userHome);
@@ -2119,7 +2145,12 @@ function prevalidateTargets(
           assertValidPreservingBackupTarget(hooksJsonPath, userHome);
         }
       } else if (client === 'claude') {
-        assertSkillDirPrevalidated(join(userHome, '.claude', 'skills', 'pharos-reporter'), userHome);
+        assertSkillDirPrevalidated(
+          join(userHome, '.claude', 'skills', 'pharos-reporter'),
+          userHome,
+          undefined,
+          options.skillSourceDir,
+        );
         assertDirectoryOrAbsent(join(userHome, '.claude', 'hooks'), userHome);
         assertReadableRegularFileOrAbsent(
           join(userHome, '.claude', 'hooks', CLAUDE_HOOK_FILENAME),
@@ -2141,7 +2172,12 @@ function prevalidateTargets(
           );
         }
       } else if (client === 'codex') {
-        assertSkillDirPrevalidated(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
+        assertSkillDirPrevalidated(
+          join(userHome, '.agents', 'skills', 'pharos-reporter'),
+          userHome,
+          undefined,
+          options.skillSourceDir,
+        );
         const agentsMd = join(userHome, '.codex', 'AGENTS.md');
         assertRegularFileOrAbsent(agentsMd, userHome);
         if (pathExistsNoFollow(agentsMd)) {
@@ -2156,7 +2192,12 @@ function prevalidateTargets(
         const rulePath = join(userHome, '.cursor', 'rules', 'pharos.mdc');
         assertRegularFileOrAbsent(rulePath, userHome);
         assertValidBackupTarget(rulePath, userHome);
-        assertSkillDirPrevalidated(join(userHome, '.agents', 'skills', 'pharos-reporter'), userHome);
+        assertSkillDirPrevalidated(
+          join(userHome, '.agents', 'skills', 'pharos-reporter'),
+          userHome,
+          undefined,
+          options.skillSourceDir,
+        );
       }
     }
   }
@@ -3440,7 +3481,11 @@ export function runSetupCommand(options: SetupCommandOptions = {}): SetupResult 
     ...(options.projectDir !== undefined ? { projectDir: options.projectDir } : {}),
     ...(options.url !== undefined ? { url: options.url } : {}),
     ...(resolvedToken !== undefined ? { token: resolvedToken } : {}),
-    ...(!uninstall ? { skillSourceDir } : {}),
+    ...(!uninstall
+      ? { skillSourceDir }
+      : options.skillSourceDir !== undefined
+        ? { skillSourceDir: options.skillSourceDir }
+        : {}),
     uninstall,
   });
 

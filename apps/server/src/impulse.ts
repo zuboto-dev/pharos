@@ -973,28 +973,67 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           // Best-effort cleanup of private staging directory
         }
       };
-      let claimedTarget = false;
+      let claimedRoot: { dev: bigint; ino: bigint } | null = null;
       const createdTargetFiles: Array<{
         relPath: string;
         sha256: string | null;
-        dev: number;
-        ino: number;
+        sourceBuf: Buffer | null;
+        dev: bigint;
+        ino: bigint;
       }> = [];
       const createdTargetDirs: string[] = [];
+      const restoreRollbackDir = (rollbackDir: string) => {
+        // Atomically claim target.path via mkdirSync so we NEVER overwrite a concurrently created empty dir on POSIX.
+        try {
+          mkdirSync(target.path);
+        } catch (mkdirErr) {
+          throw new Error(
+            `Rollback preserved modified skill files at "${rollbackDir}" because "${target.path}" already exists.`,
+            { cause: mkdirErr },
+          );
+        }
+        for (const name of readdirSync(rollbackDir)) {
+          renameSync(join(rollbackDir, name), join(target.path, name));
+        }
+        rmdirSync(rollbackDir);
+      };
       const rollbackClaimedTarget = () => {
-        if (!claimedTarget || !pathExistsNoFollow(target.path)) return;
+        if (!claimedRoot || !pathExistsNoFollow(target.path)) return;
         const rollbackDir = join(
           parentDir,
           `.${basename(target.path)}.pharos-rb-${process.pid}-${randomBytes(6).toString('hex')}`,
         );
         try {
-          // Atomically move claimed target off the live path BEFORE verifying inodes/hashes & unlinking.
+          // Atomically move claimed target off the live path BEFORE verifying root/file inodes & hashes.
           renameSync(target.path, rollbackDir);
         } catch {
           return;
         }
         let deletedAny = false;
+        let preservationError: Error | null = null;
         try {
+          const rbRoot = lstatSync(rollbackDir, { bigint: true });
+          const rootMatches =
+            !rbRoot.isSymbolicLink() &&
+            rbRoot.isDirectory() &&
+            rbRoot.dev === claimedRoot.dev &&
+            rbRoot.ino === claimedRoot.ino;
+          if (!rootMatches) {
+            // Live path was replaced (e.g. by a symlink or different directory); restore without scanning or deleting.
+            if (rbRoot.isSymbolicLink() || !rbRoot.isDirectory()) {
+              if (!pathExistsNoFollow(target.path)) {
+                renameSync(rollbackDir, target.path);
+              } else {
+                preservationError = new Error(
+                  `Rollback preserved replaced skill entry at "${rollbackDir}" because "${target.path}" already exists.`,
+                );
+              }
+            } else {
+              restoreRollbackDir(rollbackDir);
+            }
+            return;
+          }
+
           const expectedFiles = new Map(createdTargetFiles.map((entry) => [entry.relPath, entry]));
           const expectedDirs = new Set(createdTargetDirs);
           const snap = scanManagedCopyTree(rollbackDir);
@@ -1007,14 +1046,32 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
                 allOurs = false;
                 break;
               }
-              const st = lstatSync(join(rollbackDir, relPath));
+              const absPath = join(rollbackDir, relPath);
+              const st = lstatSync(absPath, { bigint: true });
               if (
                 st.isSymbolicLink() ||
                 !st.isFile() ||
                 st.dev !== entry.dev ||
-                st.ino !== entry.ino ||
-                (entry.sha256 !== null && actualHash !== entry.sha256)
+                st.ino !== entry.ino
               ) {
+                allOurs = false;
+                break;
+              }
+              if (entry.sha256 !== null) {
+                if (actualHash !== entry.sha256) {
+                  allOurs = false;
+                  break;
+                }
+              } else if (entry.sourceBuf !== null) {
+                const actualBuf = readFileSync(absPath);
+                if (
+                  actualBuf.length > entry.sourceBuf.length ||
+                  !actualBuf.equals(entry.sourceBuf.subarray(0, actualBuf.length))
+                ) {
+                  allOurs = false;
+                  break;
+                }
+              } else {
                 allOurs = false;
                 break;
               }
@@ -1024,22 +1081,33 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           const markerPath = join(rollbackDir, IMPULSE_MANAGED_MARKER);
           if (allOurs && pathExistsNoFollow(markerPath)) {
             const entry = expectedFiles.get(IMPULSE_MANAGED_MARKER);
-            const st = lstatSync(markerPath);
+            const st = lstatSync(markerPath, { bigint: true });
             if (
               !entry ||
               st.isSymbolicLink() ||
               !st.isFile() ||
               st.dev !== entry.dev ||
-              st.ino !== entry.ino ||
-              (entry.sha256 !== null &&
-                createHash('sha256').update(readFileSync(markerPath)).digest('hex') !== entry.sha256)
+              st.ino !== entry.ino
             ) {
+              allOurs = false;
+            } else if (entry.sha256 !== null) {
+              if (createHash('sha256').update(readFileSync(markerPath)).digest('hex') !== entry.sha256) {
+                allOurs = false;
+              }
+            } else if (entry.sourceBuf !== null) {
+              const actualBuf = readFileSync(markerPath);
+              if (
+                actualBuf.length > entry.sourceBuf.length ||
+                !actualBuf.equals(entry.sourceBuf.subarray(0, actualBuf.length))
+              ) {
+                allOurs = false;
+              }
+            } else {
               allOurs = false;
             }
           }
           if (!allOurs) {
-            // Preserve user modifications by restoring the directory atomically.
-            renameSync(rollbackDir, target.path);
+            restoreRollbackDir(rollbackDir);
             return;
           }
           for (let k = createdTargetFiles.length - 1; k >= 0; k -= 1) {
@@ -1058,25 +1126,40 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
           }
           rmdirSync(rollbackDir);
           deletedAny = true;
-        } catch {
-          if (!deletedAny && !pathExistsNoFollow(target.path) && pathExistsNoFollow(rollbackDir)) {
+        } catch (rbErr) {
+          if (!deletedAny && pathExistsNoFollow(rollbackDir)) {
             try {
-              renameSync(rollbackDir, target.path);
-            } catch {
-              // Best-effort restore
+              const rbStat = lstatSync(rollbackDir);
+              if (rbStat.isDirectory() && !rbStat.isSymbolicLink()) {
+                restoreRollbackDir(rollbackDir);
+              } else if (!pathExistsNoFollow(target.path)) {
+                renameSync(rollbackDir, target.path);
+              } else {
+                preservationError = new Error(
+                  `Rollback preserved skill files at "${rollbackDir}" because "${target.path}" already exists.`,
+                  { cause: rbErr },
+                );
+              }
+            } catch (restoreErr) {
+              preservationError =
+                restoreErr instanceof Error
+                  ? restoreErr
+                  : new Error(`Rollback preserved skill files at "${rollbackDir}".`);
             }
           }
         }
+        if (preservationError) throw preservationError;
       };
       const placeFileExclusively = (src: string, relPath: string, expectedSha256: string) => {
         const dest = join(target.path, relPath);
         try {
-          // Record source inode before linkSync so destination inode matches atomically with zero race.
-          const srcStat = lstatSync(src);
+          // Record source inode before linkSync with bigint precision so destination inode matches atomically.
+          const srcStat = lstatSync(src, { bigint: true });
           linkSync(src, dest);
           createdTargetFiles.push({
             relPath,
             sha256: expectedSha256,
+            sourceBuf: null,
             dev: srcStat.dev,
             ino: srcStat.ino,
           });
@@ -1090,10 +1173,17 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
               fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
               mode,
             );
-            const fst = fstatSync(fd);
-            const record: { relPath: string; sha256: string | null; dev: number; ino: number } = {
+            const fst = fstatSync(fd, { bigint: true });
+            const record: {
+              relPath: string;
+              sha256: string | null;
+              sourceBuf: Buffer | null;
+              dev: bigint;
+              ino: bigint;
+            } = {
               relPath,
               sha256: null,
+              sourceBuf: buf,
               dev: fst.dev,
               ino: fst.ino,
             };
@@ -1133,7 +1223,8 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         // Atomically claim target.path with mkdirSync (fails with EEXIST even if an empty dir was created concurrently).
         try {
           mkdirSync(target.path);
-          claimedTarget = true;
+          const rootSt = lstatSync(target.path, { bigint: true });
+          claimedRoot = { dev: rootSt.dev, ino: rootSt.ino };
         } catch (mkdirErr) {
           if ((mkdirErr as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') {
             cleanupCopyStaging();

@@ -97,33 +97,46 @@ function findRawTextElementClose(
   tagName: string,
   from: number,
 ): { bodyEnd: number; closeEnd: number } | null {
-  const lower = html.toLowerCase();
-  const needle = `</${tagName}`;
+  const len = html.length;
+  const tagLen = tagName.length;
   let pos = from;
-  while (pos < lower.length) {
-    const idx = lower.indexOf(needle, pos);
+  while (pos < len) {
+    const idx = html.indexOf('</', pos);
     if (idx === -1) return null;
-    let p = idx + needle.length;
-    const boundary = lower[p];
-    if (boundary === '>' || boundary === '/' || (boundary !== undefined && /[\t\n\f\r ]/.test(boundary))) {
-      while (p < lower.length && lower[p] !== '>') p += 1;
-      if (p < lower.length && lower[p] === '>') {
-        return { bodyEnd: idx, closeEnd: p + 1 };
+    if (idx + 2 + tagLen > len) return null;
+    let matched = true;
+    for (let k = 0; k < tagLen; k += 1) {
+      const c = html.charCodeAt(idx + 2 + k);
+      const lowerC = c >= 65 && c <= 90 ? c + 32 : c;
+      if (lowerC !== tagName.charCodeAt(k)) {
+        matched = false;
+        break;
       }
-      return null;
     }
-    pos = idx + needle.length;
+    if (matched) {
+      let p = idx + 2 + tagLen;
+      const boundary = html[p];
+      if (
+        boundary === '>' ||
+        boundary === '/' ||
+        (boundary !== undefined && /[\t\n\f\r ]/.test(boundary))
+      ) {
+        while (p < len && html[p] !== '>') p += 1;
+        if (p < len && html[p] === '>') {
+          return { bodyEnd: idx, closeEnd: p + 1 };
+        }
+        return null;
+      }
+    }
+    pos = idx + 2;
   }
   return null;
 }
 
 function parseHtmlTagAttributes(rawTag: string): Array<{ name: string; value: string }> {
   const attrs: Array<{ name: string; value: string }> = [];
-  const end = rawTag.endsWith('/>')
-    ? rawTag.length - 2
-    : rawTag.endsWith('>')
-      ? rawTag.length - 1
-      : rawTag.length;
+  // Only strip closing `>`; in HTML5 `<img data-file-id=file_1/>` keeps `/` inside the unquoted value.
+  const end = rawTag.endsWith('>') ? rawTag.length - 1 : rawTag.length;
   let i = 1; // skip '<'
   while (i < end && !/[\s/>]/.test(rawTag[i]!)) i += 1; // skip tag name
   while (i < end) {
@@ -463,6 +476,15 @@ export function stripJsCommentsPreservingStrings(code: string): string {
       parts.push('=>');
       expectRegex = true;
       prevKind = 'arrow';
+      pendingControlParen = false;
+      i += 2;
+      continue;
+    }
+    if ((ch === '+' || ch === '-') && i + 1 < len && code[i + 1] === ch) {
+      parts.push(ch + ch);
+      const isPostfix: boolean = prevKind === 'value';
+      expectRegex = !isPostfix;
+      prevKind = isPostfix ? 'value' : 'expr-op';
       pendingControlParen = false;
       i += 2;
       continue;

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   cpSync,
   existsSync,
@@ -9,6 +9,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmdirSync,
   statSync,
   symlinkSync,
@@ -429,7 +430,10 @@ function pathExistsNoFollow(p: string): boolean {
   }
 }
 
-function isImpulseSkillSymlink(linkPath: string): { isLink: boolean; pointsToImpulse: boolean; resolvedTarget: string | null } {
+function isImpulseSkillSymlink(
+  linkPath: string,
+  expectedSkillDir?: string | null,
+): { isLink: boolean; pointsToImpulse: boolean; resolvedTarget: string | null } {
   try {
     const st = lstatSync(linkPath);
     if (!st.isSymbolicLink()) return { isLink: false, pointsToImpulse: false, resolvedTarget: null };
@@ -439,7 +443,14 @@ function isImpulseSkillSymlink(linkPath: string): { isLink: boolean; pointsToImp
     const real = safeRealpath(linkPath);
 
     let pointsToImpulse = false;
-    if (normalized.endsWith(`/skills/${IMPULSE_SKILL_NAME}`)) {
+    if (expectedSkillDir) {
+      const resolvedExpected = resolve(expectedSkillDir);
+      const realExpected = safeRealpath(expectedSkillDir);
+      if (absTarget === resolvedExpected || (real !== null && realExpected !== null && real === realExpected)) {
+        pointsToImpulse = true;
+      }
+    }
+    if (!pointsToImpulse && normalized.endsWith(`/skills/${IMPULSE_SKILL_NAME}`)) {
       const candidateRoot = dirname(dirname(absTarget));
       if (real !== null) {
         const normalizedReal = real.replace(/\\/g, '/');
@@ -528,26 +539,38 @@ function inspectManagedImpulseCopyDir(dirPath: string): ManagedCopyInspection {
       files?: unknown;
       dirs?: unknown;
     };
+    const isV1 = parsed.manifestVersion === 1;
+    const isV2 = parsed.manifestVersion === 2;
     if (
-      parsed.manifestVersion !== 1 ||
+      (!isV1 && !isV2) ||
       !parsed.files ||
       typeof parsed.files !== 'object' ||
       Array.isArray(parsed.files) ||
-      !Array.isArray(parsed.dirs)
+      (isV2 && !Array.isArray(parsed.dirs))
     ) {
       return { state: 'modified' };
     }
     const rawFiles = parsed.files as Record<string, unknown>;
     const verifiedFiles: Record<string, string> = {};
+    const derivedDirSet = new Set<string>();
     for (const [relPath, hash] of Object.entries(rawFiles)) {
       if (!isSafeRelativeManifestEntry(relPath)) return { state: 'modified' };
       if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return { state: 'modified' };
       verifiedFiles[relPath] = hash;
+      const parts = relPath.split(sep);
+      for (let i = 1; i < parts.length; i += 1) {
+        derivedDirSet.add(parts.slice(0, i).join(sep));
+      }
     }
     const verifiedDirSet = new Set<string>();
-    for (const d of parsed.dirs) {
-      if (typeof d !== 'string' || !isSafeRelativeManifestEntry(d)) return { state: 'modified' };
-      verifiedDirSet.add(d);
+    if (Array.isArray(parsed.dirs)) {
+      for (const d of parsed.dirs) {
+        if (typeof d !== 'string' || !isSafeRelativeManifestEntry(d)) return { state: 'modified' };
+        verifiedDirSet.add(d);
+      }
+    } else {
+      // Backwards-compatible support for manifestVersion 1 copies written without explicit `dirs`
+      for (const d of derivedDirSet) verifiedDirSet.add(d);
     }
 
     const actual = scanManagedCopyTree(dirPath);
@@ -572,35 +595,38 @@ function inspectManagedImpulseCopyDir(dirPath: string): ManagedCopyInspection {
   }
 }
 
-function removeCleanManagedImpulseCopyDir(
-  dirPath: string,
-  verified: { files: Record<string, string>; dirs: string[] },
-): void {
-  // Never rescan blindly: unlink ONLY the exact manifest-verified files after confirming type + SHA-256.
-  for (const [relPath, expectedHash] of Object.entries(verified.files)) {
-    const abs = join(dirPath, relPath);
-    const st = lstatSync(abs);
-    if (st.isSymbolicLink() || !st.isFile()) {
-      throw new Error(`Refusing to remove unexpected non-file entry in managed skill copy: ${abs}`);
-    }
-    const actualHash = createHash('sha256').update(readFileSync(abs)).digest('hex');
-    if (actualHash !== expectedHash) {
-      throw new Error(`Refusing to remove modified file in managed skill copy: ${abs}`);
-    }
-    unlinkSync(abs);
+/**
+ * Atomically moves `dirPath` out of the live skill path into a private sibling staging directory
+ * BEFORE re-verifying the manifest SHA-256 hashes and deleting files. If anything changed prior
+ * to the rename, restores `dirPath` atomically and reports `'modified'` so user edits are never lost.
+ */
+function removeCleanManagedImpulseCopyDir(dirPath: string): 'removed' | 'modified' {
+  const stagingDir = join(
+    dirname(dirPath),
+    `.${basename(dirPath)}.pharos-rm-${process.pid}-${randomBytes(6).toString('hex')}`,
+  );
+  renameSync(dirPath, stagingDir);
+  const rechecked = inspectManagedImpulseCopyDir(stagingDir);
+  if (rechecked.state !== 'clean') {
+    renameSync(stagingDir, dirPath);
+    return 'modified';
   }
-  const marker = join(dirPath, IMPULSE_MANAGED_MARKER);
+  for (const relPath of Object.keys(rechecked.files)) {
+    unlinkSync(join(stagingDir, relPath));
+  }
+  const marker = join(stagingDir, IMPULSE_MANAGED_MARKER);
   if (pathExistsNoFollow(marker)) {
     const mst = lstatSync(marker);
     if (!mst.isSymbolicLink() && mst.isFile()) {
       unlinkSync(marker);
     }
   }
-  const dirsDeepestFirst = [...verified.dirs].sort((a, b) => b.split(sep).length - a.split(sep).length);
+  const dirsDeepestFirst = [...rechecked.dirs].sort((a, b) => b.split(sep).length - a.split(sep).length);
   for (const relDir of dirsDeepestFirst) {
-    rmdirSync(join(dirPath, relDir));
+    rmdirSync(join(stagingDir, relDir));
   }
-  rmdirSync(dirPath);
+  rmdirSync(stagingDir);
+  return 'removed';
 }
 
 function resolveSkillTargets(
@@ -657,7 +683,7 @@ export function inspectLinkedImpulseSkills(
   const expectedReal = expectedSkillDir ? safeRealpath(expectedSkillDir) : null;
   return candidates.map((p) => {
     if (!pathExistsNoFollow(p)) return { path: p, state: 'missing', target: null };
-    const linkInfo = isImpulseSkillSymlink(p);
+    const linkInfo = isImpulseSkillSymlink(p, expectedSkillDir);
     if (linkInfo.isLink) {
       const targetReal = safeRealpath(p);
       const matches = Boolean(expectedReal && targetReal && expectedReal === targetReal);
@@ -729,7 +755,7 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         });
         continue;
       }
-      const linkInfo = isImpulseSkillSymlink(target.path);
+      const linkInfo = isImpulseSkillSymlink(target.path, installation.skillDir);
       if (linkInfo.isLink && linkInfo.pointsToImpulse) {
         if (!dryRun) unlinkSync(target.path);
         actions.push({
@@ -743,7 +769,17 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
       }
       const managedInspection = inspectManagedImpulseCopyDir(target.path);
       if (managedInspection.state === 'clean') {
-        if (!dryRun) removeCleanManagedImpulseCopyDir(target.path, managedInspection);
+        const outcome = dryRun ? 'removed' : removeCleanManagedImpulseCopyDir(target.path);
+        if (outcome === 'modified') {
+          actions.push({
+            client: target.client,
+            action: 'preserve',
+            path: target.path,
+            target: null,
+            detail: 'preserved Pharos-managed Impulse skill copy with local additions or edits',
+          });
+          continue;
+        }
         actions.push({
           client: target.client,
           action: 'remove',
@@ -789,7 +825,7 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
     const exists = pathExistsNoFollow(target.path);
 
     if (exists) {
-      const linkInfo = isImpulseSkillSymlink(target.path);
+      const linkInfo = isImpulseSkillSymlink(target.path, targetSkillDir);
       const managedInspection = inspectManagedImpulseCopyDir(target.path);
 
       if (linkInfo.isLink && !linkInfo.pointsToImpulse) {
@@ -841,7 +877,17 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
       if (!dryRun) {
         if (linkInfo.isLink) unlinkSync(target.path);
         else if (managedInspection.state === 'clean') {
-          removeCleanManagedImpulseCopyDir(target.path, managedInspection);
+          const outcome = removeCleanManagedImpulseCopyDir(target.path);
+          if (outcome === 'modified') {
+            actions.push({
+              client: target.client,
+              action: 'preserve',
+              path: target.path,
+              target: null,
+              detail: 'preserved Pharos-managed Impulse skill copy with local additions or edits',
+            });
+            continue;
+          }
         }
       }
     }
@@ -875,7 +921,7 @@ export function syncImpulseSkill(options: SyncImpulseSkillOptions = {}): SyncImp
         join(target.path, IMPULSE_MANAGED_MARKER),
         JSON.stringify(
           {
-            manifestVersion: 1,
+            manifestVersion: 2,
             source: targetSkillDir,
             version: installation.version,
             syncedAt: new Date().toISOString(),
@@ -1069,6 +1115,14 @@ function findActiveConstDataObjectStart(blankedScript: string): number {
     if (ch === '=' && i + 1 < len && blankedScript[i + 1] === '>') {
       expectRegex = true;
       prevKind = 'arrow';
+      pendingControlParen = false;
+      i += 2;
+      continue;
+    }
+    if ((ch === '+' || ch === '-') && i + 1 < len && blankedScript[i + 1] === ch) {
+      const isPostfix: boolean = prevKind === 'value';
+      expectRegex = !isPostfix;
+      prevKind = isPostfix ? 'value' : 'expr-op';
       pendingControlParen = false;
       i += 2;
       continue;
@@ -1286,6 +1340,15 @@ function findActiveJsonStringPropertyRange(
       expectRegex = true;
       prevKind = 'arrow';
       prevSigChar = '>';
+      pendingControlParen = false;
+      i += 2;
+      continue;
+    }
+    if ((ch === '+' || ch === '-') && i + 1 < len && blankedScript[i + 1] === ch) {
+      const isPostfix: boolean = prevKind === 'value';
+      expectRegex = !isPostfix;
+      prevKind = isPostfix ? 'value' : 'expr-op';
+      prevSigChar = ch;
       pendingControlParen = false;
       i += 2;
       continue;

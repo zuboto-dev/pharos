@@ -341,14 +341,15 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
       }).metrics.hasSourceLinks,
     ).toBe(false);
 
-    // Valid unquoted HTML5 data-file-id=file_1 buttons MUST be recognized even after literal `<` in prose,
-    // while HTML <title> RCDATA and mentions inside other attributes (data-tip="...") NEVER create false citations.
-    const unquotedCitation = `<!doctype html><html><head><title><button data-file-id="file_title_phantom"></title></head><body><main class="page pharos-editorial">
+    // Valid unquoted HTML5 data-file-id=file_1 buttons MUST be recognized even after literal `<` or Unicode İ before <title>,
+    // while <img data-file-id=file_slash/> matches HTML5's trailing-slash attribute value (`file_slash/`).
+    const unquotedCitation = `<!doctype html><html><head><title>İstanbul <button data-file-id="file_title_phantom"></title></head><body><main class="page pharos-editorial">
       <h1>Unquoted Citation</h1>
       <div class="kpis"><div class="kpi"><div class="val">1</div><div class="lab">Metric</div></div></div>
       <p>Latency a < b <span data-tip="Use data-file-id=file_attr_phantom and onclick=pharos.openFile('file_attr_phantom')" data-explain="Attr">Attr</span> <button type=button data-file-id=file_unquoted_1>Open evidence</button></p>
     </main></body></html>`;
     expect(extractReportReferences(unquotedCitation).fileIds).toEqual(['file_unquoted_1']);
+    expect(extractReportReferences('<img data-file-id=file_slash/>').fileIds).toEqual(['file_slash/']);
     expect(
       lintVisualReportHtml(unquotedCitation, {
         takeaway: 'Unquoted HTML5 data-file-id attributes link and lint cleanly.',

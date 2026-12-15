@@ -433,6 +433,15 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     });
     expect(preservedOtherPkg.actions.find((a) => a.path === sharedLink)?.action).toBe('preserve');
     expect(lstatSync(sharedLink).isSymbolicLink()).toBe(true);
+
+    // Explicit --impulse-dir pointing to a custom-named fork STILL manages & uninstalls its own symlinks cleanly
+    const explicitUninstall = syncImpulseSkill({
+      impulseDir: otherPkg,
+      userHome: fakeHome,
+      uninstall: true,
+    });
+    expect(explicitUninstall.actions.find((a) => a.path === sharedLink)?.action).toBe('remove');
+    expect(existsSync(sharedLink)).toBe(false);
   });
 
   it('wraps pharos_embed.json with patched audio/asset/poster URLs that pass 0-warning lint and auto-link extraction', () => {
@@ -478,10 +487,10 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
     expect(lint.metrics.hasSourceLinks).toBe(true);
     expect(lint.warnings).toEqual([]);
 
-    // Regex literal after closing block (`if (ok) {} /'/.test(s);`) and commented-out const DATA = {}; do NOT break rewrites
+    // Regex literal after closing block, commented-out const DATA, AND postfix division inside template interpolation (`${index++ / 10}`)
     const commentedBundle = {
       ...sampleBundle,
-      script: `const R = /'/g;\nif (R) {} /'/.test("x");\n// const DATA = {};\n/* const DATA = {"audioSrc":"./decoy.mp3"}; */\n${sampleBundle.script}`,
+      script: `const R = /'/g;\nif (R) {} /'/.test("x");\n// const DATA = {};\n/* const DATA = {"audioSrc":"./decoy.mp3"}; */\nconst T = \`\${index++ / 10}\`; const DATA = {"audioSrc":"./orig.mp3","assets":{"hero_ui":"./orig.png"}};`,
     };
     const patchedCommented = buildImpulseEmbedFragment(commentedBundle, {
       audioFileId: 'file_imp_audio',

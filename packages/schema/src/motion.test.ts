@@ -3,16 +3,19 @@ import {
   buildReportCspHeader,
   buildReportCspMeta,
   compileReportMotions,
+  DISALLOWED_MOTION_SLIDESHOW_ERROR,
   evaluateReportVideoSuggestion,
   extractDeclarativeMotionFileIds,
   extractReportReferences,
   hasDeclarativeMotions,
+  hasLiveMotionSlideshowMarkup,
   lintVisualReportHtml,
   normalizeVisualReportHtml,
   parseMotionSpec,
   reportStylesDarkMode,
   stripDeclarativeMotionPayloads,
   validateReportMotions,
+  validateVisualReportHtml,
   withPharosFrameStyle,
 } from './index.js';
 
@@ -87,12 +90,41 @@ function wrapMotionHtml(spec: unknown, preset = 'brief', extra = ''): string {
 </html>`;
 }
 
-describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
-  it('validates, compiles idempotently, escapes HTML, and preserves captions & dark-mode parity', () => {
+describe('Declarative Motion Brief kit (legacy render + publish rejection)', () => {
+  it('blocks new data-pharos-motion and data-pharos-mo slideshows on publish while allowing inert code mentions and legacy compilation', () => {
     const html = wrapMotionHtml(SAMPLE_BRIEF_SPEC, 'brief');
     expect(hasDeclarativeMotions(html)).toBe(true);
-    expect(validateReportMotions(html)).toEqual({ ok: true, count: 1 });
+    expect(hasLiveMotionSlideshowMarkup(html)).toBe(true);
+    expect(validateReportMotions(html)).toEqual({
+      ok: false,
+      errors: [DISALLOWED_MOTION_SLIDESHOW_ERROR],
+    });
+    const htmlCheck = validateVisualReportHtml(html);
+    expect(htmlCheck.ok).toBe(false);
+    if (!htmlCheck.ok) {
+      expect(htmlCheck.errors).toContain(DISALLOWED_MOTION_SLIDESHOW_ERROR);
+    }
 
+    // Pre-compiled slideshow markup is also rejected on publish
+    const preCompiled = '<!doctype html><html><body><main><div data-pharos-mo="1"></div></main></body></html>';
+    expect(validateReportMotions(preCompiled).ok).toBe(false);
+    expect(validateVisualReportHtml(preCompiled).ok).toBe(false);
+
+    // Documentation mentioning data-pharos-motion inside inert <code>/<pre>/<template>/comments/scripts passes cleanly
+    const docsMention = `<!doctype html><html><body><main class="page pharos-editorial">
+      <h1>Video Policy</h1>
+      <svg width="16" height="16"><title/></svg>
+      <p>Never embed <code>&lt;figure data-pharos-motion="walkthrough"&gt;</code> or <code><figure data-pharos-motion="brief"></figure></code>.</p>
+      <pre><div data-pharos-mo="1"></div></pre>
+      <template><figure data-pharos-motion="compare"></figure></template>
+      <!-- <figure data-pharos-motion="brief"></figure> -->
+      <script>const note = '<figure data-pharos-motion="brief">';</script>
+    </main></body></html>`;
+    expect(hasLiveMotionSlideshowMarkup(docsMention)).toBe(false);
+    expect(validateReportMotions(docsMention)).toEqual({ ok: true, count: 0 });
+    expect(validateVisualReportHtml(docsMention)).toEqual({ ok: true });
+
+    // Legacy stored reports still compile and render safely on read
     const compiled = compileReportMotions(html);
     expect(compiled).toContain('data-pharos-motion-compiled="1"');
     expect(compiled).toContain('data-pharos-motion-style="1"');
@@ -112,7 +144,7 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
     expect(reportStylesDarkMode(compiled)).toBe(true);
   });
 
-  it('escapes untrusted characters in headlines, labels, and captions cleanly', () => {
+  it('escapes untrusted characters in legacy compiled headlines, labels, and captions cleanly', () => {
     const xssSpec = {
       title: 'Test <img src=x onerror=alert(1)>',
       scenes: [
@@ -129,7 +161,7 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
       ],
     };
     const html = wrapMotionHtml(xssSpec);
-    expect(validateReportMotions(html)).toEqual({ ok: true, count: 1 });
+    expect(validateReportMotions(html).ok).toBe(false);
     const compiled = compileReportMotions(html);
     expect(compiled).not.toContain('<script>alert(1)</script>');
     expect(compiled).not.toContain('<img src=x');
@@ -525,7 +557,7 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
       'impulse-pharos-video',
     );
 
-    // Already embeds Impulse, <video>, declarative motion, or compiled motion -> null
+    // Already embeds Impulse or <video> -> null; static motion slideshows must NOT suppress suggestion
     expect(
       evaluateReportVideoSuggestion(
         wrapDoc(`<section class="sec" data-section="Walkthrough" data-pharos-impulse="1"><p>${words(750)}</p></section>`),
@@ -546,13 +578,13 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
         wrapDoc(
           `<figure data-pharos-motion="brief"><script type="application/json">${JSON.stringify(SAMPLE_BRIEF_SPEC)}</script></figure><p>${words(750)}</p>`,
         ),
-      ),
-    ).toBeNull();
+      )?.recommended,
+    ).toBe(true);
     expect(
       evaluateReportVideoSuggestion(
         wrapDoc(`<div data-pharos-mo="1"></div><p>${words(750)}</p>`),
-      ),
-    ).toBeNull();
+      )?.recommended,
+    ).toBe(true);
     expect(
       evaluateReportVideoSuggestion(
         wrapDoc(`<div data-pharos-player="impulse"></div><p>${words(750)}</p>`),

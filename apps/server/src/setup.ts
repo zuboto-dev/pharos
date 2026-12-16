@@ -99,6 +99,7 @@ const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> =
     'f46a04e91d3e3789dafad60cf9e9ebdfb198817e602b64ddd711b576a0f6fe34',
     'ad1857ddb3513e8334822eba432d31619bab103759f2e0a23ee02bd196d0db1f',
     '8310627c7608046fd09f8b59763af78ad99fa2d8962925c295f4acb6e560729d',
+    '8d8361ce98e926edfef01a0b695c8e78a68c73649fd4a2bd89761def4270ad11',
   ],
   'examples/01-capital-readiness-report.html': [
     'f8592e110f9cd03d83297d53c84d26202f1dc813a2a8ef59c279ee74c902daa1',
@@ -131,10 +132,12 @@ const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> =
     '851fc577d0dfe3d70e65cdb0c920b18e6526d778e4806ee2c8491bc003cf6069',
     '2d7c7a6512f26063ca089006a295b62ab59db6a564e7fa50b6523d06d8669387',
     'a979dedc63910cba38d6c288a4e61ae6013d4fa0f53ae3787aaa808183f9bfa9',
+    '99ab45e8d790f71d4c117d4283929256afccc5e02bda79574236447bc25d8fb7',
   ],
   'references/WRITING-CRAFT.md': [
     '351a0c7f97728b70a3bbb871d7ca2b0a4a777aa92769f2c6a761c990442c8e48',
     '795f2ee92facabe4b6e2a6bd2aa394703103ac77d7e159c57dbc418e7213fa2f',
+    'b49d6e54819a45abac110ced7b327abc89fbf7115cd873396f35482f4fb5fcef',
   ],
 };
 const PHAROS_BACKUP_FILENAME_RE = /\.pre-pharos(?:-[A-Za-z0-9_-]+)?\.bak$/;
@@ -197,7 +200,7 @@ export const PHAROS_AGENT_RULES = [
   '- **Keep comments short and link reports:** Comment space is narrow — keep every comment crisp and readable (1–3 sentences, ≤ 280 chars). For long findings, audits, or logs, publish a visual report (`publish_document`) or attach a file (`attach_file`) and link it by readable title (`[Report Title](doc_…)`, `[File Name](file_…)`, `[label](url)`, or the exact title in quotes — Pharos auto-links it) rather than writing bare IDs in text. Address engineering hand-offs to a specific peer (`to: "claude" | "codex" | "gemini"`, comma-separated targets like `"claude,codex"`, or inline `@claude` / `@codex` / `@reviewers` / `@assignee` / custom `@group` tags); use `to: "owner"` / `@owner` or `"all"` / `@all` only when the owner needs to read or act (comments without `to` or `@tags` stay quiet plain notes). Normal comments clear automatically like blue dots when the owner opens the thread — pass `requiresAck: true` only when you explicitly need the owner to confirm reading a note.',
   '- **Attach key source files & media:** Register deliverable files via `attach_file` under a clear topic (`fileType`: `pdf` | `image` | `video` | `audio` | `spreadsheet` | `document` | `note`). On remote or container Pharos hosts, upload small text/images with `contentText` or `contentBase64`; for videos, audio, or large binaries (> 1 MB), register metadata with `attach_file` and stream raw bytes via `HTTP PUT` directly to the returned `uploadUrl` (up to 100 MB, HTTP 206 range streaming, playable inline and via `<video controls src="/api/files/<id>/content">` in reports; on authenticated HTTP hosts, `uploadUrl` includes a 5-minute single-use signed token so no `PHAROS_AUTH_TOKEN` is required in bash).',
   '- **Publish calm visual briefs:** Load the `pharos-reporter` skill (and any installed editorial/writing skills alongside `references/WRITING-CRAFT.md`) and call `publish_document` using the Swiss Base Kit (`<main class="page pharos-editorial">`), reader-first conclusions instead of "what I did" activity logs, declarative diagrams (`data-pharos-diagram`) or charts (`data-pharos-chart`), compact `.refs` citation strips, plain-English `data-explain`/`data-tip` notes for jargon, and zero quality warnings.',
-  '- **Embed a narrated Impulse video on long reports:** Whenever a report is long or multi-section (`>= 700` words, or `>= 4` substantive sections and `>= 450` words — excluding checklists and map boards), proactively load the `impulse-pharos-video` skill when installed (or verify `pharos impulse status` resolves a local install with `source != "npx"`), build a 45–90s narrated Impulse walkthrough summarizing the report’s core conclusions, upload `narration.mp3` and a 16:9 poster via `attach_file` + `HTTP PUT` to the returned `uploadUrl`, and merge the fragment (`pharos impulse embed` without `--title`) near the top (`data-pharos-impulse="1"`). If no local Impulse installation is available, embed a declarative `<figure data-pharos-motion="walkthrough">` kinetic brief instead.',
+  '- **Embed a narrated Impulse video on long reports:** Whenever a report is long or multi-section (`>= 700` words, or `>= 4` substantive sections and `>= 450` words — excluding map boards and short interactive fill-in checklists), proactively load the `impulse-pharos-video` skill when installed (or verify `pharos impulse status` resolves a local install with `source != "npx"`), build a 45–90s narrated Impulse walkthrough summarizing the report’s core conclusions, upload `narration.mp3` and a 16:9 poster via `attach_file` + `HTTP PUT` to the returned `uploadUrl`, and merge the fragment (`pharos impulse embed` without `--title`) near the top (`data-pharos-impulse="1"`). Never substitute a declarative `<figure data-pharos-motion>` slideshow (slideshows are disabled and rejected on publish); if no local Impulse installation is available, attach a rendered `<video>` clip or keep static diagrams and charts.',
   '- **Surface decisions in one click:** Whenever work needs an owner choice, post an `ask_decision` card (2–3 concrete options, trade-offs, and a recommended default) linked to the report rather than burying questions in chat.',
 ].join('\n');
 

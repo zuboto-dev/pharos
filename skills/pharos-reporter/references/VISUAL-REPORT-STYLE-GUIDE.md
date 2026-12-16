@@ -217,57 +217,9 @@ All 6 declarative chart types:
 
 All 6 types accept an optional top-level `title` (used as SVG `aria-label`; otherwise `<figcaption>` text is used). Clicking or pressing `Enter`/`Space` on any bar, node, flow ribbon, scatter point, swimlane step, schedule bar, or dumbbell row focuses it (and its connected upstream/downstream path); clicking again or pressing `Escape` resets. Declarative charts count as visual elements in Pharos's quality linter just like inline `<svg>`.
 
-## 11c. Declarative motion briefs (`<figure data-pharos-motion="...">`) & video briefs (`.video-brief`)
+## 11c. Impulse narrated explainers & rendered video briefs (`.video-brief`)
 
-Use a **Motion Brief** or **Video Brief** when timed sequencing, before/after contrast, or a recorded demo communicates faster than static charts. Full example to copy: `examples/08-motion-and-video-brief.html`.
-
-### Declarative kinetic motion brief (`<figure data-pharos-motion="brief|walkthrough|compare">`)
-
-Pharos validates the JSON strictly on `publish_document` and compiles it deterministically into a dark-mode-aware Swiss kinetic player (`Play/Pause`, `Prev/Next`, `Restart`, chapter jump buttons, progress rail, keyboard `Space`/`ArrowLeft`/`ArrowRight`, `prefers-reduced-motion` support, and optional synchronized `<audio>` narration).
-
-```html
-<figure data-pharos-motion="brief">
-  <script type="application/json">
-    {
-      "title": "Why Pharos replaces monolithic chat logs",
-      "aspect": "16:9",
-      "scenes": [
-        {
-          "label": "Problem",
-          "headline": "Questions create questions until decisions vanish in chat",
-          "durationSec": 5,
-          "tone": "warn",
-          "metrics": [
-            { "value": "42", "label": "Messages per feature", "tone": "warn" },
-            { "value": "0", "label": "Anchored decisions", "tone": "danger" }
-          ]
-        },
-        {
-          "label": "Shift",
-          "headline": "Pharos separates live plans, visual briefs, and 1-click choices",
-          "durationSec": 6,
-          "tone": "accent",
-          "compare": {
-            "leftTitle": "Chat only",
-            "leftItems": ["Buried links", "Re-reading walls of text"],
-            "rightTitle": "With Pharos",
-            "rightItems": ["Calm visual briefs", "Signed-off decisions"]
-          }
-        }
-      ]
-    }
-  </script>
-  <figcaption>FIG. 3 · 11-second kinetic recap · press Space or click any chapter</figcaption>
-</figure>
-```
-
-| Field | Required | Notes & limits |
-| :---- | :------- | :------------- |
-| `data-pharos-motion` | yes | `brief` \| `walkthrough` \| `compare` (`compare` requires at least one scene with `compare`) |
-| `scenes` | yes | 2–10 scenes. Each scene requires `label` (≤ 44 chars) and `headline` (≤ 120 chars) |
-| `title`, `subtitle`, `aspect`, `loop`, `autoplay` | optional | `aspect`: `16:9` (default) \| `4:3` \| `16:10`. `autoplay` is automatically suppressed under `prefers-reduced-motion: reduce` |
-| `audioFileId`, `posterFileId` | optional | Pharos file IDs in the same project; auto-linked into `sourceFileIds` and signed securely inside sandboxed reports |
-| Scene fields | optional | `durationSec` (2–30, default 5), `tone` (`neutral`\|`accent`\|`warn`\|`danger`\|`ok`), `kind` (`statement`\|`metrics`\|`steps`\|`compare`\|`quote`), `body`, `metrics` (≤ 4), `steps` (≤ 5), `compare` (≤ 5 items/side), `caption`, `imageFileId`, `imageAlt`, `fileId`, `fileLabel` |
+Use an **Impulse narrated explainer** or a **Rendered Video Brief** when timed sequencing, before/after contrast, or a recorded demo communicates faster than static charts. **Do NOT use declarative `<figure data-pharos-motion="...">` slideshows:** static declarative slide decks are disabled and rejected by `publish_document` (legacy already-published reports still render cleanly).
 
 ### Rendered video brief (`.video-brief`) & WebVTT subtitles
 
@@ -294,7 +246,7 @@ Attach `.mp4`/`.webm` (`fileType: "video"`), poster `.webp`/`.png` (`fileType: "
 
 Pharos integrates with the companion **Impulse** engine dynamically without pinning an Impulse version:
 
-- **When to invoke automatically:** Whenever a narrative report reaches **`>= 700` words** or **`>= 4` substantive sections with `>= 450` words** (excluding `board` kinds and short interactive `data-field` checklists under 700 words), check whether `impulse-pharos-video` is installed or run `pharos impulse status` and verify it resolves a **local installation** (`source` is `flag`, `env`, `workspace`, `node_modules`, or `path` — **not** `npx`). If available locally, load `impulse-pharos-video` and embed a 45–90s narrated walkthrough of the report's core conclusions right at the top; if `status` falls back to `npx` (no local install) or Chrome/TTS is unavailable, embed a declarative `<figure data-pharos-motion="walkthrough">` kinetic brief instead without triggering an unexpected package download. (`publish_document` also surfaces a non-blocking `videoSuggestion` payload when a long report is published without a walkthrough.)
+- **When to invoke automatically:** Whenever a narrative report reaches **`>= 700` words** or **`>= 4` substantive sections with `>= 450` words** (excluding `board` kinds and short interactive `data-field` checklists under 700 words), load `impulse-pharos-video` or run `pharos impulse status` and verify it resolves a **local installation** (`source` is `flag`, `env`, `workspace`, `node_modules`, or `path` — **not** `npx`). Build and embed a 45–90s narrated walkthrough of the report's core conclusions right at the top; if no local install or Chrome/TTS is available, attach a rendered `<video>` clip or keep crisp static diagrams/charts — **never** emit `<figure data-pharos-motion>` slideshows (rejected on publish). (`publish_document` also surfaces a non-blocking `videoSuggestion` payload when a long report is published without a real video or Impulse walkthrough.)
 - Run `pharos impulse status` first; once a local installation is confirmed, inspect available native formats with `pharos impulse formats`.
 - Run `pharos impulse sync-skill` once to live-link Impulse's `impulse-pharos-video` skill into local agent skill directories so every Impulse upgrade is picked up automatically.
 - Build via `pharos impulse build --input topic.json --out ./dist/video ...` (all flags pass through verbatim to the active Impulse version).
@@ -344,7 +296,7 @@ Reports may embed generated illustrations (for example from Nano Banana or anoth
 
 - external `<script src>`, `<link href="http…">` or CSS `@import url(http…)`;
 - network calls (`fetch(`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `sendBeacon`);
-- `<iframe>`, `<object>`, `<embed>`, `<base>` or `<meta http-equiv="refresh">`;
+- `<iframe>`, `<object>`, `<embed>`, `<base>`, `<meta http-equiv="refresh">`, or declarative `<figure data-pharos-motion>` / `data-pharos-mo` slideshows;
 - `document.cookie`, `window.top` or `parent.document`;
 - more than 1.5 MB, or plain Markdown instead of HTML;
 - malformed `<figure data-pharos-diagram="...">` or `<figure data-pharos-chart="...">` JSON, unknown types, broken node/actor/table/lane/item references, invalid calendar dates, invalid screen image URLs, or diagram/chart limit violations.

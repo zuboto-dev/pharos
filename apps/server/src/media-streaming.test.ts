@@ -274,9 +274,6 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
     </video>
     <figcaption>Recorded clip with captions</figcaption>
   </figure>
-  <figure data-pharos-motion="brief">
-    <script type="application/json">${JSON.stringify(motionSpec)}</script>
-  </figure>
   <svg width="16" height="16"><title>Trailing SVG title</title></svg>
   <img src="/api/files/file_a_svg/content" alt="Active svg must not be signed" />
   <video src="/api/files/file_b_secret/content"></video>
@@ -314,7 +311,6 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
 
     const html = await repRes.text();
     expect(html).toContain(`media-src 'self' ${baseUrl} data: blob:;`);
-    expect(html).toContain('data-pharos-motion-compiled="1"');
     expect(html).toContain('crossorigin="anonymous"');
     // Custom script strings containing </video> or <video><track> (even nested inside <video>) must stay valid JS
     expect(html).toContain(`const CUSTOM_TEMPLATE = "<video controls><track src='/captions.vtt'></video>";`);
@@ -389,17 +385,27 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
     expect(directAuth.status).toBe(200);
     expect(directAuth.headers.get('access-control-allow-origin')).toBeNull();
 
-    // Malformed declarative motion brief is rejected fail-fast on publish
+    // Declarative motion slideshows (both valid and malformed, plus pre-compiled shells) are strictly rejected on publish
     expect(() =>
       store.publishDocument({
         projectId: 'prj_a',
         folder: 'Videos',
-        title: 'Bad Motion',
-        summary: 'Invalid motion brief test.',
-        takeaway: 'Invalid motion spec should fail fast.',
-        html: '<main class="page pharos-editorial"><h1>Bad</h1><figure data-pharos-motion="brief">{"scenes":[]}</figure></main>',
+        title: 'Blocked Slideshow',
+        summary: 'Declarative motion slideshow must be rejected.',
+        takeaway: 'Slideshow fallback is disabled on publish.',
+        html: `<main class="page pharos-editorial"><h1>Slideshow</h1><figure data-pharos-motion="brief"><script type="application/json">${JSON.stringify(motionSpec)}</script></figure></main>`,
       }),
-    ).toThrow(/Invalid declarative motion brief/i);
+    ).toThrow(/Declarative slideshow blocks.*disabled/i);
+    expect(() =>
+      store.publishDocument({
+        projectId: 'prj_a',
+        folder: 'Videos',
+        title: 'Blocked Precompiled Slideshow',
+        summary: 'Precompiled motion shell must be rejected.',
+        takeaway: 'Precompiled motion shells are disabled on publish.',
+        html: '<main class="page pharos-editorial"><h1>Shell</h1><div data-pharos-mo="1"></div></main>',
+      }),
+    ).toThrow(/Declarative slideshow blocks.*disabled/i);
   });
 
   it('auto-links, signs, and streams Impulse pharos_embed.json narration audio, assets, and poster with 0 quality warnings', async () => {
@@ -637,7 +643,7 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
     });
     expect(narrativeGateChecklist.videoSuggestion?.recommended).toBe(true);
 
-    // 4. Republishing with a declarative Motion Brief fallback also clears videoSuggestion cleanly
+    // 4. Attempting to substitute a declarative Motion Brief slideshow over MCP is strictly rejected
     const withMotionFallback = longHtml.replace(
       '<section class="sec" data-section="Regional failover behavior">',
       `<section class="sec" data-section="Motion walkthrough"><figure data-pharos-motion="walkthrough"><script type="application/json">${JSON.stringify({
@@ -648,18 +654,38 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
         ],
       })}</script></figure></section><section class="sec" data-section="Regional failover behavior">`,
     );
-    const motionRes = await callPublish(6, {
-      projectId: 'prj_long',
-      id: 'doc_long_motion_fallback',
-      title: 'Reliability With Motion Fallback',
-      topic: 'Reliability',
-      kind: 'report',
-      summary: 'Long reliability brief using declarative motion fallback.',
-      takeaway: 'Regional failover and queue limits cut incidents in half while one cache edge case remains.',
-      html: withMotionFallback,
+    const rejectedRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: sessionHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'publish_document',
+          arguments: {
+            projectId: 'prj_long',
+            id: 'doc_long_motion_fallback',
+            title: 'Reliability With Motion Fallback',
+            topic: 'Reliability',
+            kind: 'report',
+            summary: 'Long reliability brief attempting declarative slideshow fallback.',
+            takeaway: 'Regional failover and queue limits cut incidents in half while one cache edge case remains.',
+            html: withMotionFallback,
+          },
+        },
+      }),
     });
-    expect(motionRes.qualityWarnings).toEqual([]);
-    expect(motionRes.videoSuggestion).toBeUndefined();
+    expect(rejectedRes.status).toBe(200);
+    const rejectedText = await rejectedRes.text();
+    const rejectedDataLine = rejectedText.split('\n').find((l) => l.startsWith('data:'));
+    const rejectedRpc = JSON.parse(
+      rejectedDataLine ? rejectedDataLine.slice(5).trim() : rejectedText,
+    ) as {
+      result?: { isError?: boolean; content: Array<{ text: string }> };
+    };
+    expect(rejectedRpc.result?.isError).toBe(true);
+    expect(rejectedRpc.result?.content[0]?.text).toMatch(/Declarative slideshow blocks.*disabled/i);
   });
 
   it('mints short-lived, single-use, PUT-only signed uploadUrls on authenticated HTTP MCP attach_file and enforces strict revocation & isolation', async () => {

@@ -29,8 +29,10 @@ export {
 } from './render.js';
 export {
   compileReportMotions,
+  DISALLOWED_MOTION_SLIDESHOW_ERROR,
   extractDeclarativeMotionFileIds,
   hasDeclarativeMotions,
+  hasLiveMotionSlideshowMarkup,
   stripDeclarativeMotionPayloads,
   validateReportMotions,
   type MotionValidationResult,

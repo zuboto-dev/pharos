@@ -18,7 +18,9 @@ import {
 import { parseHtmlOpenTagAttrs } from './declarative-html.js';
 import {
   compileReportMotions,
+  DISALLOWED_MOTION_SLIDESHOW_ERROR,
   hasDeclarativeMotions,
+  hasLiveMotionSlideshowMarkup,
   stripDeclarativeMotionPayloads,
 } from './motion/html.js';
 import {
@@ -184,6 +186,10 @@ export function validateVisualReportHtml(html: string): HtmlValidationResult {
     if (rule.re.test(trimmed)) {
       errors.push(rule.reason);
     }
+  }
+
+  if (hasLiveMotionSlideshowMarkup(trimmed)) {
+    errors.push(DISALLOWED_MOTION_SLIDESHOW_ERROR);
   }
 
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
@@ -1093,7 +1099,7 @@ export function buildReportLintHints(
     const low = w.toLowerCase();
     if (low.includes('no visual element')) {
       hints.push(
-        'Add a .kpis strip (<div class="kpis"><div class="kpi">...</div></div>), a declarative <figure data-pharos-diagram="flow"> / <figure data-pharos-chart="..."> / <figure data-pharos-motion="brief"> block, a <figure class="video-brief"> video embed, or a structured <table>.',
+        'Add a .kpis strip (<div class="kpis"><div class="kpi">...</div></div>), a declarative <figure data-pharos-diagram="flow"> / <figure data-pharos-chart="..."> block, an Impulse narrated video, a <figure class="video-brief"> video embed, or a structured <table>.',
       );
     } else if (low.includes('words appear before the first visual')) {
       hints.push(
@@ -1327,14 +1333,6 @@ export function evaluateReportVideoSuggestion(
         hasVideoOrMotion = true;
         break;
       }
-      if (attr.name === 'data-pharos-mo' && val === '1') {
-        hasVideoOrMotion = true;
-        break;
-      }
-      if (t.name === 'figure' && attr.name === 'data-pharos-motion') {
-        hasVideoOrMotion = true;
-        break;
-      }
       if (attr.name === 'id' && val) {
         const lowerId = val.toLowerCase();
         if (lowerId.endsWith('_wrap') && lowerId.length > 5) {
@@ -1380,8 +1378,8 @@ export function evaluateReportVideoSuggestion(
     sectionCount > 0 ? `${wordCount} words across ${sectionCount} sections` : `${wordCount} words`;
 
   const guidance = meta?.stagedHtmlUploadSupported
-    ? 'If the impulse-pharos-video skill is installed or `pharos impulse status` resolves a local installation (source != "npx"), generate a concise narrated Impulse walkthrough grounded in this report\'s verified findings, register narration.mp3 and a 16:9 poster via attach_file and HTTP PUT their bytes directly to each returned uploadUrl (signed on authenticated hosts), merge the player locally into your report file with `pharos impulse embed --dir <out> --into report.template.html --out report.html --audio-file-id <audioId> --poster-file-id <posterId>` (prints compact { outPath, byteLength, sha256 } without dumping the 250 KB bundle into chat), then publish the assembled file via staged HTML upload: call publish_document with { projectId, id, prepareHtmlUpload: { byteLength, sha256 } }, HTTP PUT report.html to the returned htmlUploadUrl, and finalize with publish_document using htmlUploadId instead of inline html. If no local Impulse installation is available, embed a declarative <figure data-pharos-motion="walkthrough"> kinetic brief instead.'
-    : 'If the impulse-pharos-video skill is installed or `pharos impulse status` resolves a local installation (source != "npx"), generate a concise narrated Impulse walkthrough grounded in this report\'s verified findings, attach narration.mp3 and a 16:9 poster via attach_file, merge the player locally with `pharos impulse embed --dir <out> --into report.template.html --out report.html --audio-file-id <audioId> --poster-file-id <posterId>`, and re-call publish_document with the same id (or embed a declarative <figure data-pharos-motion="walkthrough"> kinetic brief when publishing inline over stdio or when no local Impulse installation is available).';
+    ? 'If the impulse-pharos-video skill is installed or `pharos impulse status` resolves a local installation (source != "npx"), generate a concise narrated Impulse walkthrough grounded in this report\'s verified findings, register narration.mp3 and a 16:9 poster via attach_file and HTTP PUT their bytes directly to each returned uploadUrl (signed on authenticated hosts), merge the player locally into your report file with `pharos impulse embed --dir <out> --into report.template.html --out report.html --audio-file-id <audioId> --poster-file-id <posterId>` (prints compact { outPath, byteLength, sha256 } without dumping the 250 KB bundle into chat), then publish the assembled file via staged HTML upload: call publish_document with { projectId, id, prepareHtmlUpload: { byteLength, sha256 } }, HTTP PUT report.html to the returned htmlUploadUrl, and finalize with publish_document using htmlUploadId instead of inline html. Never substitute a declarative <figure data-pharos-motion> slideshow (slideshows are disabled and rejected on publish); if no local Impulse installation is available, attach a rendered <video> clip or keep static diagrams and charts.'
+    : 'If the impulse-pharos-video skill is installed or `pharos impulse status` resolves a local installation (source != "npx"), generate a concise narrated Impulse walkthrough grounded in this report\'s verified findings, attach narration.mp3 and a 16:9 poster via attach_file, merge the player locally with `pharos impulse embed --dir <out> --into report.template.html --out report.html --audio-file-id <audioId> --poster-file-id <posterId>`, and re-call publish_document with the same id. Never substitute a declarative <figure data-pharos-motion> slideshow (slideshows are disabled and rejected on publish); if no local Impulse installation is available, attach a rendered <video> clip or keep static diagrams and charts.';
 
   return {
     recommended: true,

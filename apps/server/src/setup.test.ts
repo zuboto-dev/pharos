@@ -1711,7 +1711,44 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
-    const priorPharosFirstSkillMd = currentSkillMd
+    const priorNoSlideshowSkillMd = currentSkillMd
+      .replace(
+        'If the report is long or multi-section (**`>= 700` words**, or **`>= 4` substantive sections and `>= 450` words**, excluding map boards and short interactive fill-in checklists), proactively load the `impulse-pharos-video` skill (see §8) and embed a 45–90s narrated Impulse explainer video near the top (never substitute a declarative `<figure data-pharos-motion>` slideshow — slideshows are disabled and rejected on publish).',
+        'If the report is long or multi-section (**`>= 700` words**, or **`>= 4` substantive sections and `>= 450` words**, excluding map boards and short interactive fill-in checklists), proactively load the `impulse-pharos-video` skill (see §8 Tier C) and embed a 45–90s narrated Impulse explainer video near the top (falling back to `<figure data-pharos-motion="walkthrough">` if Impulse is unavailable).',
+      )
+      .replace(
+        '- **Supported chart types (`data-pharos-chart`):** `waterfall`, `sankey`, `quadrant`, `swimlane`, `plan-bars`, `dumbbell` (full JSON reference in `references/VISUAL-REPORT-STYLE-GUIDE.md` §11a–§11b).\n- **Two valid payload forms:**',
+        '- **Supported chart types (`data-pharos-chart`):** `waterfall`, `sankey`, `quadrant`, `swimlane`, `plan-bars`, `dumbbell` (full JSON reference in `references/VISUAL-REPORT-STYLE-GUIDE.md` §11a–§11b).\n- **Supported motion presets (`data-pharos-motion`):** `brief`, `walkthrough`, `compare` (timed multi-scene kinetic player with optional synchronized narration audio and poster thumbnail; §11c).\n- **Two valid payload forms:**',
+      )
+      .replace(
+        /## 8\. "Video Brief" Recipe \(Impulse Narrated Video & Rendered Clips\)[\s\S]*?(?=\n\n## 9\. Non-Negotiable Quality Rules)/,
+        [
+          '## 8. "Video & Motion Brief" Recipe (Kinetic + Rendered + Impulse)',
+          '',
+          'When a report explains a multi-step flow, before/after contrast, walkthrough, or complex domain better in motion than in static text, choose the right tier (copy-ready template: `examples/08-motion-and-video-brief.html`, full spec in `references/VISUAL-REPORT-STYLE-GUIDE.md` §11c):',
+          '',
+          '1. **Tier A · Declarative Kinetic Motion Brief (`<figure data-pharos-motion="brief|walkthrough|compare">`) — Zero CSS, Zero JS, Fast:**',
+          '   - Ideal for any model (no FFmpeg or Chrome needed). Emit 2–10 timed scenes with `label`, `headline`, optional `body`, `metrics`, `steps`, `compare`, `caption`, `imageFileId`, `fileId`, plus top-level optional `audioFileId` (synchronized narration track) and `posterFileId` (Library card thumbnail).',
+          '   - Pharos validates the JSON fail-fast on `publish_document`, compiles a dark-mode-aware Swiss kinetic player (`Play/Pause`, `Prev/Next`, `Restart`, chapter scrubber, keyboard shortcuts, `prefers-reduced-motion` support), auto-links referenced file IDs, and renders Scene 1 cleanly as a Library thumbnail.',
+          '2. **Tier B · Rendered Video Brief (`<figure class="video-brief">`) — MP4/WebM + Poster + WebVTT Subtitles:**',
+          '   - Register the clip (`fileType: "video"`), optional poster frame (`fileType: "image"`), and optional `.vtt` caption file (`mimeType: "text/vtt"`) via `attach_file`, then stream binary bytes via `HTTP PUT` directly to the returned `uploadUrl` (up to 100 MB, HTTP 206 range streaming; signed on authenticated HTTP hosts so no `PHAROS_AUTH_TOKEN` is needed in bash).',
+          '   - Embed `<figure class="video-brief">` (add `ratio-4x3` or `ratio-9x16` if non-16:9) with `<video controls playsinline preload="metadata" poster="/api/files/<posterId>/content">`, `<source src="/api/files/<videoId>/content" type="video/mp4" />`, optional `<track kind="subtitles" srclang="en" label="English" src="/api/files/<vttId>/content" default />`, and clickable `<div class="video-chapters"><button type="button" data-seek="0">...</button></div>`.',
+          '   - Pharos automatically signs same-project media/image/VTT URLs inside sandboxed reports (without relaxing `sandbox="allow-scripts"`), enables CORS for `.vtt` tracks, auto-links embedded files into `sourceFileIds`, and displays the video poster thumbnail in Library.',
+          '3. **Tier C · Narrated 60fps Interactive Explainer (Impulse — version-following, auto-triggered on long reports):**',
+          '   - **Automatic trigger rule:** Whenever you author a **long or multi-section report** (**`>= 700` words**, or **`>= 4` substantive sections and `>= 450` words** — e.g. deep research, roadmap, architecture/security audit, legal/compliance pack, or multi-milestone brief; excluding map boards and short interactive fill-in checklists), **or** whenever the owner asks for a video walkthrough, check whether the live `impulse-pharos-video` skill is installed (kept live-linked via `pharos impulse sync-skill`) or run `pharos impulse status` and confirm it resolves a **local installation** (`source` is `flag`, `env`, `workspace`, `node_modules`, or `path` — **not** `npx`, which would download a package on demand; only run `pharos impulse formats` after confirming a local install). (`publish_document` also returns `videoSuggestion.recommended: true` if a long report ships without a walkthrough.)',
+          '   - **Graceful fallback:** If no local Impulse installation is available (for example `pharos impulse status` reports `source: "npx"`) or Chrome/TTS is unavailable in your environment, embed a Tier A declarative `<figure data-pharos-motion="walkthrough">` kinetic brief summarizing the core conclusions instead so the report still scans in under 30 seconds.',
+          '   - Build through `pharos impulse build ...` (transparently forwards all flags to your active Impulse checkout, installed package, or `npx impulse-video` so new Impulse releases work automatically). Use `--vibe editorial` for formal briefs, or `--vibe punchy` / `--vibe doomscroll` when the owner requests social/edutainment energy.',
+          '   - Register and upload `narration.mp3` (plus a crisp 16:9 poster frame and any `media-spotlight` images) via `attach_file` + `HTTP PUT` directly to each returned `uploadUrl` (no shell token required on authenticated HTTP hosts). When **embedding into an existing multi-section report**, write your clean report template locally (e.g. `report.template.html`), run `pharos impulse embed --dir <out> --into report.template.html --out report.html --poster-file-id <posterId> --audio-file-id <audioId> --asset-file-id hero_ui=<imgId>` (merges `css`, `sectionHtml`, and `script` deterministically, validates locally, and prints only compact `{ outPath, byteLength, sha256 }` so you never pull the ~250 KB player bundle into chat), then on HTTP MCP servers publish via **staged HTML upload** instead of inline `html` or falling back to a rendered MP4: (a) call `publish_document` with `{ projectId, id?, prepareHtmlUpload: { byteLength, sha256 } }`, (b) run `curl --fail-with-body -sS -X PUT -H "Content-Type: text/html; charset=utf-8" --data-binary @report.html "<htmlUploadUrl>"`, and (c) finalize with `publish_document` passing full report metadata and `htmlUploadId` instead of `html` (over stdio MCP, pass inline `html` directly or use `<figure data-pharos-motion="walkthrough">`). (Pass `--title "..."` only when generating a standalone video-only brief.) Pharos automatically auto-links embedded narration/assets into `sourceFileIds`, authenticates `/api/files/<id>/content` inside sandboxed reports, skins the player in its fixed `42px` icon-first Swiss rail + floating Settings & Speed dropdown, tracks `data-pharos-impulse-hash` in revision diffs, and shows the poster thumbnail + `Video` badge in Library.',
+        ].join('\n'),
+      )
+      .replace(
+        'For long reports (`>= 700` words, or `>= 4` sections and `>= 450` words; excluding map boards and short interactive fill-in checklists), embed a narrated `impulse-pharos-video` walkthrough near the top (never substitute a `<figure data-pharos-motion>` slideshow — slideshows are rejected on publish).',
+        'For long reports (`>= 700` words, or `>= 4` sections and `>= 450` words; excluding map boards and short interactive fill-in checklists), embed a narrated `impulse-pharos-video` walkthrough near the top (or `<figure data-pharos-motion="walkthrough">` if Impulse is unavailable).',
+      );
+    expect(createHash('sha256').update(priorNoSlideshowSkillMd, 'utf8').digest('hex')).toBe(
+      '8d8361ce98e926edfef01a0b695c8e78a68c73649fd4a2bd89761def4270ad11',
+    );
+    const priorPharosFirstSkillMd = priorNoSlideshowSkillMd
       .replace(
         '## 0. Proactive Session Rhythm & Pharos-First Delivery (Once Connected)',
         '## 0. Proactive Session Rhythm (Once Connected)',
@@ -1864,7 +1901,77 @@ describe('runSetupCommand', () => {
       join(skillDir, 'references', 'VISUAL-REPORT-STYLE-GUIDE.md'),
       'utf8',
     ).replace(/\r\n/g, '\n');
-    const priorChecklistRuleStyleGuide = currentStyleGuide.replace(
+    const priorNoSlideshowStyleGuide = currentStyleGuide
+      .replace(
+        /## 11c\. Impulse narrated explainers & rendered video briefs \(\`\.video-brief\`\)[\s\S]*?(?=### Rendered video brief)/,
+        [
+          '## 11c. Declarative motion briefs (`<figure data-pharos-motion="...">`) & video briefs (`.video-brief`)',
+          '',
+          'Use a **Motion Brief** or **Video Brief** when timed sequencing, before/after contrast, or a recorded demo communicates faster than static charts. Full example to copy: `examples/08-motion-and-video-brief.html`.',
+          '',
+          '### Declarative kinetic motion brief (`<figure data-pharos-motion="brief|walkthrough|compare">`)',
+          '',
+          'Pharos validates the JSON strictly on `publish_document` and compiles it deterministically into a dark-mode-aware Swiss kinetic player (`Play/Pause`, `Prev/Next`, `Restart`, chapter jump buttons, progress rail, keyboard `Space`/`ArrowLeft`/`ArrowRight`, `prefers-reduced-motion` support, and optional synchronized `<audio>` narration).',
+          '',
+          '```html',
+          '<figure data-pharos-motion="brief">',
+          '  <script type="application/json">',
+          '    {',
+          '      "title": "Why Pharos replaces monolithic chat logs",',
+          '      "aspect": "16:9",',
+          '      "scenes": [',
+          '        {',
+          '          "label": "Problem",',
+          '          "headline": "Questions create questions until decisions vanish in chat",',
+          '          "durationSec": 5,',
+          '          "tone": "warn",',
+          '          "metrics": [',
+          '            { "value": "42", "label": "Messages per feature", "tone": "warn" },',
+          '            { "value": "0", "label": "Anchored decisions", "tone": "danger" }',
+          '          ]',
+          '        },',
+          '        {',
+          '          "label": "Shift",',
+          '          "headline": "Pharos separates live plans, visual briefs, and 1-click choices",',
+          '          "durationSec": 6,',
+          '          "tone": "accent",',
+          '          "compare": {',
+          '            "leftTitle": "Chat only",',
+          '            "leftItems": ["Buried links", "Re-reading walls of text"],',
+          '            "rightTitle": "With Pharos",',
+          '            "rightItems": ["Calm visual briefs", "Signed-off decisions"]',
+          '          }',
+          '        }',
+          '      ]',
+          '    }',
+          '  </script>',
+          '  <figcaption>FIG. 3 · 11-second kinetic recap · press Space or click any chapter</figcaption>',
+          '</figure>',
+          '```',
+          '',
+          '| Field | Required | Notes & limits |',
+          '| :---- | :------- | :------------- |',
+          '| `data-pharos-motion` | yes | `brief` \\| `walkthrough` \\| `compare` (`compare` requires at least one scene with `compare`) |',
+          '| `scenes` | yes | 2–10 scenes. Each scene requires `label` (≤ 44 chars) and `headline` (≤ 120 chars) |',
+          '| `title`, `subtitle`, `aspect`, `loop`, `autoplay` | optional | `aspect`: `16:9` (default) \\| `4:3` \\| `16:10`. `autoplay` is automatically suppressed under `prefers-reduced-motion: reduce` |',
+          '| `audioFileId`, `posterFileId` | optional | Pharos file IDs in the same project; auto-linked into `sourceFileIds` and signed securely inside sandboxed reports |',
+          '| Scene fields | optional | `durationSec` (2–30, default 5), `tone` (`neutral`\\|`accent`\\|`warn`\\|`danger`\\|`ok`), `kind` (`statement`\\|`metrics`\\|`steps`\\|`compare`\\|`quote`), `body`, `metrics` (≤ 4), `steps` (≤ 5), `compare` (≤ 5 items/side), `caption`, `imageFileId`, `imageAlt`, `fileId`, `fileLabel` |',
+          '',
+          '',
+        ].join('\n'),
+      )
+      .replace(
+        '- **When to invoke automatically:** Whenever a narrative report reaches **`>= 700` words** or **`>= 4` substantive sections with `>= 450` words** (excluding `board` kinds and short interactive `data-field` checklists under 700 words), load `impulse-pharos-video` or run `pharos impulse status` and verify it resolves a **local installation** (`source` is `flag`, `env`, `workspace`, `node_modules`, or `path` — **not** `npx`). Build and embed a 45–90s narrated walkthrough of the report\'s core conclusions right at the top; if no local install or Chrome/TTS is available, attach a rendered `<video>` clip or keep crisp static diagrams/charts — **never** emit `<figure data-pharos-motion>` slideshows (rejected on publish). (`publish_document` also surfaces a non-blocking `videoSuggestion` payload when a long report is published without a real video or Impulse walkthrough.)',
+        '- **When to invoke automatically:** Whenever a narrative report reaches **`>= 700` words** or **`>= 4` substantive sections with `>= 450` words** (excluding `board` kinds and short interactive `data-field` checklists under 700 words), check whether `impulse-pharos-video` is installed or run `pharos impulse status` and verify it resolves a **local installation** (`source` is `flag`, `env`, `workspace`, `node_modules`, or `path` — **not** `npx`). If available locally, load `impulse-pharos-video` and embed a 45–90s narrated walkthrough of the report\'s core conclusions right at the top; if `status` falls back to `npx` (no local install) or Chrome/TTS is unavailable, embed a declarative `<figure data-pharos-motion="walkthrough">` kinetic brief instead without triggering an unexpected package download. (`publish_document` also surfaces a non-blocking `videoSuggestion` payload when a long report is published without a walkthrough.)',
+      )
+      .replace(
+        '- `<iframe>`, `<object>`, `<embed>`, `<base>`, `<meta http-equiv="refresh">`, or declarative `<figure data-pharos-motion>` / `data-pharos-mo` slideshows;',
+        '- `<iframe>`, `<object>`, `<embed>`, `<base>` or `<meta http-equiv="refresh">`;',
+      );
+    expect(createHash('sha256').update(priorNoSlideshowStyleGuide, 'utf8').digest('hex')).toBe(
+      '99ab45e8d790f71d4c117d4283929256afccc5e02bda79574236447bc25d8fb7',
+    );
+    const priorChecklistRuleStyleGuide = priorNoSlideshowStyleGuide.replace(
       '(excluding `board` kinds and short interactive `data-field` checklists under 700 words), check whether `impulse-pharos-video` is installed',
       '(excluding `checklist` and `board` kinds), check whether `impulse-pharos-video` is installed',
     );
@@ -1912,7 +2019,19 @@ describe('runSetupCommand', () => {
       join(skillDir, 'references', 'WRITING-CRAFT.md'),
       'utf8',
     ).replace(/\r\n/g, '\n');
-    const priorChecklistRuleWritingCraft = currentWritingCraft.replace(
+    const priorNoSlideshowWritingCraft = currentWritingCraft
+      .replace(
+        '(never substitute a declarative `<figure data-pharos-motion>` slideshow — slideshows are disabled and rejected on publish).',
+        '(fall back to `<figure data-pharos-motion="walkthrough">` if Impulse is unavailable).',
+      )
+      .replace(
+        '(never a `<figure data-pharos-motion>` slideshow, which is rejected on publish)',
+        '(or `<figure data-pharos-motion="walkthrough">` if Impulse isn\'t installed)',
+      );
+    expect(createHash('sha256').update(priorNoSlideshowWritingCraft, 'utf8').digest('hex')).toBe(
+      'b49d6e54819a45abac110ced7b327abc89fbf7115cd873396f35482f4fb5fcef',
+    );
+    const priorChecklistRuleWritingCraft = priorNoSlideshowWritingCraft.replace(
       '(excluding map boards and short interactive fill-in checklists), proactively load the `impulse-pharos-video` skill',
       '(excluding checklists and map boards), proactively load the `impulse-pharos-video` skill',
     );
@@ -1980,7 +2099,7 @@ describe('runSetupCommand', () => {
       skillSourceDir: skillDir,
     });
     expect(readFileSync(join(preVideoSkillDir, 'SKILL.md'), 'utf8')).toContain(
-      '## 8. "Video & Motion Brief" Recipe',
+      '## 8. "Video Brief" Recipe',
     );
 
     // Uninstall removes upgraded skill and clean plugin dir completely; reinstall succeeds cleanly

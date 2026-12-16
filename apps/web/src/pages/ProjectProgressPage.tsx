@@ -111,7 +111,9 @@ export function ProjectProgressPage() {
     decisions.length === 0 &&
     !hasRecordedDeployments &&
     view !== 'deployments' &&
-    !data.projects.some((p) => p.parentProjectId === project.id && p.id !== project.id);
+    !data.projects.some(
+      (p) => p.parentProjectId === project.id && p.id !== project.id && !p.archivedAt,
+    );
 
   // What changed since the last visit stays marked for the whole visit: the last-viewed
   // time is only saved when the owner leaves the page.

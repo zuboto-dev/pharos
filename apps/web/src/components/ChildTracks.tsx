@@ -15,7 +15,7 @@ import { SampleMark } from './ProjectMarks';
 export function ChildTracks({ projectId }: { projectId: string }) {
   const { data, today } = useWorkspace();
   const children = data.projects.filter(
-    (p) => p.parentProjectId === projectId && p.id !== projectId,
+    (p) => p.parentProjectId === projectId && p.id !== projectId && !p.archivedAt,
   );
   if (children.length === 0) return null;
 

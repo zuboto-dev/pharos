@@ -367,6 +367,44 @@ describe('Sub-projects of a parent project', () => {
     renderApp(grouped(), '/projects/prj_web');
     expect(screen.queryByRole('region', { name: 'Sub-projects of this project' })).toBeNull();
   });
+
+  it('hides archived sub-projects from the parent Roadmap view and restores them when unarchived', () => {
+    const data = grouped();
+    data.projects = data.projects.map((p) =>
+      p.id === 'prj_srv' ? { ...p, archivedAt: '2026-12-10T09:00:00.000Z' } : p,
+    );
+    const { unmount } = renderApp(data, '/projects/prj_prod');
+    const tracks = screen.getByRole('region', { name: 'Sub-projects of this project' });
+    expect(tracks.querySelector('[data-child-track="prj_web"]')).toBeTruthy();
+    expect(tracks.querySelector('[data-child-track="prj_srv"]')).toBeNull();
+    expect(tracks.textContent).toContain('Sub-projects 1');
+    unmount();
+
+    // When every sub-project is archived, the sub-projects panel disappears and an otherwise empty
+    // parent Roadmap shows the quiet empty state instead of an empty map.
+    const allArchived = grouped();
+    allArchived.projects = allArchived.projects.map((p) =>
+      p.parentProjectId === 'prj_prod'
+        ? { ...p, archivedAt: '2026-12-10T09:00:00.000Z' }
+        : p,
+    );
+    allArchived.stages = allArchived.stages.filter((s) => s.projectId !== 'prj_prod');
+    allArchived.items = allArchived.items.filter((i) => i.projectId !== 'prj_prod');
+    allArchived.decisions = allArchived.decisions.filter((d) => d.projectId !== 'prj_prod');
+    render(
+      <WorkspaceProvider initialData={allArchived}>
+        <MemoryRouter initialEntries={['/projects/prj_prod']}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path="/projects/:projectId" element={<ProjectProgressPage />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </WorkspaceProvider>,
+    );
+    expect(screen.queryByRole('region', { name: 'Sub-projects of this project' })).toBeNull();
+    expect(document.querySelector('[data-project-empty]')).toBeTruthy();
+  });
 });
 
 describe('Portfolio cutoff link, example mark and project key', () => {

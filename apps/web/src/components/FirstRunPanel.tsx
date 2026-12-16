@@ -673,7 +673,7 @@ export function FirstRunPanel({ revisit = false }: { revisit?: boolean }) {
                 Watch 21s example usage
               </div>
               <div className="mt-0.5 text-small" style={{ color: 'var(--mute)' }}>
-                Prompt → Plan → Visual brief → 1-click decision
+                Overview + Builders, Researchers &amp; Founders walkthroughs
               </div>
             </div>
           </button>

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import type { WorkspaceData } from '@pharos/schema';
 import { AppShell } from './components/AppShell';
+import { WALKTHROUGH_LIBRARY } from './components/ExampleVideoModal';
 import {
   AGENT_TABS,
   FIRST_PROJECT_PROMPT,
@@ -244,6 +245,93 @@ describe('First-time onboarding alignment with pnpm pharos setup', () => {
         'portfolio',
       );
     });
+  });
+
+  it('switches between all 4 role walkthroughs in ExampleVideoModal, syncs chapters, traps Tab, and restores focus on Escape', () => {
+    expect(WALKTHROUGH_LIBRARY.map((e) => e.id)).toEqual([
+      'overview',
+      'builders',
+      'researchers',
+      'founders',
+    ]);
+
+    renderOnboarding(INITIAL_WORKSPACE, undefined, ['/guides']);
+    const lib = document.querySelector('[data-walkthrough-library]') as HTMLElement;
+    expect(lib).toBeTruthy();
+
+    // Launch Researchers directly from the Guides walkthrough card (focus starts on trigger)
+    const triggerBtn = within(lib).getByRole('button', { name: /Researchers/ });
+    triggerBtn.focus();
+    fireEvent.click(triggerBtn);
+
+    const dialog = screen.getByRole('dialog', { name: 'Pharos example usage walkthrough' });
+    expect(dialog.getAttribute('data-active-walkthrough')).toBe('researchers');
+    const closeBtn = within(dialog).getByRole('button', { name: 'Close walkthrough video' });
+    expect(document.activeElement).toBe(closeBtn);
+    expect(dialog.querySelector('[data-walkthrough-role="researchers"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(dialog.querySelector('[data-walkthrough-role="overview"]')?.getAttribute('aria-pressed')).toBe('false');
+
+    const firstVideo = dialog.querySelector('video') as HTMLVideoElement;
+    expect(firstVideo.getAttribute('src')).toBe('/walkthrough-researchers.mp4');
+    expect(firstVideo.getAttribute('poster')).toBe('/walkthrough-researchers-poster.webp');
+    expect(firstVideo.getAttribute('aria-label')).toBe('Researchers · 21s walkthrough');
+    const playSpy = vi.spyOn(firstVideo, 'play').mockResolvedValue(undefined);
+    const ch2Btn = within(dialog).getByRole('button', { name: /2\. Chart \/ Table \/ Sources/ });
+    expect(ch2Btn).toBeTruthy();
+
+    // Clicking chapter 2 seeks video to 7s and invokes play()
+    fireEvent.click(ch2Btn);
+    expect(firstVideo.currentTime).toBe(7);
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(ch2Btn.getAttribute('aria-pressed')).toBe('true');
+
+    // Playback advancing past 14s activates chapter 3 (`aria-pressed="true"`)
+    Object.defineProperty(firstVideo, 'currentTime', { value: 15, writable: true, configurable: true });
+    fireEvent.timeUpdate(firstVideo);
+    expect(dialog.querySelector('[data-video-chapter="terms"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(dialog.querySelector('[data-video-chapter="sources"]')?.getAttribute('aria-pressed')).toBe('false');
+
+    // Switch to Builders inside the modal — replaces <video> node, resets chapter to 0, updates aria-pressed
+    fireEvent.click(dialog.querySelector('[data-walkthrough-role="builders"]')!);
+    expect(dialog.getAttribute('data-active-walkthrough')).toBe('builders');
+    expect(dialog.querySelector('[data-walkthrough-role="builders"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(dialog.querySelector('[data-walkthrough-role="researchers"]')?.getAttribute('aria-pressed')).toBe('false');
+    const buildersVideo = dialog.querySelector('video') as HTMLVideoElement;
+    expect(buildersVideo).not.toBe(firstVideo);
+    expect(buildersVideo.getAttribute('src')).toBe('/walkthrough-builders.mp4');
+    expect(buildersVideo.getAttribute('poster')).toBe('/walkthrough-builders-poster.webp');
+    expect(dialog.querySelector('[data-video-chapter="review"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(within(dialog).getByRole('button', { name: /3\. CLI visual check/ })).toBeTruthy();
+
+    // Switch to Founders & Consultants, then back to Overview
+    fireEvent.click(dialog.querySelector('[data-walkthrough-role="founders"]')!);
+    expect(dialog.getAttribute('data-active-walkthrough')).toBe('founders');
+    const foundersVideo = dialog.querySelector('video') as HTMLVideoElement;
+    expect(foundersVideo).not.toBe(buildersVideo);
+    expect(foundersVideo.getAttribute('src')).toBe('/walkthrough-founders.mp4');
+    expect(foundersVideo.getAttribute('poster')).toBe('/walkthrough-founders-poster.webp');
+    expect(within(dialog).getByRole('button', { name: /2\. Decision Audit brief/ })).toBeTruthy();
+
+    fireEvent.click(dialog.querySelector('[data-walkthrough-role="overview"]')!);
+    expect(dialog.getAttribute('data-active-walkthrough')).toBe('overview');
+    const overviewVideo = dialog.querySelector('video') as HTMLVideoElement;
+    expect(overviewVideo).not.toBe(foundersVideo);
+    expect(overviewVideo.getAttribute('src')).toBe('/onboarding-walkthrough.mp4');
+    expect(overviewVideo.getAttribute('poster')).toBe('/onboarding-walkthrough-poster.webp');
+    expect(dialog.querySelector('[data-video-chapter="kickoff"]')?.getAttribute('aria-pressed')).toBe('true');
+
+    // Tab wrapping stays trapped inside dialog (Shift+Tab on first wraps to last; Tab on last wraps to first)
+    const tourBtn = dialog.querySelector('[data-video-start-tour]') as HTMLElement;
+    closeBtn.focus();
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(tourBtn);
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(closeBtn);
+
+    // Escape closes the modal and restores focus back to the triggering Guides card
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(document.querySelector('[data-example-video-modal]')).toBeNull();
+    expect(document.activeElement).toBe(triggerBtn);
   });
 
   it('links directly to the first live visual brief in FirstRunDone once a project and brief arrive', () => {

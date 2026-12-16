@@ -13,7 +13,11 @@ import {
   X,
 } from 'lucide-react';
 import { Link, useNavigate } from 'react-router';
-import { ExampleVideoModal } from '../components/ExampleVideoModal';
+import {
+  ExampleVideoModal,
+  WALKTHROUGH_LIBRARY,
+  type WalkthroughId,
+} from '../components/ExampleVideoModal';
 import { CopyBlock, FIRST_PROJECT_PROMPT } from '../components/FirstRunPanel';
 import {
   ProjectStatusLegend,
@@ -45,6 +49,12 @@ export function GuidesPage() {
   const { exampleProjectId, setSamplesHidden } = useWorkspace();
   const navigate = useNavigate();
   const [videoOpen, setVideoOpen] = useState(false);
+  const [videoRole, setVideoRole] = useState<WalkthroughId>('overview');
+
+  const openWalkthrough = (id: WalkthroughId) => {
+    setVideoRole(id);
+    setVideoOpen(true);
+  };
 
   return (
     <MorePage title="Guides">
@@ -118,8 +128,8 @@ export function GuidesPage() {
         />
         <MoreRow
           icon={<Play className="h-4 w-4" />}
-          label="Example usage walkthrough video"
-          value="21s clip: prompt → live Plan → visual brief → 1-click Inbox decision"
+          label="Example usage walkthrough videos"
+          value="4 calm 21s clips: Overview, Builders, Researchers, and Founders & Consultants"
           dataAttrs={{ 'data-guide': 'video' }}
           actions={
             <button
@@ -128,7 +138,7 @@ export function GuidesPage() {
               title="Watch 21s example usage"
               aria-label="Watch 21s example usage"
               className="ph-icon-btn ph-press"
-              onClick={() => setVideoOpen(true)}
+              onClick={() => openWalkthrough('overview')}
             >
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
@@ -175,6 +185,62 @@ export function GuidesPage() {
         )}
       </MoreSection>
 
+      <section aria-label="Example usage walkthrough library" className="space-y-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="ph-heading text-lead">Example usage walkthroughs</h2>
+          <span className="text-small" style={{ color: 'var(--mute)' }}>
+            21s silent clips · switch roles anytime inside the player
+          </span>
+        </div>
+        <div
+          className="grid grid-cols-1 gap-3 border-t pt-4 sm:grid-cols-2"
+          style={{ borderColor: 'var(--line)' }}
+          data-walkthrough-library=""
+        >
+          {WALKTHROUGH_LIBRARY.map((entry) => (
+            <button
+              key={entry.id}
+              type="button"
+              data-watch-role-video={entry.id}
+              onClick={() => openWalkthrough(entry.id)}
+              className="ph-panel ph-press group flex cursor-pointer items-center gap-3 p-3 text-left hover:border-[var(--ink)]"
+            >
+              <div
+                className="relative w-28 shrink-0 overflow-hidden rounded-ctl border"
+                style={{ borderColor: 'var(--line)', background: 'var(--ink)' }}
+              >
+                <img
+                  src={entry.poster}
+                  alt={`Preview of ${entry.role} 21-second walkthrough`}
+                  className="block aspect-video w-full object-cover opacity-90 transition-opacity duration-200 group-hover:opacity-100"
+                />
+                <span className="absolute inset-0 grid place-items-center" aria-hidden="true">
+                  <span
+                    className="grid h-7 w-7 place-items-center rounded-ctl"
+                    style={{ background: 'var(--ink)', color: 'var(--bg)' }}
+                  >
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                  </span>
+                </span>
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-body font-semibold" style={{ color: 'var(--ink)' }}>
+                    {entry.role}
+                  </span>
+                  <span className="tabular shrink-0 text-small" style={{ color: 'var(--faint)' }}>
+                    {entry.durationLabel}
+                  </span>
+                </div>
+                <div className="mt-0.5 line-clamp-2 text-small" style={{ color: 'var(--mute)' }}>
+                  {entry.subtitle}
+                </div>
+              </div>
+            </button>
+          ))}
+        </div>
+      </section>
+
       <section aria-label="What the marks mean" className="space-y-3">
         <h2 className="ph-heading text-lead">What the marks mean</h2>
         <div
@@ -197,6 +263,7 @@ export function GuidesPage() {
         open={videoOpen}
         onClose={() => setVideoOpen(false)}
         onStartTour={() => onboardingTour.start()}
+        initialWalkthroughId={videoRole}
       />
     </MorePage>
   );

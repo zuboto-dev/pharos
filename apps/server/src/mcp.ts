@@ -241,7 +241,7 @@ export function createPharosMcpServer(
   const server = new McpServer(
     {
       name: 'pharos-v2',
-      version: '0.3.0',
+      version: '0.4.0',
     },
     {
       instructions: PHAROS_MCP_INSTRUCTIONS,

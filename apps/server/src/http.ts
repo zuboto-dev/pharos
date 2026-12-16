@@ -151,7 +151,7 @@ export function readServerPackageVersion(): string {
   } catch {
     // Fall back when bundled without adjacent package.json
   }
-  return '0.3.0';
+  return '0.4.0';
 }
 
 export interface PharosServerOptions {

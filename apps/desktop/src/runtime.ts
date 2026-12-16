@@ -782,7 +782,7 @@ export function readDesktopPackageVersion(): string {
   } catch {
     // Fallback when packaged without adjacent package.json
   }
-  return '0.3.0';
+  return '0.4.0';
 }
 
 /**

@@ -42,7 +42,7 @@ Pharos ships an MCPB v0.3 manifest ([`mcpb/manifest.json`](../mcpb/manifest.json
 
 ### Download the `.mcpb` bundle (Recommended)
 
-Download `pharos-0.3.0.mcpb` directly from [GitHub Releases](https://github.com/zuboto-dev/pharos/releases), then jump straight to **Install into Claude Desktop** below.
+Download `pharos-0.4.0.mcpb` directly from [GitHub Releases](https://github.com/zuboto-dev/pharos/releases), then jump straight to **Install into Claude Desktop** below.
 
 ### Or build the `.mcpb` bundle from source
 
@@ -55,12 +55,12 @@ pnpm build:mcpb
 The build script stages a self-contained bundle under `dist/mcpb/stage/`, verifies that `server/mcp-stdio.js` launches cleanly in an isolated temporary directory and advertises all 7 MCP tools over stdio, and writes:
 
 ```text
-dist/mcpb/pharos-0.3.0.mcpb
+dist/mcpb/pharos-0.4.0.mcpb
 ```
 
 ### Install into Claude Desktop
 
-1. Double-click `dist/mcpb/pharos-0.3.0.mcpb` (or drag it into Claude Desktop under **Settings → Extensions**).
+1. Double-click `dist/mcpb/pharos-0.4.0.mcpb` (or drag it into Claude Desktop under **Settings → Extensions**).
 2. Review the 7 declared tools (`list_projects`, `project_snapshot`, `list_inbox`, `upsert_progress`, `publish_document`, `attach_file`, `ask_decision`) and click **Install**.
 3. _(Optional)_ In the extension settings, set **Pharos Workspace Directory** (`PHAROS_HOME`) if you keep your workspace outside the default `~/.pharos-v2` folder. Leave the default to share the same local database as `pnpm pharos`.
 

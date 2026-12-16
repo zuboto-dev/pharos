@@ -6,7 +6,7 @@
 [![Node.js](https://img.shields.io/badge/Node-22.13%2B%20%7C%2024%20%7C%2026%2B-111111?style=flat-square)](./package.json)
 [![Website](https://img.shields.io/badge/Website-pharos.zuboto.com-0047ff?style=flat-square)](https://pharos.zuboto.com)
 
-[Project Site](https://pharos.zuboto.com) · [Documentation](https://pharos.zuboto.com/docs) · [Download v0.3.0](https://github.com/zuboto-dev/pharos/releases/tag/v0.3.0) · [Desktop App](./docs/DESKTOP-APP.md) · [Claude Desktop Setup](./docs/CLAUDE-DESKTOP.md) · [Self-Hosting Guide](./docs/SELF-HOSTING.md) · [Architecture Seams](./docs/ARCHITECTURE-SEAMS.md) · [Reporter Skill](./skills/pharos-reporter/SKILL.md)
+[Project Site](https://pharos.zuboto.com) · [Documentation](https://pharos.zuboto.com/docs) · [Download v0.4.0](https://github.com/zuboto-dev/pharos/releases/tag/v0.4.0) · [Desktop App](./docs/DESKTOP-APP.md) · [Claude Desktop Setup](./docs/CLAUDE-DESKTOP.md) · [Self-Hosting Guide](./docs/SELF-HOSTING.md) · [Architecture Seams](./docs/ARCHITECTURE-SEAMS.md) · [Reporter Skill](./skills/pharos-reporter/SKILL.md)
 
 <p>
   <a href="https://pharos.zuboto.com">
@@ -20,7 +20,7 @@
 
 Pharos runs in one Node.js process backed by a single local SQLite database (`~/.pharos-v2/pharos.db`). AI agents publish progress, self-contained HTML/SVG visual reports, mapped source files, and structured decision cards through an exact **7-tool MCP surface** — so you can review every project in 30 seconds without walls of Markdown or chat clutter.
 
-> **Status:** `v0.3.0` — active daily-use open-source release (Apache-2.0). Prebuilt installers for macOS, Windows, Linux, and Claude Desktop `.mcpb` are available on [GitHub Releases (`v0.3.0`)](https://github.com/zuboto-dev/pharos/releases/tag/v0.3.0).
+> **Status:** `v0.4.0` — active daily-use open-source release (Apache-2.0). Prebuilt installers for macOS, Windows, Linux, and Claude Desktop `.mcpb` are available on [GitHub Releases (`v0.4.0`)](https://github.com/zuboto-dev/pharos/releases/tag/v0.4.0).
 
 ---
 
@@ -52,7 +52,7 @@ Track multi-phase projects (including 1-level subprojects), task dependencies, d
 
 ### 3. Zero-Slop Visual Reports, Declarative Diagram Kit & Chart Kit
 
-Agents publish self-contained HTML/CSS/SVG briefs served inside a strict Content-Security-Policy sandbox (`/reports/:docId`) with zero external network calls. Every report builds on the **Swiss Base Kit** (`.pharos-editorial`), an **8-type declarative Diagram Kit**, and a **6-type declarative Chart Kit**, checked by a deterministic plain-language anti-slop linter with a 2-round self-correction signal. Reports include scroll-following section outlines (`data-section`), fill-in checklists (`data-field`), click-to-zoom images, and in-place term explanations (`data-tip` / `data-explain`).
+Agents publish self-contained HTML/CSS/SVG briefs served inside a strict Content-Security-Policy sandbox (`/reports/:docId`) with zero external network calls. Every report builds on the **Swiss Base Kit** (`.pharos-editorial`), an **8-type declarative Diagram Kit**, and a **9-type declarative Chart Kit** (with built-in **Chart / Table / Sources** switcher and local `pharos check --strict` visual gate), checked by a deterministic plain-language anti-slop linter with a 2-round self-correction signal. Reports include scroll-following section outlines (`data-section`), fill-in checklists (`data-field`), click-to-zoom images, and in-place term explanations (`data-tip` / `data-explain`).
 
 ![Swiss editorial visual report for Studio Permit & Launch in light mode showing the Connected Strip, hairline KPI metrics, compiled declarative flow diagram, and right-side section outline](./docs/assets/03-visual-report-light.png)
 
@@ -68,7 +68,7 @@ Turn open questions into decision cards with options, trade-offs, a recommended 
 
 ### 1. Prebuilt Desktop App & Claude Desktop Extension (Zero Node.js Setup)
 
-Download the standalone native installer for your platform from [GitHub Releases (`v0.3.0`)](https://github.com/zuboto-dev/pharos/releases/tag/v0.3.0) — macOS (`.dmg` / `.zip` for Apple Silicon and Intel), Windows (`.exe`), Linux (`.AppImage` for `x86_64` and `arm64`), and the one-click Claude Desktop `.mcpb` extension (`SHA256SUMS.txt` included). See [docs/DESKTOP-APP.md](./docs/DESKTOP-APP.md) for install and verification steps.
+Download the standalone native installer for your platform from [GitHub Releases (`v0.4.0`)](https://github.com/zuboto-dev/pharos/releases/tag/v0.4.0) — macOS (`.dmg` / `.zip` for Apple Silicon and Intel), Windows (`.exe`), Linux (`.AppImage` for `x86_64` and `arm64`), and the one-click Claude Desktop `.mcpb` extension (`SHA256SUMS.txt` included). See [docs/DESKTOP-APP.md](./docs/DESKTOP-APP.md) for install and verification steps.
 
 ### 2. CLI & IDE Agents from Source (Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Antigravity)
 
@@ -125,7 +125,7 @@ pnpm build
 pnpm build:mcpb
 ```
 
-Double-click `dist/mcpb/pharos-0.3.0.mcpb` (or drag it into **Settings → Extensions**). See [docs/CLAUDE-DESKTOP.md](./docs/CLAUDE-DESKTOP.md) for workspace directory configuration, Node runtime checks, and manual `claude_desktop_config.json` setup.
+Double-click `dist/mcpb/pharos-0.4.0.mcpb` (or drag it into **Settings → Extensions**). See [docs/CLAUDE-DESKTOP.md](./docs/CLAUDE-DESKTOP.md) for workspace directory configuration, Node runtime checks, and manual `claude_desktop_config.json` setup.
 
 ### 4. Self-Hosted Docker
 

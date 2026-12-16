@@ -4,7 +4,7 @@ Pharos Desktop packages the local Pharos viewer, REST API, live SSE stream, sand
 
 ## 1. End-User Installation (Prebuilt GitHub Releases)
 
-Download the prebuilt installer for your platform from [GitHub Releases (`v0.3.0`)](https://github.com/zuboto-dev/pharos/releases/tag/v0.3.0) — no Node.js or build tools required:
+Download the prebuilt installer for your platform from [GitHub Releases (`v0.4.0`)](https://github.com/zuboto-dev/pharos/releases/tag/v0.4.0) — no Node.js or build tools required:
 
 | Platform | Installer Artifact | Architectures | Notes |
 | :------- | :----------------- | :------------ | :---- |
@@ -109,7 +109,7 @@ Packaged installers are written to `apps/desktop/dist/release/`.
 
 ### Automated GitHub Releases (`.github/workflows/release-desktop.yml`)
 
-Pushing a version tag matching `package.json` (for example `v0.3.0`) or manually running **Actions → Release Pharos Desktop** builds macOS (`arm64` + `x64`), Windows (`x64`), Linux (`x64` + `arm64`), and the Claude Desktop `.mcpb` archive in parallel, generates `SHA256SUMS.txt`, and publishes all assets to GitHub Releases.
+Pushing a version tag matching `package.json` (for example `v0.4.0`) or manually running **Actions → Release Pharos Desktop** builds macOS (`arm64` + `x64`), Windows (`x64`), Linux (`x64` + `arm64`), and the Claude Desktop `.mcpb` archive in parallel, generates `SHA256SUMS.txt`, and publishes all assets to GitHub Releases.
 
 ### Code Signing, Notarization & Unsigned Fork Fallback
 

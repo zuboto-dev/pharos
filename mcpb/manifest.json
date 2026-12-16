@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "pharos",
   "display_name": "Pharos",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Local-first progress board, visual report library, and 7-tool MCP workspace for AI agents.",
   "long_description": "Connect Claude Desktop directly to your local Pharos SQLite workspace (~/.pharos-v2/pharos.db) over stdio. Track multi-phase projects and tasks, publish self-contained visual HTML/SVG reports, map source files, and capture structured owner decisions with an exact 7-tool MCP surface.",
   "author": {

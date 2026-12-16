@@ -51,7 +51,7 @@ const BAR_ICON = {
 const BAR_ICON_ON = { borderColor: 'var(--accent)', color: 'var(--accent)' } as const;
 const BAR_PRIMARY = { height: 'var(--spacing-ctl)', width: 112 } as const;
 
-/** Full words of one option, for its tooltip (the row cuts them to two lines). */
+/** Full words of one option, joined cleanly for plain-text callers. */
 export function optionTooltip(opt: DecisionOption): string {
   return [
     opt.label,
@@ -64,10 +64,9 @@ export function optionTooltip(opt: DecisionOption): string {
 }
 
 /**
- * One option as one row of a fixed size, whatever the length of its words: a radio mark, the
- * label on one line, the summary and trade-off cut to two lines, and the recommended mark in a
- * fixed spot at the end. Open decisions: a button that marks the row. Answered: the same row,
- * with the chosen one marked.
+ * One option as a full-width readable row: a radio mark, the complete label, summary and
+ * trade-off without truncation, and the recommended mark centered in a fixed spot at the end.
+ * Open decisions: a button that marks the row. Answered: the same row, with the chosen one marked.
  */
 export function OptionRow({
   option: opt,
@@ -96,27 +95,29 @@ export function OptionRow({
       >
         {selected && <span className="h-2 w-2 rounded-full" style={{ background: tone }} />}
       </span>
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="truncate text-body font-semibold leading-snug" data-option-label>
+      <span className="flex min-w-0 flex-1 flex-col gap-1">
+        <span className="break-words text-body font-semibold leading-snug" data-option-label>
           {opt.label}
         </span>
         <span
-          className="line-clamp-2 text-body leading-snug text-[var(--mute)]"
+          className="break-words text-body leading-snug text-[var(--mute)]"
           data-option-summary
         >
           {opt.summary}
-          {opt.tradeoff && (
-            <>
-              {' '}
-              <Scale
-                className="inline h-3 w-3 align-[-1px] text-[var(--faint)]"
-                aria-label="Trade-off"
-                role="img"
-              />{' '}
-              {opt.tradeoff}
-            </>
-          )}
         </span>
+        {opt.tradeoff && (
+          <span
+            className="flex items-start gap-1 break-words text-small leading-snug text-[var(--mute)]"
+            data-option-tradeoff
+          >
+            <Scale
+              className="mt-0.5 h-3 w-3 shrink-0 text-[var(--faint)]"
+              aria-label="Trade-off"
+              role="img"
+            />
+            <span className="min-w-0">{opt.tradeoff}</span>
+          </span>
+        )}
       </span>
       <span
         className="inline-flex h-4 w-4 shrink-0 items-center justify-center"
@@ -136,7 +137,7 @@ export function OptionRow({
     </>
   );
   const box =
-    'flex h-19 w-full min-w-0 items-center gap-2.5 rounded-ctl border px-3 text-left';
+    'flex min-h-16 w-full min-w-0 items-center gap-2.5 rounded-ctl border px-3 py-2.5 text-left';
   const style = {
     borderColor: selected ? tone : 'var(--line)',
     background: selected ? 'var(--surface-2)' : 'var(--card)',
@@ -148,7 +149,6 @@ export function OptionRow({
         data-details-option={opt.id}
         data-recommended={opt.recommended ? 'true' : undefined}
         data-option-row
-        title={optionTooltip(opt)}
         className={box}
         style={style}
       >
@@ -163,7 +163,7 @@ export function OptionRow({
       disabled={disabled}
       aria-pressed={selected}
       aria-label={`Choose ${opt.label}`}
-      title={optionTooltip(opt)}
+      title={selected ? `Selected: ${opt.label}` : `Select ${opt.label}`}
       data-answer-option={opt.id}
       data-details-option={opt.id}
       data-recommended={opt.recommended ? 'true' : undefined}
@@ -583,7 +583,7 @@ export function DecisionDetailsBody({ decision, onClose, onOpenTask }: DecisionD
                   className="mt-[7px] h-1.5 w-1.5 shrink-0"
                   style={{ background: line.bullet ? 'var(--ink)' : 'var(--line-strong)' }}
                 />
-                <span className="min-w-0">{line.text}</span>
+                <span className="min-w-0 break-words">{line.text}</span>
               </li>
             ))}
           </ul>
@@ -754,62 +754,65 @@ export function DecisionDetailsBody({ decision, onClose, onOpenTask }: DecisionD
             </div>
           </>
         ) : (
-          <div data-details-answer className="flex min-w-0 items-center gap-2 text-body">
-            {decision.status === 'decided' && chosen ? (
-              <span
-                title={`${answeredBy(decision)}: ${chosen.label}`}
-                aria-label={answeredBy(decision)}
-                role="img"
-                className="inline-flex"
-              >
-                <Check
-                  className="h-4 w-4 shrink-0"
-                  style={{ color: 'var(--ok)' }}
-                  aria-hidden="true"
-                />
-              </span>
-            ) : (
-              <span
-                title={answeredBy(decision)}
-                aria-label={answeredBy(decision)}
-                role="img"
-                className="inline-flex"
-              >
-                {decision.status === 'declined' ? (
-                  <X className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
+          <div data-details-answer className="space-y-1.5 text-body">
+            <div className="flex min-w-0 items-start gap-2">
+              <span className="mt-0.5 inline-flex shrink-0">
+                {decision.status === 'decided' && chosen ? (
+                  <span
+                    title={`${answeredBy(decision)}: ${chosen.label}`}
+                    aria-label={answeredBy(decision)}
+                    role="img"
+                    className="inline-flex"
+                  >
+                    <Check
+                      className="h-4 w-4 shrink-0"
+                      style={{ color: 'var(--ok)' }}
+                      aria-hidden="true"
+                    />
+                  </span>
                 ) : (
-                  <Clock className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
+                  <span
+                    title={answeredBy(decision)}
+                    aria-label={answeredBy(decision)}
+                    role="img"
+                    className="inline-flex"
+                  >
+                    {decision.status === 'declined' ? (
+                      <X className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
+                    ) : (
+                      <Clock className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
+                    )}
+                  </span>
                 )}
               </span>
-            )}
-            <span
-              className="min-w-0 truncate font-semibold"
-              style={{ color: chosen ? 'var(--ok)' : 'var(--mute)' }}
-            >
-              {chosen ? chosen.label : decision.status === 'declined' ? 'Declined' : 'Deferred'}
-            </span>
+              <span
+                className="min-w-0 flex-1 break-words font-semibold leading-snug"
+                style={{ color: chosen ? 'var(--ok)' : 'var(--mute)' }}
+              >
+                {chosen ? chosen.label : decision.status === 'declined' ? 'Declined' : 'Deferred'}
+              </span>
+              {busy && <Spinner label="Saving" className="text-[var(--mute)]" />}
+              <button
+                type="button"
+                onClick={() => reopenDecision(decision.id)}
+                disabled={busy}
+                title={chosen ? 'Change decision' : 'Reopen decision'}
+                aria-label={chosen ? 'Change decision' : 'Reopen decision'}
+                className="ph-icon-btn shrink-0"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+            </div>
             {/* An older note not already in the thread */}
             {decision.ownerNote && !thread.comments.some((c) => c.body.endsWith(decision.ownerNote!)) && (
-              <span
-                className="flex min-w-0 items-center gap-1 text-[var(--mute)]"
-                title={`Note: ${decision.ownerNote}`}
+              <div
+                data-details-owner-note
+                className="flex min-w-0 items-start gap-1.5 pl-6 text-small leading-snug text-[var(--mute)]"
               >
-                <MessageSquareText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="truncate">{decision.ownerNote}</span>
-              </span>
+                <MessageSquareText className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="min-w-0 break-words">{decision.ownerNote}</span>
+              </div>
             )}
-            <span className="flex-1" />
-            {busy && <Spinner label="Saving" className="text-[var(--mute)]" />}
-            <button
-              type="button"
-              onClick={() => reopenDecision(decision.id)}
-              disabled={busy}
-              title={chosen ? 'Change decision' : 'Reopen decision'}
-              aria-label={chosen ? 'Change decision' : 'Reopen decision'}
-              className="ph-icon-btn shrink-0"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-            </button>
           </div>
         )}
       </div>

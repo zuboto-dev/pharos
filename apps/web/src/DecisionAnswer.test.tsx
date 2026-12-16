@@ -68,36 +68,39 @@ const actionsOf = (panel: HTMLElement) =>
   );
 
 describe('Decision panel: one structure for the answer', () => {
-  it('lists the options as rows of one fixed width and height, whatever the length of their words', () => {
+  it('lists the options as full-width readable rows without truncating label, summary, or trade-off', () => {
     const { panel } = openPanel();
     const rows = rowsOf(panel);
     expect(rows).toHaveLength(3);
-    // One vertical list, every row the full width and the same fixed height (at least 44 px)
+    // One vertical list, every row full width with consistent minimum height (at least 44 px) and natural expansion
     const list = panel.querySelector('[data-answer-options]')!;
     expect(list.className).toContain('flex-col');
     const classes = new Set(rows.map((r) => r.className));
     expect(classes.size).toBe(1);
     const cls = rows[0]!.className.split(/\s+/);
     expect(cls).toContain('w-full');
-    // A fixed Tailwind height step (4 px each): h-19 is 76 px
-    const height = cls.find((c) => /^h-\d+$/.test(c));
-    expect(height, 'rows have one fixed height').toBeTruthy();
-    expect(Number(height!.slice(2)) * 4).toBeGreaterThanOrEqual(44);
-    expect(cls.some((c) => c.startsWith('min-h') || c.startsWith('max-h'))).toBe(false);
+    const minHeight = cls.find((c) => /^min-h-\d+$/.test(c));
+    expect(minHeight, 'rows share a minimum height and grow to show all text').toBeTruthy();
+    expect(Number(minHeight!.slice(6)) * 4).toBeGreaterThanOrEqual(44);
+    expect(cls.some((c) => /^h-\d+$/.test(c) || c.startsWith('max-h'))).toBe(false);
     for (const row of rows) {
-      // Radio mark first, then the words, then the recommended spot, in every row
+      // Radio mark first, then the full words, then the recommended spot, in every row
       expect(row.firstElementChild?.hasAttribute('data-option-mark')).toBe(true);
       expect(row.lastElementChild?.hasAttribute('data-option-recommended')).toBe(true);
       expect(row.lastElementChild?.className).not.toContain('self-start');
       expect(row.lastElementChild?.className).toContain('items-center');
-      expect(row.querySelector('[data-option-label]')!.className).toContain('truncate');
-      expect(row.querySelector('[data-option-summary]')!.className).toContain('line-clamp-2');
+      expect(row.querySelector('[data-option-label]')!.className).not.toContain('truncate');
+      expect(row.querySelector('[data-option-summary]')!.className).not.toContain('line-clamp-');
     }
-    // Words are cut on screen, never in the text: the tooltip holds them in full
+    // Long labels, summaries, and trade-offs render inline in full without needing a hover tooltip
     const long = panel.querySelector<HTMLElement>('[data-details-option="opt_long"]')!;
-    expect(long.getAttribute('title')).toContain(LONG);
-    expect(long.getAttribute('title')).toContain('Trade-off: A long trade-off');
-    expect(long.textContent).toContain(LONG);
+    expect(long.querySelector('[data-option-label]')?.textContent).toContain(
+      'B · A rather long option label that would not fit on one line of the panel at all',
+    );
+    expect(long.querySelector('[data-option-summary]')?.textContent).toContain(LONG);
+    expect(long.querySelector('[data-option-tradeoff]')?.textContent).toContain(
+      'A long trade-off as well, which goes with the summary on the same two lines.',
+    );
     // "Recommended" is a quiet mark in the same spot, only on the recommended row
     const marks = panel.querySelectorAll('[data-option-recommended] [aria-label="Recommended by the agent"]');
     expect(marks).toHaveLength(1);
@@ -245,14 +248,22 @@ describe('Decision panel: one structure for the answer', () => {
     ).toBeTruthy();
   });
 
-  it('answered: the same rows with the choice marked, and Change decision reopens it', () => {
-    const { panel } = openPanel('dec_ops_1');
+  it('answered: shows full chosen label and standalone owner note without truncation, and Change decision reopens it', () => {
+    const data = answerData();
+    const ops = data.decisions.find((d) => d.id === 'dec_ops_1')!;
+    ops.ownerNote = 'Approved with staged rollout after verifying rollback path across all regions.';
+    const view = renderAt('/inbox?decision=dec_ops_1', data);
+    const panel = view.container.querySelector<HTMLElement>('[data-decision-details="dec_ops_1"]')!;
     const rows = rowsOf(panel);
     expect(rows.length).toBeGreaterThan(1);
     // Not buttons any more: nothing to pick until it is reopened
     expect(within(panel).queryByRole('button', { name: /^Choose/ })).toBeNull();
     expect(rows.filter((r) => r.querySelector('[data-option-mark="on"]'))).toHaveLength(1);
     expect(within(panel).getByLabelText('Your choice')).toBeTruthy();
+    const answerBox = panel.querySelector<HTMLElement>('[data-details-answer]')!;
+    const ownerNoteEl = answerBox.querySelector<HTMLElement>('[data-details-owner-note]')!;
+    expect(ownerNoteEl.textContent).toContain(ops.ownerNote);
+    expect(ownerNoteEl.innerHTML).not.toContain('truncate');
     fireEvent.click(within(panel).getByRole('button', { name: 'Change decision' }));
     expect(within(panel).getByRole('button', { name: 'Choose' })).toBeTruthy();
     expect(actionsOf(panel)).toEqual(['choose', 'changes', 'defer', 'decline']);

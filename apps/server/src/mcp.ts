@@ -20,6 +20,13 @@ export type MutationNotifier = (
   meta?: { projectId?: string; entityId?: string },
 ) => void;
 
+export interface MintedFileUploadUrl {
+  uploadUrl: string | null;
+  uploadExpiresAt?: string;
+  uploadAuthMode?: 'signed_url' | 'none' | 'unavailable';
+  uploadError?: string;
+}
+
 export interface CreatePharosMcpServerOptions {
   /**
    * Whether `attach_file` may read server-local files via `sourcePath`.
@@ -28,6 +35,11 @@ export interface CreatePharosMcpServerOptions {
   allowSourcePath?: boolean;
   /** Explicit allowlist of directories from which `sourcePath` imports are permitted. */
   importRoots?: readonly string[];
+  /**
+   * Optional callback supplied by HTTP MCP servers to mint a direct (and on authenticated hosts,
+   * short-lived single-use PUT-only HMAC-signed) upload URL for metadata-only `attach_file` calls.
+   */
+  mintFileUploadUrl?: (file: { id: string; projectId: string }) => MintedFileUploadUrl;
 }
 
 /**
@@ -265,15 +277,18 @@ export function createPharosMcpServer(
     {
       title: 'Attach or Map Source File',
       description:
-        'Register a project source file (pdf, spreadsheet, image, video, audio, document, note) under a topic (or folder): map its real location (local path, cloud link, remote host:/path, or web URL via locationType + location) and/or store a frozen proof copy in ~/.pharos-v2/files/ via sourcePath, contentBase64, or contentText. For videos, audio, or large binaries (> 1 MB) on remote/container Pharos hosts, call attach_file for metadata first and stream raw bytes directly via HTTP PUT /api/files/<file.id>/content (up to 100 MB, zero base64 token bloat); stored media streams with HTTP 206 byte ranges and plays inline in Pharos and same-origin <video>/<audio> tags inside reports.',
+        'Register a project source file (pdf, spreadsheet, image, video, audio, document, note) under a topic (or folder): map its real location (local path, cloud link, remote host:/path, or web URL via locationType + location) and/or store a frozen proof copy in ~/.pharos-v2/files/ via sourcePath, contentBase64, or contentText. For videos, audio, or large binaries (> 1 MB) on remote/container Pharos hosts, call attach_file for metadata first and stream raw bytes directly via HTTP PUT to the returned uploadUrl (up to 100 MB, zero base64 token bloat; on authenticated HTTP servers uploadUrl carries a 5-minute single-use signed token so no PHAROS_AUTH_TOKEN is required in your shell); stored media streams with HTTP 206 byte ranges and plays inline in Pharos and same-origin <video>/<audio> tags inside reports.',
       inputSchema: AttachFileInputSchema,
       annotations: { idempotentHint: true },
     },
     async (args) => {
       try {
+        const supportsDirectUpload = Boolean(store.writeStoredFileContent);
         if (args.sourcePath && !allowSourcePath) {
           throw new PharosStoreError(
-            'Server-local sourcePath imports are disabled over HTTP/MCP network transports by default. Upload bytes with contentText, contentBase64, or PUT /api/files/:id/content (or configure PHAROS_IMPORT_ROOTS on the server), or register a metadata-only pointer via location and locationType.',
+            supportsDirectUpload
+              ? 'Server-local sourcePath imports are disabled over HTTP/MCP network transports by default. Upload bytes with contentText, contentBase64, or call attach_file without bytes and HTTP PUT to the returned uploadUrl (or configure PHAROS_IMPORT_ROOTS on the server), or register a metadata-only pointer via location and locationType.'
+              : 'Server-local sourcePath imports are disabled over HTTP/MCP network transports by default. Upload bytes with contentText or contentBase64 (or configure PHAROS_IMPORT_ROOTS on the server), or register a metadata-only pointer via location and locationType.',
             400,
           );
         }
@@ -282,10 +297,26 @@ export function createPharosMcpServer(
           ...(importRoots !== undefined ? { importRoots } : {}),
         });
         onMutation?.('mcp:attach_file', { projectId: file.projectId, entityId: file.id });
+        const hadInlineUpload =
+          Boolean(args.sourcePath) ||
+          args.contentBase64 !== undefined ||
+          args.contentText !== undefined;
+        const minted =
+          supportsDirectUpload && !hadInlineUpload && options?.mintFileUploadUrl
+            ? options.mintFileUploadUrl({ id: file.id, projectId: file.projectId })
+            : undefined;
+        const uploadUrl = !supportsDirectUpload
+          ? null
+          : minted !== undefined
+            ? minted.uploadUrl
+            : `/api/files/${file.id}/content`;
         return okJson({
           file,
           contentUrl: file.hasContent ? `/api/files/${file.id}/content` : null,
-          uploadUrl: `/api/files/${file.id}/content`,
+          uploadUrl,
+          ...(minted?.uploadExpiresAt ? { uploadExpiresAt: minted.uploadExpiresAt } : {}),
+          ...(minted?.uploadAuthMode ? { uploadAuthMode: minted.uploadAuthMode } : {}),
+          ...(minted?.uploadError ? { uploadError: minted.uploadError } : {}),
         });
       } catch (err) {
         return errResult(err);

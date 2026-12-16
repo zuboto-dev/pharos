@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { REPORT_CSP_META } from '@pharos/schema';
 import { PharosStore } from './db.js';
 import { createPharosHttpServer } from './http.js';
@@ -636,5 +636,304 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
     });
     expect(motionRes.qualityWarnings).toEqual([]);
     expect(motionRes.videoSuggestion).toBeUndefined();
+  });
+
+  it('mints short-lived, single-use, PUT-only signed uploadUrls on authenticated HTTP MCP attach_file and enforces strict revocation & isolation', async () => {
+    const token = 'secret-signed-upload-token';
+    const { store, baseUrl } = await startServer(token);
+    store.upsertProgress({
+      project: { id: 'prj_up', name: 'Upload Lab', summary: 'Signed upload grant verification' },
+    });
+    store.upsertProgress({
+      project: { id: 'prj_up_del', name: 'Delete Lab', summary: 'Project deletion revocation test' },
+    });
+
+    const callAttach = async (id: number, args: Record<string, unknown>, extraHeaders?: Record<string, string>) => {
+      const res = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          ...(extraHeaders ?? {}),
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: { name: 'attach_file', arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      const raw = await res.text();
+      const jsonLine = raw
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => l.startsWith('data:'))
+        ?.slice(5)
+        .trim();
+      const envelope = JSON.parse(jsonLine ?? raw) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      expect(envelope.result.isError).toBeFalsy();
+      return JSON.parse(envelope.result.content[0]!.text) as {
+        file: { id: string; hasContent: boolean };
+        contentUrl: string | null;
+        uploadUrl: string;
+        uploadExpiresAt?: string;
+        uploadAuthMode?: string;
+      };
+    };
+
+    // 1. Metadata-only attach_file mints an absolute, signed, 5-min uploadUrl
+    const a1 = await callAttach(1, {
+      id: 'file_audio_a',
+      projectId: 'prj_up',
+      name: 'narration.mp3',
+      topic: 'Audio',
+      fileType: 'audio',
+      mimeType: 'audio/mpeg',
+      summary: 'Narrated walkthrough audio track',
+    });
+    expect(a1.contentUrl).toBeNull();
+    expect(a1.uploadAuthMode).toBe('signed_url');
+    expect(a1.uploadExpiresAt).toBeTruthy();
+    expect(a1.uploadUrl.startsWith(`${baseUrl}/api/files/file_audio_a/content?ut=`)).toBe(true);
+
+    const utA = new URL(a1.uploadUrl).searchParams.get('ut')!;
+    const [, nonceA] = utA.split('.');
+
+    // 2. Register a second file so we can test cross-file misuse
+    const a2 = await callAttach(2, {
+      id: 'file_audio_b',
+      projectId: 'prj_up',
+      name: 'other.mp3',
+      topic: 'Audio',
+      fileType: 'audio',
+      mimeType: 'audio/mpeg',
+      summary: 'Second audio track',
+    });
+
+    // 3. Forged past timestamp + real nonce must NOT revoke file_audio_a's valid grant
+    const forgedPast = await fetch(
+      `${baseUrl}/api/files/file_audio_a/content?ut=1000000000.${nonceA}.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA`,
+      { method: 'PUT', headers: { 'Content-Type': 'audio/mpeg' }, body: Buffer.from('bad') },
+    );
+    expect(forgedPast.status).toBe(401);
+
+    // 3b. Duplicate ?ut= query parameter pollution -> 401 without burning file_audio_a's nonce
+    const dupParam = await fetch(`${a1.uploadUrl}&ut=${utA}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'audio/mpeg' },
+      body: Buffer.from('dup'),
+    });
+    expect(dupParam.status).toBe(401);
+
+    // 4. Cross-file misuse (file_audio_a's token sent to file_audio_b) -> 401 without burning file_audio_a's nonce
+    const crossFile = await fetch(`${baseUrl}/api/files/file_audio_b/content?ut=${utA}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'audio/mpeg' },
+      body: Buffer.from('wrong-target'),
+    });
+    expect(crossFile.status).toBe(401);
+
+    // 5. GET and HEAD with an upload token -> 401 (PUT-only)
+    const getWithUt = await fetch(a1.uploadUrl, { method: 'GET' });
+    expect(getWithUt.status).toBe(401);
+    const headWithUt = await fetch(a1.uploadUrl, { method: 'HEAD' });
+    expect(headWithUt.status).toBe(401);
+
+    // 6. Unauthenticated shell-like PUT directly to uploadUrl succeeds (no Authorization header!)
+    const mp3Bytes = Buffer.from('ID3-REAL-MP3-PAYLOAD-0123456789ABCDEF');
+    const putOk = await fetch(a1.uploadUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'audio/mpeg' },
+      body: mp3Bytes,
+    });
+    expect(putOk.status).toBe(200);
+    const putBody = (await putOk.json()) as { file: { hasContent: boolean }; contentUrl: string };
+    expect(putBody.file.hasContent).toBe(true);
+    expect(putBody.contentUrl).toBe('/api/files/file_audio_a/content');
+
+    // Verify stored bytes stream via HTTP 206 with normal Bearer auth
+    const rangeRes = await fetch(`${baseUrl}/api/files/file_audio_a/content`, {
+      headers: { Authorization: `Bearer ${token}`, Range: 'bytes=0-15' },
+    });
+    expect(rangeRes.status).toBe(206);
+    expect(await rangeRes.text()).toBe('ID3-REAL-MP3-PAY');
+
+    // 7. Replaying the exact same uploadUrl returns 401 (strictly single-use)
+    const replay = await fetch(a1.uploadUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'audio/mpeg' },
+      body: Buffer.from('REPLAY-OVERWRITE'),
+    });
+    expect(replay.status).toBe(401);
+
+    // 8. Deleting a file revokes its pending upload grant immediately
+    const delFileRes = await fetch(`${baseUrl}/api/files/file_audio_b?confirm=1`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(delFileRes.status).toBe(200);
+    const putAfterFileDelete = await fetch(a2.uploadUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'audio/mpeg' },
+      body: Buffer.from('after-delete'),
+    });
+    expect(putAfterFileDelete.status).toBe(401);
+
+    // 9. Deleting a project revokes pending upload grants for files in that project
+    const aDelProj = await callAttach(3, {
+      id: 'file_del_proj',
+      projectId: 'prj_up_del',
+      name: 'temp.mp3',
+      topic: 'Audio',
+      fileType: 'audio',
+      summary: 'Pending upload in deleted project',
+    });
+    const delProjRes = await fetch(`${baseUrl}/api/projects/prj_up_del`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(delProjRes.status).toBe(200);
+    const putAfterProjDelete = await fetch(aDelProj.uploadUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'audio/mpeg' },
+      body: Buffer.from('after-project-delete'),
+    });
+    expect(putAfterProjDelete.status).toBe(401);
+
+    // 10. Expired token (> 5 min TTL) returns 401
+    const aExp = await callAttach(4, {
+      id: 'file_exp',
+      projectId: 'prj_up',
+      name: 'late.mp3',
+      topic: 'Audio',
+      fileType: 'audio',
+      summary: 'Expiring upload grant test',
+    });
+    const realNow = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(realNow + 6 * 60 * 1000);
+    try {
+      const expiredPut = await fetch(aExp.uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'audio/mpeg' },
+        body: Buffer.from('too-late'),
+      });
+      expect(expiredPut.status).toBe(401);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // 11. Inline contentBase64 attach_file does NOT mint a ?ut= token
+    const inlineAttach = await callAttach(5, {
+      id: 'file_inline_ok',
+      projectId: 'prj_up',
+      name: 'tiny.txt',
+      topic: 'Notes',
+      fileType: 'note',
+      summary: 'Small inline file',
+      contentText: 'hello world',
+    });
+    expect(inlineAttach.file.hasContent).toBe(true);
+    expect(inlineAttach.uploadUrl).not.toContain('?ut=');
+    expect(inlineAttach.uploadAuthMode).toBeUndefined();
+
+    // 12. Unauthenticated local server mints absolute unsigned uploadUrl (uploadAuthMode: 'none')
+    const { store: localStore, baseUrl: localUrl } = await startServer();
+    localStore.upsertProgress({
+      project: { id: 'prj_local_up', name: 'Local Up', summary: 'No auth test' },
+    });
+    const localRes = await fetch(`${localUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'attach_file',
+          arguments: {
+            id: 'file_local_mp3',
+            projectId: 'prj_local_up',
+            name: 'local.mp3',
+            topic: 'Audio',
+            fileType: 'audio',
+            summary: 'Local unauthenticated upload test',
+          },
+        },
+      }),
+    });
+    const localRaw = await localRes.text();
+    const localLine = localRaw
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l.startsWith('data:'))
+      ?.slice(5)
+      .trim();
+    const localEnv = JSON.parse(localLine ?? localRaw) as {
+      result: { content: Array<{ text: string }> };
+    };
+    const localParsed = JSON.parse(localEnv.result.content[0]!.text) as {
+      uploadUrl: string;
+      uploadAuthMode?: string;
+    };
+    expect(localParsed.uploadUrl).toBe(`${localUrl}/api/files/file_local_mp3/content`);
+    expect(localParsed.uploadAuthMode).toBe('none');
+
+    // 13. Custom storage adapter without writeStoredFileContent returns uploadUrl: null (no broken 501 hint)
+    const minimalStore = Object.assign(Object.create(Object.getPrototypeOf(localStore)), localStore, {
+      writeStoredFileContent: undefined,
+    });
+    const minimalSrv = createPharosHttpServer({
+      store: minimalStore,
+      authToken: token,
+      authScope: 'all',
+    });
+    const minimalBound = await minimalSrv.listen(0, '127.0.0.1');
+    cleanups.push(async () => {
+      await minimalSrv.close();
+    });
+    const minRes = await fetch(`${minimalBound.url}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'attach_file',
+          arguments: {
+            id: 'file_minimal_no_put',
+            projectId: 'prj_local_up',
+            name: 'meta.mp3',
+            topic: 'Audio',
+            fileType: 'audio',
+            summary: 'Adapter without direct upload',
+          },
+        },
+      }),
+    });
+    const minRaw = await minRes.text();
+    const minLine = minRaw
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l.startsWith('data:'))
+      ?.slice(5)
+      .trim();
+    const minEnv = JSON.parse(minLine ?? minRaw) as {
+      result: { content: Array<{ text: string }> };
+    };
+    const minParsed = JSON.parse(minEnv.result.content[0]!.text) as {
+      uploadUrl: string | null;
+      uploadAuthMode?: string;
+    };
+    expect(minParsed.uploadUrl).toBeNull();
+    expect(minParsed.uploadAuthMode).toBeUndefined();
   });
 });

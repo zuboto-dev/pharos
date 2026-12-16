@@ -1373,7 +1373,7 @@ export function evaluateReportVideoSuggestion(
     sectionCount,
     reason: `This report is long enough (${scopeLabel}) that a 45–90s narrated walkthrough video will help the owner grasp the conclusions immediately.`,
     guidance:
-      'If the impulse-pharos-video skill is installed or `pharos impulse status` resolves a local installation (source != "npx"), generate a concise narrated Impulse walkthrough grounded in this report\'s verified findings, upload narration.mp3 and a 16:9 poster via attach_file + PUT /api/files/<id>/content, run `pharos impulse embed --dir <out> --audio-file-id <audioId> --poster-file-id <posterId>` (without --title to get fragment css/sectionHtml/script), merge it near the top of your existing report, and re-call publish_document with the same id. If no local Impulse installation is available, embed a declarative <figure data-pharos-motion="walkthrough"> kinetic brief instead.',
+      'If the impulse-pharos-video skill is installed or `pharos impulse status` resolves a local installation (source != "npx"), generate a concise narrated Impulse walkthrough grounded in this report\'s verified findings, register narration.mp3 and a 16:9 poster via attach_file and HTTP PUT their bytes directly to the returned uploadUrl (signed on authenticated hosts), run `pharos impulse embed --dir <out> --audio-file-id <audioId> --poster-file-id <posterId>` (without --title to get fragment css/sectionHtml/script), merge it near the top of your existing report, and re-call publish_document with the same id. If no local Impulse installation is available, embed a declarative <figure data-pharos-motion="walkthrough"> kinetic brief instead.',
   };
 }
 

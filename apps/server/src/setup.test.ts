@@ -1701,7 +1701,23 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
-    const priorWritingCraftSkillMd = currentSkillMd
+    const priorSignedUploadSkillMd = currentSkillMd
+      .replace(
+        '  - **Remote `attach_file` & large media (video/audio) note:** when Pharos runs on another machine or inside a container, client-local `sourcePath` paths do not exist on the server host. For small text/images, upload proof copies via `contentText` or `contentBase64`; for **videos (`.mp4`/`.webm`/`.mov`), audio, or large binaries (> 1 MB)**, register metadata with `attach_file` (`fileType: "video" | "audio"`) and stream raw bytes directly via `HTTP PUT` to the **`uploadUrl`** returned by `attach_file` (up to 100 MB via `curl -X PUT --data-binary @clip.mp4 -H "Content-Type: video/mp4" "<uploadUrl>"` — zero base64 token bloat; on authenticated HTTP hosts, `uploadUrl` includes a 5-minute single-use signed `?ut=` token so no `PHAROS_AUTH_TOKEN` is required in your shell). Pharos serves stored media with HTTP 206 byte-range streaming, plays it inline in the file drawer/modal, and allows same-origin `<video controls src="/api/files/<file.id>/content">` embeds in visual reports.',
+        '  - **Remote `attach_file` & large media (video/audio) note:** when Pharos runs on another machine or inside a container, client-local `sourcePath` paths do not exist on the server host. For small text/images, upload proof copies via `contentText` or `contentBase64`; for **videos (`.mp4`/`.webm`/`.mov`), audio, or large binaries (> 1 MB)**, register metadata with `attach_file` (`fileType: "video" | "audio"`) and stream bytes directly to `PUT /api/files/<file.id>/content` (up to 100 MB via `curl --data-binary @clip.mp4 -H "Content-Type: video/mp4"` — zero base64 token bloat). Pharos serves stored media with HTTP 206 byte-range streaming, plays it inline in the file drawer/modal, and allows same-origin `<video controls src="/api/files/<file.id>/content">` embeds in visual reports.',
+      )
+      .replace(
+        '   - Register the clip (`fileType: "video"`), optional poster frame (`fileType: "image"`), and optional `.vtt` caption file (`mimeType: "text/vtt"`) via `attach_file`, then stream binary bytes via `HTTP PUT` directly to the returned `uploadUrl` (up to 100 MB, HTTP 206 range streaming; signed on authenticated HTTP hosts so no `PHAROS_AUTH_TOKEN` is needed in bash).',
+        '   - Register the clip (`fileType: "video"`), optional poster frame (`fileType: "image"`), and optional `.vtt` caption file (`mimeType: "text/vtt"`) via `attach_file`, then stream binary bytes to `PUT /api/files/<file.id>/content` (up to 100 MB, HTTP 206 range streaming).',
+      )
+      .replace(
+        '   - Register and upload `narration.mp3` (plus a crisp 16:9 poster frame and any `media-spotlight` images) via `attach_file` + `HTTP PUT` directly to each returned `uploadUrl` (no shell token required on authenticated HTTP hosts).',
+        '   - Register and upload `narration.mp3` (plus a crisp 16:9 poster frame and any `media-spotlight` images) via `attach_file` + `PUT /api/files/<id>/content`.',
+      );
+    expect(createHash('sha256').update(priorSignedUploadSkillMd, 'utf8').digest('hex')).toBe(
+      'f79cb234ac9c6967994fd14a657c6633b02ab04513737082b7c03824ceb2fe74',
+    );
+    const priorWritingCraftSkillMd = priorSignedUploadSkillMd
       .replace(
         ' If the report is long or multi-section (**`>= 700` words**, or **`>= 4` substantive sections and `>= 450` words**, excluding checklists and map boards), proactively load the `impulse-pharos-video` skill (see §8 Tier C) and embed a 45–90s narrated Impulse explainer video near the top (falling back to `<figure data-pharos-motion="walkthrough">` if Impulse is unavailable).',
         '',
@@ -1784,7 +1800,19 @@ describe('runSetupCommand', () => {
       join(skillDir, 'references', 'VISUAL-REPORT-STYLE-GUIDE.md'),
       'utf8',
     ).replace(/\r\n/g, '\n');
-    const priorStyleGuide = currentStyleGuide.replace(
+    const priorSignedUploadStyleGuide = currentStyleGuide
+      .replace(
+        'Attach `.mp4`/`.webm` (`fileType: "video"`), poster `.webp`/`.png` (`fileType: "image"`), and optional `.vtt` captions (`mimeType: "text/vtt"`), stream bytes via `HTTP PUT` directly to each returned `uploadUrl` (signed on authenticated hosts), and embed:',
+        'Attach `.mp4`/`.webm` (`fileType: "video"`), poster `.webp`/`.png` (`fileType: "image"`), and optional `.vtt` captions (`mimeType: "text/vtt"`), stream bytes via `PUT /api/files/<id>/content`, and embed:',
+      )
+      .replace(
+        '- Upload `narration.mp3` (and a crisp 16:9 poster plus any `media-spotlight` images) via `attach_file` + `HTTP PUT` directly to each returned `uploadUrl` (signed on authenticated hosts — no shell token required).',
+        '- Upload `narration.mp3` (and a crisp 16:9 poster plus any `media-spotlight` images) via `attach_file` + `PUT /api/files/<id>/content`.',
+      );
+    expect(createHash('sha256').update(priorSignedUploadStyleGuide, 'utf8').digest('hex')).toBe(
+      '851fc577d0dfe3d70e65cdb0c920b18e6526d778e4806ee2c8491bc003cf6069',
+    );
+    const priorStyleGuide = priorSignedUploadStyleGuide.replace(
       /### Impulse narrated explainer embed \(version-following, auto-triggered on long reports\)[\s\S]*?(?=\n\n## 11d\. Bespoke hand-coded interactive diagrams)/,
       [
         '### Impulse narrated explainer embed (version-following)',

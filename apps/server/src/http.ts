@@ -573,6 +573,9 @@ async function tryServeStatic(
 const REPORT_MEDIA_GRANT_TTL_SEC = 24 * 60 * 60;
 const MAX_REPORT_MEDIA_GRANTS_PER_DOC = 256;
 const REPORT_MEDIA_TOKEN_RE = /^(\d{9,12})\.([A-Za-z0-9_-]{32,64})$/;
+const FILE_UPLOAD_GRANT_TTL_SEC = 5 * 60;
+const MAX_PENDING_UPLOAD_GRANTS = 500;
+const FILE_UPLOAD_TOKEN_RE = /^(\d{9,12})\.([A-Za-z0-9_-]{12,32})\.([A-Za-z0-9_-]{32,64})$/;
 const REPORT_MEDIA_PATH_RE =
   /^\/api\/files\/([A-Za-z0-9_%-]+)\/content(\?[^#\s"'<>]*)?(#[^\s"'<>]*)?$/;
 
@@ -1051,6 +1054,14 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     .update(normalizedAuthToken ?? 'pharos-local')
     .update('pharos-report-media-v1')
     .digest();
+  const uploadGrantKey = createHmac('sha256', randomBytes(32))
+    .update(normalizedAuthToken ?? 'pharos-local')
+    .update('pharos-file-upload-v1')
+    .digest();
+  const pendingUploadGrants = new Map<
+    string,
+    { fileId: string; projectId: string; expSec: number }
+  >();
   const allowedHosts =
     options.allowedHosts !== undefined
       ? parseAllowedHosts(options.allowedHosts.join(','))
@@ -1100,6 +1111,85 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     const a = Buffer.from(providedSig, 'utf8');
     const b = Buffer.from(expectedSig, 'utf8');
     return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  function pruneExpiredUploadGrants(nowSec: number): void {
+    for (const [nonce, entry] of pendingUploadGrants.entries()) {
+      if (entry.expSec <= nowSec) pendingUploadGrants.delete(nonce);
+    }
+  }
+
+  function revokeUploadGrantsForFile(fileId: string): void {
+    for (const [nonce, entry] of pendingUploadGrants.entries()) {
+      if (entry.fileId === fileId) pendingUploadGrants.delete(nonce);
+    }
+  }
+
+  function revokeUploadGrantsForProject(projectId: string): void {
+    for (const [nonce, entry] of pendingUploadGrants.entries()) {
+      if (entry.projectId === projectId) pendingUploadGrants.delete(nonce);
+    }
+  }
+
+  function mintFileUploadToken(
+    fileId: string,
+    projectId: string,
+    nowSec: number,
+  ): { token: string; expiresAt: string } | null {
+    pruneExpiredUploadGrants(nowSec);
+    // Re-attaching the same file replaces its previous unused upload token rather than growing the table.
+    revokeUploadGrantsForFile(fileId);
+    if (pendingUploadGrants.size >= MAX_PENDING_UPLOAD_GRANTS) {
+      // Never silently invalidate another file's unexpired upload URL before its advertised uploadExpiresAt.
+      return null;
+    }
+    const expSec = nowSec + FILE_UPLOAD_GRANT_TTL_SEC;
+    const nonce = randomBytes(12).toString('base64url');
+    const payload = `u1:${fileId}:${projectId}:${expSec}:${nonce}`;
+    const sig = createHmac('sha256', uploadGrantKey).update(payload).digest('base64url');
+    pendingUploadGrants.set(nonce, { fileId, projectId, expSec });
+    return {
+      token: `${expSec}.${nonce}.${sig}`,
+      expiresAt: new Date(expSec * 1000).toISOString(),
+    };
+  }
+
+  function verifyAndConsumeFileUploadToken(
+    rawToken: string,
+    fileId: string,
+    nowSec: number,
+  ): { fileId: string; projectId: string } | null {
+    const match = FILE_UPLOAD_TOKEN_RE.exec(rawToken.trim());
+    if (!match) return null;
+    const expSec = Number(match[1]);
+    const nonce = match[2]!;
+    const providedSig = match[3]!;
+    const entry = pendingUploadGrants.get(nonce);
+    if (!entry) return null;
+    if (entry.expSec <= nowSec) {
+      pendingUploadGrants.delete(nonce);
+      return null;
+    }
+    if (
+      !Number.isSafeInteger(expSec) ||
+      expSec <= nowSec ||
+      expSec > nowSec + FILE_UPLOAD_GRANT_TTL_SEC + 60 ||
+      entry.fileId !== fileId ||
+      entry.expSec !== expSec
+    ) {
+      return null;
+    }
+    const expectedSig = createHmac('sha256', uploadGrantKey)
+      .update(`u1:${fileId}:${entry.projectId}:${expSec}:${nonce}`)
+      .digest('base64url');
+    const a = Buffer.from(providedSig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      return null;
+    }
+    // Single-use: consume synchronously before any async I/O so concurrent replays cannot race.
+    pendingUploadGrants.delete(nonce);
+    return { fileId: entry.fileId, projectId: entry.projectId };
   }
 
   function resolveReportMediaOrigin(req: IncomingMessage): string | undefined {
@@ -1346,7 +1436,24 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       }
     }
 
-    if (!isHealth && !verifiedMediaGrantFileId) {
+    const fileUploadRouteMatch =
+      method === 'PUT' ? pathname.match(/^\/api\/files\/([^/]+)\/content$/) : null;
+    let verifiedUploadGrant: { fileId: string; projectId: string } | null = null;
+    if (fileUploadRouteMatch && authEnabled) {
+      const utValues = url.searchParams.getAll('ut');
+      const rawUt = utValues.length === 1 ? utValues[0] : null;
+      if (rawUt) {
+        try {
+          const candidateFid = decodeURIComponent(fileUploadRouteMatch[1]!);
+          const nowSec = Math.floor(Date.now() / 1000);
+          verifiedUploadGrant = verifyAndConsumeFileUploadToken(rawUt, candidateFid, nowSec);
+        } catch {
+          verifiedUploadGrant = null;
+        }
+      }
+    }
+
+    if (!isHealth && !verifiedMediaGrantFileId && !verifiedUploadGrant) {
       const authorized = await isRequestAuthorized(req, authCtx);
       if (!authorized) {
         sendUnauthorized(res, pathname, isMcp);
@@ -1400,6 +1507,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         }
         sseHub.broadcast('agent_connected');
       }
+      const mcpOrigin = resolveReportMediaOrigin(req);
       const mcpServer = createPharosMcpServer(
         store,
         (reason, meta) => {
@@ -1408,6 +1516,35 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         {
           allowSourcePath: allowNetworkSourcePath,
           importRoots,
+          ...(store.writeStoredFileContent
+            ? {
+                mintFileUploadUrl: ({ id, projectId }) => {
+                  const path = `/api/files/${encodeURIComponent(id)}/content`;
+                  const base = mcpOrigin ? `${mcpOrigin}${path}` : path;
+                  if (!authEnabled || (authScope === 'mcp' && !customAuth)) {
+                    return { uploadUrl: base, uploadAuthMode: 'none' as const };
+                  }
+                  const minted = mintFileUploadToken(
+                    id,
+                    projectId,
+                    Math.floor(Date.now() / 1000),
+                  );
+                  if (!minted) {
+                    return {
+                      uploadUrl: null,
+                      uploadAuthMode: 'unavailable' as const,
+                      uploadError:
+                        'Too many pending signed uploads are active right now; retry attach_file shortly.',
+                    };
+                  }
+                  return {
+                    uploadUrl: `${base}?ut=${minted.token}`,
+                    uploadExpiresAt: minted.expiresAt,
+                    uploadAuthMode: 'signed_url' as const,
+                  };
+                },
+              }
+            : {}),
         },
       );
       const transport = new StreamableHTTPServerTransport({
@@ -1983,6 +2120,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     if (projectIdMatch && method === 'DELETE') {
       const projectId = decodeURIComponent(projectIdMatch[1]!);
       const deleted = await store.deleteProject(projectId);
+      revokeUploadGrantsForProject(deleted.deletedProjectId);
       sseHub.broadcast('project_deleted', {
         projectId: deleted.deletedProjectId,
         entityId: deleted.deletedProjectId,
@@ -2355,6 +2493,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       }
       const fileId = decodeURIComponent(filePatchMatch[1]!);
       const deleted = await store.deleteFile(fileId);
+      revokeUploadGrantsForFile(deleted.deletedFileId);
       sseHub.broadcast('file_deleted', {
         projectId: deleted.projectId,
         entityId: deleted.deletedFileId,
@@ -2372,6 +2511,10 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         return;
       }
       const fileId = decodeURIComponent(fileContentMatch[1]!);
+      if (verifiedUploadGrant && verifiedUploadGrant.fileId !== fileId) {
+        sendUnauthorized(res, pathname, isMcp);
+        return;
+      }
       const rawContentType =
         typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined;
       const { file, projectId } = await store.writeStoredFileContent(fileId, req, {
@@ -2388,6 +2531,10 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
 
     if (fileContentMatch && (method === 'GET' || method === 'HEAD')) {
       const fileId = decodeURIComponent(fileContentMatch[1]!);
+      if (verifiedUploadGrant && verifiedUploadGrant.fileId !== fileId) {
+        sendUnauthorized(res, pathname, isMcp);
+        return;
+      }
       const resolvedDesc: {
         file: { name: string };
         mimeType: string;

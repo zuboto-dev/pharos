@@ -38,6 +38,7 @@ const STDIO_SERVER_FILES = [
   'friction-ledger.js',
   'mcp-stdio.js',
   'mcp.js',
+  'mention-groups.js',
   'paths.js',
   'search.js',
   'store-interface.js',

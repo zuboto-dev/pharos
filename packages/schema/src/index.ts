@@ -1,5 +1,6 @@
 export * from './entities.js';
 export * from './contracts.js';
+export * from './mentions.js';
 export * from './calendar.js';
 export * from './stage-version.js';
 export * from './deployments.js';

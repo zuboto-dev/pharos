@@ -32,6 +32,7 @@ import {
   PatchProjectDeploymentsInputSchema,
   ProbeProjectDeploymentsInputSchema,
   ReviewItemInputSchema,
+  UpdateMentionGroupsInputSchema,
   withPharosFrameStyle,
   type CalendarEventKind,
   type DeploymentStageKey,
@@ -2996,6 +2997,28 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     }
 
     // ── Local Zero-PII Observational Friction Ledger (HTTP-only, never MCP) ─
+    // ── Custom @group mention settings (HTTP only, never MCP) ───────────────
+    if (pathname === '/api/settings/mention-groups' && method === 'GET') {
+      const groups = store.getMentionGroups ? await store.getMentionGroups() : [];
+      sendJson(res, 200, { groups });
+      return;
+    }
+    if (pathname === '/api/settings/mention-groups' && method === 'PUT') {
+      if (!store.saveMentionGroups) {
+        sendJson(res, 501, {
+          error: 'Custom mention groups are not supported by this storage adapter',
+        });
+        return;
+      }
+      assertEmptyOrJsonContentType(req);
+      const body = await readJsonBody(req);
+      const parsed = UpdateMentionGroupsInputSchema.parse(body);
+      const groups = await store.saveMentionGroups(parsed);
+      sseHub.broadcast('mention_groups_updated');
+      sendJson(res, 200, { groups });
+      return;
+    }
+
     if (pathname === '/api/friction' && method === 'POST') {
       const body = await readJsonBody(req);
       const parsed = FrictionEventInputSchema.parse(body);

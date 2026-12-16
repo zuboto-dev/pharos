@@ -25,6 +25,7 @@ import type {
   FrictionSummary,
   Item,
   ItemComment,
+  MentionGroup,
   PharosDocument,
   Project,
   ProjectProgressSummary,
@@ -48,6 +49,7 @@ import type {
   SubprojectRollup,
   UpdateDocumentFieldsInput,
   UpdateFileLocationInput,
+  UpdateMentionGroupsInput,
   UpdateProjectAppearanceInput,
   UpdateProjectInput,
   UpdateProjectParentInput,
@@ -633,6 +635,10 @@ export interface PharosStorePort {
   ): MaybePromise<ForceReleaseClaimResult>;
   /** Optional owner task review confirmation / policy toggle (`POST /api/items/:id/review`; HTTP-only, never MCP). */
   reviewItem?(itemId: string, rawInput: ReviewItemInput): MaybePromise<ReviewItemResult>;
+  /** Optional custom `@group` mention definitions (`GET /api/settings/mention-groups`; HTTP-only, never MCP). */
+  getMentionGroups?(): MaybePromise<MentionGroup[]>;
+  /** Optional custom `@group` mention definitions write (`PUT /api/settings/mention-groups`; HTTP-only, never MCP). */
+  saveMentionGroups?(rawInput: UpdateMentionGroupsInput): MaybePromise<MentionGroup[]>;
   /** Optional owner file cleanup (`DELETE /api/files/:id?confirm=1`; HTTP-only, never MCP). */
   deleteFile?(fileId: string): MaybePromise<DeleteFileResult>;
   setArchived(

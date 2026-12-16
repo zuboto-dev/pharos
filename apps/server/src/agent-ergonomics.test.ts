@@ -1091,4 +1091,213 @@ describe('Multi-agent review inbox, stale-claim release, and zero-side-file stat
       store.close();
     }
   });
+
+  it('supports inline @tag comment mentions, built-in/custom mention groups, multi-recipient inbox routing, and plain untagged notes', async () => {
+    const home = makeTempHome('pharos-mentions-');
+    const store = new PharosStore(home);
+    const server = createPharosHttpServer({ store });
+    try {
+      const { url } = await server.listen(0, '127.0.0.1');
+
+      store.upsertProgress({
+        project: { id: 'prj_m', name: 'Mention Lab', summary: 'Comment tag routing' },
+        stages: [{ id: 'stg_m1', title: 'Build', order: 0, status: 'active', summary: 'Active' }],
+        items: [
+          {
+            id: 'itm_m1',
+            stageId: 'stg_m1',
+            title: 'Deploy auth service',
+            kind: 'action',
+            status: 'in_progress',
+            assignee: 'Gemini',
+            reviewers: ['Claude', 'Codex', 'owner'],
+            summary: 'Service rollout',
+            doneWhen: 'Verified',
+          },
+        ],
+      });
+
+      // Custom mention group CRUD via HTTP /api/settings/mention-groups
+      const initRes = await fetch(`${url}/api/settings/mention-groups`);
+      expect(initRes.status).toBe(200);
+      expect(await initRes.json()).toEqual({ groups: [] });
+
+      // Reserved handle rejected (400)
+      const badGroupRes = await fetch(`${url}/api/settings/mention-groups`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          groups: [{ handle: 'reviewers', label: 'Bad', members: ['claude'] }],
+        }),
+      });
+      expect(badGroupRes.status).toBe(400);
+
+      const saveGroupRes = await fetch(`${url}/api/settings/mention-groups`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          groups: [{ handle: 'backend', label: 'Backend', members: ['Claude', 'Codex'] }],
+        }),
+      });
+      expect(saveGroupRes.status).toBe(200);
+      expect(await saveGroupRes.json()).toEqual({
+        groups: [{ handle: 'backend', label: 'Backend', members: ['Claude', 'Codex'] }],
+      });
+
+      // 1. Plain untagged comment -> stored with no recipient (to: undefined) and pings nobody
+      const plainRes = await fetch(`${url}/api/items/itm_m1/comments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body: 'Just leaving context for later.' }),
+      });
+      expect(plainRes.status).toBe(201);
+      const plainJson = (await plainRes.json()) as { comment: { id: string; to?: string } };
+      expect(plainJson.comment.to).toBeUndefined();
+      expect(store.listInbox({ forAgent: 'claude' }).notes).toHaveLength(0);
+      expect(store.listInbox({ forAgent: 'gemini' }).notes).toHaveLength(0);
+
+      // 2. Custom group @backend expands to claude,codex -> reaches Claude & Codex, NOT Gemini
+      const groupCommentRes = await fetch(`${url}/api/items/itm_m1/comments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body: '@backend please double-check token rotation' }),
+      });
+      expect(groupCommentRes.status).toBe(201);
+      const groupJson = (await groupCommentRes.json()) as { comment: { id: string; to?: string } };
+      expect(groupJson.comment.to).toBe('claude,codex');
+      expect(store.listInbox({ forAgent: 'claude' }).notes.map((n) => n.id)).toContain(
+        groupJson.comment.id,
+      );
+      expect(store.listInbox({ forAgent: 'codex' }).notes.map((n) => n.id)).toContain(
+        groupJson.comment.id,
+      );
+      expect(store.listInbox({ forAgent: 'gemini' }).notes.map((n) => n.id)).not.toContain(
+        groupJson.comment.id,
+      );
+
+      // 3. Built-in @assignee expands to gemini; @reviewers expands to claude,codex (excluding owner)
+      const assigneeRes = await fetch(`${url}/api/items/itm_m1/comments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body: '@assignee please attach logs' }),
+      });
+      const assigneeJson = (await assigneeRes.json()) as { comment: { id: string; to?: string } };
+      expect(assigneeJson.comment.to).toBe('gemini');
+      expect(store.listInbox({ forAgent: 'gemini' }).notes.map((n) => n.id)).toContain(
+        assigneeJson.comment.id,
+      );
+
+      // 4. Editing a comment with to: null clears routing cleanly
+      const clearRes = await fetch(`${url}/api/comments/${encodeURIComponent(groupJson.comment.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body: 'Updated to plain note', to: null }),
+      });
+      expect(clearRes.status).toBe(200);
+      const cleared = (await clearRes.json()) as { updated: { comment: { to?: string } } };
+      expect(cleared.updated.comment.to).toBeUndefined();
+      expect(store.listInbox({ forAgent: 'claude' }).notes.map((n) => n.id)).not.toContain(
+        groupJson.comment.id,
+      );
+
+      // 5. Body-only PATCH (omitting `to`) preserves existing recipient instead of rerouting on body @tags
+      const legacyExplicit = store.addItemComment(
+        'itm_m1',
+        { body: 'Original codex handoff', to: 'codex' },
+        'owner',
+      ).comment;
+      const bodyOnlyPatch = await fetch(
+        `${url}/api/comments/${encodeURIComponent(legacyExplicit.id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ body: 'Updated note mentioning @claude in prose' }),
+        },
+      );
+      expect(bodyOnlyPatch.status).toBe(200);
+      const patchedLegacy = (await bodyOnlyPatch.json()) as {
+        updated: { comment: { to?: string } };
+      };
+      expect(patchedLegacy.updated.comment.to).toBe('codex');
+
+      // 6. Agent MCP comment without explicit `to` resolves inline @owner tag cleanly;
+      // answering a decision auto-resolves owner-only notes but leaves mixed `@owner @codex` open for Codex
+      const dec = store.askDecision({
+        projectId: 'prj_m',
+        title: 'Approve mention routing rollout decision',
+        context: 'Confirm routing policy',
+        options: [
+          { id: 'opt_a', label: 'Ship', summary: 'Proceed' },
+          { id: 'opt_b', label: 'Wait', summary: 'Hold' },
+        ],
+      });
+      store.upsertProgress({
+        project: { id: 'prj_m' },
+        comments: [
+          {
+            itemId: 'itm_m1',
+            author: 'claude',
+            body: `@owner ready for your review confirmation (${dec.id})`,
+          },
+          {
+            itemId: 'itm_m1',
+            author: 'claude',
+            body: `@owner @codex please check ${dec.id} before release`,
+          },
+        ],
+      });
+      const ownerNotesBefore = store.listInbox({ forAgent: 'owner' }).notes;
+      expect(ownerNotesBefore.some((n) => n.body.includes('@owner ready for your review'))).toBe(true);
+      expect(ownerNotesBefore.some((n) => n.body.includes('@owner @codex'))).toBe(true);
+      store.answerDecision(dec.id, { chosenOptionId: 'opt_a' });
+      const codexNotesAfter = store.listInbox({ forAgent: 'codex' }).notes;
+      expect(codexNotesAfter.some((n) => n.body.includes('@owner @codex'))).toBe(true);
+      const ownerNotesAfter = store.listInbox({ forAgent: 'owner' }).notes;
+      expect(ownerNotesAfter.some((n) => n.body.includes('@owner ready for your review'))).toBe(false);
+
+      // 7. Large valid custom group (8 x 50-char members > 400 chars) succeeds over HTTP
+      const longMembers = Array.from({ length: 8 }, (_, idx) => `${'m'.repeat(48)}_${idx}`);
+      const saveLargeGroup = await fetch(`${url}/api/settings/mention-groups`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          groups: [
+            { handle: 'backend', label: 'Backend', members: ['Claude', 'Codex'] },
+            { handle: 'platform', label: 'Platform', members: longMembers },
+          ],
+        }),
+      });
+      expect(saveLargeGroup.status).toBe(200);
+      const largePost = await fetch(`${url}/api/items/itm_m1/comments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          body: '@platform check scale limits',
+          to: longMembers.join(','),
+        }),
+      });
+      expect(largePost.status).toBe(201);
+      // Restore single group for reopen persistence assertion below
+      await fetch(`${url}/api/settings/mention-groups`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          groups: [{ handle: 'backend', label: 'Backend', members: ['Claude', 'Codex'] }],
+        }),
+      });
+    } finally {
+      await server.close();
+      store.close();
+    }
+
+    // Custom mention groups persist across store reopen (side-file mention-groups.json, 0 new tables)
+    const reopened = new PharosStore(home);
+    try {
+      expect(reopened.getMentionGroups()).toEqual([
+        { handle: 'backend', label: 'Backend', members: ['Claude', 'Codex'] },
+      ]);
+    } finally {
+      reopened.close();
+    }
+  });
 });

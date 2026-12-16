@@ -485,59 +485,59 @@ describe('One comment thread on tasks, decisions and reports', () => {
     );
     const { container } = renderAt(REPORT, structuredClone(INITIAL_WORKSPACE), 'server');
     const thread = container.querySelector<HTMLElement>('[data-comment-thread="document"]')!;
-    const send = async (body: string, choice?: string) => {
-      if (choice) {
-        fireEvent.click(within(thread).getByRole('combobox', { name: /Who the comment is for/ }));
-        fireEvent.click(within(thread).getByRole('option', { name: choice }));
-      }
-      fireEvent.change(within(thread).getByRole('textbox', { name: 'Add a comment' }), {
-        target: { value: body },
-      });
+    const box = () => within(thread).getByRole('textbox', { name: 'Add a comment' });
+    const send = async (body: string) => {
+      fireEvent.change(box(), { target: { value: body } });
       fireEvent.click(within(thread).getByRole('button', { name: 'Send comment' }));
-      await waitFor(() => expect(within(thread).getByText(body)).toBeTruthy());
+      await waitFor(() =>
+        expect(
+          [...thread.querySelectorAll('[data-comment]')].some((el) =>
+            el.textContent?.includes(body.replace(/^@\S+\s+/, '')),
+          ),
+        ).toBe(true),
+      );
     };
-    // A small mark button: who it goes to is in its tooltip, and all agents unless changed
-    const field = within(thread).getByRole('combobox', { name: /Who the comment is for/ });
-    expect(field.getAttribute('title')).toBe('Who the comment is for: All agents');
-    expect(field.querySelector('[data-person-mark="agent"]')).toBeTruthy();
-    expect(field.textContent).toBe('');
-    // The choices: all agents, then each agent; the owner writes here, so not "For the owner"
-    fireEvent.click(field);
-    expect(within(thread).getAllByRole('option').map((o) => o.textContent)).toEqual([
-      'All agents',
-      'Claude',
-      'Gemini',
-      'Codex',
-    ]);
-    expect(within(thread).queryByRole('option', { name: /owner|anyone/i })).toBeNull();
-    fireEvent.keyDown(field, { key: 'Escape' });
+    // Quiet @ trigger button opens the mention list with @all and each agent (never owner)
+    const mentionBtn = within(thread).getByRole('button', { name: 'Tag an agent or group' });
+    expect(mentionBtn.getAttribute('title')).toBe('Tag an agent or group (@)');
+    fireEvent.click(mentionBtn);
+    expect(
+      within(thread)
+        .getAllByRole('option')
+        .map((o) => o.getAttribute('data-mention-option')),
+    ).toEqual(['all', 'claude', 'gemini', 'codex']);
+    expect(within(thread).queryByRole('option', { name: /owner/i })).toBeNull();
+    fireEvent.keyDown(box(), { key: 'Escape' });
     expect(within(thread).queryByRole('listbox')).toBeNull();
+    // Clear the inserted '@' and post a plain untagged note -> no recipient ping
     await send('Plain note');
-    await send('Please redo the table', 'Codex');
-    // The choice stays for the next comment in the same thread
-    expect(within(thread).getByRole('combobox', { name: /Who the comment is for/ }).getAttribute('title')).toBe(
-      'Who the comment is for: Codex',
-    );
-    await send('Please check the drawing', 'Gemini');
-    await send('Please fix', 'All agents');
+    await send('@codex Please redo the table');
+    await send('@gemini Please check the drawing');
+    await send('@all Please fix');
+    await send('@claude @codex Check both');
     expect(posts).toEqual([
-      { url: '/api/documents/doc_prm_escrow/comments', body: { body: 'Plain note', to: 'all' } },
+      { url: '/api/documents/doc_prm_escrow/comments', body: { body: 'Plain note' } },
       {
         url: '/api/documents/doc_prm_escrow/comments',
-        body: { body: 'Please redo the table', to: 'codex' },
+        body: { body: '@codex Please redo the table', to: 'codex' },
       },
       {
         url: '/api/documents/doc_prm_escrow/comments',
-        body: { body: 'Please check the drawing', to: 'gemini' },
+        body: { body: '@gemini Please check the drawing', to: 'gemini' },
       },
-      { url: '/api/documents/doc_prm_escrow/comments', body: { body: 'Please fix', to: 'all' } },
+      { url: '/api/documents/doc_prm_escrow/comments', body: { body: '@all Please fix', to: 'all' } },
+      {
+        url: '/api/documents/doc_prm_escrow/comments',
+        body: { body: '@claude @codex Check both', to: 'claude,codex' },
+      },
     ]);
-    expect(within(thread).getAllByRole('img', { name: 'For all agents' })).toHaveLength(2);
+    expect(within(thread).getAllByRole('img', { name: 'For all agents' })).toHaveLength(1);
     expect(within(thread).getByRole('img', { name: 'For Codex' })).toBeTruthy();
     expect(within(thread).getByRole('img', { name: 'For Gemini' })).toBeTruthy();
+    expect(within(thread).getByRole('img', { name: 'For Claude, Codex' })).toBeTruthy();
   });
 
-  it('a task comment left alone goes to all agents; an old comment with no recipient shows no mark', async () => {
+  it('an untagged task comment posts as a quiet plain note with no recipient mark', async () => {
     const posts: Array<{ url: string; body: unknown }> = [];
     vi.stubGlobal(
       'fetch',
@@ -579,7 +579,7 @@ describe('One comment thread on tasks, decisions and reports', () => {
     await waitFor(() => expect(within(thread).getByText('Check exhibit 22')).toBeTruthy());
     expect(posts).toHaveLength(1);
     expect(posts[0]!.url).toMatch(/\/items\/itm_prm_4\/comments$/);
-    expect(posts[0]!.body).toEqual({ body: 'Check exhibit 22', to: 'all' });
+    expect(posts[0]!.body).toEqual({ body: 'Check exhibit 22' });
   });
 });
 

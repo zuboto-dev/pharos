@@ -1,3 +1,4 @@
+import { parseRecipientTargets } from '@pharos/schema';
 import { personKind } from '../../../../lib/people';
 import type { MapData, MapDecision, MapItem } from '../../types';
 
@@ -90,7 +91,9 @@ export function peopleModel(data: Pick<MapData, 'items' | 'decisions'>): PeopleM
     note(i.createdBy);
     for (const c of i.comments ?? []) {
       note(c.author);
-      note(c.to);
+      for (const target of parseRecipientTargets(c.to)) {
+        note(target);
+      }
     }
   }
 
@@ -117,15 +120,20 @@ export function peopleModel(data: Pick<MapData, 'items' | 'decisions'>): PeopleM
     for (const c of i.comments ?? []) {
       if (c.resolvedAt) continue;
       const from = hubKeyOf(c.author);
-      const to = hubKeyOf(c.to);
-      if (!from || !to || from === to) continue;
-      const k = `${from}>${to}`;
-      let flow = flowsByKey.get(k);
-      if (!flow) flowsByKey.set(k, (flow = { from, to, count: 0, tasks: [] }));
-      flow.count += 1;
-      const t = flow.tasks.find((x) => x.item.id === i.id);
-      if (t) t.count += 1;
-      else flow.tasks.push({ item: i, count: 1, firstNoteId: c.id });
+      if (!from) continue;
+      const seenTargets = new Set<string>();
+      for (const target of parseRecipientTargets(c.to)) {
+        const to = hubKeyOf(target);
+        if (!to || from === to || seenTargets.has(to)) continue;
+        seenTargets.add(to);
+        const k = `${from}>${to}`;
+        let flow = flowsByKey.get(k);
+        if (!flow) flowsByKey.set(k, (flow = { from, to, count: 0, tasks: [] }));
+        flow.count += 1;
+        const t = flow.tasks.find((x) => x.item.id === i.id);
+        if (t) t.count += 1;
+        else flow.tasks.push({ item: i, count: 1, firstNoteId: c.id });
+      }
     }
   }
   const flows = [...flowsByKey.values()].sort((a, b) => b.count - a.count || a.from.localeCompare(b.from));

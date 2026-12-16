@@ -2,11 +2,13 @@ import { useEffect, useState, type ReactNode } from 'react';
 import {
   Archive,
   ArrowRight,
+  AtSign,
   Bell,
   BellOff,
   BellRing,
   Bookmark,
   CalendarDays,
+  Check,
   Database,
   Download,
   Eye,
@@ -16,12 +18,23 @@ import {
   LayoutGrid,
   Monitor,
   Moon,
+  Pencil,
   Plug,
+  Plus,
   RotateCcw,
   Sun,
   Tag,
+  Trash2,
+  Users,
+  X,
 } from 'lucide-react';
 import { Link } from 'react-router';
+import {
+  BUILTIN_AGENT_HANDLES,
+  MentionGroupSchema,
+  type MentionGroup,
+} from '@pharos/schema';
+import { agentName } from '../lib/askTargets';
 import { ConnectAgent, useMcpAddress } from '../components/FirstRunPanel';
 import { CONNECTION_WORD, ConnectionDot } from '../components/Marks';
 import { CopyValueButton, LoadSign, MorePage, MoreRow, MoreSection } from '../components/MorePage';
@@ -70,6 +83,321 @@ function readDesktopBadge(): PharosDesktopRuntimeBadge | null {
   return badge.isDesktop === true ? badge : null;
 }
 
+function MentionGroupsSection({
+  groups,
+  loaded,
+  onSave,
+}: {
+  groups: readonly MentionGroup[];
+  loaded: boolean;
+  onSave: (next: MentionGroup[]) => Promise<boolean>;
+}) {
+  const [editingHandle, setEditingHandle] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [handle, setHandle] = useState('');
+  const [label, setLabel] = useState('');
+  const [selectedAgents, setSelectedAgents] = useState<string[]>(['claude', 'codex']);
+  const [extraMembers, setExtraMembers] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const resetForm = () => {
+    setCreating(false);
+    setEditingHandle(null);
+    setHandle('');
+    setLabel('');
+    setSelectedAgents(['claude', 'codex']);
+    setExtraMembers('');
+    setError(null);
+  };
+
+  const openCreate = () => {
+    setEditingHandle(null);
+    setHandle('');
+    setLabel('');
+    setSelectedAgents(['claude', 'codex']);
+    setExtraMembers('');
+    setError(null);
+    setCreating(true);
+  };
+
+  const openEdit = (g: MentionGroup) => {
+    const builtinSet = new Set<string>(BUILTIN_AGENT_HANDLES);
+    const builtIns = g.members
+      .map((m) => m.trim().toLowerCase())
+      .filter((m) => builtinSet.has(m));
+    const extras = g.members.filter((m) => !builtinSet.has(m.trim().toLowerCase()));
+    setCreating(false);
+    setEditingHandle(g.handle);
+    setHandle(g.handle);
+    setLabel(g.label);
+    setSelectedAgents(builtIns);
+    setExtraMembers(extras.join(', '));
+    setError(null);
+  };
+
+  const toggleAgent = (agent: string) => {
+    setSelectedAgents((prev) =>
+      prev.includes(agent) ? prev.filter((a) => a !== agent) : [...prev, agent],
+    );
+  };
+
+  const submitForm = async () => {
+    if (saving || !loaded) return;
+    const extras = extraMembers
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const members = [...new Set([...selectedAgents, ...extras])];
+    const cleanHandle = handle.trim().replace(/^@+/, '').toLowerCase();
+    const cleanLabel =
+      label.trim() || (cleanHandle ? cleanHandle[0]!.toUpperCase() + cleanHandle.slice(1) : '');
+    const parsed = MentionGroupSchema.safeParse({
+      handle: cleanHandle,
+      label: cleanLabel,
+      members,
+    });
+    if (!parsed.success) {
+      setError(parsed.error.issues[0]?.message ?? 'Invalid group details.');
+      return;
+    }
+    const duplicate = groups.some(
+      (g) => g.handle === parsed.data.handle && g.handle !== editingHandle,
+    );
+    if (duplicate) {
+      setError(`@${parsed.data.handle} already exists.`);
+      return;
+    }
+    const next = editingHandle
+      ? groups.map((g) => (g.handle === editingHandle ? parsed.data : g))
+      : [...groups, parsed.data];
+    setSaving(true);
+    setError(null);
+    try {
+      const ok = await onSave(next);
+      if (ok) resetForm();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const removeGroup = async (targetHandle: string) => {
+    if (saving || !loaded) return;
+    setSaving(true);
+    try {
+      const ok = await onSave(groups.filter((g) => g.handle !== targetHandle));
+      if (ok && editingHandle === targetHandle) resetForm();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const formOpen = creating || editingHandle !== null;
+
+  return (
+    <MoreSection
+      id="mention-groups"
+      title="Mention groups"
+      side={
+        !formOpen ? (
+          <button
+            type="button"
+            disabled={!loaded}
+            onClick={openCreate}
+            data-mention-group-add=""
+            title={loaded ? 'Create a custom @group tag' : 'Loading mention groups…'}
+            aria-label="Add mention group"
+            className="inline-flex h-ctl-sm cursor-pointer items-center gap-1 rounded-ctl border px-2 text-small font-semibold transition hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
+            style={{ borderColor: 'var(--line)', color: 'var(--ink)', background: 'var(--card)' }}
+          >
+            <Plus className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span>Add group</span>
+          </button>
+        ) : undefined
+      }
+    >
+      <MoreRow
+        icon={<AtSign className="h-4 w-4" />}
+        label="Built-in @tags"
+        value="@all (every agent) · @reviewers (task reviewers) · @assignee (task worker)"
+        dataAttrs={{ 'data-setting': 'builtin-mentions' }}
+      />
+      {groups.map((g) => (
+        <MoreRow
+          key={g.handle}
+          icon={<Users className="h-4 w-4" />}
+          label={`@${g.handle}`}
+          value={`${g.label} · ${g.members.map(agentName).join(', ')}`}
+          dataAttrs={{ 'data-mention-group-row': g.handle }}
+          actions={
+            <>
+              <button
+                type="button"
+                disabled={saving || !loaded}
+                onClick={() => openEdit(g)}
+                title={`Edit @${g.handle}`}
+                aria-label={`Edit @${g.handle}`}
+                data-mention-group-edit={g.handle}
+                className="ph-icon-btn"
+              >
+                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                disabled={saving || !loaded}
+                onClick={() => void removeGroup(g.handle)}
+                title={`Remove @${g.handle}`}
+                aria-label={`Remove @${g.handle}`}
+                data-mention-group-delete={g.handle}
+                className="ph-icon-btn hover:!text-[var(--danger)]"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </>
+          }
+        />
+      ))}
+      {!loaded && (
+        <div className="py-2.5 text-small" style={{ color: 'var(--mute)' }} data-mention-groups-loading="">
+          Loading mention groups…
+        </div>
+      )}
+      {loaded && groups.length === 0 && !formOpen && (
+        <div className="py-2.5 text-small" style={{ color: 'var(--mute)' }}>
+          No custom groups yet. Add groups like <code>@backend</code> or <code>@design</code> to tag multiple agents in one mention. Comments without any <code>@tag</code> stay quiet plain notes.
+        </div>
+      )}
+      {formOpen && (
+        <div
+          data-mention-group-form=""
+          className="my-2.5 space-y-2.5 rounded-box border p-3"
+          style={{ borderColor: 'var(--line)', background: 'var(--surface-2)' }}
+        >
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="space-y-1 text-small">
+              <span style={{ color: 'var(--mute)' }}>Tag handle</span>
+              <div
+                className="flex items-center rounded-ctl border px-2"
+                style={{ borderColor: 'var(--line-control)', background: 'var(--card)' }}
+              >
+                <span className="text-small" style={{ color: 'var(--mute)' }}>
+                  @
+                </span>
+                <input
+                  type="text"
+                  value={handle}
+                  onChange={(e) => setHandle(e.target.value)}
+                  placeholder="backend"
+                  aria-label="Group tag handle"
+                  data-mention-group-handle=""
+                  className="h-ctl-sm w-full bg-transparent px-1 text-body outline-none"
+                  style={{ color: 'var(--ink)' }}
+                />
+              </div>
+            </label>
+            <label className="space-y-1 text-small">
+              <span style={{ color: 'var(--mute)' }}>Display label</span>
+              <input
+                type="text"
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                placeholder="Backend"
+                aria-label="Group display label"
+                data-mention-group-label=""
+                className="h-ctl-sm w-full rounded-ctl border px-2 text-body outline-none focus:border-[var(--accent)]"
+                style={{
+                  borderColor: 'var(--line-control)',
+                  background: 'var(--card)',
+                  color: 'var(--ink)',
+                }}
+              />
+            </label>
+          </div>
+          <div className="space-y-1.5">
+            <div className="text-small" style={{ color: 'var(--mute)' }}>
+              Members
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {BUILTIN_AGENT_HANDLES.map((agent) => {
+                const on = selectedAgents.includes(agent);
+                return (
+                  <button
+                    key={agent}
+                    type="button"
+                    aria-pressed={on}
+                    onClick={() => toggleAgent(agent)}
+                    title={`${on ? 'Remove' : 'Include'} ${agentName(agent)}`}
+                    data-mention-member-toggle={agent}
+                    className="inline-flex h-ctl-sm cursor-pointer items-center gap-1 rounded-ctl border px-2.5 text-small font-semibold transition"
+                    style={{
+                      borderColor: on ? 'var(--accent)' : 'var(--line)',
+                      background: on ? 'var(--accent-soft)' : 'var(--card)',
+                      color: on ? 'var(--accent)' : 'var(--mute)',
+                    }}
+                  >
+                    {on && <Check className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                    <span>{agentName(agent)}</span>
+                  </button>
+                );
+              })}
+              <input
+                type="text"
+                value={extraMembers}
+                onChange={(e) => setExtraMembers(e.target.value)}
+                placeholder="Other names (comma-separated)"
+                aria-label="Other group members"
+                data-mention-group-extras=""
+                className="h-ctl-sm min-w-44 flex-1 rounded-ctl border px-2 text-small outline-none focus:border-[var(--accent)]"
+                style={{
+                  borderColor: 'var(--line-control)',
+                  background: 'var(--card)',
+                  color: 'var(--ink)',
+                }}
+              />
+            </div>
+          </div>
+          {error && (
+            <div className="text-small" style={{ color: 'var(--danger)' }} role="alert">
+              {error}
+            </div>
+          )}
+          <div className="flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={resetForm}
+              title="Cancel"
+              aria-label="Cancel group edit"
+              className="inline-flex h-ctl-sm cursor-pointer items-center gap-1 rounded-ctl border px-2.5 text-small"
+              style={{ borderColor: 'var(--line)', color: 'var(--mute)', background: 'var(--card)' }}
+            >
+              <X className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>Cancel</span>
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void submitForm()}
+              title="Save mention group"
+              aria-label="Save mention group"
+              data-mention-group-save=""
+              className="inline-flex h-ctl-sm cursor-pointer items-center gap-1 rounded-ctl border px-2.5 text-small font-semibold"
+              style={{
+                borderColor: 'var(--accent)',
+                background: 'var(--accent)',
+                color: 'var(--card)',
+              }}
+            >
+              <Check className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>{editingHandle ? 'Update group' : 'Save group'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </MoreSection>
+  );
+}
+
 /** Look, where the workspace lives on this computer, and how to connect an agent. */
 export function SettingsPage() {
   const {
@@ -85,6 +413,9 @@ export function SettingsPage() {
     resetDemo,
     pushToast,
     previewLiveAlert,
+    mentionGroups,
+    mentionGroupsLoaded,
+    saveMentionGroups,
   } = useWorkspace();
   const health = useServerHealth();
   const address = useMcpAddress();
@@ -535,6 +866,12 @@ export function SettingsPage() {
           <div className="min-h-11" />
         )}
       </MoreSection>
+
+      <MentionGroupsSection
+        groups={mentionGroups}
+        loaded={mentionGroupsLoaded}
+        onSave={saveMentionGroups}
+      />
 
       <MoreSection
         id="connect"

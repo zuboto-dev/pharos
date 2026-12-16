@@ -1,7 +1,12 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { CircleHelp, ExternalLink, FileText, ListChecks, Paperclip } from 'lucide-react';
 import { Link, useInRouterContext } from 'react-router';
-import type { WorkspaceData } from '@pharos/schema';
+import {
+  RESERVED_MENTION_HANDLES,
+  findMentionTokenSpans,
+  type MentionTokenSpan,
+  type WorkspaceData,
+} from '@pharos/schema';
 import { useWorkspace } from '../state/workspace';
 
 /** Comments longer than this clamp in narrow panels with a Show more/less toggle. */
@@ -224,14 +229,60 @@ function isWordBoundaryChar(ch: string | undefined): boolean {
   return !ch || !/[A-Za-z0-9_]/.test(ch);
 }
 
+function highlightMentions(
+  text: string,
+  sliceStart: number,
+  mentionSpans: readonly MentionTokenSpan[],
+  knownHandles: ReadonlySet<string>,
+  keyPrefix: string,
+): ReactNode[] {
+  if (!text || mentionSpans.length === 0) return [text];
+  const sliceEnd = sliceStart + text.length;
+  const out: ReactNode[] = [];
+  let cursor = 0;
+  let seq = 0;
+  for (const span of mentionSpans) {
+    if (span.end <= sliceStart) continue;
+    if (span.start >= sliceEnd) break;
+    if (span.start < sliceStart || span.end > sliceEnd) continue;
+    if (!knownHandles.has(span.token)) continue;
+    const relStart = span.start - sliceStart;
+    const relEnd = span.end - sliceStart;
+    if (relStart < cursor) continue;
+    if (relStart > cursor) {
+      out.push(text.slice(cursor, relStart));
+    }
+    out.push(
+      <span
+        key={`${keyPrefix}-m-${seq++}`}
+        data-comment-mention={span.token}
+        className="font-semibold"
+        style={{ color: 'var(--accent)' }}
+      >
+        {text.slice(relStart, relEnd)}
+      </span>,
+    );
+    cursor = relEnd;
+  }
+  if (out.length === 0) return [text];
+  if (cursor < text.length) out.push(text.slice(cursor));
+  return out;
+}
+
 /** Link unambiguous plain-text report titles inside residual plain segments. */
 function linkPlainTitles(
   text: string,
+  sliceStart: number,
   lookup: CommentLookup,
   renderRef: (ref: ResolvedRef, key: string, overrideLabel?: string) => ReactNode,
+  mentionSpans: readonly MentionTokenSpan[],
+  knownHandles: ReadonlySet<string>,
   keyPrefix: string,
 ): ReactNode[] {
-  if (!text || lookup.plainTitles.length === 0) return [text];
+  if (!text) return [text];
+  if (lookup.plainTitles.length === 0) {
+    return highlightMentions(text, sliceStart, mentionSpans, knownHandles, keyPrefix);
+  }
   const lowerText = text.toLowerCase();
   const out: ReactNode[] = [];
   let cursor = 0;
@@ -256,10 +307,28 @@ function linkPlainTitles(
     }
 
     if (!bestRef || bestStart === -1) {
-      out.push(text.slice(cursor));
+      out.push(
+        ...highlightMentions(
+          text.slice(cursor),
+          sliceStart + cursor,
+          mentionSpans,
+          knownHandles,
+          `${keyPrefix}-tail-${seq++}`,
+        ),
+      );
       break;
     }
-    if (bestStart > cursor) out.push(text.slice(cursor, bestStart));
+    if (bestStart > cursor) {
+      out.push(
+        ...highlightMentions(
+          text.slice(cursor, bestStart),
+          sliceStart + cursor,
+          mentionSpans,
+          knownHandles,
+          `${keyPrefix}-pre-${seq++}`,
+        ),
+      );
+    }
     out.push(renderRef(bestRef, `${keyPrefix}-t-${seq++}`, text.slice(bestStart, bestStart + bestLen)));
     cursor = bestStart + bestLen;
   }
@@ -289,11 +358,26 @@ export function CommentText({
   projectId?: string;
   resolved?: boolean;
 }) {
-  const { data, openFilePreview } = useWorkspace();
+  const { data, openFilePreview, mentionGroups } = useWorkspace();
   const inRouter = useInRouterContext();
   const [expanded, setExpanded] = useState(false);
 
   const lookup = useMemo(() => buildCommentLookup(data, projectId), [data, projectId]);
+  const knownHandles = useMemo(() => {
+    const set = new Set<string>(RESERVED_MENTION_HANDLES);
+    for (const g of mentionGroups) set.add(g.handle.toLowerCase());
+    for (const item of data.items) {
+      if (projectId && item.projectId !== projectId) continue;
+      for (const raw of [item.assignee, item.claimedBy, ...(item.reviewers ?? [])]) {
+        const clean = raw?.trim().toLowerCase();
+        if (!clean) continue;
+        set.add(clean);
+        set.add(clean.replace(/\s+/g, '-'));
+      }
+    }
+    return set;
+  }, [data.items, mentionGroups, projectId]);
+  const mentionSpans = useMemo(() => findMentionTokenSpans(body), [body]);
   const collapsible = isLongComment(body);
 
   const nodes = useMemo(() => {
@@ -358,7 +442,17 @@ export function CommentText({
       const full = match[0];
       const start = match.index;
       if (start > lastIndex) {
-        out.push(...linkPlainTitles(body.slice(lastIndex, start), lookup, renderRef, `seg-${seq++}`));
+        out.push(
+          ...linkPlainTitles(
+            body.slice(lastIndex, start),
+            lastIndex,
+            lookup,
+            renderRef,
+            mentionSpans,
+            knownHandles,
+            `seg-${seq++}`,
+          ),
+        );
       }
 
       const mdLabel = match[1];
@@ -435,7 +529,9 @@ export function CommentText({
           const q = dblQuoted !== undefined ? '"' : "'";
           out.push(q, renderRef(hit, `tok-${seq++}`, inner), q);
         } else {
-          out.push(full);
+          out.push(
+            ...highlightMentions(full, start, mentionSpans, knownHandles, `qt-${seq++}`),
+          );
         }
       } else {
         // 4. Bare Pharos ID or typed ref
@@ -443,7 +539,9 @@ export function CommentText({
         if (hit) {
           out.push(renderRef(hit, `tok-${seq++}`));
         } else {
-          out.push(full);
+          out.push(
+            ...highlightMentions(full, start, mentionSpans, knownHandles, `qt-${seq++}`),
+          );
         }
       }
 
@@ -451,11 +549,21 @@ export function CommentText({
     }
 
     if (lastIndex < body.length) {
-      out.push(...linkPlainTitles(body.slice(lastIndex), lookup, renderRef, `seg-${seq++}`));
+      out.push(
+        ...linkPlainTitles(
+          body.slice(lastIndex),
+          lastIndex,
+          lookup,
+          renderRef,
+          mentionSpans,
+          knownHandles,
+          `seg-${seq++}`,
+        ),
+      );
     }
 
     return out;
-  }, [body, inRouter, lookup, openFilePreview]);
+  }, [body, inRouter, knownHandles, lookup, mentionSpans, openFilePreview]);
 
   return (
     <div className="mt-0.5">

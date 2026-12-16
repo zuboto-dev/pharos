@@ -12,6 +12,7 @@ export {
   recordAgentConnection,
   type AgentConnection,
 } from './agent-connection.js';
+export { readMentionGroups, writeMentionGroups } from './mention-groups.js';
 export {
   assertSafeNetworkBindConfig,
   constantTimeTokenEquals,

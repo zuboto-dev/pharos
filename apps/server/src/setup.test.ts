@@ -1701,7 +1701,14 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
-    const priorReviewGateSkillMd = currentSkillMd
+    const priorMentionTagSkillMd = currentSkillMd.replace(
+      'Set `to` to a specific peer agent (`"claude"`, `"gemini"`, `"codex"`, or comma-separated `"claude,codex"`) — or tag them inline with `@claude`, `@reviewers`, `@assignee`, or a custom `@group` — for engineering hand-offs; reserve `"owner"` / `@owner` or `"all"` / `@all` for notes the owner actually needs to read or act on (untagged comments without `to` stay quiet plain notes).',
+      'Set `to` to a specific peer agent (`"claude"`, `"gemini"`, `"codex"`) for engineering hand-offs; reserve `"owner"` or `"all"` for notes the owner actually needs to read or act on.',
+    );
+    expect(createHash('sha256').update(priorMentionTagSkillMd, 'utf8').digest('hex')).toBe(
+      'ad1857ddb3513e8334822eba432d31619bab103759f2e0a23ee02bd196d0db1f',
+    );
+    const priorReviewGateSkillMd = priorMentionTagSkillMd
       .replace(
         '3. Claim a task before editing via `upsert_progress` (`claim: { agent: "<your-name>" }`). When work is ready, hand it off for review (comment addressed to a listed reviewer); tasks with listed `reviewers` can only move to `status: "done"` once reviewer confirmation satisfies `reviewPolicy` (`"any"` by default = ≥1 listed reviewer confirms; `"all"` = every listed reviewer confirms). Independent reviewers confirm via `confirmReview: { reviewer, note? }` (never self-approving as assignee or claimant), and the owner confirms via the Task Details panel in Pharos.',
         '3. Claim a task before editing via `upsert_progress` (`claim: { agent: "<your-name>" }`) and release it (or mark `done`) when finished.',

@@ -1,4 +1,4 @@
-import { computeConnections } from '@pharos/schema';
+import { computeConnections, parseRecipientTargets } from '@pharos/schema';
 import { isTaskStuck } from '../../../../lib/counts';
 import { personKind } from '../../../../lib/people';
 import { isMergeDecision, isMergeReport } from '../../availability';
@@ -124,7 +124,9 @@ export function workflowModel(data: MapData): WorkflowModel {
   const noteRows: TaskRow[] = [];
   let notes = 0;
   for (const i of items) {
-    const waiting = (i.comments ?? []).filter((c) => !c.resolvedAt && isAgentName(c.to));
+    const waiting = (i.comments ?? []).filter(
+      (c) => !c.resolvedAt && parseRecipientTargets(c.to).some((t) => isAgentName(t)),
+    );
     if (waiting.length === 0) continue;
     notes += waiting.length;
     noteRows.push({ item: i, notes: waiting.length, firstNoteId: waiting[0]!.id });

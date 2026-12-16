@@ -877,6 +877,19 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
         body: JSON.stringify({ action: 'confirm' }),
       });
       expect(reviewRes.status).toBe(501);
+
+      // 3c. /api/settings/mention-groups gracefully returns [] on GET and 501 on PUT when omitted
+      const getGroupsRes = await fetch(`${url}/api/settings/mention-groups`);
+      expect(getGroupsRes.status).toBe(200);
+      expect(await getGroupsRes.json()).toEqual({ groups: [] });
+      const putGroupsRes = await fetch(`${url}/api/settings/mention-groups`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          groups: [{ handle: 'backend', label: 'Backend', members: ['claude'] }],
+        }),
+      });
+      expect(putGroupsRes.status).toBe(501);
     } finally {
       await handle.close();
       await store.close();
@@ -934,6 +947,12 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
           },
         };
       },
+      async getMentionGroups() {
+        return [{ handle: 'backend', label: 'Backend', members: ['claude', 'codex'] }];
+      },
+      async saveMentionGroups(input) {
+        return input.groups;
+      },
     };
     const customHandle = createPharosHttpServer({ store: storeWithRelease });
     try {
@@ -979,6 +998,18 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
           input: { action: 'confirm', note: 'LGTM', reviewPolicy: 'all' },
         },
       ]);
+
+      const customGroupsRes = await fetch(`${url}/api/settings/mention-groups`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          groups: [{ handle: 'design', label: 'Design', members: ['gemini'] }],
+        }),
+      });
+      expect(customGroupsRes.status).toBe(200);
+      expect(await customGroupsRes.json()).toEqual({
+        groups: [{ handle: 'design', label: 'Design', members: ['gemini'] }],
+      });
     } finally {
       await customHandle.close();
       await storeWithRelease.close();

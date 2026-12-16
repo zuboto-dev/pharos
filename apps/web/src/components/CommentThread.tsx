@@ -1,5 +1,20 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { Check, CheckCheck, Pencil, Send, X } from 'lucide-react';
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react';
+import { AtSign, Check, CheckCheck, Pencil, Send, Users, X } from 'lucide-react';
+import {
+  extractMentionTokens,
+  isRecipientOwnerOnly,
+  parseRecipientTargets,
+  resolveMentions,
+  type MentionGroup,
+} from '@pharos/schema';
 import { AGENTS, agentLabel, agentName } from '../lib/askTargets';
 import { isForOwner } from '../lib/counts';
 import { formatClaimTime, formatCommentAuthor, formatRelativeTime } from '../lib/theme';
@@ -31,137 +46,414 @@ export interface ThreadEntry {
   updatedAt?: string;
 }
 
-/**
- * Who the owner's comment is for: saved in the comment's existing `to` field, the name agents read
- * in their inbox. 'all' reaches every agent and is the default; a blank `to` reaches no agent, so
- * the box never sends one. The owner writes here, so "the owner" is not a choice.
- */
 const ALL_AGENTS = 'all';
-interface Recipient {
-  value: string;
+
+interface MentionOption {
+  handle: string;
   label: string;
+  detail?: string;
+  kind: 'agent' | 'all' | 'group' | 'person';
+  iconName?: string;
 }
-const RECIPIENTS: readonly Recipient[] = [
-  { value: ALL_AGENTS, label: 'All agents' },
-  ...AGENTS.filter((a) => a.value !== ALL_AGENTS).map((a) => ({ value: a.value, label: a.name })),
-];
-const RECIPIENT_FIELD = 'Who the comment is for';
+
+interface ActiveMentionQuery {
+  start: number;
+  end: number;
+  query: string;
+}
+
+const ACTIVE_MENTION_RE = /(^|[\s(\[{,:;—–-])@([a-zA-Z0-9_-]*)$/;
+
+function detectActiveMention(value: string, caret: number): ActiveMentionQuery | null {
+  const before = value.slice(0, caret);
+  const m = ACTIVE_MENTION_RE.exec(before);
+  if (!m) return null;
+  const query = m[2] ?? '';
+  const start = caret - query.length - 1;
+  // Extend end past any contiguous handle suffix right of the caret so completing `@co|dex`
+  // replaces the whole token cleanly rather than leaving `@codex dex`.
+  let end = caret;
+  while (end < value.length && /[a-zA-Z0-9_-]/.test(value[end]!)) {
+    end += 1;
+  }
+  return { start, end, query: query.toLowerCase() };
+}
+
+function buildMentionOptions(opts: {
+  reviewers?: readonly string[];
+  assignee?: string;
+  claimedBy?: string;
+  groups: readonly MentionGroup[];
+}): MentionOption[] {
+  const out: MentionOption[] = [];
+  const seen = new Set<string>();
+
+  const peerReviewers = (opts.reviewers ?? []).filter(
+    (r) => r.trim() && r.trim().toLowerCase() !== 'owner',
+  );
+  if (peerReviewers.length > 0) {
+    seen.add('reviewers');
+    out.push({
+      handle: 'reviewers',
+      label: 'Reviewers',
+      detail: peerReviewers.map(agentName).join(', '),
+      kind: 'group',
+    });
+  }
+
+  const workers = [...new Set([opts.assignee, opts.claimedBy].filter(Boolean) as string[])].filter(
+    (w) => w.trim().toLowerCase() !== 'owner',
+  );
+  if (workers.length > 0) {
+    seen.add('assignee');
+    out.push({
+      handle: 'assignee',
+      label: 'Assignee',
+      detail: workers.map(agentName).join(', '),
+      kind: 'group',
+    });
+  }
+
+  seen.add(ALL_AGENTS);
+  out.push({
+    handle: ALL_AGENTS,
+    label: 'All agents',
+    kind: 'all',
+    iconName: ALL_AGENTS,
+  });
+
+  for (const g of opts.groups) {
+    const h = g.handle.trim().toLowerCase();
+    if (!h || seen.has(h)) continue;
+    seen.add(h);
+    out.push({
+      handle: h,
+      label: g.label,
+      detail: g.members.map(agentName).join(', '),
+      kind: 'group',
+    });
+  }
+
+  for (const a of AGENTS) {
+    if (a.value === ALL_AGENTS || seen.has(a.value)) continue;
+    seen.add(a.value);
+    out.push({
+      handle: a.value,
+      label: a.name,
+      kind: 'agent',
+      iconName: a.value,
+    });
+  }
+
+  for (const raw of [...peerReviewers, ...workers]) {
+    const clean = raw.trim();
+    const handle = clean.toLowerCase().replace(/\s+/g, '-');
+    if (!handle || seen.has(handle)) continue;
+    seen.add(handle);
+    out.push({
+      handle,
+      label: clean,
+      kind: 'person',
+      iconName: clean,
+    });
+  }
+
+  return out;
+}
 
 /**
- * The quiet "for" field: a small button with the chosen agent's mark (the words in its tooltip),
- * opening a short list above it. Keyboard: arrows move, Enter or Space picks, Escape closes only
- * the list.
+ * Textarea with inline `@tag` autocomplete and a quiet `@` trigger button.
+ * Works identically for new comments and inline edits; Escape closes only the mention list first.
  */
-function RecipientButton({ value, onChange }: { value: string; onChange: (value: string) => void }) {
-  const [open, setOpen] = useState(false);
-  const [active, setActive] = useState(0);
+function MentionComposer({
+  value,
+  onChange,
+  onSubmit,
+  onEscape,
+  ariaLabel,
+  placeholder,
+  autoFocus = false,
+  disabled = false,
+  options,
+  resolvedTargets,
+  actions,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  onSubmit: () => void;
+  onEscape?: () => void;
+  ariaLabel: string;
+  placeholder: string;
+  autoFocus?: boolean;
+  disabled?: boolean;
+  options: readonly MentionOption[];
+  resolvedTargets: readonly string[];
+  actions: ReactNode;
+}) {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
-  const buttonRef = useRef<HTMLButtonElement>(null);
   const listId = useId();
-  const chosen = RECIPIENTS.find((r) => r.value === value) ?? RECIPIENTS[0]!;
-  const tip = `${RECIPIENT_FIELD}: ${chosen.label}`;
+  const [activeQuery, setActiveQuery] = useState<ActiveMentionQuery | null>(null);
+  const [activeIndex, setActiveIndex] = useState(0);
+
+  const filtered = useMemo(() => {
+    if (!activeQuery) return [];
+    const q = activeQuery.query;
+    if (!q) return [...options];
+    // Rank exact/prefix handle matches ahead of group member-detail matches so typing `@codex`
+    // never silently broadens to `@reviewers`.
+    const scored: Array<{ opt: MentionOption; rank: number; idx: number }> = [];
+    options.forEach((opt, idx) => {
+      const handle = opt.handle.toLowerCase();
+      const label = opt.label.toLowerCase();
+      const detail = opt.detail?.toLowerCase() ?? '';
+      let rank = -1;
+      if (handle === q) rank = 0;
+      else if (handle.startsWith(q)) rank = 1;
+      else if (label === q || label.startsWith(q)) rank = 2;
+      else if (handle.includes(q) || label.includes(q)) rank = 3;
+      else if (detail.includes(q)) rank = 4;
+      if (rank !== -1) scored.push({ opt, rank, idx });
+    });
+    scored.sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+    return scored.map((s) => s.opt);
+  }, [activeQuery, options]);
+
+  const menuOpen = activeQuery !== null && filtered.length > 0;
 
   useEffect(() => {
-    if (!open) return;
+    setActiveIndex(0);
+  }, [activeQuery?.query, filtered.length]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    document.getElementById(`${listId}-${activeIndex}`)?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeIndex, listId, menuOpen]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
+      if (!rootRef.current?.contains(e.target as Node)) setActiveQuery(null);
     };
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
-  }, [open]);
+  }, [menuOpen]);
 
-  const openList = () => {
-    setActive(Math.max(0, RECIPIENTS.findIndex((r) => r.value === chosen.value)));
-    setOpen(true);
+  const syncQueryFromEl = (el: HTMLTextAreaElement, nextVal = el.value) => {
+    const caret = el.selectionStart ?? nextVal.length;
+    setActiveQuery(detectActiveMention(nextVal, caret));
   };
-  const pick = (i: number) => {
-    const r = RECIPIENTS[i];
-    if (!r) return;
-    setOpen(false);
-    buttonRef.current?.focus();
-    if (r.value !== value) onChange(r.value);
+
+  const insertOption = (opt: MentionOption) => {
+    const el = textareaRef.current;
+    const range = activeQuery ?? {
+      start: el?.selectionStart ?? value.length,
+      end: el?.selectionEnd ?? value.length,
+      query: '',
+    };
+    const before = value.slice(0, range.start);
+    const after = value.slice(range.end);
+    const insert = `@${opt.handle} `;
+    const next = `${before}${insert}${after.startsWith(' ') ? after.slice(1) : after}`;
+    const nextCaret = before.length + insert.length;
+    onChange(next);
+    setActiveQuery(null);
+    window.requestAnimationFrame(() => {
+      if (!textareaRef.current) return;
+      textareaRef.current.focus();
+      textareaRef.current.setSelectionRange(nextCaret, nextCaret);
+    });
   };
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (!open) {
-      if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(e.key)) {
-        e.preventDefault();
-        openList();
-      }
+
+  const triggerMentionPicker = () => {
+    const el = textareaRef.current;
+    if (menuOpen) {
+      setActiveQuery(null);
+      el?.focus();
       return;
     }
-    if (e.key === 'Escape') {
-      // Close the list only, not the panel around it
+    const caret = el?.selectionStart ?? value.length;
+    const existing = detectActiveMention(value, caret);
+    if (existing) {
+      setActiveQuery(existing);
+      el?.focus();
+      return;
+    }
+    const before = value.slice(0, caret);
+    const after = value.slice(caret);
+    const needsSpace = before.length > 0 && !/[\s(\[{,:;—–-]$/.test(before);
+    const prefix = needsSpace ? ' @' : '@';
+    const next = `${before}${prefix}${after}`;
+    const nextCaret = before.length + prefix.length;
+    onChange(next);
+    setActiveQuery({ start: nextCaret - 1, end: nextCaret, query: '' });
+    window.requestAnimationFrame(() => {
+      if (!textareaRef.current) return;
+      textareaRef.current.focus();
+      textareaRef.current.setSelectionRange(nextCaret, nextCaret);
+    });
+  };
+
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      setActiveQuery(null);
+      onSubmit();
+      return;
+    }
+    if (menuOpen) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setActiveIndex((i) => Math.min(filtered.length - 1, i + 1));
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setActiveIndex((i) => Math.max(0, i - 1));
+        return;
+      }
+      if (
+        (e.key === 'Enter' || e.key === 'Tab') &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
+        const picked = filtered[activeIndex] ?? filtered[0];
+        if (picked) {
+          e.preventDefault();
+          insertOption(picked);
+          return;
+        }
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setActiveQuery(null);
+        return;
+      }
+    }
+    if (e.key === 'Escape' && onEscape) {
       e.preventDefault();
       e.stopPropagation();
-      setOpen(false);
-    } else if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setActive((i) => Math.min(RECIPIENTS.length - 1, i + 1));
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setActive((i) => Math.max(0, i - 1));
-    } else if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      pick(active);
-    } else if (e.key === 'Tab') {
-      setOpen(false);
+      onEscape();
+      return;
     }
   };
 
+  const targetSummary =
+    resolvedTargets.length === 0
+      ? null
+      : resolvedTargets.includes(ALL_AGENTS)
+        ? 'All agents'
+        : resolvedTargets.map(agentName).join(', ');
+
   return (
-    <div ref={rootRef} className="relative shrink-0" data-comment-for={chosen.value}>
-      <button
-        ref={buttonRef}
-        type="button"
-        role="combobox"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-controls={open ? listId : undefined}
-        aria-activedescendant={open ? `${listId}-${active}` : undefined}
-        aria-label={tip}
-        title={tip}
-        onClick={() => (open ? setOpen(false) : openList())}
-        onKeyDown={onKeyDown}
-        className="ph-icon-btn shrink-0"
-      >
-        <PersonMark name={chosen.value} agent label={chosen.label} decorative />
-      </button>
-      {open && (
+    <div ref={rootRef} className="relative space-y-1.5">
+      {menuOpen && (
         <ul
           id={listId}
           role="listbox"
-          aria-label={RECIPIENT_FIELD}
-          className="ph-panel ph-pop absolute bottom-full right-0 z-20 mb-1 w-44 p-1"
+          aria-label="Tag an agent or group"
+          data-mention-menu=""
+          className="ph-panel ph-pop absolute bottom-full left-0 z-20 mb-1 max-h-52 w-60 overflow-y-auto p-1"
         >
-          {RECIPIENTS.map((r, i) => {
-            const isSel = r.value === chosen.value;
+          {filtered.map((opt, idx) => {
+            const active = idx === activeIndex;
             return (
               <li
-                key={r.value}
-                id={`${listId}-${i}`}
+                key={opt.handle}
+                id={`${listId}-${idx}`}
                 role="option"
-                aria-selected={isSel}
-                onMouseEnter={() => setActive(i)}
+                aria-selected={active}
+                data-mention-option={opt.handle}
+                onMouseEnter={() => setActiveIndex(idx)}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => pick(i)}
-                className={`flex h-ctl cursor-pointer items-center gap-2 rounded-ctl px-2 text-body ${
-                  isSel ? 'font-semibold' : ''
-                }`}
+                onClick={() => insertOption(opt)}
+                className="flex min-h-8 cursor-pointer items-center gap-2 rounded-ctl px-2 py-1 text-body"
                 style={{
-                  background: i === active ? 'var(--surface-2)' : undefined,
-                  color: isSel ? 'var(--ink)' : 'var(--mute)',
+                  background: active ? 'var(--surface-2)' : undefined,
+                  color: active ? 'var(--ink)' : 'var(--mute)',
                 }}
               >
-                <PersonMark name={r.value} agent label={r.label} decorative />
-                <span className="min-w-0 flex-1 truncate">{r.label}</span>
-                {isSel && (
-                  <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent)' }} aria-hidden="true" />
+                {opt.kind === 'group' ? (
+                  <Users className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent)' }} aria-hidden="true" />
+                ) : (
+                  <PersonMark
+                    name={opt.iconName ?? opt.handle}
+                    agent={opt.kind === 'agent' || opt.kind === 'all'}
+                    label={opt.label}
+                    decorative
+                  />
                 )}
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate font-semibold" style={{ color: 'var(--ink)' }}>
+                    @{opt.handle}
+                  </span>
+                  <span className="truncate text-small" style={{ color: 'var(--mute)' }}>
+                    {opt.detail ? `${opt.label} · ${opt.detail}` : opt.label}
+                  </span>
+                </span>
               </li>
             );
           })}
         </ul>
       )}
+      <textarea
+        ref={textareaRef}
+        value={value}
+        maxLength={4000}
+        autoFocus={autoFocus}
+        disabled={disabled}
+        onChange={(e) => {
+          onChange(e.target.value);
+          syncQueryFromEl(e.target, e.target.value);
+        }}
+        onClick={(e) => syncQueryFromEl(e.currentTarget)}
+        onKeyUp={(e) => {
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+            syncQueryFromEl(e.currentTarget);
+          }
+        }}
+        onKeyDown={onKeyDown}
+        rows={2}
+        placeholder={placeholder}
+        aria-label={ariaLabel}
+        aria-expanded={menuOpen}
+        aria-controls={menuOpen ? listId : undefined}
+        aria-activedescendant={menuOpen ? `${listId}-${activeIndex}` : undefined}
+        className="block min-h-[52px] w-full resize-y rounded-ctl border px-2.5 py-1.5 text-body outline-none focus:border-[var(--accent)]"
+        style={{
+          borderColor: 'var(--line-control)',
+          background: 'var(--bg)',
+          color: 'var(--ink)',
+        }}
+      />
+      <div className="flex items-center gap-1.5">
+        <div
+          className="min-w-0 flex-1 truncate text-small"
+          style={{ color: 'var(--mute)' }}
+          data-comment-targets={resolvedTargets.join(',')}
+        >
+          {targetSummary && (
+            <span title={`Notifies ${targetSummary}`}>
+              Notify <strong style={{ color: 'var(--ink)' }}>{targetSummary}</strong>
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={triggerMentionPicker}
+          disabled={disabled}
+          title="Tag an agent or group (@)"
+          aria-label="Tag an agent or group"
+          data-comment-mention-btn=""
+          className="ph-icon-btn shrink-0"
+        >
+          <AtSign className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+        {actions}
+      </div>
     </div>
   );
 }
@@ -175,21 +467,31 @@ function AgentGlyph({ name }: { name: string }) {
   );
 }
 
-/** The words and icon for a comment's recipient, as the thread shows them. */
+/** The words and icon for a comment's recipient(s), as the thread shows them. */
 export function recipientMark(
   to: string | undefined,
   author?: string,
-): { label: string; owner: boolean; shortLabel?: string } | null {
-  const who = to?.trim();
-  if (!who) return null;
-  if (who.toLowerCase() === 'owner') return { label: 'For the owner', owner: true };
-  if (who.toLowerCase() === ALL_AGENTS) {
-    const fromOwner = author?.trim().toLowerCase() === 'owner';
-    return fromOwner
-      ? { label: 'For all agents', owner: false, shortLabel: 'All agents' }
-      : { label: 'For everyone (includes you)', owner: false, shortLabel: 'Everyone' };
+): { label: string; owner: boolean; shortLabel?: string; targets: string[] } | null {
+  const targets = parseRecipientTargets(to);
+  if (targets.length === 0) return null;
+  if (targets.length === 1) {
+    const who = targets[0]!;
+    if (who === 'owner') return { label: 'For the owner', owner: true, targets };
+    if (who === ALL_AGENTS) {
+      const fromOwner = author?.trim().toLowerCase() === 'owner';
+      return fromOwner
+        ? { label: 'For all agents', owner: false, shortLabel: 'All agents', targets }
+        : { label: 'For everyone (includes you)', owner: false, shortLabel: 'Everyone', targets };
+    }
+    return { label: agentLabel(who), owner: false, targets };
   }
-  return { label: agentLabel(who), owner: false };
+  const names = targets.map((t) => (t === 'owner' ? 'You' : agentName(t)));
+  return {
+    label: `For ${names.join(', ')}`,
+    owner: false,
+    shortLabel: names.join(', '),
+    targets,
+  };
 }
 
 const DRAFT_PREFIX = 'pharos-v2-comment-draft:';
@@ -221,7 +523,8 @@ function writeDraft(target: CommentTarget, body: string): void {
 
 /**
  * The one comment thread, the same on tasks, decisions and reports: the comments, then the
- * owner's box with who it is for and a send icon. A draft survives closing the panel.
+ * owner's box with inline `@tag` mentions (plain note unless `@tagged`) and a send icon.
+ * A draft survives closing the panel.
  */
 export function CommentThread({
   target,
@@ -233,20 +536,60 @@ export function CommentThread({
   /** Small muted words after the heading (for example the report a decision shares its thread with). */
   aside?: ReactNode;
 }) {
-  const { addItemComment, addThreadComment, resolveComment, updateComment, isPending, data } =
-    useWorkspace();
+  const {
+    addItemComment,
+    addThreadComment,
+    resolveComment,
+    updateComment,
+    isPending,
+    data,
+    mentionGroups,
+  } = useWorkspace();
+  const targetItem =
+    target.kind === 'item' ? data.items.find((i) => i.id === target.id) : undefined;
   const targetProjectId =
     target.kind === 'item'
-      ? data.items.find((i) => i.id === target.id)?.projectId
+      ? targetItem?.projectId
       : target.kind === 'document'
         ? data.documents.find((d) => d.id === target.id)?.projectId
         : data.decisions.find((d) => d.id === target.id)?.projectId;
+
+  const projectKnownTargets = useMemo(() => {
+    const names: string[] = [];
+    for (const item of data.items) {
+      if (targetProjectId && item.projectId !== targetProjectId) continue;
+      if (item.assignee) names.push(item.assignee);
+      if (item.claimedBy) names.push(item.claimedBy);
+      for (const r of item.reviewers ?? []) names.push(r);
+    }
+    return names;
+  }, [data.items, targetProjectId]);
+
+  const mentionOptions = useMemo(
+    () =>
+      buildMentionOptions({
+        reviewers: targetItem?.reviewers,
+        assignee: targetItem?.assignee,
+        claimedBy: targetItem?.claimedBy,
+        groups: mentionGroups,
+      }),
+    [targetItem?.reviewers, targetItem?.assignee, targetItem?.claimedBy, mentionGroups],
+  );
+
+  const resolveTextMentions = (text: string) =>
+    resolveMentions(text, {
+      author: 'owner',
+      reviewers: targetItem?.reviewers,
+      assignee: targetItem?.assignee,
+      claimedBy: targetItem?.claimedBy,
+      knownTargets: projectKnownTargets,
+      groups: mentionGroups,
+    });
+
   const [draft, setDraft] = useState(() => readDraft(target));
-  const [to, setTo] = useState(ALL_AGENTS);
   const [sending, setSending] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editBody, setEditBody] = useState('');
-  const [editTo, setEditTo] = useState(ALL_AGENTS);
   const [savingEdit, setSavingEdit] = useState(false);
   // Passive comments (without requiresAck) clear like blue dots when opened, while staying
   // full-contrast with a blue dot during this visit so the owner immediately spots what was new.
@@ -255,11 +598,9 @@ export function CommentThread({
 
   useEffect(() => {
     setDraft(readDraft(target));
-    setTo(ALL_AGENTS);
     setSending(false);
     setEditingId(null);
     setEditBody('');
-    setEditTo(ALL_AGENTS);
     setSavingEdit(false);
     setJustReadIds(new Set());
     // Only a new thread resets the box
@@ -267,8 +608,14 @@ export function CommentThread({
   }, [target.kind, target.id]);
 
   useEffect(() => {
+    // Only auto-resolve owner-only passive notes on open so mixed handoffs (`@owner @codex` or
+    // `@all`) stay pending for other agents in `list_inbox`.
     const passiveUnread = comments.filter(
-      (c) => isForOwner(c) && !c.requiresAck && !autoReadSentRef.current.has(c.id),
+      (c) =>
+        isForOwner(c) &&
+        isRecipientOwnerOnly(c.to, c.author) &&
+        !c.requiresAck &&
+        !autoReadSentRef.current.has(c.id),
     );
     if (passiveUnread.length === 0) return;
     for (const c of passiveUnread) {
@@ -284,6 +631,23 @@ export function CommentThread({
     }
   }, [comments, resolveComment, target.kind, target.id]);
 
+  const draftResolved = useMemo(() => resolveTextMentions(draft), [
+    draft,
+    targetItem?.reviewers,
+    targetItem?.assignee,
+    targetItem?.claimedBy,
+    projectKnownTargets,
+    mentionGroups,
+  ]);
+  const editResolved = useMemo(() => resolveTextMentions(editBody), [
+    editBody,
+    targetItem?.reviewers,
+    targetItem?.assignee,
+    targetItem?.claimedBy,
+    projectKnownTargets,
+    mentionGroups,
+  ]);
+
   const send = async () => {
     const body = draft.trim();
     if (!body || sending) return;
@@ -291,8 +655,8 @@ export function CommentThread({
     try {
       const saved =
         target.kind === 'item'
-          ? await addItemComment(target.id, body, to)
-          : await addThreadComment({ kind: target.kind, id: target.id }, body, to);
+          ? await addItemComment(target.id, body, draftResolved.to)
+          : await addThreadComment({ kind: target.kind, id: target.id }, body, draftResolved.to);
       if (saved) {
         writeDraft(target, '');
         setDraft('');
@@ -305,26 +669,35 @@ export function CommentThread({
   const beginEdit = (entry: ThreadEntry) => {
     setEditingId(entry.id);
     setEditBody(entry.body);
-    setEditTo(entry.to?.trim() || ALL_AGENTS);
   };
 
   const cancelEdit = () => {
     setEditingId(null);
     setEditBody('');
-    setEditTo(ALL_AGENTS);
   };
 
   const saveEdit = async (entry: ThreadEntry) => {
     const trimmed = editBody.trim();
     if (!trimmed || savingEdit) return;
-    const prevTo = entry.to?.trim() || ALL_AGENTS;
-    if (trimmed === entry.body && editTo === prevTo) {
+    // Preserve legacy explicit recipients only when the original comment had no inline `@tag` tokens;
+    // comments originally routed via `@group` (even if that group was later deleted) clear when untagged.
+    const isLegacyUntagged =
+      Boolean(entry.to?.trim()) && extractMentionTokens(entry.body).length === 0;
+    const nextResolved = resolveTextMentions(trimmed);
+    const nextTo: string | null =
+      nextResolved.to !== undefined
+        ? nextResolved.to
+        : isLegacyUntagged
+          ? entry.to!.trim()
+          : null;
+    const prevTo = entry.to?.trim() || null;
+    if (trimmed === entry.body && nextTo === prevTo) {
       cancelEdit();
       return;
     }
     setSavingEdit(true);
     try {
-      const ok = await updateComment(entry.id, trimmed, editTo);
+      const ok = await updateComment(entry.id, trimmed, nextTo);
       if (ok) cancelEdit();
     } finally {
       setSavingEdit(false);
@@ -386,18 +759,29 @@ export function CommentThread({
                       aria-label={mark.label}
                       role="img"
                       data-comment-to={c.to}
-                      className="inline-flex items-center gap-1"
+                      className="inline-flex min-w-0 items-center gap-1"
                     >
                       {mark.owner ? (
                         <span aria-hidden="true" className="inline-flex scale-[0.8]">
                           <PersonMark name="owner" decorative />
                         </span>
+                      ) : mark.targets.length > 1 ? (
+                        <>
+                          <span aria-hidden="true" className="inline-flex items-center gap-0.5">
+                            {mark.targets.slice(0, 3).map((t) => (
+                              <AgentGlyph key={t} name={t} />
+                            ))}
+                          </span>
+                          <span aria-hidden="true" className="truncate" style={{ color: 'var(--mute)' }}>
+                            {mark.shortLabel}
+                          </span>
+                        </>
                       ) : (
                         <>
-                          <AgentGlyph name={c.to ?? ''} />
+                          <AgentGlyph name={mark.targets[0] ?? ''} />
                           {/* Which agent, at a glance: Claude, Gemini, Codex, All agents or Everyone */}
                           <span aria-hidden="true" style={{ color: 'var(--mute)' }}>
-                            {mark.shortLabel ?? agentName(c.to ?? '')}
+                            {mark.shortLabel ?? agentName(mark.targets[0] ?? '')}
                           </span>
                         </>
                       )}
@@ -449,60 +833,55 @@ export function CommentThread({
                   )}
                 </div>
                 {isEditing ? (
-                  <div className="mt-1.5 space-y-1.5" data-comment-editor={c.id}>
-                    <textarea
+                  <div className="mt-1.5" data-comment-editor={c.id}>
+                    <MentionComposer
                       value={editBody}
-                      maxLength={4000}
+                      onChange={setEditBody}
+                      onSubmit={() => void saveEdit(c)}
+                      onEscape={cancelEdit}
+                      ariaLabel="Edit comment"
+                      placeholder="Edit comment (use @ to tag)"
                       autoFocus
-                      onChange={(e) => setEditBody(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Escape') {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          cancelEdit();
-                        } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                          e.preventDefault();
-                          void saveEdit(c);
-                        }
-                      }}
-                      rows={2}
-                      aria-label="Edit comment"
-                      className="block min-h-[52px] w-full resize-y rounded-ctl border px-2.5 py-1.5 text-body outline-none focus:border-[var(--accent)]"
-                      style={{
-                        borderColor: 'var(--line-control)',
-                        background: 'var(--bg)',
-                        color: 'var(--ink)',
-                      }}
+                      disabled={savingEdit}
+                      options={mentionOptions}
+                      resolvedTargets={
+                        editResolved.resolvedTargets.length > 0
+                          ? editResolved.resolvedTargets
+                          : Boolean(c.to?.trim()) && extractMentionTokens(c.body).length === 0
+                            ? parseRecipientTargets(c.to)
+                            : []
+                      }
+                      actions={
+                        <>
+                          <button
+                            type="button"
+                            onClick={cancelEdit}
+                            disabled={savingEdit}
+                            title="Cancel edit (Esc)"
+                            aria-label="Cancel edit"
+                            data-comment-edit-cancel=""
+                            className="ph-icon-btn shrink-0"
+                          >
+                            <X className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void saveEdit(c)}
+                            disabled={savingEdit || !editBody.trim()}
+                            title="Save comment (Ctrl + Enter)"
+                            aria-label="Save comment"
+                            data-comment-edit-save=""
+                            className="ph-icon-btn shrink-0"
+                          >
+                            {savingEdit ? (
+                              <Spinner label="Saving" />
+                            ) : (
+                              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                          </button>
+                        </>
+                      }
                     />
-                    <div className="flex items-center justify-end gap-1.5">
-                      <RecipientButton value={editTo} onChange={setEditTo} />
-                      <button
-                        type="button"
-                        onClick={cancelEdit}
-                        disabled={savingEdit}
-                        title="Cancel edit (Esc)"
-                        aria-label="Cancel edit"
-                        data-comment-edit-cancel=""
-                        className="ph-icon-btn shrink-0"
-                      >
-                        <X className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void saveEdit(c)}
-                        disabled={savingEdit || !editBody.trim()}
-                        title="Save comment (Ctrl + Enter)"
-                        aria-label="Save comment"
-                        data-comment-edit-save=""
-                        className="ph-icon-btn shrink-0"
-                      >
-                        {savingEdit ? (
-                          <Spinner label="Saving" />
-                        ) : (
-                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                        )}
-                      </button>
-                    </div>
                   </div>
                 ) : (
                   <CommentText body={c.body} projectId={targetProjectId} resolved={resolved} />
@@ -512,39 +891,32 @@ export function CommentThread({
           })}
         </div>
       )}
-      <div className="mt-2 space-y-1.5">
-        <textarea
+      <div className="mt-2">
+        <MentionComposer
           value={draft}
-          maxLength={4000}
-          onChange={(e) => {
-            setDraft(e.target.value);
-            writeDraft(target, e.target.value);
+          onChange={(next) => {
+            setDraft(next);
+            writeDraft(target, next);
           }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-              e.preventDefault();
-              void send();
-            }
-          }}
-          rows={2}
-          placeholder="Add a comment"
-          aria-label="Add a comment"
-          className="block min-h-[52px] w-full resize-y rounded-ctl border px-2.5 py-1.5 text-body outline-none focus:border-[var(--accent)]"
-          style={{ borderColor: 'var(--line-control)', background: 'var(--bg)', color: 'var(--ink)' }}
+          onSubmit={() => void send()}
+          ariaLabel="Add a comment"
+          placeholder="Add a comment (use @ to tag)"
+          disabled={sending}
+          options={mentionOptions}
+          resolvedTargets={draftResolved.resolvedTargets}
+          actions={
+            <button
+              type="button"
+              onClick={() => void send()}
+              disabled={sending || !draft.trim()}
+              title="Send comment (Ctrl + Enter)"
+              aria-label="Send comment"
+              className="ph-icon-btn shrink-0"
+            >
+              {sending ? <Spinner label="Saving" /> : <Send className="h-3.5 w-3.5" />}
+            </button>
+          }
         />
-        <div className="flex items-center justify-end gap-1.5">
-          <RecipientButton value={to} onChange={setTo} />
-          <button
-            type="button"
-            onClick={() => void send()}
-            disabled={sending || !draft.trim()}
-            title="Send comment (Ctrl + Enter)"
-            aria-label="Send comment"
-            className="ph-icon-btn shrink-0"
-          >
-            {sending ? <Spinner label="Saving" /> : <Send className="h-3.5 w-3.5" />}
-          </button>
-        </div>
       </div>
     </section>
   );

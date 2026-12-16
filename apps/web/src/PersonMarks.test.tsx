@@ -119,15 +119,15 @@ describe('People marks instead of circled initials', () => {
     // "For any agent" on a comment: the bot
     expect(panel.querySelector('[data-comment-to="all"] [data-person-mark="agent"]')).toBeTruthy();
     expectIconMarks(panel);
-    // Who a comment is for (where an agent is asked now): each agent its own icon
+    // Tagging a comment via the @ button: each agent shows its own icon in the mention list
     const thread = panel.querySelector<HTMLElement>('[data-comment-thread]')!;
-    fireEvent.click(within(thread).getByRole('combobox', { name: /^Who the comment is for/ }));
+    fireEvent.click(within(thread).getByRole('button', { name: 'Tag an agent or group' }));
     const options = within(thread).getAllByRole('option');
     expect(
       options
         .map((o) => o.querySelector('[data-person-mark]')?.getAttribute('data-person-mark'))
         .filter(Boolean),
-    ).toEqual(['agent', 'claude', 'gemini', 'codex']);
+    ).toEqual(['agent', 'claude', 'gemini', 'codex', 'person']);
     expectIconMarks(thread);
   });
 

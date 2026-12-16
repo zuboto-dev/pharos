@@ -1,5 +1,12 @@
 import { useSyncExternalStore } from 'react';
-import type { Decision, Item, PharosDocument, Project, WorkspaceData } from '@pharos/schema';
+import {
+  isRecipientForOwner,
+  type Decision,
+  type Item,
+  type PharosDocument,
+  type Project,
+  type WorkspaceData,
+} from '@pharos/schema';
 import { decisionHref, reportHref, taskHref } from '../components/ConnectedStrip';
 
 export type LiveAlertKind = 'decision' | 'comment' | 'report' | 'milestone' | 'summary';
@@ -172,8 +179,7 @@ function isAddressedToOwner(comment: {
 }): boolean {
   if (comment.resolvedAt) return false;
   if (comment.author.trim().toLowerCase() === 'owner') return false;
-  const recipient = comment.to?.trim().toLowerCase();
-  return recipient === 'owner' || recipient === 'all';
+  return isRecipientForOwner(comment.to, comment.author);
 }
 
 function shouldSkipProject(project: Project | undefined, samplesHidden: boolean): boolean {

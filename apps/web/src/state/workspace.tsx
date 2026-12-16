@@ -16,12 +16,19 @@ import type {
   DocumentFieldValuesMap,
   Item,
   ItemComment,
+  MentionGroup,
   PharosDocument,
   Project,
   ReviewItemInput,
   WorkspaceData,
 } from '@pharos/schema';
-import { DocumentSchema, WorkspaceDataSchema, evaluateItemReviewGate } from '@pharos/schema';
+import {
+  DocumentSchema,
+  UpdateMentionGroupsInputSchema,
+  WorkspaceDataSchema,
+  evaluateItemReviewGate,
+  resolveMentions,
+} from '@pharos/schema';
 import { INITIAL_WORKSPACE, REFERENCE_TODAY } from '../data/fixtures';
 import {
   MAX_VISIBLE_LIVE_ALERTS,
@@ -182,10 +189,16 @@ interface WorkspaceContextValue {
   ) => Promise<ThreadComment | null>;
   /** Marks a comment (on a task, report or decision) resolved, so it leaves the Inbox. */
   resolveComment: (commentId: string) => void;
-  /** Edits an owner-authored comment (body and optional recipient) across tasks, reports, or decisions. */
-  updateComment: (commentId: string, body: string, to?: string) => Promise<boolean>;
+  /** Edits an owner-authored comment (body and optional recipient; null clears recipient) across tasks, reports, or decisions. */
+  updateComment: (commentId: string, body: string, to?: string | null) => Promise<boolean>;
   /** Confirms/revokes the owner's review or switches reviewPolicy ("any" | "all") on a task. */
   reviewItem: (itemId: string, input: ReviewItemInput) => Promise<boolean>;
+  /** Custom user-defined `@group` mention targets configured in Settings. */
+  mentionGroups: MentionGroup[];
+  /** True once authoritative mention groups have loaded (from server when connected, or immediately offline). */
+  mentionGroupsLoaded: boolean;
+  /** Saves custom `@group` mention targets (persisted server-side or in localStorage offline). */
+  saveMentionGroups: (groups: MentionGroup[]) => Promise<boolean>;
 
   // Global drawers & modals
   previewFileId: string | null;
@@ -284,6 +297,8 @@ export interface WorkspaceProviderProps {
   children: ReactNode;
   initialData?: WorkspaceData;
   initialConnectionMode?: ConnectionMode;
+  /** Overrides mentionGroupsLoaded in tests to verify hydration guards. */
+  initialMentionGroupsLoaded?: boolean;
   /** How often to ask the server whether an agent connected while none has (tests shorten it). */
   agentPollMs?: number;
 }
@@ -292,6 +307,7 @@ export function WorkspaceProvider({
   children,
   initialData,
   initialConnectionMode,
+  initialMentionGroupsLoaded,
   agentPollMs = 4000,
 }: WorkspaceProviderProps) {
   const isTest = import.meta.env.MODE === 'test';
@@ -447,6 +463,23 @@ export function WorkspaceProvider({
   const [revision, setRevision] = useState(0);
   const [previewFileId, setPreviewFileId] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [mentionGroups, setMentionGroups] = useState<MentionGroup[]>(() => {
+    try {
+      const raw = window.localStorage.getItem('pharos-v2-mention-groups');
+      if (!raw) return [];
+      const parsed = UpdateMentionGroupsInputSchema.safeParse({ groups: JSON.parse(raw) });
+      return parsed.success ? parsed.data.groups : [];
+    } catch {
+      return [];
+    }
+  });
+  const mentionGroupsRef = useRef<MentionGroup[]>(mentionGroups);
+  mentionGroupsRef.current = mentionGroups;
+  const [mentionGroupsLoaded, setMentionGroupsLoaded] = useState<boolean>(
+    initialMentionGroupsLoaded ?? isTest,
+  );
+  const mentionGroupsLoadedRef = useRef<boolean>(mentionGroupsLoaded);
+  mentionGroupsLoadedRef.current = mentionGroupsLoaded;
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
 
   // Marks a server write as in progress so its button can show the working sign until it lands.
@@ -537,6 +570,25 @@ export function WorkspaceProvider({
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3200);
     toastTimersRef.current.add(timer);
+  }, []);
+
+  const refreshMentionGroups = useCallback(async (signal?: AbortSignal): Promise<void> => {
+    try {
+      const res = await fetch('/api/settings/mention-groups', {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+        signal,
+      });
+      if (!res.ok) return;
+      const json = (await res.json()) as { groups?: unknown };
+      const parsed = UpdateMentionGroupsInputSchema.safeParse({ groups: json?.groups ?? [] });
+      if (parsed.success) {
+        setMentionGroups(parsed.data.groups);
+        setMentionGroupsLoaded(true);
+      }
+    } catch {
+      // Ignore fetch errors when offline or aborted
+    }
   }, []);
 
   const refreshFromServer = useCallback(
@@ -822,18 +874,29 @@ export function WorkspaceProvider({
     void refreshFromServer(controller.signal).then((connected) => {
       if (!active) return;
       setHydrating(false);
-      if (!connected || typeof EventSource === 'undefined') return;
+      if (!connected) {
+        setMentionGroupsLoaded(true);
+        return;
+      }
+      void refreshMentionGroups(controller.signal);
+      if (typeof EventSource === 'undefined') return;
       let dropped = false;
       closeStream = openLiveStream({
         onConnected: () => {
           if (!active) return;
           setSseConnected(true);
           // Changes made while the stream was down sent no event: read them now.
-          if (dropped) void refreshFromServer();
+          if (dropped) {
+            void refreshFromServer();
+            void refreshMentionGroups();
+          }
           dropped = false;
         },
         onUpdate: () => {
-          if (active) void refreshFromServer();
+          if (active) {
+            void refreshFromServer();
+            void refreshMentionGroups();
+          }
         },
         onDrop: () => {
           if (!active) return;
@@ -848,7 +911,7 @@ export function WorkspaceProvider({
       controller.abort();
       closeStream();
     };
-  }, [isTest, refreshFromServer]);
+  }, [isTest, refreshFromServer, refreshMentionGroups]);
 
   // Keep the samples hidden after the first own project lands, unless the person chose otherwise.
   useEffect(() => {
@@ -1347,12 +1410,22 @@ export function WorkspaceProvider({
     async (itemId: string, body: string, to?: string): Promise<ItemComment | null> => {
       const trimmed = body.trim();
       if (!trimmed) return null;
-      const recipient = to?.trim() || undefined;
+      const item = dataRef.current.items.find((i) => i.id === itemId);
+      const explicitRecipient = to?.trim() || undefined;
+      const resolvedLocalRecipient =
+        explicitRecipient ??
+        resolveMentions(trimmed, {
+          author: 'owner',
+          reviewers: item?.reviewers,
+          assignee: item?.assignee,
+          claimedBy: item?.claimedBy,
+          groups: mentionGroupsRef.current,
+        }).to;
       const fallback: ItemComment = {
         id: `cmt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
         itemId,
         author: 'owner',
-        ...(recipient ? { to: recipient } : {}),
+        ...(resolvedLocalRecipient ? { to: resolvedLocalRecipient } : {}),
         body: trimmed,
         createdAt: new Date().toISOString(),
       };
@@ -1374,7 +1447,9 @@ export function WorkspaceProvider({
           const res = await fetch(`/api/items/${encodeURIComponent(itemId)}/comments`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(recipient ? { body: trimmed, to: recipient } : { body: trimmed }),
+            body: JSON.stringify(
+              explicitRecipient ? { body: trimmed, to: explicitRecipient } : { body: trimmed },
+            ),
           });
           if (!res.ok) {
             pushToast('Could not save comment', 'info');
@@ -1405,7 +1480,13 @@ export function WorkspaceProvider({
     ): Promise<ThreadComment | null> => {
       const trimmed = body.trim();
       if (!trimmed) return null;
-      const recipient = to?.trim() || undefined;
+      const explicitRecipient = to?.trim() || undefined;
+      const resolvedLocalRecipient =
+        explicitRecipient ??
+        resolveMentions(trimmed, {
+          author: 'owner',
+          groups: mentionGroupsRef.current,
+        }).to;
       const now = new Date().toISOString();
       const localId = `cmt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       const append = (saved: ThreadComment) => {
@@ -1434,7 +1515,7 @@ export function WorkspaceProvider({
       const fallback: ThreadComment = {
         id: localId,
         author: 'owner',
-        ...(recipient ? { to: recipient } : {}),
+        ...(resolvedLocalRecipient ? { to: resolvedLocalRecipient } : {}),
         body: trimmed,
         createdAt: now,
       };
@@ -1444,7 +1525,9 @@ export function WorkspaceProvider({
           const res = await fetch(`/api/${path}/${encodeURIComponent(target.id)}/comments`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(recipient ? { body: trimmed, to: recipient } : { body: trimmed }),
+            body: JSON.stringify(
+              explicitRecipient ? { body: trimmed, to: explicitRecipient } : { body: trimmed },
+            ),
           });
           if (!res.ok) {
             pushToast('Could not save comment', 'info');
@@ -1511,37 +1594,41 @@ export function WorkspaceProvider({
   );
 
   const updateComment = useCallback(
-    async (commentId: string, rawBody: string, rawTo?: string): Promise<boolean> => {
+    async (commentId: string, rawBody: string, rawTo?: string | null): Promise<boolean> => {
       const body = rawBody.trim();
-      const recipient = rawTo?.trim();
       if (!body) return false;
+      const recipient = rawTo === null ? null : rawTo?.trim() || undefined;
       const now = new Date().toISOString();
 
       const apply = <T extends { id: string; body: string; to?: string; updatedAt?: string }>(
         list: T[] | undefined,
       ): T[] | undefined => {
         if (!list?.some((c) => c.id === commentId)) return list;
-        return list.map((c) =>
-          c.id === commentId
-            ? {
-                ...c,
-                body,
-                ...(recipient ? { to: recipient } : {}),
-                updatedAt: now,
-              }
-            : c,
-        );
+        return list.map((c) => {
+          if (c.id !== commentId) return c;
+          const { to: prevTo, ...rest } = c;
+          const nextTo = recipient === null ? undefined : (recipient ?? prevTo);
+          return {
+            ...(rest as T),
+            body,
+            ...(nextTo ? { to: nextTo } : {}),
+            updatedAt: now,
+          };
+        });
       };
 
       if (modeRef.current === 'server') {
         try {
+          const payload =
+            recipient === null
+              ? { body, to: null }
+              : recipient !== undefined
+                ? { body, to: recipient }
+                : { body };
           const res = await fetch(`/api/comments/${encodeURIComponent(commentId)}`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              body,
-              ...(recipient ? { to: recipient } : {}),
-            }),
+            body: JSON.stringify(payload),
           });
           if (!res.ok) {
             pushToast('Could not save comment edits', 'info');
@@ -1587,7 +1674,66 @@ export function WorkspaceProvider({
       }));
       return true;
     },
-    [pushToast, refreshFromServer, track],
+    [pushToast, refreshFromServer],
+  );
+
+  const saveMentionGroups = useCallback(
+    async (nextGroups: MentionGroup[]): Promise<boolean> => {
+      const checked = UpdateMentionGroupsInputSchema.safeParse({ groups: nextGroups });
+      if (!checked.success) {
+        pushToast(checked.error.issues[0]?.message ?? 'Invalid mention group', 'info');
+        return false;
+      }
+      if (modeRef.current === 'server') {
+        if (!mentionGroupsLoadedRef.current) {
+          pushToast('Still loading mention groups from server', 'info');
+          return false;
+        }
+        try {
+          const res = await fetch('/api/settings/mention-groups', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ groups: checked.data.groups }),
+          });
+          if (!res.ok) {
+            let msg = 'Could not save mention groups';
+            try {
+              const err = (await res.json()) as { error?: string };
+              if (err?.error) msg = err.error;
+            } catch {
+              // ignore non-JSON error
+            }
+            pushToast(msg, 'info');
+            return false;
+          }
+          const json = (await res.json()) as { groups?: MentionGroup[] };
+          const saved = json.groups ?? checked.data.groups;
+          setMentionGroups(saved);
+          try {
+            window.localStorage.setItem('pharos-v2-mention-groups', JSON.stringify(saved));
+          } catch {
+            // ignore storage errors
+          }
+          pushToast('Mention groups saved', 'ok');
+          return true;
+        } catch {
+          pushToast('Could not save mention groups', 'info');
+          return false;
+        }
+      }
+      setMentionGroups(checked.data.groups);
+      try {
+        window.localStorage.setItem(
+          'pharos-v2-mention-groups',
+          JSON.stringify(checked.data.groups),
+        );
+      } catch {
+        // ignore storage errors
+      }
+      pushToast('Mention groups saved', 'ok');
+      return true;
+    },
+    [pushToast],
   );
 
   const reviewItem = useCallback(
@@ -1829,6 +1975,9 @@ export function WorkspaceProvider({
       resolveComment,
       updateComment,
       reviewItem,
+      mentionGroups,
+      mentionGroupsLoaded,
+      saveMentionGroups,
       previewFileId,
       openFilePreview: (fileId) => setPreviewFileId(fileId),
       closeFilePreview: () => setPreviewFileId(null),
@@ -1888,6 +2037,9 @@ export function WorkspaceProvider({
       resolveComment,
       updateComment,
       reviewItem,
+      mentionGroups,
+      mentionGroupsLoaded,
+      saveMentionGroups,
       previewFileId,
       pending,
       isPending,

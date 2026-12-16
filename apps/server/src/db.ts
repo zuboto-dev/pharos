@@ -64,13 +64,18 @@ import {
   extractBoardBlockFromHtml,
   extractReportReferences,
   extractReportSectionTitles,
+  formatRecipientTargets,
   normalizeProjectDeployments,
   findNextDeadline,
   hashReportHtml,
   inferFileLocationType,
+  isRecipientOwnerOnly,
   isValidDocumentFieldKey,
   lintVisualReportHtml,
   normalizeVisualReportHtml,
+  parseRecipientTargets,
+  recipientIncludes,
+  resolveMentions,
   validateFileLocation,
   validateReportCharts,
   validateReportDiagrams,
@@ -107,6 +112,7 @@ import {
   type FrictionSummary,
   type Item,
   type ItemComment,
+  type MentionGroup,
   type PharosDocument,
   type Project,
   type PublishDocumentInput,
@@ -129,6 +135,7 @@ import {
   type SubprojectRollup,
   type UpdateDocumentFieldsInput,
   type UpdateFileLocationInput,
+  type UpdateMentionGroupsInput,
   type UpdateProjectAppearanceInput,
   type UpdateProjectInput,
   type UpdateProjectParentInput,
@@ -153,6 +160,7 @@ import {
   slugify,
   type PharosPaths,
 } from './paths.js';
+import { readMentionGroups, writeMentionGroups } from './mention-groups.js';
 import {
   PharosStoreError,
   type AttachFileOptions,
@@ -2137,18 +2145,18 @@ export class PharosStore implements PharosStorePort {
 
       const openReviewNoteCount = (item.comments ?? []).filter((c) => {
         if (c.resolvedAt) return false;
-        const recipient = c.to?.trim().toLowerCase();
-        if (!recipient) return false;
+        const targets = parseRecipientTargets(c.to);
+        if (targets.length === 0) return false;
         const author = c.author.trim().toLowerCase();
         if (targetAgent) {
           // Never count a reviewer's own notes (whether direct or broadcast)
           if (author === targetAgent) return false;
-          return recipient === targetAgent || recipient === 'all';
+          return targets.includes(targetAgent) || targets.includes('all');
         }
-        if (recipient === 'all') {
+        if (targets.includes('all')) {
           return [...eligiblePeerReviewers].some((r) => r !== author);
         }
-        return eligiblePeerReviewers.has(recipient) && author !== recipient;
+        return targets.some((t) => eligiblePeerReviewers.has(t) && author !== t);
       }).length;
 
       const gate = evaluateItemReviewGate(item);
@@ -2263,11 +2271,8 @@ export class PharosStore implements PharosStorePort {
     const notes = allNotes
       .filter((n) => (includeResolved ? true : !n.resolvedAt))
       .filter((n) => {
-        if (!targetAgent) return Boolean(n.to);
-        const recipient = n.to?.trim().toLowerCase();
-        if (!recipient) return false;
-        if (recipient === targetAgent) return true;
-        return recipient === 'all' && n.author.trim().toLowerCase() !== targetAgent;
+        if (!targetAgent) return parseRecipientTargets(n.to).length > 0;
+        return recipientIncludes(n.to, targetAgent, n.author);
       })
       .sort((a, b) => cmpText(b.createdAt, a.createdAt) || cmpText(b.id, a.id));
 
@@ -3377,11 +3382,18 @@ export class PharosStore implements PharosStorePort {
                 400,
               );
             }
+            const resolvedTo = this.resolveCommentRecipientInTx({
+              projectId,
+              author: c.author,
+              body: c.body,
+              explicitTo: c.to,
+              itemRow: targetItem,
+            });
             insItemComment.run(
               commentId,
               c.itemId,
               c.author,
-              c.to ?? null,
+              resolvedTo ?? null,
               c.body,
               c.requiresAck ? 1 : 0,
               now,
@@ -3398,12 +3410,18 @@ export class PharosStore implements PharosStorePort {
                 400,
               );
             }
+            const resolvedTo = this.resolveCommentRecipientInTx({
+              projectId,
+              author: c.author,
+              body: c.body,
+              explicitTo: c.to,
+            });
             const existingComments = safeJsonParse<DocumentComment[]>(targetDoc.comments_json, []);
             const nextComment: DocumentComment = {
               id: commentId,
               documentId: c.documentId,
               author: c.author,
-              ...(c.to ? { to: c.to } : {}),
+              ...(resolvedTo ? { to: resolvedTo } : {}),
               body: c.body,
               ...(c.requiresAck ? { requiresAck: true } : {}),
               createdAt: now,
@@ -3422,12 +3440,18 @@ export class PharosStore implements PharosStorePort {
                 400,
               );
             }
+            const resolvedTo = this.resolveCommentRecipientInTx({
+              projectId,
+              author: c.author,
+              body: c.body,
+              explicitTo: c.to,
+            });
             const existing = safeJsonParse<DecisionComment[]>(target.comments_json, []);
             existing.push({
               id: commentId,
               decisionId: c.decisionId,
               author: c.author,
-              ...(c.to ? { to: c.to } : {}),
+              ...(resolvedTo ? { to: resolvedTo } : {}),
               body: c.body,
               ...(c.requiresAck ? { requiresAck: true } : {}),
               createdAt: now,
@@ -4363,6 +4387,61 @@ export class PharosStore implements PharosStorePort {
     });
   }
 
+  // ── Mention Groups & Inline @tag Recipient Resolution ────────────────────
+
+  getMentionGroups(): MentionGroup[] {
+    return readMentionGroups(this.paths.homeDir);
+  }
+
+  saveMentionGroups(rawInput: UpdateMentionGroupsInput): MentionGroup[] {
+    return writeMentionGroups(this.paths.homeDir, rawInput);
+  }
+
+  private collectProjectKnownTargets(projectId: string): string[] {
+    const rows = this.db
+      .prepare('SELECT assignee, claimed_by, reviewer, reviewers_json FROM items WHERE project_id = ?')
+      .all(projectId) as unknown as Array<{
+      assignee: string | null;
+      claimed_by: string | null;
+      reviewer: string | null;
+      reviewers_json: string | null;
+    }>;
+    const names: string[] = [];
+    for (const r of rows) {
+      if (r.assignee) names.push(r.assignee);
+      if (r.claimed_by) names.push(r.claimed_by);
+      for (const rev of parseReviewers(r.reviewers_json, r.reviewer)) {
+        names.push(rev);
+      }
+    }
+    return uniqueNames(names);
+  }
+
+  private resolveCommentRecipientInTx(opts: {
+    projectId: string;
+    author: string;
+    body: string;
+    explicitTo?: string | null;
+    itemRow?: Pick<RawItemRow, 'assignee' | 'claimed_by' | 'reviewer' | 'reviewers_json'>;
+  }): string | undefined {
+    if (opts.explicitTo === null) return undefined;
+    if (typeof opts.explicitTo === 'string' && opts.explicitTo.trim()) {
+      return formatRecipientTargets(parseRecipientTargets(opts.explicitTo));
+    }
+    const reviewers = opts.itemRow
+      ? parseReviewers(opts.itemRow.reviewers_json, opts.itemRow.reviewer)
+      : undefined;
+    const resolved = resolveMentions(opts.body, {
+      author: opts.author,
+      reviewers,
+      assignee: opts.itemRow?.assignee ?? undefined,
+      claimedBy: opts.itemRow?.claimed_by ?? undefined,
+      knownTargets: this.collectProjectKnownTargets(opts.projectId),
+      groups: this.getMentionGroups(),
+    });
+    return resolved.to;
+  }
+
   // ── Viewer Interactive Mutations ───────────────────────────────────────────
 
   addItemComment(
@@ -4371,12 +4450,25 @@ export class PharosStore implements PharosStorePort {
     author = 'owner',
   ): { comment: ItemComment; projectId: string } {
     const input = CreateItemCommentInputSchema.parse(rawInput);
-    const itemRow = this.db.prepare('SELECT id, project_id FROM items WHERE id = ?').get(itemId) as
-      { id: string; project_id: string } | undefined;
+    const itemRow = this.db
+      .prepare('SELECT id, project_id, assignee, claimed_by, reviewer, reviewers_json FROM items WHERE id = ?')
+      .get(itemId) as
+      | (Pick<RawItemRow, 'assignee' | 'claimed_by' | 'reviewer' | 'reviewers_json'> & {
+          id: string;
+          project_id: string;
+        })
+      | undefined;
     if (!itemRow) {
       throw new PharosStoreError(`Item not found: ${itemId}`, 404);
     }
 
+    const resolvedTo = this.resolveCommentRecipientInTx({
+      projectId: itemRow.project_id,
+      author,
+      body: input.body,
+      explicitTo: input.to,
+      itemRow,
+    });
     const id = makeId('cmt');
     const now = nowIso();
     this.db
@@ -4384,7 +4476,7 @@ export class PharosStore implements PharosStorePort {
         `INSERT INTO item_comments (id, item_id, author, recipient, body, created_at)
          VALUES (?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, itemId, author, input.to ?? null, input.body, now);
+      .run(id, itemId, author, resolvedTo ?? null, input.body, now);
 
     const saved = this.db
       .prepare('SELECT * FROM item_comments WHERE id = ?')
@@ -4409,12 +4501,18 @@ export class PharosStore implements PharosStorePort {
         throw new PharosStoreError(`Document not found: ${documentId}`, 404);
       }
 
+      const resolvedTo = this.resolveCommentRecipientInTx({
+        projectId: docRow.project_id,
+        author,
+        body: input.body,
+        explicitTo: input.to,
+      });
       const now = nowIso();
       const comment: DocumentComment = {
         id: makeId('cmt'),
         documentId,
         author,
-        ...(input.to ? { to: input.to } : {}),
+        ...(resolvedTo ? { to: resolvedTo } : {}),
         body: input.body,
         createdAt: now,
       };
@@ -4441,11 +4539,17 @@ export class PharosStore implements PharosStorePort {
       if (!row) {
         throw new PharosStoreError(`Decision not found: ${decisionId}`, 404);
       }
+      const resolvedTo = this.resolveCommentRecipientInTx({
+        projectId: row.project_id,
+        author,
+        body: input.body,
+        explicitTo: input.to,
+      });
       const comment: DecisionComment = {
         id: makeId('cmt'),
         decisionId,
         author,
-        ...(input.to ? { to: input.to } : {}),
+        ...(resolvedTo ? { to: resolvedTo } : {}),
         body: input.body,
         createdAt: nowIso(),
       };
@@ -4602,19 +4706,32 @@ export class PharosStore implements PharosStorePort {
     return this.withTransaction(() => {
       const itemCommentRow = this.db
         .prepare(
-          `SELECT c.id, c.item_id, c.author, c.recipient, c.body, c.requires_ack, c.resolved_at, c.resolved_by, c.created_at, c.updated_at, i.project_id
+          `SELECT c.id, c.item_id, c.author, c.recipient, c.body, c.requires_ack, c.resolved_at, c.resolved_by, c.created_at, c.updated_at, i.project_id, i.assignee, i.claimed_by, i.reviewer, i.reviewers_json
            FROM item_comments c
            JOIN items i ON i.id = c.item_id
            WHERE c.id = ?`,
         )
-        .get(commentId) as (RawItemCommentRow & { project_id: string }) | undefined;
+        .get(commentId) as
+        | (RawItemCommentRow &
+            Pick<RawItemRow, 'assignee' | 'claimed_by' | 'reviewer' | 'reviewers_json'> & {
+              project_id: string;
+            })
+        | undefined;
 
       if (itemCommentRow) {
         if (itemCommentRow.author.trim().toLowerCase() !== normalizedActor) {
           throw new PharosStoreError('Only your own comments can be edited', 403);
         }
         const nextRecipient =
-          input.to !== undefined ? input.to : itemCommentRow.recipient;
+          input.to !== undefined
+            ? this.resolveCommentRecipientInTx({
+                projectId: itemCommentRow.project_id,
+                author: itemCommentRow.author,
+                body: input.body,
+                explicitTo: input.to,
+                itemRow: itemCommentRow,
+              })
+            : (itemCommentRow.recipient ?? undefined);
         this.db
           .prepare('UPDATE item_comments SET body = ?, recipient = ?, updated_at = ? WHERE id = ?')
           .run(input.body, nextRecipient ?? null, now, commentId);
@@ -4647,10 +4764,20 @@ export class PharosStore implements PharosStorePort {
         if (target.author.trim().toLowerCase() !== normalizedActor) {
           throw new PharosStoreError('Only your own comments can be edited', 403);
         }
+        const nextTo =
+          input.to !== undefined
+            ? this.resolveCommentRecipientInTx({
+                projectId: docRow.project_id,
+                author: target.author,
+                body: input.body,
+                explicitTo: input.to,
+              })
+            : target.to;
+        const { to: _prevDocTo, ...docRest } = target;
         const nextComment: DocumentComment = {
-          ...target,
+          ...docRest,
           body: input.body,
-          ...(input.to !== undefined ? { to: input.to } : {}),
+          ...(nextTo ? { to: nextTo } : {}),
           updatedAt: now,
         };
         comments[idx] = nextComment;
@@ -4683,10 +4810,20 @@ export class PharosStore implements PharosStorePort {
         if (target.author.trim().toLowerCase() !== normalizedActor) {
           throw new PharosStoreError('Only your own comments can be edited', 403);
         }
+        const nextTo =
+          input.to !== undefined
+            ? this.resolveCommentRecipientInTx({
+                projectId: row.project_id,
+                author: target.author,
+                body: input.body,
+                explicitTo: input.to,
+              })
+            : target.to;
+        const { to: _prevDecTo, ...decRest } = target;
         const nextComment: DecisionComment = {
-          ...target,
+          ...decRest,
           body: input.body,
-          ...(input.to !== undefined ? { to: input.to } : {}),
+          ...(nextTo ? { to: nextTo } : {}),
           updatedAt: now,
         };
         comments[idx] = nextComment;
@@ -4759,7 +4896,10 @@ export class PharosStore implements PharosStorePort {
    */
   private resolveOwnerNotesForDecisionInTx(decision: RawDecisionRow, now: string): string[] {
     const resolvedIds: string[] = [];
-    const forOwner = (to: string | null | undefined) => to?.trim().toLowerCase() === 'owner';
+    // Only auto-resolve owner-only notes; mixed handoffs like `@owner @codex` or `@all` keep pending
+    // for the other recipients in list_inbox.
+    const forOwner = (to: string | null | undefined, author?: string) =>
+      isRecipientOwnerOnly(to, author);
     // A title only counts as a pointer when it is long enough not to match by chance ("Merge" would)
     const fullTitle = decision.title.trim();
     const title = fullTitle.length >= 20 && fullTitle.split(/\s+/).length >= 4 ? fullTitle : '';
@@ -4773,7 +4913,7 @@ export class PharosStore implements PharosStorePort {
     const own = safeJsonParse<DecisionComment[]>(ownRow?.comments_json ?? '[]', []);
     let ownChanged = false;
     const nextOwn = own.map((c) => {
-      if (c.resolvedAt || !forOwner(c.to)) return c;
+      if (c.resolvedAt || !forOwner(c.to, c.author)) return c;
       ownChanged = true;
       resolvedIds.push(c.id);
       return { ...c, resolvedAt: now, resolvedBy: 'pharos' };
@@ -4788,11 +4928,12 @@ export class PharosStore implements PharosStorePort {
     // another project than the task that waits on it)
     const itemRows = this.db
       .prepare(
-        `SELECT id, body, recipient FROM item_comments
+        `SELECT id, author, body, recipient FROM item_comments
          WHERE resolved_at IS NULL AND (instr(body, ?) > 0 OR (? <> '' AND instr(body, ?) > 0))`,
       )
       .all(decision.id, title, title) as unknown as Array<{
       id: string;
+      author: string;
       body: string;
       recipient: string | null;
     }>;
@@ -4800,7 +4941,7 @@ export class PharosStore implements PharosStorePort {
       'UPDATE item_comments SET resolved_at = ?, resolved_by = ? WHERE id = ?',
     );
     for (const row of itemRows) {
-      if (!forOwner(row.recipient) || !mentions(row.body)) continue;
+      if (!forOwner(row.recipient, row.author) || !mentions(row.body)) continue;
       markItem.run(now, 'pharos', row.id);
       resolvedIds.push(row.id);
     }
@@ -4827,7 +4968,7 @@ export class PharosStore implements PharosStorePort {
       const tied = docRow.id === decision.document_id;
       let changed = false;
       const next = comments.map((c) => {
-        if (c.resolvedAt || !forOwner(c.to)) return c;
+        if (c.resolvedAt || !forOwner(c.to, c.author)) return c;
         if (!mentions(c.body) && !(tied && c.createdAt <= now)) return c;
         changed = true;
         resolvedIds.push(c.id);

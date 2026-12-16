@@ -290,10 +290,9 @@ describe('Pharos v2 M1 Executive Viewer & Sensecape Roadmap', () => {
       ([u, opts]) => u === '/api/items/itm_prm_4/comments' && opts?.method === 'POST',
     );
     expect(postCall).toBeTruthy();
-    // Left alone, the comment goes to every agent
+    // Left untagged, the comment posts as a quiet plain note (no recipient ping)
     expect(JSON.parse(String(postCall?.[1]?.body))).toEqual({
       body: 'Please include exhibit 22 before filing.',
-      to: 'all',
     });
   });
 

@@ -1,5 +1,6 @@
 import {
   findNextDeadline,
+  isRecipientForOwner,
   type Decision,
   type DeadlineInfo,
   type Item,
@@ -52,10 +53,7 @@ interface AddressedComment {
  */
 export function isForOwner(comment: Pick<AddressedComment, 'author' | 'to' | 'resolvedAt'>) {
   if (comment.resolvedAt) return false;
-  const to = comment.to?.trim().toLowerCase();
-  if (!to) return false;
-  if (to === 'owner') return true;
-  return to === 'all' && comment.author.trim().toLowerCase() !== 'owner';
+  return isRecipientForOwner(comment.to, comment.author);
 }
 
 /** One comment addressed to the owner, with the thing it was written on. */

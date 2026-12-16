@@ -53,7 +53,7 @@ export type DeclineDecisionInput = z.infer<typeof DeclineDecisionInputSchema>;
 
 export const CreateItemCommentInputSchema = z.object({
   body: z.string().trim().min(1).max(4000),
-  to: z.string().trim().min(1).max(120).optional(),
+  to: z.string().trim().min(1).max(4000).optional(),
 });
 export type CreateItemCommentInput = z.infer<typeof CreateItemCommentInputSchema>;
 
@@ -74,7 +74,7 @@ export type UpdateDocumentFieldsInput = z.infer<typeof UpdateDocumentFieldsInput
 
 export const CreateDocumentCommentInputSchema = z.object({
   body: z.string().trim().min(1).max(4000),
-  to: z.string().trim().min(1).max(120).optional(),
+  to: z.string().trim().min(1).max(4000).optional(),
 });
 export type CreateDocumentCommentInput = z.infer<typeof CreateDocumentCommentInputSchema>;
 
@@ -85,7 +85,7 @@ export type ResolveCommentInput = z.infer<typeof ResolveCommentInputSchema>;
 
 export const UpdateCommentInputSchema = z.object({
   body: z.string().trim().min(1).max(4000),
-  to: z.string().trim().min(1).max(120).optional(),
+  to: z.string().trim().min(1).max(4000).nullable().optional(),
 });
 export type UpdateCommentInput = z.infer<typeof UpdateCommentInputSchema>;
 
@@ -369,10 +369,10 @@ export const UpsertItemCommentInputSchema = z
       .string()
       .trim()
       .min(1)
-      .max(120)
+      .max(4000)
       .optional()
       .describe(
-        'Optional recipient (e.g. "claude", "gemini", "codex", "owner", "all") so the note surfaces in list_inbox',
+        'Optional recipient or comma-separated targets (e.g. "claude", "claude,codex", "owner", "all"). When omitted, inline @tags in body (@claude, @owner, @reviewers, @assignee, @all, or custom groups) are resolved automatically.',
       ),
     body: z.string().trim().min(1).max(4000),
     requiresAck: z

@@ -1711,7 +1711,11 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
-    const priorPreBarLineSkillMd = currentSkillMd
+    const priorPreSprint3SkillMd = currentSkillMd.replace(
+      '- **Supported chart types (`data-pharos-chart`):** `waterfall`, `sankey`, `quadrant`, `swimlane`, `plan-bars`, `dumbbell`, `bar`, `line`, `bar-table` — every chart compiles with a built-in `Chart / Table / Sources` switcher and auto-links optional `sources: [{ fileId?, label, note? }]` (see `references/VISUAL-REPORT-STYLE-GUIDE.md` §11a–§11b and §11e Visual Routing Matrix; for trade-off & cutline briefs, follow `references/WRITING-CRAFT.md` §4b Decision Audit craft and `examples/09-decision-audit-report.html`).',
+      '- **Supported chart types (`data-pharos-chart`):** `waterfall`, `sankey`, `quadrant`, `swimlane`, `plan-bars`, `dumbbell`, `bar`, `line` — every chart compiles with a built-in `Chart / Table / Sources` switcher and auto-links optional `sources: [{ fileId?, label, note? }]` (full JSON reference in `references/VISUAL-REPORT-STYLE-GUIDE.md` §11a–§11b).',
+    );
+    const priorPreBarLineSkillMd = priorPreSprint3SkillMd
       .replace(
         '- **Supported chart types (`data-pharos-chart`):** `waterfall`, `sankey`, `quadrant`, `swimlane`, `plan-bars`, `dumbbell`, `bar`, `line` — every chart compiles with a built-in `Chart / Table / Sources` switcher and auto-links optional `sources: [{ fileId?, label, note? }]` (full JSON reference in `references/VISUAL-REPORT-STYLE-GUIDE.md` §11a–§11b).\n- **Two valid payload forms:** wrap JSON in `<script type="application/json">{...}</script>` (recommended) or place raw JSON directly inside `<figure data-pharos-diagram="...">` / `<figure data-pharos-chart="...">`, alongside an optional `<figcaption>`.\n- **Fail-fast validation, local CLI gate & automatic compilation:** Run `pharos check <report.html> --strict` locally (SQLite-free) to verify HTML safety, declarative diagrams/charts, Swiss quality lint, and Impulse video thresholds before publishing. `publish_document` enforces the same checks fail-fast on save (400 error naming the exact field path and known keys if malformed) and compiles charts/diagrams deterministically at serve time into responsive, `html.dark`-aware, click-to-focus inline `<svg>` with zero overlap and zero linter warnings.',
         '- **Supported chart types (`data-pharos-chart`):** `waterfall`, `sankey`, `quadrant`, `swimlane`, `plan-bars`, `dumbbell` (full JSON reference in `references/VISUAL-REPORT-STYLE-GUIDE.md` §11a–§11b).\n- **Two valid payload forms:** wrap JSON in `<script type="application/json">{...}</script>` (recommended) or place raw JSON directly inside `<figure data-pharos-diagram="...">` / `<figure data-pharos-chart="...">`, alongside an optional `<figcaption>`.\n- **Fail-fast validation & automatic compilation:** `publish_document` validates every declarative diagram and chart block on save (400 error naming the exact field path and known keys if malformed) and compiles it deterministically at serve time into a responsive, `html.dark`-aware, click-to-focus inline `<svg>` with zero overlap and zero linter warnings.',
@@ -1906,7 +1910,24 @@ describe('runSetupCommand', () => {
       join(skillDir, 'references', 'VISUAL-REPORT-STYLE-GUIDE.md'),
       'utf8',
     ).replace(/\r\n/g, '\n');
-    const priorPreBarLineStyleGuide = currentStyleGuide
+    const priorPreSprint3StyleGuide = currentStyleGuide
+      .replace(
+        'All 9 declarative chart types (every compiled chart automatically includes a built-in `Chart / Table / Sources` switcher derived from the same canonical spec):',
+        'All 8 declarative chart types (every compiled chart automatically includes a built-in `Chart / Table / Sources` switcher derived from the same canonical spec):',
+      )
+      .replace(
+        "\n| `bar-table`         | `rows: [{ label, value }]` (alias `items` accepted)                                                   | Ranked Swiss table with proportional inline bars; `labelHeading`, `valueHeading`, `extraColumns: [...]` (≤ 3), `row.extra: [...]`, `sort`: `desc` \\| `asc` \\| `input`, `max` (> 0); `unit` / `prefix` / `suffix`      | ≤ 24 rows, ≤ 3 extra columns              |",
+        '',
+      )
+      .replace(
+        'All 9 types accept an optional top-level `title` (rendered above the chart and used as SVG `aria-label`; otherwise `<figcaption>` text is used) and optional `sources: [{ fileId?, label, note? }]` (≤ 12 entries; `fileId` auto-links into `sourceFileIds` and opens in the Pharos file viewer from the `Sources` tab). Clicking or pressing `Enter`/`Space` on any bar, line series, bar-table row, node, flow ribbon, scatter point, swimlane step, schedule bar, or dumbbell row focuses it (and its connected upstream/downstream path); clicking again or pressing `Escape` resets. Declarative charts count as visual elements in Pharos\'s quality linter just like inline `<svg>`.',
+        'All 8 types accept an optional top-level `title` (rendered above the chart and used as SVG `aria-label`; otherwise `<figcaption>` text is used) and optional `sources: [{ fileId?, label, note? }]` (≤ 12 entries; `fileId` auto-links into `sourceFileIds` and opens in the Pharos file viewer from the `Sources` tab). Clicking or pressing `Enter`/`Space` on any bar, line series, node, flow ribbon, scatter point, swimlane step, schedule bar, or dumbbell row focuses it (and its connected upstream/downstream path); clicking again or pressing `Escape` resets. Declarative charts count as visual elements in Pharos\'s quality linter just like inline `<svg>`.',
+      )
+      .replace(
+        /## 11e\. Visual Routing Matrix[\s\S]*?(?=## 12\. Embedded illustrations and images)/,
+        '',
+      );
+    const priorPreBarLineStyleGuide = priorPreSprint3StyleGuide
       .replace(
         'All 8 declarative chart types (every compiled chart automatically includes a built-in `Chart / Table / Sources` switcher derived from the same canonical spec):',
         'All 6 declarative chart types:',
@@ -2041,7 +2062,11 @@ describe('runSetupCommand', () => {
       join(skillDir, 'references', 'WRITING-CRAFT.md'),
       'utf8',
     ).replace(/\r\n/g, '\n');
-    const priorNoSlideshowWritingCraft = currentWritingCraft
+    const priorPreSprint3WritingCraft = currentWritingCraft.replace(
+      /## 4b\. Decision Audit Executive Craft[\s\S]*?(?=## 5\. The 10-Second Pre-Publish Reader Check)/,
+      '',
+    );
+    const priorNoSlideshowWritingCraft = priorPreSprint3WritingCraft
       .replace(
         '(never substitute a declarative `<figure data-pharos-motion>` slideshow — slideshows are disabled and rejected on publish).',
         '(fall back to `<figure data-pharos-motion="walkthrough">` if Impulse is unavailable).',

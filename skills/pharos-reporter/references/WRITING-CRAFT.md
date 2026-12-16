@@ -69,6 +69,16 @@ Agents work bottom-up (inspect → edit → test → verify), so writing chronol
   > `<p class="lead">Privacy notice and MCP subprocessor disclosures are ready to ship; billing refund terms need one owner choice.</p>`
   > **Sections:** `1. Mandatory pre-launch sequence before billing opens` (`plan-bars` or `<ol class="steps">` + compact `.refs` strip of draft documents) · `2. Trade-off on annual refund terms` (`.compare`) · linked `ask_decision` card.
 
+## 4b. Decision Audit Executive Craft (When a Choice Awaits the Owner)
+
+Whenever a report supports an owner choice (architecture cutline, vendor selection, pricing tier, launch gate, or build-vs-buy), structure it as a **5-part Decision Audit** (copy-ready template: `examples/09-decision-audit-report.html`):
+
+1. **Recommendation & cutline first (`<h1>` + `.lead` + `.kpis`):** State the recommended option, the decisive reason in plain English, and the 3–4 numbers that settle the choice (e.g., cost delta, latency gap, weeks to ship, blast radius).
+2. **Weighted scorecard (`data-pharos-chart="bar-table"`):** Rank all 2–4 candidate options by composite score or primary metric alongside 1–3 concrete columns (`Effort`, `Risk`, `Reversibility`) and link the underlying source files in `sources`.
+3. **Option trade-offs & failure modes (`.compare` or open table):** State explicitly what breaks or gets deferred under *each* option—including the recommended one—so the owner sees honest trade-offs rather than a sales pitch.
+4. **Assumptions & reversal trigger (`.honesty`):** Name what was not measured, what assumption would flip the recommendation, and how costly it is to reverse later.
+5. **1-click owner action (`ask_decision`):** Pair the report with a structured `ask_decision` card referencing `documentId` and matching option labels so the owner decides in one click without re-reading chat.
+
 ## 5. The 10-Second Pre-Publish Reader Check
 
 Before calling `publish_document`, read only your `<h1>`, `takeaway`, `.kpis`, and `data-section` outline:

@@ -18,6 +18,7 @@ export const CHART_TYPES = [
   'dumbbell',
   'bar',
   'line',
+  'bar-table',
 ] as const;
 
 export type ChartType = (typeof CHART_TYPES)[number];
@@ -63,6 +64,10 @@ export const CHART_LIMITS = {
   linePoints: 36,
   /** Max series in a line chart. */
   lineSeries: 4,
+  /** Max rows in a bar-table chart. */
+  barTableRows: 24,
+  /** Max extra columns in a bar-table chart. */
+  barTableExtraColumns: 3,
   /** Max label characters. */
   labelChars: 80,
   /** Max note characters. */
@@ -483,6 +488,45 @@ export const LineChartSpecSchema = z.strictObject({
 
 export type LineChartSpec = z.infer<typeof LineChartSpecSchema>;
 
+// ── 9. Bar Table (ranked Swiss executive table with inline proportional bars) ─
+
+export const BarTableChartSpecSchema = z.strictObject({
+  title: ChartTitleSchema.optional(),
+  labelHeading: ChartLabelSchema.optional(),
+  valueHeading: ChartLabelSchema.optional(),
+  extraColumns: z
+    .array(ChartLabelSchema)
+    .max(
+      CHART_LIMITS.barTableExtraColumns,
+      `a bar-table chart supports at most ${CHART_LIMITS.barTableExtraColumns} extra columns`,
+    )
+    .optional(),
+  sort: z.enum(['desc', 'asc', 'input']).optional(),
+  unit: ChartUnitSchema.optional(),
+  prefix: ChartUnitSchema.optional(),
+  suffix: ChartUnitSchema.optional(),
+  max: FiniteNumberSchema.optional(),
+  rows: z
+    .array(
+      z.strictObject({
+        key: ChartKeySchema.optional(),
+        label: ChartLabelSchema,
+        value: FiniteNumberSchema,
+        tone: ChartToneSchema.optional(),
+        extra: z.array(ChartLabelSchema).max(CHART_LIMITS.barTableExtraColumns).optional(),
+        note: ChartNoteSchema.optional(),
+      }),
+    )
+    .min(1)
+    .max(
+      CHART_LIMITS.barTableRows,
+      `a bar-table chart has at most ${CHART_LIMITS.barTableRows} rows; show the top items`,
+    ),
+  sources: ChartSourcesSchema.optional(),
+});
+
+export type BarTableChartSpec = z.infer<typeof BarTableChartSpecSchema>;
+
 // ── Discriminated union ──────────────────────────────────────────────────────
 
 export type ChartSpecByType = {
@@ -494,6 +538,7 @@ export type ChartSpecByType = {
   dumbbell: DumbbellChartSpec;
   bar: BarChartSpec;
   line: LineChartSpec;
+  'bar-table': BarTableChartSpec;
 };
 
 export type TypedChartSpec = {
@@ -1038,6 +1083,34 @@ export function findChartProblems(typed: TypedChartSpec): ChartProblem[] {
       });
       return out;
     }
+
+    case 'bar-table': {
+      const spec = typed.spec;
+      const out: ChartProblem[] = [];
+      if (spec.max !== undefined && spec.max <= 0) {
+        out.push({
+          path: 'max',
+          message: `max (${spec.max}) must be > 0.`,
+        });
+      }
+      const extraCount = spec.extraColumns?.length ?? 0;
+      const seenKeys = new Set<string>();
+      spec.rows.forEach((row, i) => {
+        if (row.key) {
+          if (seenKeys.has(row.key)) {
+            out.push({ path: `rows[${i}].key`, message: `Two rows have the key "${row.key}"` });
+          }
+          seenKeys.add(row.key);
+        }
+        if (row.extra && row.extra.length > extraCount) {
+          out.push({
+            path: `rows[${i}].extra`,
+            message: `Row "${row.label}" supplies ${row.extra.length} extra values but extraColumns defines ${extraCount}.`,
+          });
+        }
+      });
+      return out;
+    }
   }
 }
 
@@ -1065,6 +1138,7 @@ const SCHEMA_BY_TYPE: { [K in ChartType]: z.ZodType<ChartSpecByType[K]> } = {
   dumbbell: DumbbellChartSpecSchema,
   bar: BarChartSpecSchema,
   line: LineChartSpecSchema,
+  'bar-table': BarTableChartSpecSchema,
 };
 
 export type ParseChartSpecResult =
@@ -1111,6 +1185,11 @@ const ARRAY_LIMITS_BY_TYPE: Record<
     { key: 'xLabels', max: CHART_LIMITS.linePoints, label: 'X-axis points' },
     { key: 'labels', max: CHART_LIMITS.linePoints, label: 'X-axis points' },
     { key: 'series', max: CHART_LIMITS.lineSeries, label: 'series' },
+  ],
+  'bar-table': [
+    { key: 'rows', max: CHART_LIMITS.barTableRows, label: 'rows' },
+    { key: 'items', max: CHART_LIMITS.barTableRows, label: 'rows' },
+    { key: 'extraColumns', max: CHART_LIMITS.barTableExtraColumns, label: 'extra columns' },
   ],
 };
 
@@ -1159,6 +1238,10 @@ function normalizeFriendlyAliases(type: ChartType, obj: Record<string, unknown>)
   if (type === 'line' && obj.xLabels === undefined && obj.labels !== undefined) {
     const { labels, ...rest } = obj;
     return { ...rest, xLabels: labels };
+  }
+  if (type === 'bar-table' && obj.rows === undefined && obj.items !== undefined) {
+    const { items, ...rest } = obj;
+    return { ...rest, rows: items };
   }
   return obj;
 }
@@ -1212,6 +1295,28 @@ export function parseChartSpec(type: ChartType, raw: unknown): ParseChartSpecRes
             `series[${i}].values: ${s.values.length} points exceeds maximum ${maxLen}.`,
           ],
         };
+      }
+    }
+  }
+
+  if (type === 'bar-table') {
+    const rawRows = Array.isArray(obj.rows) ? obj.rows : Array.isArray(obj.items) ? obj.items : null;
+    if (rawRows) {
+      for (let i = 0; i < rawRows.length; i++) {
+        const r = rawRows[i] as Record<string, unknown> | null | undefined;
+        if (
+          r &&
+          typeof r === 'object' &&
+          Array.isArray(r.extra) &&
+          r.extra.length > CHART_LIMITS.barTableExtraColumns
+        ) {
+          return {
+            ok: false,
+            errors: [
+              `rows[${i}].extra: ${r.extra.length} values exceeds maximum ${CHART_LIMITS.barTableExtraColumns}.`,
+            ],
+          };
+        }
       }
     }
   }

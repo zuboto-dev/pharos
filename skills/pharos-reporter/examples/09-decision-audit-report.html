@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Decision Audit · Hosted Storage Adapter Cutline</title>
+  </head>
+  <body>
+    <main class="page pharos-editorial">
+      <h1>Ship PostgreSQL adapter first; defer multi-region replication until 500 active teams</h1>
+      <p class="lead">
+        A single-region managed PostgreSQL adapter satisfies 100% of hosted SaaS tenant isolation
+        and backup requirements in 2 weeks, while avoiding 6 weeks of distributed-consensus overhead
+        that zero early customers require.
+      </p>
+
+      <div class="kpis">
+        <div class="kpi accent">
+          <div class="val">91 / 100</div>
+          <div class="lab">Recommended option score</div>
+        </div>
+        <div class="kpi">
+          <div class="val">2 wks</div>
+          <div class="lab">Build &amp; parity verification</div>
+        </div>
+        <div class="kpi">
+          <div class="val">0</div>
+          <div class="lab">Changes to 7-tool MCP contract</div>
+        </div>
+        <div class="kpi slip">
+          <div class="val">1</div>
+          <div class="lab">Owner cutline decision open</div>
+        </div>
+      </div>
+
+      <section class="sec" data-section="Weighted option scorecard">
+        <h2><span class="sec-num">1</span>Weighted option scorecard</h2>
+        <p>
+          Every candidate is scored against the same 4 weighted criteria: tenant isolation (35%),
+          contract parity with the local SQLite store (30%), operational simplicity (20%), and
+          12-month hosting cost (15%). All numbers below are illustrative template figures — switch
+          FIG. 1 to <strong>Table</strong> or inspect the criterion matrix directly underneath to
+          verify the weighted totals.
+        </p>
+
+        <figure data-pharos-chart="bar-table">
+          <script type="application/json">
+            {
+              "title": "Hosted storage candidates ranked by composite readiness (illustrative)",
+              "labelHeading": "Option",
+              "valueHeading": "Score",
+              "extraColumns": ["Build", "Reversibility"],
+              "sort": "desc",
+              "suffix": "/100",
+              "max": 100,
+              "rows": [
+                {
+                  "label": "Option A · Single-region Postgres",
+                  "value": 91,
+                  "tone": "accent",
+                  "extra": ["2 wks", "High"],
+                  "note": "Recommended cutline for Cloud launch"
+                },
+                {
+                  "label": "Option B · SQLite per-tenant volume",
+                  "value": 74,
+                  "extra": ["3 wks", "Medium"],
+                  "note": "Complex cross-node backup orchestration"
+                },
+                {
+                  "label": "Option C · Multi-region distributed SQL",
+                  "value": 62,
+                  "tone": "warn",
+                  "extra": ["8 wks", "Low"],
+                  "note": "Premature write latency and ops overhead"
+                }
+              ],
+              "sources": [
+                {
+                  "label": "Illustrative criterion matrix (Table 1 below)",
+                  "note": "Replace with attached benchmark fileId when publishing a live audit"
+                }
+              ]
+            }
+          </script>
+          <figcaption>
+            FIG. 1 · Composite readiness score (out of 100) with estimated build time and
+            reversibility.
+          </figcaption>
+        </figure>
+
+        <table class="data">
+          <thead>
+            <tr>
+              <th>Criterion (weight)</th>
+              <th class="num">Option A · Postgres</th>
+              <th class="num">Option B · Per-tenant SQLite</th>
+              <th class="num">Option C · Multi-region SQL</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Tenant isolation (35%)</td>
+              <td class="num">96</td>
+              <td class="num">72</td>
+              <td class="num">88</td>
+            </tr>
+            <tr>
+              <td>Contract parity with local SQLite (30%)</td>
+              <td class="num">90</td>
+              <td class="num">96</td>
+              <td class="num">62</td>
+            </tr>
+            <tr>
+              <td>Operational simplicity (20%)</td>
+              <td class="num">92</td>
+              <td class="num">55</td>
+              <td class="num">33</td>
+            </tr>
+            <tr>
+              <td>12-month hosting cost (15%)</td>
+              <td class="num">80</td>
+              <td class="num">60</td>
+              <td class="num">40</td>
+            </tr>
+            <tr>
+              <td><strong>Weighted composite (100%)</strong></td>
+              <td class="num"><strong>91</strong></td>
+              <td class="num"><strong>74</strong></td>
+              <td class="num"><strong>62</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="sec" data-section="Trade-offs and failure modes">
+        <h2><span class="sec-num">2</span>Trade-offs and failure modes</h2>
+        <div class="compare">
+          <div>
+            <h3>Option A · Single-region Postgres (Recommended)</h3>
+            <p>
+              <strong>Wins:</strong> Standard row-level tenant isolation, point-in-time recovery,
+              and clean connection pooling behind the existing store seam.
+            </p>
+            <p>
+              <strong>Failure mode accepted:</strong> Non-US readers see ~110 ms added round-trip
+              latency on full workspace sync until read replicas are added later.
+            </p>
+          </div>
+          <div>
+            <h3>Option B · Per-tenant SQLite volumes</h3>
+            <p>
+              <strong>Wins:</strong> Zero SQL dialect differences vs. the local desktop store.
+            </p>
+            <p>
+              <strong>Failure mode accepted:</strong> Sticky-session routing, per-tenant volume
+              provisioning, and fleet-wide schema migrations slow down every deploy.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="sec" data-section="Projected load and reversal trigger">
+        <h2><span class="sec-num">3</span>Projected load and reversal trigger</h2>
+        <figure data-pharos-chart="line">
+          <script type="application/json">
+            {
+              "title": "Projected P95 workspace read latency vs. active workspaces (illustrative)",
+              "xLabels": ["50", "150", "300", "500", "1,000"],
+              "suffix": " ms",
+              "target": { "value": 150, "label": "UX ceiling", "tone": "warn" },
+              "series": [
+                {
+                  "label": "Option A · Postgres",
+                  "tone": "accent",
+                  "values": [28, 34, 48, 72, 138]
+                },
+                {
+                  "label": "Option C · Multi-region",
+                  "tone": "neutral",
+                  "values": [64, 68, 74, 81, 95]
+                }
+              ]
+            }
+          </script>
+          <figcaption>
+            FIG. 2 · Single-region Postgres stays below the 150 ms UX ceiling past 1,000 active
+            workspaces.
+          </figcaption>
+        </figure>
+
+        <div class="honesty">
+          <strong>Illustrative template &amp; reversal trigger:</strong> Figures in this template
+          are illustrative benchmark examples; replace them with measured project data and attached
+          source files before publishing a live audit. Under these assumptions (average report
+          payloads under 50 KB), revisit Option C only if non-US paid seats cross 30% of active
+          teams and P95 read latency exceeds 150 ms.
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

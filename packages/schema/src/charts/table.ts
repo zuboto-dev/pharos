@@ -322,5 +322,36 @@ export function extractChartTableData(typed: TypedChartSpec): ChartTableData {
       ]);
       return { columns, rows, sources };
     }
+
+    case 'bar-table': {
+      const { spec } = typed;
+      const fmtOpts: NumberFormatOpts = {
+        ...(spec.prefix ? { prefix: spec.prefix } : {}),
+        ...(spec.suffix ? { suffix: spec.suffix } : {}),
+        ...(spec.unit ? { unit: spec.unit } : {}),
+      };
+      const indexed = spec.rows.map((row, origIdx) => ({ row, origIdx }));
+      const sortMode = spec.sort ?? 'input';
+      if (sortMode === 'desc') {
+        indexed.sort((a, b) => b.row.value - a.row.value || a.origIdx - b.origIdx);
+      } else if (sortMode === 'asc') {
+        indexed.sort((a, b) => a.row.value - b.row.value || a.origIdx - b.origIdx);
+      }
+      const extraCols = spec.extraColumns ?? [];
+      const columns: ChartTableColumn[] = [
+        { label: spec.labelHeading ?? 'Item', align: 'left' },
+        { label: spec.valueHeading ?? 'Value', align: 'right' },
+        ...extraCols.map((h): ChartTableColumn => ({ label: h, align: 'right' })),
+        { label: 'Note', align: 'left' },
+      ];
+      const rows = indexed.map(({ row }) => [
+        row.label,
+        formatChartValue(row.value, fmtOpts, false),
+        ...extraCols.map((_, ci) => row.extra?.[ci] ?? '—'),
+        row.note ?? '',
+      ]);
+      const pruned = pruneEmptyNoteColumn(columns, rows);
+      return { ...pruned, sources };
+    }
   }
 }

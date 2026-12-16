@@ -4,6 +4,7 @@ import {
   layoutChart,
   measureChartText,
   type BarScene,
+  type BarTableScene,
   type ChartScene,
   type DumbbellScene,
   type LineScene,
@@ -118,6 +119,8 @@ export const PHAROS_CHART_STYLE = `<style ${PHAROS_CHART_STYLE_MARKER}>
 :where(.pharos-ch .pharos-ch-line){fill:none;stroke-width:2.25;stroke-linecap:round;stroke-linejoin:round}
 :where(.pharos-ch .pharos-ch-line-dashed){stroke-dasharray:5 3.5}
 :where(.pharos-ch .pharos-ch-area){fill-opacity:.09}
+:where(.pharos-ch .pharos-ch-bar-track){fill:var(--ch-subtle)}
+:where(.pharos-ch .pharos-ch-head-col){fill:var(--ch-mute);font-size:11px;font-weight:600}
 :where(.pharos-ch .pharos-ch-target){fill:none;stroke-width:1.25;stroke-dasharray:4 3}
 :where(.pharos-ch .pharos-ch-target-text){font-size:10.5px;font-weight:600;font-variant-numeric:tabular-nums}
 :where(.pharos-ch .pharos-ch-head){display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:0 0 8px;flex-wrap:wrap}
@@ -153,7 +156,7 @@ export const PHAROS_CHART_STYLE = `<style ${PHAROS_CHART_STYLE_MARKER}>
 :where(.pharos-ch .pharos-ch-item:hover .pharos-ch-step-box){stroke:var(--ch-ink)}
 :where(.pharos-ch .pharos-ch-item[data-ch-selected="1"] .pharos-ch-ring){opacity:1}
 :where(.pharos-ch .pharos-ch-item[data-ch-selected="1"] .pharos-ch-step-box){stroke:var(--ch-accent);stroke-width:2}
-:where(.pharos-ch svg[data-ch-focus] .pharos-ch-item[data-ch-dim="1"]){opacity:.24}
+:where(.pharos-ch svg[data-ch-focus] .pharos-ch-item[data-ch-dim="1"]:not(:focus-visible)){opacity:.24}
 :where(.pharos-ch svg[data-ch-focus] .pharos-ch-link[data-ch-dim="1"]){opacity:.14}
 :where(.pharos-ch svg[data-ch-focus] .pharos-ch-ribbon[data-ch-bright="1"]){fill-opacity:.56}
 :where(.pharos-ch svg[data-ch-focus] .pharos-ch-link[data-ch-bright="1"] .pharos-ch-connector){stroke:var(--ch-accent);stroke-width:1.5}
@@ -858,6 +861,69 @@ function renderLine(scene: LineScene): string {
   return parts.join('');
 }
 
+// ── 9. Bar Table renderer ────────────────────────────────────────────────────
+
+function renderBarTable(scene: BarTableScene): string {
+  const parts: string[] = [];
+
+  // Column header row + bottom border rule
+  parts.push(
+    `<text class="pharos-ch-head-col" x="2" y="${n(scene.headerY)}" text-anchor="start">${escapeXml(scene.labelHeading)}</text>`,
+    `<text class="pharos-ch-head-col" x="${n(scene.valColX)}" y="${n(scene.headerY)}" text-anchor="end">${escapeXml(scene.valueHeading)}</text>`,
+  );
+  for (const col of scene.extraColumns) {
+    parts.push(
+      `<text class="pharos-ch-head-col" x="${n(col.colX)}" y="${n(scene.headerY)}" text-anchor="end">${escapeXml(col.label)}</text>`,
+    );
+  }
+  parts.push(
+    `<line aria-hidden="true" class="pharos-ch-axis" x1="0" y1="${n(scene.headerRuleY)}" x2="${n(scene.width)}" y2="${n(scene.headerRuleY)}"/>`,
+  );
+
+  const trackW = Math.max(4, scene.barRight - scene.barLeft);
+  for (const row of scene.rows) {
+    const labelStartY = row.y - ((row.labelLines.length - 1) * 15) / 2 + 4;
+    const labelEls = row.labelLines
+      .map(
+        (line, li) =>
+          `<text class="pharos-ch-label" x="2" y="${n(labelStartY + li * 15)}" text-anchor="start">${escapeXml(line)}</text>`,
+      )
+      .join('');
+    const extraEls = row.extraTexts
+      .map(
+        (txt, ci) =>
+          `<text class="pharos-ch-sub" x="${n(scene.extraColumns[ci]!.colX)}" y="${n(row.y + 4)}" text-anchor="end">${escapeXml(txt)}</text>`,
+      )
+      .join('');
+    const zeroEl =
+      scene.zeroX !== null
+        ? `<line aria-hidden="true" class="pharos-ch-zero" x1="${n(scene.zeroX)}" y1="${n(row.barY - 2)}" x2="${n(scene.zeroX)}" y2="${n(row.barY + row.barH + 2)}"/>`
+        : '';
+    const extraTip =
+      row.extraTexts.length > 0
+        ? ` · ${scene.extraColumns.map((c, ci) => `${c.label}: ${row.extraTexts[ci]}`).join(', ')}`
+        : '';
+    const aria = `${row.label}: ${row.fullValueText}${extraTip}`;
+    const tip = `${aria}${row.note ? ` — ${row.note}` : ''}\n${FOCUS_HINT}`;
+    const rowBottom = row.rowTop + row.rowH;
+
+    parts.push(
+      `<g class="pharos-ch-item" role="button" tabindex="0" aria-pressed="false" aria-label="${escapeXml(aria)}" data-ch-focus="bt-${row.index}" data-ch-item="${row.index}" data-ch-reach-items="${row.index}" data-ch-reach-links="">` +
+        `<title>${escapeXml(tip)}</title>` +
+        `<line aria-hidden="true" class="pharos-ch-grid" x1="0" y1="${n(rowBottom)}" x2="${n(scene.width)}" y2="${n(rowBottom)}"/>` +
+        `${labelEls}` +
+        `<rect aria-hidden="true" class="pharos-ch-bar-track" x="${n(scene.barLeft)}" y="${n(row.barY)}" width="${n(trackW)}" height="${n(row.barH)}" rx="1.5"/>` +
+        `<rect class="${fillToneClass(row.tone)}" x="${n(row.barX)}" y="${n(row.barY)}" width="${n(row.barW)}" height="${n(row.barH)}" rx="1.5"/>` +
+        `${zeroEl}` +
+        `<rect aria-hidden="true" class="pharos-ch-ring" x="${n(scene.barLeft - 3)}" y="${n(row.barY - 3)}" width="${n(trackW + 6)}" height="${n(row.barH + 6)}" rx="2"/>` +
+        `<text class="pharos-ch-val" x="${n(scene.valColX)}" y="${n(row.y + 4)}" text-anchor="end">${escapeXml(row.valueText)}</text>` +
+        `${extraEls}</g>`,
+    );
+  }
+
+  return parts.join('');
+}
+
 // ── Canonical Table & Sources HTML renderers (for Chart / Table / Sources) ───
 
 export function renderChartDataTable(data: ChartTableData, caption?: string): string {
@@ -939,6 +1005,9 @@ export function renderChartSvg(
       break;
     case 'line':
       body = renderLine(scene);
+      break;
+    case 'bar-table':
+      body = renderBarTable(scene);
       break;
   }
 

@@ -4,6 +4,7 @@ import {
   computeSankeyColumns,
   resolveQuadrantHighlight,
   type BarChartSpec,
+  type BarTableChartSpec,
   type ChartTone,
   type ChartType,
   type DumbbellChartSpec,
@@ -3092,6 +3093,297 @@ export function layoutLine(spec: LineChartSpec): LineScene {
   };
 }
 
+// ── 9. Bar Table layout ──────────────────────────────────────────────────────
+
+export interface BarTableRowScene {
+  index: number;
+  key: string;
+  label: string;
+  labelLines: string[];
+  value: number;
+  valueText: string;
+  fullValueText: string;
+  tone: SemanticTone;
+  y: number;
+  rowTop: number;
+  rowH: number;
+  barX: number;
+  barY: number;
+  barW: number;
+  barH: number;
+  extraTexts: string[];
+  note?: string;
+}
+
+export interface BarTableScene {
+  type: 'bar-table';
+  width: number;
+  height: number;
+  minWidth: number;
+  headerY: number;
+  headerRuleY: number;
+  labelHeading: string;
+  valueHeading: string;
+  extraColumns: Array<{ label: string; colX: number }>;
+  barLeft: number;
+  barRight: number;
+  zeroX: number | null;
+  valColX: number;
+  rows: BarTableRowScene[];
+  itemBoxes: BoundingBox[];
+  labelBoxes: BoundingBox[];
+}
+
+export function layoutBarTable(spec: BarTableChartSpec): BarTableScene {
+  const fmtOpts: NumberFormatOpts = {
+    unit: spec.unit,
+    prefix: spec.prefix,
+    suffix: spec.suffix,
+  };
+  const width = 760;
+  const sortMode = spec.sort ?? 'input';
+  const indexed = spec.rows.map((row, origIdx) => ({ row, origIdx }));
+  if (sortMode === 'desc') {
+    indexed.sort((a, b) => b.row.value - a.row.value || a.origIdx - b.origIdx);
+  } else if (sortMode === 'asc') {
+    indexed.sort((a, b) => a.row.value - b.row.value || a.origIdx - b.origIdx);
+  }
+
+  const labelHeading = fitChartText(spec.labelHeading ?? 'Item', 160, 11, true);
+  const rawExtraCols = spec.extraColumns ?? [];
+
+  // Budget right-hand extra columns first, then primary value column, then label + proportional bar track
+  const extraColWidths = rawExtraCols.map((heading, ci) => {
+    const maxCellW = Math.max(
+      measureChartText(heading, 11, true),
+      ...indexed.map(({ row }) => measureChartText(row.extra?.[ci] ?? '—', 11.5, false)),
+    );
+    return Math.min(96, Math.max(54, Math.ceil(maxCellW) + 14));
+  });
+  const totalExtraW = extraColWidths.reduce((acc, w) => acc + w, 0);
+
+  const rawValTexts = indexed.map(({ row }) => formatChartValue(row.value, fmtOpts, false));
+  const useCompactValues = rawValTexts.some((t) => measureChartText(t, 11.5, true) > 104);
+  const baseValTexts = useCompactValues
+    ? indexed.map(({ row }) => formatChartValue(row.value, fmtOpts, true))
+    : rawValTexts;
+  const rawValueHeading = spec.valueHeading ?? 'Value';
+  const maxValW = Math.max(
+    measureChartText(rawValueHeading, 11, true),
+    ...baseValTexts.map((t) => measureChartText(t, 11.5, true)),
+    44,
+  );
+  const valColW = Math.min(128, Math.max(48, Math.ceil(maxValW) + 16));
+  const valTextMaxW = valColW - 10;
+  const valueHeading = fitChartText(rawValueHeading, valTextMaxW, 11, true);
+  const valTexts = indexed.map(({ row }, i) => {
+    const candidate = baseValTexts[i]!;
+    if (measureChartText(candidate, 11.5, true) <= valTextMaxW) return candidate;
+    const compactFull = formatChartValue(row.value, fmtOpts, true);
+    if (measureChartText(compactFull, 11.5, true) <= valTextMaxW) return compactFull;
+    // Preserve the numeric portion when a long prefix/suffix overflows the value column
+    const bareCompact = formatChartValue(row.value, {}, true);
+    if (measureChartText(bareCompact, 11.5, true) <= valTextMaxW) return bareCompact;
+    return fitChartText(bareCompact, valTextMaxW, 11.5, true);
+  });
+
+  // Compute exact column X anchors right -> left so value/extra text can never overlap the bar track
+  const rightMostX = width - 4;
+  const extraColumns: Array<{ label: string; colX: number; maxW: number }> = [];
+  let cursorRight = rightMostX;
+  for (let ci = rawExtraCols.length - 1; ci >= 0; ci--) {
+    const colW = extraColWidths[ci]!;
+    extraColumns.unshift({
+      label: fitChartText(rawExtraCols[ci]!, colW - 8, 11, true),
+      colX: round1(cursorRight),
+      maxW: colW - 8,
+    });
+    cursorRight -= colW;
+  }
+  const valColX = round1(cursorRight);
+  const barRight = round1(valColX - valColW);
+
+  const minBarTrackW = 110;
+  const maxLabelColW = Math.max(100, barRight - minBarTrackW - 8);
+  const labelMaxW = Math.min(200, Math.max(84, maxLabelColW - 14));
+  const wrappedLabels = indexed.map(({ row }) => wrapChartLines(row.label, labelMaxW, 2, 12, false));
+  const maxLabelW = Math.max(
+    measureChartText(labelHeading, 11, true),
+    ...wrappedLabels.flat().map((l) => measureChartText(l, 12, false)),
+    76,
+  );
+  const labelColW = Math.min(maxLabelColW, Math.ceil(maxLabelW) + 16);
+  const barLeft = round1(labelColW + 8);
+
+  const values = indexed.map(({ row }) => row.value);
+  const minVal = Math.min(0, ...values);
+  const maxVal = Math.max(0, spec.max ?? 0, ...values);
+  const hasNeg = minVal < 0;
+  const hasPos = maxVal > 0;
+  const domMin = hasNeg ? minVal : 0;
+  const domMax = maxVal === domMin ? domMin + 1 : maxVal;
+  const trackSpan = barRight - barLeft;
+  const zeroX: number | null = !hasNeg
+    ? null
+    : hasPos
+      ? round1(
+          Math.max(
+            barLeft + 2,
+            Math.min(barRight - 2, barLeft + (-domMin / (domMax - domMin)) * trackSpan),
+          ),
+        )
+      : barRight;
+  const originX = zeroX ?? barLeft;
+  const xAt = (v: number): number => {
+    if (!hasNeg) {
+      return barLeft + (v / domMax) * trackSpan;
+    }
+    if (v < 0) {
+      return originX - (Math.abs(v) / Math.abs(domMin)) * (originX - barLeft);
+    }
+    if (v > 0 && hasPos) {
+      return originX + (v / domMax) * (barRight - originX);
+    }
+    return originX;
+  };
+
+  const headerY = 18;
+  const headerRuleY = 27;
+  const itemBoxes: BoundingBox[] = [];
+  const labelBoxes: BoundingBox[] = [];
+
+  // Record header label bounding boxes
+  labelBoxes.push({
+    id: 'bt-head-label',
+    x: 2,
+    y: headerY - 10,
+    w: round1(measureChartText(labelHeading, 11, true)),
+    h: 12,
+  });
+  const vhW = measureChartText(valueHeading, 11, true);
+  labelBoxes.push({
+    id: 'bt-head-val',
+    x: round1(valColX - vhW),
+    y: headerY - 10,
+    w: round1(vhW),
+    h: 12,
+  });
+  extraColumns.forEach((col, ci) => {
+    const w = measureChartText(col.label, 11, true);
+    labelBoxes.push({
+      id: `bt-head-ex:${ci}`,
+      x: round1(col.colX - w),
+      y: headerY - 10,
+      w: round1(w),
+      h: 12,
+    });
+  });
+
+  const rows: BarTableRowScene[] = [];
+  let curY = headerRuleY + 4;
+  const barH = 12;
+
+  indexed.forEach(({ row }, i) => {
+    const lines = wrappedLabels[i]!;
+    const rowH = Math.max(lines.length * 15 + 14, 34);
+    const midY = round1(curY + rowH / 2);
+    const barY = round1(midY - barH / 2);
+    const clampedVal = Math.max(domMin, Math.min(domMax, row.value));
+    const xv = xAt(clampedVal);
+    let barX: number;
+    let barW: number;
+    if (row.value < 0) {
+      // Anchor negative bars at their right edge (originX) so min-width bars never cross zero
+      barW = Math.min(round1(originX - barLeft), Math.max(2, round1(originX - xv)));
+      barX = round1(originX - barW);
+    } else if (row.value > 0) {
+      barW = Math.min(round1(barRight - originX), Math.max(2, round1(xv - originX)));
+      barX = round1(originX);
+    } else {
+      barW = 1.5;
+      barX = round1(Math.max(barLeft, Math.min(barRight - barW, originX - barW / 2)));
+    }
+    const tone: SemanticTone = (row.tone ?? (row.value < 0 ? 'warn' : 'accent')) as SemanticTone;
+    const key = row.key ?? `r${i}`;
+    const valueText = valTexts[i]!;
+    const fullValueText = rawValTexts[i]!;
+    const extraTexts = extraColumns.map((col, ci) =>
+      fitChartText(row.extra?.[ci] ?? '—', col.maxW, 11.5, false),
+    );
+
+    rows.push({
+      index: i,
+      key,
+      label: row.label,
+      labelLines: lines,
+      value: row.value,
+      valueText,
+      fullValueText,
+      tone,
+      y: midY,
+      rowTop: round1(curY),
+      rowH,
+      barX,
+      barY,
+      barW,
+      barH,
+      extraTexts,
+      note: row.note,
+    });
+
+    itemBoxes.push({ id: `bt-bar:${key}`, x: barX, y: barY, w: barW, h: barH });
+
+    const lw = Math.max(...lines.map((l) => measureChartText(l, 12, false)));
+    labelBoxes.push({
+      id: `bt-lab:${key}`,
+      x: 2,
+      y: round1(midY - (lines.length * 15) / 2),
+      w: round1(lw),
+      h: lines.length * 15,
+    });
+    const vw = measureChartText(valueText, 11.5, true);
+    labelBoxes.push({
+      id: `bt-val:${key}`,
+      x: round1(valColX - vw),
+      y: round1(midY - 6.5),
+      w: round1(vw),
+      h: 13,
+    });
+    extraTexts.forEach((txt, ci) => {
+      const ew = measureChartText(txt, 11.5, false);
+      labelBoxes.push({
+        id: `bt-ex:${key}:${ci}`,
+        x: round1(extraColumns[ci]!.colX - ew),
+        y: round1(midY - 6.5),
+        w: round1(ew),
+        h: 13,
+      });
+    });
+
+    curY += rowH;
+  });
+
+  const height = Math.ceil(curY + 8);
+  return {
+    type: 'bar-table',
+    width,
+    height,
+    minWidth: Math.ceil(width * CHART_MIN_SCALE),
+    headerY,
+    headerRuleY,
+    labelHeading,
+    valueHeading,
+    extraColumns: extraColumns.map(({ label, colX }) => ({ label, colX })),
+    barLeft,
+    barRight,
+    zeroX,
+    valColX,
+    rows,
+    itemBoxes,
+    labelBoxes,
+  };
+}
+
 // ── Unified scene type & dispatcher ──────────────────────────────────────────
 
 export type ChartScene =
@@ -3102,7 +3394,8 @@ export type ChartScene =
   | PlanBarsScene
   | DumbbellScene
   | BarScene
-  | LineScene;
+  | LineScene
+  | BarTableScene;
 
 export function layoutChart(typed: TypedChartSpec): ChartScene {
   switch (typed.type) {
@@ -3122,6 +3415,8 @@ export function layoutChart(typed: TypedChartSpec): ChartScene {
       return layoutBar(typed.spec);
     case 'line':
       return layoutLine(typed.spec);
+    case 'bar-table':
+      return layoutBarTable(typed.spec);
   }
 }
 
@@ -3143,6 +3438,8 @@ export function chartTypeLabel(type: ChartType): string {
       return 'Bar chart';
     case 'line':
       return 'Line trend chart';
+    case 'bar-table':
+      return 'Ranked bar table';
   }
 }
 

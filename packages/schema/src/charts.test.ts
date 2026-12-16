@@ -205,6 +205,21 @@ const VALID_CHART_SPECS: Record<ChartType, Record<string, unknown>> = {
     ],
     sources: [{ fileId: 'file_size_audit', label: 'Payload Size Audit' }],
   },
+  'bar-table': {
+    title: 'Candidate Storage Adapters Ranked by Readiness',
+    labelHeading: 'Adapter',
+    valueHeading: 'Score',
+    extraColumns: ['Effort', 'Status'],
+    sort: 'desc',
+    suffix: '/100',
+    max: 100,
+    rows: [
+      { label: 'SQLite WAL (Local)', value: 96, tone: 'accent', extra: ['Shipped', 'Live'] },
+      { label: 'PostgreSQL (Cloud)', value: 78, extra: ['2 wks', 'Next'] },
+      { label: 'Turso / libSQL', value: 64, tone: 'warn', extra: ['3 wks', 'Evaluated'] },
+    ],
+    sources: [{ fileId: 'file_adapter_matrix', label: 'Adapter Scorecard CSV' }],
+  },
 };
 
 function wrapEditorialHtml(bodyInner: string): string {
@@ -228,8 +243,8 @@ ${bodyInner}
 </html>`;
 }
 
-describe('Report Chart Kit (8 declarative chart types)', () => {
-  it('validates, lays out cleanly, and deterministically compiles all 8 chart types', () => {
+describe('Report Chart Kit (9 declarative chart types)', () => {
+  it('validates, lays out cleanly, and deterministically compiles all 9 chart types', () => {
     expect(CHART_TYPES).toEqual([
       'waterfall',
       'sankey',
@@ -239,6 +254,7 @@ describe('Report Chart Kit (8 declarative chart types)', () => {
       'dumbbell',
       'bar',
       'line',
+      'bar-table',
     ]);
 
     for (const type of CHART_TYPES) {
@@ -1491,6 +1507,90 @@ describe('Report Chart Kit (8 declarative chart types)', () => {
       const svg = renderChartSvg(sparseLongLine.value);
       // Isolated observation at D3 (value 5) must still render a dot even with 20 X points
       expect(svg).toContain('D3: 5');
+    }
+
+    // 5. bar-table alias (`items`), negative values, sorting parity & extreme range checks
+    const negBarTable = parseChartSpec('bar-table', {
+      labelHeading: 'Metric',
+      valueHeading: 'Delta',
+      extraColumns: ['Impact'],
+      sort: 'desc',
+      suffix: '%',
+      items: [
+        { label: 'Cold start', value: -34, extra: ['Faster'] },
+        { label: 'Cache hits', value: 62, tone: 'accent', extra: ['Higher'] },
+      ],
+    });
+    expect(negBarTable.ok).toBe(true);
+    if (negBarTable.ok) {
+      const scene = layoutChart(negBarTable.value);
+      expect(scene.type).toBe('bar-table');
+      if (scene.type === 'bar-table') {
+        expect(scene.rows.map((r) => r.label)).toEqual(['Cache hits', 'Cold start']);
+        expect(scene.zeroX).not.toBeNull();
+        expect(scene.rows[0]!.barX).toBeGreaterThanOrEqual(scene.zeroX!);
+        expect(scene.rows[1]!.barX + scene.rows[1]!.barW).toBeLessThanOrEqual(scene.zeroX! + 0.05);
+      }
+      assertBoxesValid(scene.itemBoxes, scene.width, scene.height, 'bar-table:neg:items', false);
+      assertBoxesValid(scene.labelBoxes, scene.width, scene.height, 'bar-table:neg:labels', true);
+      const table = extractChartTableData(negBarTable.value);
+      expect(table.columns.map((c) => c.label)).toEqual(['Metric', 'Delta', 'Impact']);
+      expect(table.rows[0]).toEqual(['Cache hits', '62%', 'Higher']);
+      expect(table.rows[1]).toEqual(['Cold start', '−34%', 'Faster']);
+      const svg = renderChartSvg(negBarTable.value);
+      expect(svg).toContain('pharos-ch-ring');
+      expect(PHAROS_CHART_STYLE).toContain('.pharos-ch-item[data-ch-dim="1"]:not(:focus-visible)');
+    }
+
+    // 6. bar-table tiny negative against huge positive + 1e15 compaction/non-overlap
+    const extremeBarTable = parseChartSpec('bar-table', {
+      labelHeading: 'Candidate',
+      valueHeading: 'Volume',
+      extraColumns: ['Tier', 'Region', 'SLA'],
+      rows: [
+        { label: 'Tiny dip', value: -1, extra: ['Low', 'US', '99.9%'] },
+        { label: 'Scale peak', value: 1e15, tone: 'accent', extra: ['High', 'Global', '99.99%'] },
+      ],
+    });
+    expect(extremeBarTable.ok).toBe(true);
+    if (extremeBarTable.ok) {
+      const scene = layoutChart(extremeBarTable.value);
+      expect(scene.type).toBe('bar-table');
+      if (scene.type === 'bar-table') {
+        expect(scene.zeroX).not.toBeNull();
+        const negRow = scene.rows[0]!;
+        const posRow = scene.rows[1]!;
+        // Negative min-width bar stays anchored at zero and never enters positive territory
+        expect(negRow.barX + negRow.barW).toBeLessThanOrEqual(scene.zeroX! + 0.05);
+        expect(negRow.barX).toBeGreaterThanOrEqual(scene.barLeft - 0.05);
+        expect(posRow.barX).toBeGreaterThanOrEqual(scene.zeroX! - 0.05);
+        // Compacted 1e15 value label must not overlap the bar track
+        const peakValBox = scene.labelBoxes.find((b) => b.id === `bt-val:${posRow.key}`);
+        expect(peakValBox).toBeDefined();
+        expect(peakValBox!.x).toBeGreaterThanOrEqual(scene.barRight);
+      }
+      assertBoxesValid(scene.itemBoxes, scene.width, scene.height, 'bar-table:extreme:items', false);
+      assertBoxesValid(scene.labelBoxes, scene.width, scene.height, 'bar-table:extreme:labels', true);
+    }
+
+    // 7. bar-table long prefix preserves numeric display + full aria/tooltip text
+    const longPrefixBarTable = parseChartSpec('bar-table', {
+      labelHeading: 'Option',
+      valueHeading: 'Cost',
+      prefix: 'Estimated annual cost $',
+      rows: [{ label: 'Managed Postgres', value: 42500 }],
+    });
+    expect(longPrefixBarTable.ok).toBe(true);
+    if (longPrefixBarTable.ok) {
+      const scene = layoutChart(longPrefixBarTable.value);
+      expect(scene.type).toBe('bar-table');
+      if (scene.type === 'bar-table') {
+        expect(scene.rows[0]!.valueText).toBe('42.5K');
+        expect(scene.rows[0]!.fullValueText).toBe('Estimated annual cost $42,500');
+      }
+      const svg = renderChartSvg(longPrefixBarTable.value);
+      expect(svg).toContain('aria-label="Managed Postgres: Estimated annual cost $42,500"');
+      expect(svg).toContain('>42.5K</text>');
     }
   });
 });

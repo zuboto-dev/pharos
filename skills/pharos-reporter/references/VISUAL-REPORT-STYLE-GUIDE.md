@@ -204,7 +204,7 @@ Syntax (prefer `<script type="application/json">`; raw JSON inside `<figure>` is
 </figure>
 ```
 
-All 8 declarative chart types (every compiled chart automatically includes a built-in `Chart / Table / Sources` switcher derived from the same canonical spec):
+All 9 declarative chart types (every compiled chart automatically includes a built-in `Chart / Table / Sources` switcher derived from the same canonical spec):
 
 | `data-pharos-chart` | Required keys                                                                                         | Optional keys & notes                                                                                                                                                                                                 | Limits                                    |
 | :------------------ | :---------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------- |
@@ -216,8 +216,9 @@ All 8 declarative chart types (every compiled chart automatically includes a bui
 | `dumbbell`          | `items: [{ label, first, second }]` (aliases `before` / `after` accepted)                             | `firstLabel` / `secondLabel` (or `beforeLabel` / `afterLabel`, defaults `"Before"` / `"After"`); `better`: `up` \| `down`; `sort`: `gap` (default, biggest shift first) \| `input`; `unit` / `prefix` / `suffix`      | ≤ 30 items                                |
 | `bar`               | `items: [{ label, value }]` **or** `categories: [...]` + `series: [{ label, values }]`                | `orientation`: `vertical` (default) \| `horizontal`; `mode`: `grouped` (default) \| `stacked`; `target: { value, label?, tone? }`; direct value labels at bar ends; `unit` / `prefix` / `suffix`                      | ≤ 24 items, ≤ 16 categories, ≤ 4 series   |
 | `line`              | `xLabels: [...]` (alias `labels`), `series: [{ label, values }]` (`null` creates gaps)                | Direct end-of-line series labels (zero detached legend box); `series.style`: `solid` \| `dashed`; `area: true` (single-series tint); `yMin` / `yMax`; `target: { value, label?, tone? }`; `unit` / `prefix` / `suffix` | ≤ 36 X points, ≤ 4 series                 |
+| `bar-table`         | `rows: [{ label, value }]` (alias `items` accepted)                                                   | Ranked Swiss table with proportional inline bars; `labelHeading`, `valueHeading`, `extraColumns: [...]` (≤ 3), `row.extra: [...]`, `sort`: `desc` \| `asc` \| `input`, `max` (> 0); `unit` / `prefix` / `suffix`      | ≤ 24 rows, ≤ 3 extra columns              |
 
-All 8 types accept an optional top-level `title` (rendered above the chart and used as SVG `aria-label`; otherwise `<figcaption>` text is used) and optional `sources: [{ fileId?, label, note? }]` (≤ 12 entries; `fileId` auto-links into `sourceFileIds` and opens in the Pharos file viewer from the `Sources` tab). Clicking or pressing `Enter`/`Space` on any bar, line series, node, flow ribbon, scatter point, swimlane step, schedule bar, or dumbbell row focuses it (and its connected upstream/downstream path); clicking again or pressing `Escape` resets. Declarative charts count as visual elements in Pharos's quality linter just like inline `<svg>`.
+All 9 types accept an optional top-level `title` (rendered above the chart and used as SVG `aria-label`; otherwise `<figcaption>` text is used) and optional `sources: [{ fileId?, label, note? }]` (≤ 12 entries; `fileId` auto-links into `sourceFileIds` and opens in the Pharos file viewer from the `Sources` tab). Clicking or pressing `Enter`/`Space` on any bar, line series, bar-table row, node, flow ribbon, scatter point, swimlane step, schedule bar, or dumbbell row focuses it (and its connected upstream/downstream path); clicking again or pressing `Escape` resets. Declarative charts count as visual elements in Pharos's quality linter just like inline `<svg>`.
 
 ## 11c. Impulse narrated explainers & rendered video briefs (`.video-brief`)
 
@@ -276,6 +277,23 @@ Short checklist before publishing an interactive diagram:
 - [ ] Selecting a box updates an in-report side card with details and connected steps (no hover required).
 - [ ] Filter chips dim unrelated boxes cleanly, and pan/zoom works with buttons, `Ctrl`+wheel, and keys while plain wheel scrolls the page.
 - [ ] Readable in both light and dark themes and well below the 1.5 MB size limit.
+
+## 11e. Visual Routing Matrix (Pick the right visual for the question)
+
+Pick **one** chart or diagram per section that directly answers the reader's core question—never stack decorative visuals that repeat the same numbers:
+
+| Question the reader is asking | Best Pharos visual | Why it wins |
+| :---------------------------- | :----------------- | :---------- |
+| "Which option scores highest across criteria?" | `data-pharos-chart="bar-table"` | Proportional inline bars + exact score + 1–3 extra columns (effort, risk, status) in one scannable scorecard |
+| "How did metric X trend over time (1–4 series)?" | `data-pharos-chart="line"` | Direct end-of-line series labels + optional target cap + clean null-gap breaks |
+| "How do categories compare or stack to a total?" | `data-pharos-chart="bar"` | Vertical/horizontal grouped or stacked bars with direct end value labels |
+| "How did we get from Start to Total?" | `data-pharos-chart="waterfall"` | Explicit positive/negative deltas + subtotals + running bridge |
+| "What shifted before vs. after?" | `data-pharos-chart="dumbbell"` | Sorted biggest-gap-first range comparison with exact signed shifts |
+| "Where does budget, traffic, or volume flow?" | `data-pharos-chart="sankey"` | Multi-stage proportional allocation with click-to-trace paths |
+| "Which bets are high-impact vs. low-effort?" | `data-pharos-chart="quadrant"` | 2×2 strategic cutline matrix with highlighted winning quadrant |
+| "Where do handoffs wait across teams?" | `data-pharos-chart="swimlane"` | Cross-team lanes with explicit wait-time callouts |
+| "What ships when, and what blocks what?" | `data-pharos-chart="plan-bars"` | Calendar Gantt bars with dependency arrows, today marker, and release gates |
+| "How does the system, protocol, or policy branch?" | `data-pharos-diagram="flow\|sequence\|systems\|tree\|state\|schema\|screens"` | Deterministic zero-overlap architecture/logic diagrams |
 
 ## 12. Embedded illustrations and images
 

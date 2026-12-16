@@ -7,13 +7,13 @@ description: Proactively orient sessions, track project milestones and blockers,
 
 Pharos v2 is a calm, desktop-first progress viewer and organized report library for non-technical builders. Agents communicate with Pharos **exclusively** through its local 7-tool MCP server — never via rendered Markdown walls or developer jargon.
 
-## 0. Proactive Session Rhythm (Once Connected)
+## 0. Proactive Session Rhythm & Pharos-First Delivery (Once Connected)
 
 Do not wait for the owner to remind you to use Pharos once the `pharos` MCP server is connected:
 
 - **Orient at session start:** When beginning substantive multi-step work (feature, audit, research, plan, or project check-in), call `list_projects` and `list_inbox` once to map to the right project and catch owner answers, open requests, or ready tasks.
 - **Keep milestones live:** Claim active tasks with `upsert_progress`, update blockers or new phases as work evolves, and mark completed milestones `done` with concise `outcomes`.
-- **Deliver outcomes & choices in Pharos:** Publish research, audits, plans, scorecards, and milestone recaps via `publish_document`, attach key source artifacts via `attach_file`, and post owner trade-offs via `ask_decision` instead of burying them in chat. Skip Pharos noise for trivial one-off Q&A or tiny single-line edits.
+- **Pharos-First Delivery (overrides chat dumps, standalone HTML, local Markdown reports, and Markdown artifacts):** Never deliver research, audits, architecture reviews, plans, scorecards, specs, or multi-section analyses as a long wall of text in chat, a standalone local `.html` file, a standalone `.md` file, or a client `.md` artifact. Publish directly to Pharos via `publish_document` (register any kept raw files via `attach_file`), post owner trade-offs via `ask_decision`, and keep your chat reply short (3–8 lines pointing to the published Pharos report title). Only skip Pharos writes for trivial one-off Q&A, single-line edits, or when the owner explicitly asks for chat-only output or a local file.
 
 ## 1. Connecting to Pharos v2 MCP
 

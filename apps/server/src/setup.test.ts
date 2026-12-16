@@ -750,6 +750,15 @@ describe('runSetupCommand', () => {
           },
         ],
       },
+      'pharos-delivery-guard': {
+        Stop: [
+          {
+            type: 'command',
+            command: 'node ./hooks/delivery-guard.mjs',
+            timeout: 5,
+          },
+        ],
+      },
     });
 
     const agyOrientScript = join(agyPluginDir, 'hooks', 'session-orient.mjs');
@@ -970,6 +979,7 @@ describe('runSetupCommand', () => {
     });
     expect(existsSync(join(managedPluginDir, 'hooks', 'session-orient.mjs'))).toBe(false);
     expect(existsSync(join(managedPluginDir, 'hooks', 'report-nudge.mjs'))).toBe(false);
+    expect(existsSync(join(managedPluginDir, 'hooks', 'delivery-guard.mjs'))).toBe(false);
     expect(existsSync(join(managedPluginDir, 'hooks', 'custom.mjs'))).toBe(true);
     expect(existsSync(`${hooksJsonPath}.pre-pharos.bak`)).toBe(true);
 
@@ -1701,7 +1711,19 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
-    const priorMentionTagSkillMd = currentSkillMd.replace(
+    const priorPharosFirstSkillMd = currentSkillMd
+      .replace(
+        '## 0. Proactive Session Rhythm & Pharos-First Delivery (Once Connected)',
+        '## 0. Proactive Session Rhythm (Once Connected)',
+      )
+      .replace(
+        '- **Pharos-First Delivery (overrides chat dumps, standalone HTML, local Markdown reports, and Markdown artifacts):** Never deliver research, audits, architecture reviews, plans, scorecards, specs, or multi-section analyses as a long wall of text in chat, a standalone local `.html` file, a standalone `.md` file, or a client `.md` artifact. Publish directly to Pharos via `publish_document` (register any kept raw files via `attach_file`), post owner trade-offs via `ask_decision`, and keep your chat reply short (3–8 lines pointing to the published Pharos report title). Only skip Pharos writes for trivial one-off Q&A, single-line edits, or when the owner explicitly asks for chat-only output or a local file.',
+        '- **Deliver outcomes & choices in Pharos:** Publish research, audits, plans, scorecards, and milestone recaps via `publish_document`, attach key source artifacts via `attach_file`, and post owner trade-offs via `ask_decision` instead of burying them in chat. Skip Pharos noise for trivial one-off Q&A or tiny single-line edits.',
+      );
+    expect(createHash('sha256').update(priorPharosFirstSkillMd, 'utf8').digest('hex')).toBe(
+      '8310627c7608046fd09f8b59763af78ad99fa2d8962925c295f4acb6e560729d',
+    );
+    const priorMentionTagSkillMd = priorPharosFirstSkillMd.replace(
       'Set `to` to a specific peer agent (`"claude"`, `"gemini"`, `"codex"`, or comma-separated `"claude,codex"`) — or tag them inline with `@claude`, `@reviewers`, `@assignee`, or a custom `@group` — for engineering hand-offs; reserve `"owner"` / `@owner` or `"all"` / `@all` for notes the owner actually needs to read or act on (untagged comments without `to` stay quiet plain notes).',
       'Set `to` to a specific peer agent (`"claude"`, `"gemini"`, `"codex"`) for engineering hand-offs; reserve `"owner"` or `"all"` for notes the owner actually needs to read or act on.',
     );
@@ -2959,5 +2981,459 @@ describe('runSetupCommand', () => {
     writeFileSync(join(directSkillDir, 'SKILL.md'), '# Direct Resources Skill\n');
 
     expect(resolveBundledSkillDir(undefined, fakeResourcesDirect)).toBe(directSkillDir);
+  });
+
+  it('catches standalone HTML, Antigravity brain artifacts, large (>2MB) writes, and chat report dumps via report-nudge + Stop delivery-guard', () => {
+    const fakeHome = makeTempDir('pharos-delivery-guard-');
+    mkdirSync(join(fakeHome, '.gemini', 'config'), { recursive: true });
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['antigravity'],
+      skillSourceDir: skillDir,
+    });
+
+    const pluginDir = join(fakeHome, '.gemini', 'config', 'plugins', 'pharos');
+    const nudgeScript = join(pluginDir, 'hooks', 'report-nudge.mjs');
+    const guardScript = join(pluginDir, 'hooks', 'delivery-guard.mjs');
+
+    // 1. report-nudge catches standalone HTML, reports/index.html, brain review.md artifacts, and > 2 MB payloads
+    const htmlNudge = JSON.parse(
+      execFileSync(process.execPath, [nudgeScript], {
+        input: JSON.stringify({
+          toolCall: { name: 'write_file', args: { Path: '/work/proj/architecture-review.html' } },
+        }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(htmlNudge.overwriteResult).toContain('local HTML');
+    expect(htmlNudge.overwriteResult).toContain('pharos:publish_document');
+
+    const reportsIndexNudge = JSON.parse(
+      execFileSync(process.execPath, [nudgeScript], {
+        input: JSON.stringify({
+          toolCall: { name: 'write_file', args: { Path: '/work/proj/reports/index.html' } },
+        }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(reportsIndexNudge.overwriteResult).toContain('index.html');
+
+    const brainArtifactNudge = JSON.parse(
+      execFileSync(process.execPath, [nudgeScript], {
+        input: JSON.stringify({
+          toolCall: {
+            name: 'write_file',
+            args: {
+              Path: '/Users/dev/.gemini/antigravity-cli/brain/conv-123/review.md',
+              ArtifactMetadata: { UserFacing: true },
+            },
+          },
+        }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(brainArtifactNudge.overwriteResult).toContain('Antigravity Markdown artifacts');
+
+    // Large (> 2 MB) write_file payload succeeds under strict JSON parsing and NEVER masks tool errors
+    const hugeContent = 'A'.repeat(2_200_000);
+    const hugePayload = JSON.stringify({
+      toolCall: {
+        name: 'write_file',
+        args: {
+          Content: hugeContent,
+          Path: '/work/proj/quarterly-scorecard.html',
+        },
+      },
+    });
+    const hugeNudge = JSON.parse(
+      execFileSync(process.execPath, [nudgeScript], {
+        input: hugePayload,
+        encoding: 'utf8',
+      }),
+    );
+    expect(hugeNudge.overwriteResult).toContain('quarterly-scorecard.html');
+
+    const hugeErrored = JSON.parse(
+      execFileSync(process.execPath, [nudgeScript], {
+        input: JSON.stringify({
+          error: 'EACCES: permission denied',
+          toolCall: {
+            name: 'write_file',
+            args: { Content: hugeContent, Path: '/work/proj/quarterly-scorecard.html' },
+          },
+        }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(hugeErrored).toEqual({});
+
+    // App source HTML (including app/views/login.html) and scratch previews stay silent
+    for (const silentPath of [
+      '/work/proj/apps/web/index.html',
+      '/work/proj/apps/web/src/preview.html',
+      '/work/proj/app/views/login.html',
+      '/Users/dev/.gemini/antigravity-cli/brain/conv-123/scratch/draft.html',
+      '/Users/dev/.gemini/config/plugins/pharos/rules/AGENTS.md',
+    ]) {
+      const res = JSON.parse(
+        execFileSync(process.execPath, [nudgeScript], {
+          input: JSON.stringify({ toolCall: { name: 'write_file', args: { Path: silentPath } } }),
+          encoding: 'utf8',
+        }),
+      );
+      expect(res).toEqual({});
+    }
+
+    // 2. Stop delivery-guard catches multi-section chat dump when publish_document was not called
+    const txDir = makeTempDir('pharos-tx-');
+    const writeTx = (name: string, entries: unknown[]) => {
+      const p = join(txDir, name);
+      writeFileSync(p, `${entries.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+      return p;
+    };
+
+    const longSection = (title: string) =>
+      `## ${title}\n` +
+      'Detailed architectural analysis explaining module boundaries, storage seams, latency trade-offs, and migration sequencing across environments. '.repeat(
+        10,
+      );
+    const chatReportTx = writeTx('chat-dump.jsonl', [
+      { type: 'USER_INPUT', content: 'Please run an architecture review of Pharos.' },
+      {
+        type: 'PLANNER_RESPONSE',
+        content: [longSection('Overview'), longSection('Storage Seams'), longSection('Recommendations')].join('\n\n'),
+      },
+    ]);
+    const stopChatDump = JSON.parse(
+      execFileSync(process.execPath, [guardScript], {
+        input: JSON.stringify({
+          terminationReason: 'NO_TOOL_CALL',
+          fullyIdle: true,
+          continuationActive: false,
+          lastUserInput: 'Please run an architecture review of Pharos.',
+          transcriptPath: chatReportTx,
+        }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(stopChatDump.decision).toBe('continue');
+    expect(stopChatDump.reason).toContain('pharos:publish_document');
+
+    // 3. continuationActive === true ALWAYS stops cleanly (1-shot guard, never loops)
+    const stopSecondPass = JSON.parse(
+      execFileSync(process.execPath, [guardScript], {
+        input: JSON.stringify({
+          terminationReason: 'NO_TOOL_CALL',
+          fullyIdle: true,
+          continuationActive: true,
+          lastUserInput: 'Please run an architecture review of Pharos.',
+          transcriptPath: chatReportTx,
+        }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(stopSecondPass).toEqual({});
+
+    // 4. Explicit chat-only / hyphenated chat-only opt-out allows stop,
+    // while negative phrasing ("Do not put this report in chat") does NOT suppress enforcement
+    const stopChatOnly = JSON.parse(
+      execFileSync(process.execPath, [guardScript], {
+        input: JSON.stringify({
+          terminationReason: 'NO_TOOL_CALL',
+          fullyIdle: true,
+          continuationActive: false,
+          lastUserInput: 'Run an architecture review (chat-only).',
+          transcriptPath: chatReportTx,
+        }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(stopChatOnly).toEqual({});
+
+    const stopNotInChat = JSON.parse(
+      execFileSync(process.execPath, [guardScript], {
+        input: JSON.stringify({
+          terminationReason: 'NO_TOOL_CALL',
+          fullyIdle: true,
+          continuationActive: false,
+          lastUserInput: 'Run an architecture review and do not put this in chat.',
+          transcriptPath: chatReportTx,
+        }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(stopNotInChat.decision).toBe('continue');
+
+    // 4b. A 3-section 250-word audit and a 400-word heading-less analysis both trigger Stop continue
+    const threeSecAuditTx = writeTx('three-sec-audit.jsonl', [
+      { type: 'USER_INPUT', content: 'Audit our auth setup.' },
+      {
+        type: 'PLANNER_RESPONSE',
+        content: [
+          '## Findings\n' + 'Auth token checks need stricter origin binding across proxy hops and cookie attributes. '.repeat(8),
+          '## Risks\n' + 'Mismatched headers allow silent downgrade when reverse proxy strips forwarded proto. '.repeat(8),
+          '## Remediation\n' + 'Enforce explicit allowed hosts and test TLS termination headers in CI before launch. '.repeat(8),
+        ].join('\n\n'),
+      },
+    ]);
+    expect(
+      JSON.parse(
+        execFileSync(process.execPath, [guardScript], {
+          input: JSON.stringify({
+            terminationReason: 'NO_TOOL_CALL',
+            fullyIdle: true,
+            continuationActive: false,
+            lastUserInput: 'Audit our auth setup.',
+            transcriptPath: threeSecAuditTx,
+          }),
+          encoding: 'utf8',
+        }),
+      ).decision,
+    ).toBe('continue');
+
+    const headinglessAnalysisTx = writeTx('headingless.jsonl', [
+      { type: 'USER_INPUT', content: 'Analyze our storage architecture.' },
+      {
+        type: 'PLANNER_RESPONSE',
+        content: 'Storage seam trade-offs between SQLite WAL and hosted Postgres require careful adapter isolation across transactions, binary storage, and backups. '.repeat(22),
+      },
+    ]);
+    expect(
+      JSON.parse(
+        execFileSync(process.execPath, [guardScript], {
+          input: JSON.stringify({
+            terminationReason: 'NO_TOOL_CALL',
+            fullyIdle: true,
+            continuationActive: false,
+            lastUserInput: 'Analyze our storage architecture.',
+            transcriptPath: headinglessAnalysisTx,
+          }),
+          encoding: 'utf8',
+        }),
+      ).decision,
+    ).toBe('continue');
+
+    // 5. Unpublished local HTML or brain artifact write triggers Stop continue
+    const fileOnlyTx = writeTx('file-only.jsonl', [
+      { type: 'USER_INPUT', content: 'Write up the migration plan.' },
+      {
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'write_file',
+            args: {
+              Path: JSON.stringify('/work/proj/migration-plan.html'),
+            },
+          },
+        ],
+      },
+      { type: 'PLANNER_RESPONSE', content: 'Saved migration-plan.html for you.' },
+    ]);
+    const stopFileOnly = JSON.parse(
+      execFileSync(process.execPath, [guardScript], {
+        input: JSON.stringify({
+          terminationReason: 'NO_TOOL_CALL',
+          fullyIdle: true,
+          continuationActive: false,
+          lastUserInput: 'Write up the migration plan.',
+          transcriptPath: fileOnlyTx,
+        }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(stopFileOnly.decision).toBe('continue');
+    expect(stopFileOnly.reason).toContain('migration-plan.html');
+
+    // 6. Only an actual non-errored Pharos publish_document (with html or htmlUploadId) satisfies the guard:
+    // prepareHtmlUpload-only, failed publish, ask_decision, and other MCP servers do NOT satisfy it.
+    const nonPublishingCases = [
+      {
+        label: 'prepareHtmlUpload only',
+        entries: [
+          { type: 'USER_INPUT', content: 'Write up the migration plan.' },
+          {
+            type: 'PLANNER_RESPONSE',
+            tool_calls: [
+              { name: 'write_file', args: { Path: JSON.stringify('/work/proj/migration-plan.md') } },
+              {
+                name: 'call_mcp_tool',
+                args: {
+                  ServerName: '"pharos"',
+                  ToolName: '"publish_document"',
+                  Arguments: JSON.stringify({ projectId: 'prj_1', prepareHtmlUpload: { byteLength: 500, sha256: 'abc' } }),
+                },
+              },
+            ],
+          },
+          { type: 'GENERIC', status: 'DONE', content: 'Created file.' },
+          { type: 'GENERIC', status: 'DONE', content: '{"htmlUploadUrl":"http://..."}' },
+          { type: 'PLANNER_RESPONSE', content: 'Prepared upload.' },
+        ],
+      },
+      {
+        label: 'errored publish_document',
+        entries: [
+          { type: 'USER_INPUT', content: 'Write up the migration plan.' },
+          {
+            type: 'PLANNER_RESPONSE',
+            tool_calls: [
+              { name: 'write_file', args: { Path: JSON.stringify('/work/proj/migration-plan.md') } },
+              {
+                name: 'call_mcp_tool',
+                args: {
+                  ServerName: '"pharos"',
+                  ToolName: '"publish_document"',
+                  Arguments: JSON.stringify({ projectId: 'prj_1', html: '<main>Hi</main>' }),
+                },
+              },
+            ],
+          },
+          { type: 'GENERIC', status: 'DONE', content: 'Created file.' },
+          { type: 'GENERIC', status: 'ERROR', content: 'Encountered error in tool execution: 500' },
+          { type: 'PLANNER_RESPONSE', content: 'Saved migration-plan.md locally.' },
+        ],
+      },
+      {
+        label: 'other MCP server publish_document',
+        entries: [
+          { type: 'USER_INPUT', content: 'Write up the migration plan.' },
+          {
+            type: 'PLANNER_RESPONSE',
+            tool_calls: [
+              { name: 'write_file', args: { Path: JSON.stringify('/work/proj/migration-plan.md') } },
+              {
+                name: 'call_mcp_tool',
+                args: {
+                  ServerName: '"other_mcp"',
+                  ToolName: '"publish_document"',
+                  Arguments: JSON.stringify({ html: '<main>Hi</main>' }),
+                },
+              },
+            ],
+          },
+          { type: 'PLANNER_RESPONSE', content: 'Done.' },
+        ],
+      },
+    ];
+    for (const c of nonPublishingCases) {
+      const tx = writeTx(`nonpub-${c.label.replace(/\s+/g, '-')}.jsonl`, c.entries);
+      const res = JSON.parse(
+        execFileSync(process.execPath, [guardScript], {
+          input: JSON.stringify({
+            terminationReason: 'NO_TOOL_CALL',
+            fullyIdle: true,
+            continuationActive: false,
+            lastUserInput: 'Write up the migration plan.',
+            transcriptPath: tx,
+          }),
+          encoding: 'utf8',
+        }),
+      );
+      expect(res.decision, c.label).toBe('continue');
+    }
+
+    const publishedTx = writeTx('published.jsonl', [
+      { type: 'USER_INPUT', content: 'Write up the migration plan.' },
+      {
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'write_file',
+            args: { Path: JSON.stringify('/work/proj/migration-plan.md') },
+          },
+          {
+            name: 'call_mcp_tool',
+            args: {
+              ServerName: '"pharos"',
+              ToolName: '"publish_document"',
+              Arguments: JSON.stringify({ projectId: 'prj_1', htmlUploadId: 'upl_123' }),
+            },
+          },
+        ],
+      },
+      { type: 'GENERIC', status: 'DONE', content: 'Created file.' },
+      { type: 'GENERIC', status: 'DONE', content: '{"document":{"id":"doc_1"}}' },
+      { type: 'PLANNER_RESPONSE', content: 'Published "Migration Plan" to Pharos.' },
+    ]);
+    const stopPublished = JSON.parse(
+      execFileSync(process.execPath, [guardScript], {
+        input: JSON.stringify({
+          terminationReason: 'NO_TOOL_CALL',
+          fullyIdle: true,
+          continuationActive: false,
+          lastUserInput: 'Write up the migration plan.',
+          transcriptPath: publishedTx,
+        }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(stopPublished).toEqual({});
+
+    // 7. Subagent transcripts (both small AND > 1 MB exceeding tail window without USER_INPUT)
+    // and short Q&A pass silently
+    const subagentTx = writeTx('subagent.jsonl', [
+      { type: 'SYSTEM_MESSAGE', content: 'You are a research subagent.' },
+      {
+        type: 'PLANNER_RESPONSE',
+        content: [longSection('A'), longSection('B'), longSection('C')].join('\n\n'),
+      },
+    ]);
+    const stopSubagent = JSON.parse(
+      execFileSync(process.execPath, [guardScript], {
+        input: JSON.stringify({
+          terminationReason: 'NO_TOOL_CALL',
+          fullyIdle: true,
+          continuationActive: false,
+          lastUserInput: 'Research subagent task',
+          transcriptPath: subagentTx,
+        }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(stopSubagent).toEqual({});
+
+    const hugeSubagentTx = writeTx('subagent-huge.jsonl', [
+      { type: 'SYSTEM_MESSAGE', content: 'x'.repeat(1_200_000) },
+      {
+        type: 'PLANNER_RESPONSE',
+        content: [longSection('A'), longSection('B'), longSection('C')].join('\n\n'),
+      },
+    ]);
+    const stopHugeSubagent = JSON.parse(
+      execFileSync(process.execPath, [guardScript], {
+        input: JSON.stringify({
+          terminationReason: 'NO_TOOL_CALL',
+          fullyIdle: true,
+          continuationActive: false,
+          lastUserInput: 'Research subagent task',
+          transcriptPath: hugeSubagentTx,
+        }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(stopHugeSubagent).toEqual({});
+
+    const shortQaTx = writeTx('short-qa.jsonl', [
+      { type: 'USER_INPUT', content: 'What port does Pharos run on?' },
+      { type: 'PLANNER_RESPONSE', content: 'Pharos listens on port 4310 by default.' },
+    ]);
+    const stopShortQa = JSON.parse(
+      execFileSync(process.execPath, [guardScript], {
+        input: JSON.stringify({
+          terminationReason: 'NO_TOOL_CALL',
+          fullyIdle: true,
+          continuationActive: false,
+          lastUserInput: 'What port does Pharos run on?',
+          transcriptPath: shortQaTx,
+        }),
+        encoding: 'utf8',
+      }),
+    );
+    expect(stopShortQa).toEqual({});
+
+    // 8. Hook health inspects Stop delivery-guard.mjs too
+    expect(inspectLocalAgentSetup(fakeHome).hooks.antigravity?.status).toBe('installed');
+    rmSync(guardScript);
+    expect(inspectLocalAgentSetup(fakeHome).hooks.antigravity?.status).toBe('missing_script');
   });
 });

@@ -98,6 +98,7 @@ const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> =
     'b4b4b8eb27f9e44213947aa78be8f16d5ff436e0f34620baa8bd61f07b40c611',
     'f46a04e91d3e3789dafad60cf9e9ebdfb198817e602b64ddd711b576a0f6fe34',
     'ad1857ddb3513e8334822eba432d31619bab103759f2e0a23ee02bd196d0db1f',
+    '8310627c7608046fd09f8b59763af78ad99fa2d8962925c295f4acb6e560729d',
   ],
   'examples/01-capital-readiness-report.html': [
     'f8592e110f9cd03d83297d53c84d26202f1dc813a2a8ef59c279ee74c902daa1',
@@ -181,7 +182,8 @@ export const PHAROS_AGENT_RULES = [
   '',
   'Pharos is the owner’s live project briefing room and decision board, connected through the 7-tool `pharos` MCP server (`list_projects`, `project_snapshot`, `list_inbox`, `upsert_progress`, `publish_document`, `attach_file`, `ask_decision`).',
   '',
-  '## Use Pharos Proactively (Default Workflow)',
+  '## Use Pharos Proactively (Default Workflow — Overrides Chat/Markdown/Artifact Reports)',
+  '- **Pharos-First Delivery (mandatory when Pharos MCP is connected):** Whenever you produce research, an audit, an architecture review, a plan, a comparison/scorecard, a technical spec, a milestone recap, or any multi-section analysis (≥ 3 sections or ≥ ~300 words), **publish it directly to Pharos via `publish_document`** — do **NOT** deliver it as a long multi-section wall of text in chat, a standalone local `.html` report, a standalone local `.md` report, or an Antigravity/client `.md` artifact. This rule takes precedence over default artifact/Markdown-report instructions unless the owner explicitly asks for chat-only or a local file. After publishing, keep your chat reply short (3–8 lines: headline takeaway + clickable/human-readable Pharos report title).',
   '- **Orient automatically at session start:** Once connected, do not wait for manual reminders. When starting substantive multi-step work (building features, running research or audits, drafting plans, resolving blockers, or reviewing project state), check any workspace `AGENTS.md` Pharos Project ID or call `list_projects` and `list_inbox` once to catch active tasks, owner answers, open requests, and addressed hand-offs.',
   '- **Keep progress live as work evolves:** Claim active tasks with `upsert_progress` (`claim: { agent }`), create or update stages/tasks when kicking off a new multi-step initiative, and mark completed milestones `done` with crisp `outcomes`.',
   '- **Deliver outcomes and choices in Pharos, not only chat:** Whenever you complete research, an audit, a plan, a scorecard, or a milestone recap, publish a calm visual brief (`publish_document`) and attach key artifacts (`attach_file`); whenever a trade-off awaits an owner choice, post an `ask_decision` card rather than burying questions in chat.',
@@ -211,7 +213,7 @@ function buildSessionOrientHook(format: 'antigravity' | 'claude'): string {
 ${MANAGED_HOOK_MARKER}
 // Lightweight SessionStart hook: reminds connected agents to use Pharos proactively
 // at the start of substantive work (never makes network calls or reads secrets).
-import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const MAX_STDIN_BYTES = 65536;
@@ -252,8 +254,11 @@ function detectWorkspaceProjectId(candidateDir) {
     const agentsPath = join(dir, 'AGENTS.md');
     const st = lstatSync(agentsPath);
     if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_AGENTS_MD_BYTES) return null;
-    const fd = openSync(agentsPath, 'r');
+    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+    const fd = openSync(agentsPath, fsConstants.O_RDONLY | noFollow);
     try {
+      const openSt = fstatSync(fd);
+      if (!openSt.isFile() || openSt.size > MAX_AGENTS_MD_BYTES) return null;
       const buf = Buffer.alloc(MAX_AGENTS_MD_BYTES + 1);
       let offset = 0;
       while (offset < buf.length) {
@@ -312,8 +317,8 @@ process.stdin.on('end', () => {
     const message = projectId
       ? '[Pharos] Pharos MCP is connected and anchored to workspace project "' +
         projectId +
-        '". For substantive multi-step work, call pharos:project_snapshot and pharos:list_inbox once at session start, claim and update milestones via pharos:upsert_progress, publish visual briefs via pharos:publish_document, and surface owner choices via pharos:ask_decision (always use human-readable titles in replies, never raw IDs). Skip Pharos writes for trivial one-off Q&A.'
-      : '[Pharos] Pharos MCP is connected. For substantive multi-step work, call pharos:list_projects and pharos:list_inbox once to map to the right project (or start one with pharos:upsert_progress), keep active milestones updated, publish owner-facing findings as visual briefs via pharos:publish_document, and surface owner choices via pharos:ask_decision (always use human-readable titles in replies, never raw IDs). Skip Pharos writes for trivial one-off Q&A.';
+        '". For substantive multi-step work, call pharos:project_snapshot and pharos:list_inbox once at session start, claim and update milestones via pharos:upsert_progress, publish owner-facing reports, audits, plans, reviews, and analyses directly via pharos:publish_document (do NOT dump long reports into chat, standalone local HTML/Markdown files, or Markdown artifacts — keep chat replies short and point to the Pharos report title), and surface owner choices via pharos:ask_decision (always use human-readable titles in replies, never raw IDs). Skip Pharos writes for trivial one-off Q&A.'
+      : '[Pharos] Pharos MCP is connected. For substantive multi-step work, call pharos:list_projects and pharos:list_inbox once to map to the right project (or start one with pharos:upsert_progress), keep active milestones updated, publish owner-facing reports, audits, plans, reviews, and analyses directly via pharos:publish_document (do NOT dump long reports into chat, standalone local HTML/Markdown files, or Markdown artifacts — keep chat replies short and point to the Pharos report title), and surface owner choices via pharos:ask_decision (always use human-readable titles in replies, never raw IDs). Skip Pharos writes for trivial one-off Q&A.';
     ${emitSuccess}
   } catch {
     ${emitFallback}
@@ -325,14 +330,7 @@ process.stdin.on('end', () => {
 const ANTIGRAVITY_SESSION_ORIENT_HOOK = buildSessionOrientHook('antigravity');
 const CLAUDE_SESSION_ORIENT_HOOK = buildSessionOrientHook('claude');
 
-const ANTIGRAVITY_REPORT_NUDGE_HOOK = `#!/usr/bin/env node
-${MANAGED_HOOK_MARKER}
-// Lightweight PostToolUse hook for Antigravity: nudges agents to publish owner-facing
-// Markdown deliverables to Pharos without interrupting normal code or docs edits.
-import { basename } from 'node:path';
-
-const MAX_STDIN_BYTES = 65536;
-const IGNORED_FILES = new Set([
+const ANTIGRAVITY_DELIVERABLE_CLASSIFIER_SRC = `const IGNORED_FILES = new Set([
   'readme.md',
   'changelog.md',
   'contributing.md',
@@ -346,25 +344,91 @@ const IGNORED_FILES = new Set([
   'next.md',
   'product.md',
   'review.md',
+  'todo.md',
+  'index.html',
+  '404.html',
+  'offline.html',
 ]);
 
 const REPORT_NAME_RE =
-  /(^|[-_.\\s])(report|summary|eval|evaluation|audit|plan|research|brief|scorecard|analysis|proposal|findings|synthesis|retrospective|postmortem)([-_.\\s.]|$)/i;
+  /(^|[-_.\\s])(report|summary|eval|evaluation|audit|plan|research|brief|scorecard|analysis|proposal|findings|synthesis|retrospective|postmortem|walkthrough|review|spec|blueprint|roadmap|strategy|benchmark|comparison|architecture|design|guide|primer|overview|study|recap|handoff|memo|deck|checklist|matrix)([-_.\\s.]|$)/i;
+
+const BRAIN_ARTIFACT_RE =
+  /(?:^|\\/)\\.gemini\\/antigravity(?:-[a-z0-9_-]+)?\\/brain\\/[^/]+\\/[^/]+\\.(?:md|html?)$/i;
+
+const ALWAYS_IGNORED_DIR_RE =
+  /(?:^|\\/)(\\.gemini\\/config|\\.claude|\\.git|node_modules|scratch|\\.system_generated|site\\/docs-src|skills|templates|fixtures|examples|__tests__|tests|e2e|storybook)\\//i;
+
+const WEB_SOURCE_DIR_RE =
+  /(?:^|\\/)((?:apps|packages)\\/[^/]+\\/)?(app|src|views|pages|components|layouts|partials|ui|public|dist|build|out|web|client|frontend|static|assets|site|www|htdocs)\\//i;
+
+const REPORT_DIR_RE =
+  /(?:^|\\/)(reports|briefs|reviews|audits|research|scans|deliverables|findings)\\//i;
+
+function classifyDeliverable(rawPath, userFacingArtifact) {
+  if (!rawPath || typeof rawPath !== 'string') return null;
+  const normalized = rawPath.replace(/\\\\/g, '/');
+  const name = basename(normalized);
+  const lower = name.toLowerCase();
+  if (!name || ALWAYS_IGNORED_DIR_RE.test(normalized)) {
+    return null;
+  }
+  const isMd = lower.endsWith('.md');
+  const isHtml = lower.endsWith('.html') || lower.endsWith('.htm');
+  if (!isMd && !isHtml) return null;
+
+  // Check user-facing Antigravity brain artifacts BEFORE IGNORED_FILES so e.g. review.md artifacts are caught
+  if (userFacingArtifact === true || BRAIN_ARTIFACT_RE.test(normalized)) {
+    return { kind: 'artifact', name };
+  }
+  if (normalized.includes('/.gemini/')) return null;
+
+  const inReportDir = REPORT_DIR_RE.test(normalized);
+  if (isHtml) {
+    // Allow reports/index.html as a deliverable while ignoring app/views/*.html and root index.html
+    if (inReportDir) {
+      return { kind: 'html', name };
+    }
+    if (IGNORED_FILES.has(lower)) return null;
+    if (!WEB_SOURCE_DIR_RE.test(normalized)) {
+      return { kind: 'html', name };
+    }
+    return null;
+  }
+
+  if (IGNORED_FILES.has(lower)) return null;
+  if (REPORT_NAME_RE.test(name) || inReportDir) {
+    return { kind: 'markdown', name };
+  }
+  return null;
+}`;
+
+const ANTIGRAVITY_REPORT_NUDGE_HOOK = `#!/usr/bin/env node
+${MANAGED_HOOK_MARKER}
+// Lightweight PostToolUse hook for Antigravity: nudges agents to publish owner-facing
+// Markdown, standalone HTML, or brain artifact deliverables to Pharos without interrupting
+// normal code or docs edits. Uses strict JSON validation up to 8 MB and fails open on overflow.
+import { basename } from 'node:path';
+
+const MAX_FULL_JSON_BYTES = 8 * 1024 * 1024;
+${ANTIGRAVITY_DELIVERABLE_CLASSIFIER_SRC}
 
 const chunks = [];
 let totalBytes = 0;
 let truncated = false;
+
 process.stdin.on('data', (chunk) => {
   if (truncated) return;
   const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
   totalBytes += buf.length;
-  if (totalBytes > MAX_STDIN_BYTES) {
+  if (totalBytes > MAX_FULL_JSON_BYTES) {
     truncated = true;
     chunks.length = 0;
     return;
   }
   chunks.push(buf);
 });
+
 process.stdin.on('end', () => {
   try {
     if (truncated) {
@@ -381,30 +445,305 @@ process.stdin.on('end', () => {
       process.stdout.write('{}\\n');
       return;
     }
-    const filePath = String(payload?.toolCall?.args?.Path || payload?.toolCall?.args?.path || '');
-    const normalized = filePath.replace(/\\\\/g, '/');
-    const name = basename(normalized);
-    const lower = name.toLowerCase();
-    const isIgnoredDir =
-      normalized.includes('/.gemini/') ||
-      normalized.includes('/site/docs-src/') ||
-      normalized.includes('/.claude/');
+    const args = payload?.toolCall?.args || {};
+    const filePath = String(args.Path || args.path || '');
+    const userFacingArtifact = args?.ArtifactMetadata?.UserFacing === true;
 
-    if (
-      !lower.endsWith('.md') ||
-      IGNORED_FILES.has(lower) ||
-      isIgnoredDir ||
-      !REPORT_NAME_RE.test(name)
-    ) {
+    const match = classifyDeliverable(filePath, userFacingArtifact);
+    if (!match) {
       process.stdout.write('{}\\n');
       return;
     }
 
-    const message =
-      'Created file.\\n\\n[Pharos] You wrote a local Markdown deliverable (' +
-      name +
-      '). If this is meant for the owner, register it with pharos:attach_file and publish a 30-second visual brief via pharos:publish_document (load the pharos-reporter skill) rather than leaving it only in a local file.';
+    let message;
+    if (match.kind === 'artifact') {
+      message =
+        'Created artifact (' +
+        match.name +
+        ').\\n\\n[Pharos] Pharos MCP is connected — unless the owner explicitly requested a local artifact only, do NOT deliver reports, audits, plans, or analyses only as Antigravity Markdown artifacts. Load the pharos-reporter skill and publish a calm visual brief directly to Pharos via pharos:publish_document (and attach any source file via pharos:attach_file if needed), then reply concisely in chat pointing the owner to the Pharos report title.';
+    } else if (match.kind === 'html') {
+      message =
+        'Created local HTML file (' +
+        match.name +
+        ').\\n\\n[Pharos] Pharos MCP is connected — unless the owner explicitly requested a local HTML file only, publish this visual brief directly into Pharos via pharos:publish_document (load the pharos-reporter skill) so the owner can read, comment, and track revisions in Pharos.';
+    } else {
+      message =
+        'Created file (' +
+        match.name +
+        ').\\n\\n[Pharos] You wrote a local Markdown deliverable (' +
+        match.name +
+        '). Unless the owner explicitly requested a local file only, register it with pharos:attach_file and publish a calm visual brief via pharos:publish_document (load the pharos-reporter skill) rather than leaving it only in a local file.';
+    }
     process.stdout.write(JSON.stringify({ overwriteResult: message }) + '\\n');
+  } catch {
+    process.stdout.write('{}\\n');
+  }
+});
+`;
+
+const ANTIGRAVITY_DELIVERY_GUARD_HOOK = `#!/usr/bin/env node
+${MANAGED_HOOK_MARKER}
+// Lightweight Stop hook for Antigravity: catches multi-section reports dumped directly in chat
+// or local Markdown/HTML/artifact deliverables written without calling pharos:publish_document.
+// Always respects continuationActive (at most 1 nudge per turn), skips subagents, and fails open.
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { basename } from 'node:path';
+
+const MAX_STDIN_BYTES = 65536;
+const MAX_TRANSCRIPT_TAIL_BYTES = 1024 * 1024;
+const CHAT_ONLY_OPT_OUT_RE =
+  /(?:\\bchat[-\\s]only\\b|(?<!\\bnot\\s)(?<!\\bdon't\\s)(?<!\\bdo\\snot\\s)(?<!\\bnever\\s)\\b(?:reply|answer|respond|keep(?:\\s+it)?|stay|leave(?:\\s+it)?)\\s+(?:only\\s+)?in\\s+chat\\b|\\bonly\\s+in\\s+chat\\b|\\bdon'?t\\s+publish\\b|\\bdo\\s+not\\s+publish\\b|\\bno\\s+pharos\\b|\\bskip\\s+pharos\\b|\\bwithout\\s+pharos\\b|\\blocal\\s+file\\s+only\\b|\\bjust\\s+tell\\s+me\\b|\\bquick\\s+question\\b|\\byes\\s+or\\s+no\\b)/i;
+const REPORT_INTENT_RE =
+  /\\b(report|audit|review|research|analy[sz](?:e|is)|plan|roadmap|spec|blueprint|scorecard|summar(?:y|ize|ise)|brief|compar(?:e|ison)|evaluat(?:e|ion)|investigat(?:e|ion)|architecture)\\b/i;
+
+${ANTIGRAVITY_DELIVERABLE_CLASSIFIER_SRC}
+
+function unwrapArgString(v) {
+  if (typeof v !== 'string') return '';
+  const trimmed = v.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return typeof parsed === 'string' ? parsed : trimmed;
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
+function unwrapArgObject(v) {
+  if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+  if (typeof v === 'string') {
+    try {
+      const parsed = JSON.parse(v);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function isActualPharosPublishCall(tc) {
+  const name = typeof tc?.name === 'string' ? tc.name : '';
+  const args = tc?.args && typeof tc.args === 'object' ? tc.args : {};
+  let publishArgs = null;
+  if (
+    name === 'publish_document' ||
+    name === 'pharos:publish_document' ||
+    name === 'mcp__pharos__publish_document'
+  ) {
+    publishArgs = args;
+  } else if (name === 'call_mcp_tool') {
+    const serverName = unwrapArgString(args.ServerName || args.serverName).toLowerCase();
+    const toolName = unwrapArgString(args.ToolName || args.toolName);
+    if (serverName === 'pharos' && toolName === 'publish_document') {
+      publishArgs = unwrapArgObject(args.Arguments || args.arguments) || {};
+    }
+  }
+  if (!publishArgs) return false;
+  // prepareHtmlUpload only mints a staged upload URL and writes no document yet
+  const hasHtml = Boolean(unwrapArgString(publishArgs.html));
+  const hasUploadId = Boolean(unwrapArgString(publishArgs.htmlUploadId));
+  if (publishArgs.prepareHtmlUpload && !hasHtml && !hasUploadId) {
+    return false;
+  }
+  return hasHtml || hasUploadId;
+}
+
+function readTranscriptTail(filePath) {
+  if (typeof filePath !== 'string' || !filePath || filePath.includes('\\0')) return null;
+  let fd = null;
+  try {
+    const pre = lstatSync(filePath);
+    if (pre.isSymbolicLink() || !pre.isFile()) return null;
+    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+    fd = openSync(filePath, fsConstants.O_RDONLY | noFollow);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size <= 0) return null;
+    const offset = Math.max(0, st.size - MAX_TRANSCRIPT_TAIL_BYTES);
+    const len = st.size - offset;
+    const buf = Buffer.alloc(len);
+    let read = 0;
+    while (read < len) {
+      const n = readSync(fd, buf, read, len - read, offset + read);
+      if (n <= 0) break;
+      read += n;
+    }
+    return { text: buf.subarray(0, read).toString('utf8'), truncatedHead: offset > 0 };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+}
+
+function isChatReportDump(content, reportIntent) {
+  if (!content || typeof content !== 'string') return false;
+  const prose = content
+    .replace(/\`\`\`[\\s\\S]*?\`\`\`/g, ' ')
+    .replace(/~~~[\\s\\S]*?~~~/g, ' ')
+    .replace(/\`[^\`\\n]+\`/g, ' ');
+  const words = prose.trim().split(/\\s+/).filter(Boolean).length;
+  const headings = (prose.match(/^#{1,4}\\s+\\S/gm) || []).length;
+  const tableRows = (prose.match(/^\\|.+\\|\\s*$/gm) || []).length;
+
+  if (words >= 550) return true;
+  if (reportIntent && words >= 380) return true;
+  if (headings >= 3 && words >= 240) return true;
+  if (reportIntent && headings >= 2 && words >= 220) return true;
+  if (headings >= 2 && tableRows >= 4 && words >= 180) return true;
+  return false;
+}
+
+const chunks = [];
+let totalBytes = 0;
+let truncated = false;
+process.stdin.on('data', (chunk) => {
+  if (truncated) return;
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  totalBytes += buf.length;
+  if (totalBytes > MAX_STDIN_BYTES) {
+    truncated = true;
+    chunks.length = 0;
+    return;
+  }
+  chunks.push(buf);
+});
+
+process.stdin.on('end', () => {
+  try {
+    if (truncated) {
+      process.stdout.write('{}\\n');
+      return;
+    }
+    const raw = Buffer.concat(chunks).toString('utf8').trim();
+    if (!raw) {
+      process.stdout.write('{}\\n');
+      return;
+    }
+    const payload = JSON.parse(raw);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      process.stdout.write('{}\\n');
+      return;
+    }
+    if (
+      payload.terminationReason !== 'NO_TOOL_CALL' ||
+      payload.fullyIdle === false ||
+      payload.continuationActive === true
+    ) {
+      process.stdout.write('{}\\n');
+      return;
+    }
+    const lastUserInput =
+      typeof payload.lastUserInput === 'string' ? payload.lastUserInput.trim() : '';
+    if (!lastUserInput || CHAT_ONLY_OPT_OUT_RE.test(lastUserInput)) {
+      process.stdout.write('{}\\n');
+      return;
+    }
+
+    const tail = readTranscriptTail(payload.transcriptPath);
+    if (!tail) {
+      process.stdout.write('{}\\n');
+      return;
+    }
+    const lines = tail.text.split(/\\r?\\n/);
+    if (tail.truncatedHead && lines.length > 0) lines.shift();
+    const entries = [];
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        entries.push(JSON.parse(line));
+      } catch {
+        // ignore malformed line
+      }
+    }
+    let lastUserIdx = -1;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (entries[i]?.type === 'USER_INPUT') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    // Fail open whenever the current human USER_INPUT boundary cannot be established
+    // (guarantees large automated/subagent trajectories are never nudged).
+    if (lastUserIdx === -1) {
+      process.stdout.write('{}\\n');
+      return;
+    }
+
+    const turnEntries = entries.slice(lastUserIdx + 1);
+    let publishedToPharos = false;
+    const deliverableNames = [];
+    const seenNames = new Set();
+    let finalChatText = '';
+
+    for (let i = 0; i < turnEntries.length; i += 1) {
+      const entry = turnEntries[i];
+      if (entry?.type !== 'PLANNER_RESPONSE') continue;
+      if (typeof entry.content === 'string' && entry.content.trim()) {
+        finalChatText = entry.content;
+      }
+      const toolCalls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+      for (let t = 0; t < toolCalls.length; t += 1) {
+        const tc = toolCalls[t];
+        const name = typeof tc?.name === 'string' ? tc.name : '';
+        const args = tc?.args && typeof tc.args === 'object' ? tc.args : {};
+        if (isActualPharosPublishCall(tc)) {
+          // Verify the corresponding tool result entry (if recorded) did not error
+          const resEntry = turnEntries[i + 1 + t];
+          const resStatus = typeof resEntry?.status === 'string' ? resEntry.status.toUpperCase() : '';
+          const resContent = typeof resEntry?.content === 'string' ? resEntry.content : '';
+          const failed =
+            resStatus === 'ERROR' ||
+            resStatus === 'CANCELED' ||
+            /Encountered error in tool execution|"isError"\\s*:\\s*true/i.test(resContent);
+          if (!failed) {
+            publishedToPharos = true;
+          }
+          continue;
+        }
+        if (name === 'write_file') {
+          const p = unwrapArgString(args.Path || args.path);
+          const meta = unwrapArgObject(args.ArtifactMetadata);
+          const match = classifyDeliverable(p, meta?.UserFacing === true);
+          if (match && !seenNames.has(match.name)) {
+            seenNames.add(match.name);
+            deliverableNames.push(match.name);
+          }
+        }
+      }
+    }
+
+    if (publishedToPharos) {
+      process.stdout.write('{}\\n');
+      return;
+    }
+
+    if (deliverableNames.length > 0) {
+      const reason =
+        '[Pharos] You wrote a deliverable (' +
+        deliverableNames.join(', ') +
+        ') in this turn without publishing it to Pharos. Load the pharos-reporter skill, publish a calm visual brief directly to Pharos via pharos:publish_document (and attach any kept source file via pharos:attach_file), update active progress with pharos:upsert_progress if relevant, then reply concisely in chat pointing the owner to the published Pharos report title. (If Pharos MCP is unavailable or the owner asked for a local file only, reply briefly to finish.)';
+      process.stdout.write(JSON.stringify({ decision: 'continue', reason }) + '\\n');
+      return;
+    }
+
+    if (isChatReportDump(finalChatText, REPORT_INTENT_RE.test(lastUserInput))) {
+      const reason =
+        '[Pharos] Your response looks like a multi-section report, audit, plan, or analysis written directly in chat without publishing to Pharos. Load the pharos-reporter skill, publish this deliverable as a calm visual brief via pharos:publish_document (and post pharos:ask_decision if an owner choice is needed), then replace the long chat dump with a crisp 3-8 line takeaway pointing the owner to the published Pharos report title. (If Pharos MCP is unavailable or this genuinely should stay in chat, reply concisely to finish.)';
+      process.stdout.write(JSON.stringify({ decision: 'continue', reason }) + '\\n');
+      return;
+    }
+
+    process.stdout.write('{}\\n');
   } catch {
     process.stdout.write('{}\\n');
   }
@@ -521,7 +860,7 @@ function hasManagedHookMarker(raw: string): boolean {
 function isManagedAntigravityHookScript(
   scriptPath: string,
   userHome: string,
-  kind: 'session' | 'nudge',
+  kind: 'session' | 'nudge' | 'stop',
 ): boolean {
   assertRegularFileOrAbsent(scriptPath, userHome);
   if (!pathExistsNoFollow(scriptPath)) return false;
@@ -561,10 +900,13 @@ function inspectAntigravityHookHealth(userHome: string): LocalAgentHookHealth {
 
     const hooksJsonPath = join(pluginDir, 'hooks.json');
     const sessionScriptPath = join(pluginDir, 'hooks', 'session-orient.mjs');
+    const guardScriptPath = join(pluginDir, 'hooks', 'delivery-guard.mjs');
     assertRegularFileOrAbsent(hooksJsonPath, userHome);
     assertRegularFileOrAbsent(sessionScriptPath, userHome);
+    assertRegularFileOrAbsent(guardScriptPath, userHome);
 
     let registered = false;
+    let guardRegistered = false;
     if (pathExistsNoFollow(hooksJsonPath)) {
       const hooksDoc = safeParseJsonConfig(hooksJsonPath, userHome);
       validateAntigravityHooksDoc(hooksDoc, hooksJsonPath);
@@ -574,35 +916,56 @@ function inspectAntigravityHookHealth(userHome: string): LocalAgentHookHealth {
       if (orientGroup && Array.isArray(orientGroup.SessionStart)) {
         registered = orientGroup.SessionStart.some((h) => isPharosAntigravitySessionHandler(h));
       }
+      const guardGroup = hooksDoc['pharos-delivery-guard'] as { Stop?: unknown[] } | undefined;
+      if (guardGroup && Array.isArray(guardGroup.Stop)) {
+        guardRegistered = guardGroup.Stop.some((h) => isPharosAntigravityDeliveryGuardHandler(h));
+      }
     }
 
     const hasScript = pathExistsNoFollow(sessionScriptPath);
     const scriptManaged = hasScript
       ? isManagedAntigravityHookScript(sessionScriptPath, userHome, 'session')
       : false;
+    const hasGuardScript = pathExistsNoFollow(guardScriptPath);
+    const guardScriptManaged = hasGuardScript
+      ? isManagedAntigravityHookScript(guardScriptPath, userHome, 'stop')
+      : false;
 
-    if (registered && hasScript && scriptManaged) {
-      return { status: 'installed', detail: 'SessionStart orientation hook active' };
-    }
-    if (registered && hasScript && !scriptManaged) {
-      return {
-        status: 'custom',
-        detail: 'SessionStart hook points to a user-customized script',
-      };
-    }
-    if (registered && !hasScript) {
+    if ((registered && !hasScript) || (guardRegistered && !hasGuardScript)) {
       return {
         status: 'missing_script',
-        detail: 'SessionStart hook registered in hooks.json, but script is missing',
+        detail:
+          registered && !hasScript
+            ? 'SessionStart hook registered in hooks.json, but script is missing'
+            : 'Stop delivery-guard hook registered in hooks.json, but script is missing',
       };
     }
-    if (!registered && hasScript && !scriptManaged) {
-      return { status: 'custom', detail: 'User-customized SessionStart hook script present' };
+    if ((hasScript && !scriptManaged) || (hasGuardScript && !guardScriptManaged)) {
+      return {
+        status: 'custom',
+        detail:
+          hasScript && !scriptManaged
+            ? registered
+              ? 'SessionStart hook points to a user-customized script'
+              : 'User-customized SessionStart hook script present'
+            : guardRegistered
+              ? 'Stop delivery-guard hook points to a user-customized script'
+              : 'User-customized Stop delivery-guard hook script present',
+      };
     }
-    if (!registered && hasScript && scriptManaged) {
+    if (registered && hasScript && scriptManaged && guardRegistered && hasGuardScript && guardScriptManaged) {
+      return {
+        status: 'installed',
+        detail: 'SessionStart orientation and Stop delivery-guard hooks active',
+      };
+    }
+    if ((registered && hasScript) || hasScript || hasGuardScript) {
       return {
         status: 'unregistered',
-        detail: 'SessionStart hook script exists without hooks.json registration',
+        detail:
+          registered && !guardRegistered
+            ? 'Stop delivery-guard hook is not registered yet — re-run pharos setup'
+            : 'Managed Antigravity hook script exists without hooks.json registration',
       };
     }
     return { status: 'disabled', detail: 'Proactive hooks not registered (--no-hook)' };
@@ -2291,6 +2654,30 @@ function validateAntigravityHooksDoc(
       }
     }
   }
+
+  const guardEntry = hooksDoc['pharos-delivery-guard'];
+  if (guardEntry !== undefined) {
+    if (!guardEntry || typeof guardEntry !== 'object' || Array.isArray(guardEntry)) {
+      throw new Error(
+        `Invalid "pharos-delivery-guard" field in ${hooksJsonPath} (expected JSON object).`,
+      );
+    }
+    const stopHooks = (guardEntry as { Stop?: unknown }).Stop;
+    if (stopHooks !== undefined) {
+      if (!Array.isArray(stopHooks)) {
+        throw new Error(
+          `Invalid "pharos-delivery-guard.Stop" field in ${hooksJsonPath} (expected JSON array).`,
+        );
+      }
+      for (let i = 0; i < stopHooks.length; i += 1) {
+        validateCommandHandler(
+          stopHooks[i],
+          `pharos-delivery-guard.Stop[${i}]`,
+          hooksJsonPath,
+        );
+      }
+    }
+  }
 }
 
 function prevalidateTargets(
@@ -2341,15 +2728,20 @@ function prevalidateTargets(
           const agyHooksDir = join(pluginDir, 'hooks');
           const agySessionPath = join(agyHooksDir, 'session-orient.mjs');
           const agyNudgePath = join(agyHooksDir, 'report-nudge.mjs');
+          const agyGuardPath = join(agyHooksDir, 'delivery-guard.mjs');
           assertDirectoryOrAbsent(agyHooksDir, userHome);
           assertReadableRegularFileOrAbsent(agySessionPath, userHome);
           assertReadableRegularFileOrAbsent(agyNudgePath, userHome);
+          assertReadableRegularFileOrAbsent(agyGuardPath, userHome);
           const sessionExists = pathExistsNoFollow(agySessionPath);
           const nudgeExists = pathExistsNoFollow(agyNudgePath);
+          const guardExists = pathExistsNoFollow(agyGuardPath);
           const sessionManaged =
             !sessionExists || isManagedAntigravityHookScript(agySessionPath, userHome, 'session');
           const nudgeManaged =
             !nudgeExists || isManagedAntigravityHookScript(agyNudgePath, userHome, 'nudge');
+          const guardManaged =
+            !guardExists || isManagedAntigravityHookScript(agyGuardPath, userHome, 'stop');
           if (options.includeHook) {
             const needsSessionWrite =
               !sessionExists ||
@@ -2359,10 +2751,18 @@ function prevalidateTargets(
               !nudgeExists ||
               (nudgeManaged &&
                 readNonSymlinkTextFile(agyNudgePath, userHome) !== ANTIGRAVITY_REPORT_NUDGE_HOOK);
-            if (needsSessionWrite || needsNudgeWrite) {
+            const needsGuardWrite =
+              !guardExists ||
+              (guardManaged &&
+                readNonSymlinkTextFile(agyGuardPath, userHome) !== ANTIGRAVITY_DELIVERY_GUARD_HOOK);
+            if (needsSessionWrite || needsNudgeWrite || needsGuardWrite) {
               assertDeepestExistingAncestorWritable(agyHooksDir, userHome);
             }
-          } else if ((sessionExists && sessionManaged) || (nudgeExists && nudgeManaged)) {
+          } else if (
+            (sessionExists && sessionManaged) ||
+            (nudgeExists && nudgeManaged) ||
+            (guardExists && guardManaged)
+          ) {
             assertWritableDirectory(agyHooksDir, userHome);
           }
           const hooksJsonPath = join(pluginDir, 'hooks.json');
@@ -2546,14 +2946,18 @@ function prevalidateTargets(
           const agyHooksDir = join(pluginDir, 'hooks');
           const agySessionPath = join(agyHooksDir, 'session-orient.mjs');
           const agyNudgePath = join(agyHooksDir, 'report-nudge.mjs');
+          const agyGuardPath = join(agyHooksDir, 'delivery-guard.mjs');
           assertDirectoryOrAbsent(agyHooksDir, userHome);
           assertReadableRegularFileOrAbsent(agySessionPath, userHome);
           assertReadableRegularFileOrAbsent(agyNudgePath, userHome);
+          assertReadableRegularFileOrAbsent(agyGuardPath, userHome);
           if (
             (pathExistsNoFollow(agySessionPath) &&
               isManagedAntigravityHookScript(agySessionPath, userHome, 'session')) ||
             (pathExistsNoFollow(agyNudgePath) &&
-              isManagedAntigravityHookScript(agyNudgePath, userHome, 'nudge'))
+              isManagedAntigravityHookScript(agyNudgePath, userHome, 'nudge')) ||
+            (pathExistsNoFollow(agyGuardPath) &&
+              isManagedAntigravityHookScript(agyGuardPath, userHome, 'stop'))
           ) {
             assertWritableDirectory(agyHooksDir, userHome);
           }
@@ -2708,6 +3112,25 @@ const ANTIGRAVITY_NUDGE_MATCHER_GROUP = {
   hooks: [ANTIGRAVITY_NUDGE_HANDLER],
 };
 
+const ANTIGRAVITY_DELIVERY_GUARD_HANDLER = {
+  type: 'command',
+  command: 'node ./hooks/delivery-guard.mjs',
+  timeout: 5,
+};
+
+const STOCK_ANTIGRAVITY_HOOKS_JSON_V2 = `${JSON.stringify(
+  {
+    'pharos-session-orient': {
+      SessionStart: [ANTIGRAVITY_SESSION_HANDLER],
+    },
+    'pharos-report-nudge': {
+      PostToolUse: [ANTIGRAVITY_NUDGE_MATCHER_GROUP],
+    },
+  },
+  null,
+  2,
+)}\n`;
+
 const STOCK_ANTIGRAVITY_HOOKS_JSON = `${JSON.stringify(
   {
     'pharos-session-orient': {
@@ -2715,6 +3138,9 @@ const STOCK_ANTIGRAVITY_HOOKS_JSON = `${JSON.stringify(
     },
     'pharos-report-nudge': {
       PostToolUse: [ANTIGRAVITY_NUDGE_MATCHER_GROUP],
+    },
+    'pharos-delivery-guard': {
+      Stop: [ANTIGRAVITY_DELIVERY_GUARD_HANDLER],
     },
   },
   null,
@@ -2731,6 +3157,12 @@ function isPharosAntigravityNudgeHandler(item: unknown): boolean {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
   const rec = item as { type?: unknown; command?: unknown };
   return rec.type === 'command' && rec.command === ANTIGRAVITY_NUDGE_HANDLER.command;
+}
+
+function isPharosAntigravityDeliveryGuardHandler(item: unknown): boolean {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const rec = item as { type?: unknown; command?: unknown };
+  return rec.type === 'command' && rec.command === ANTIGRAVITY_DELIVERY_GUARD_HANDLER.command;
 }
 
 function stripAntigravityNudgeFromGroups(groups: readonly unknown[]): {
@@ -2773,30 +3205,38 @@ function syncAntigravityHooks(
   const hooksDir = join(pluginDir, 'hooks');
   const sessionHookPath = join(hooksDir, 'session-orient.mjs');
   const nudgeHookPath = join(hooksDir, 'report-nudge.mjs');
+  const guardHookPath = join(hooksDir, 'delivery-guard.mjs');
 
   assertRegularFileOrAbsent(hooksJsonPath, userHome);
   assertDirectoryOrAbsent(hooksDir, userHome);
   assertRegularFileOrAbsent(sessionHookPath, userHome);
   assertRegularFileOrAbsent(nudgeHookPath, userHome);
+  assertRegularFileOrAbsent(guardHookPath, userHome);
 
   const sessionExisted = pathExistsNoFollow(sessionHookPath);
   const nudgeExisted = pathExistsNoFollow(nudgeHookPath);
+  const guardExisted = pathExistsNoFollow(guardHookPath);
   const sessionManaged =
     !sessionExisted || isManagedAntigravityHookScript(sessionHookPath, userHome, 'session');
   const nudgeManaged =
     !nudgeExisted || isManagedAntigravityHookScript(nudgeHookPath, userHome, 'nudge');
+  const guardManaged =
+    !guardExisted || isManagedAntigravityHookScript(guardHookPath, userHome, 'stop');
 
   if (opts.includeHook && !opts.uninstall) {
     const prevSession = sessionExisted && sessionManaged ? captureFileSnapshot(sessionHookPath, userHome) : null;
     const prevNudge = nudgeExisted && nudgeManaged ? captureFileSnapshot(nudgeHookPath, userHome) : null;
+    const prevGuard = guardExisted && guardManaged ? captureFileSnapshot(guardHookPath, userHome) : null;
     let sessionWritten = false;
     let nudgeWritten = false;
+    let guardWritten = false;
 
     const restoreScriptsOnFailure = () => {
       if (opts.dryRun) return;
       try {
         if (sessionWritten) restoreFileSnapshot(sessionHookPath, prevSession, userHome);
         if (nudgeWritten) restoreFileSnapshot(nudgeHookPath, prevNudge, userHome);
+        if (guardWritten) restoreFileSnapshot(guardHookPath, prevGuard, userHome);
       } catch {
         /* ignore secondary rollback error */
       }
@@ -2848,6 +3288,30 @@ function syncAntigravityHooks(
             prevNudge === null
               ? 'lightweight PostToolUse report-nudge hook for Antigravity'
               : 'updated Antigravity PostToolUse report-nudge hook',
+        });
+      }
+
+      if (!guardManaged) {
+        actions.push({
+          client: 'antigravity',
+          action: 'preserve',
+          path: guardHookPath,
+          detail: 'kept user-customized Antigravity Stop delivery-guard hook (no managed marker)',
+        });
+      } else if (prevGuard?.content !== ANTIGRAVITY_DELIVERY_GUARD_HOOK) {
+        writeAtomicTextFile(guardHookPath, ANTIGRAVITY_DELIVERY_GUARD_HOOK, opts.dryRun, {
+          mode: 0o755,
+          boundaryDir: userHome,
+        });
+        guardWritten = true;
+        actions.push({
+          client: 'antigravity',
+          action: prevGuard === null ? 'create' : 'update',
+          path: guardHookPath,
+          detail:
+            prevGuard === null
+              ? 'lightweight Stop delivery-guard hook to route reports to Pharos'
+              : 'updated Antigravity Stop delivery-guard hook',
         });
       }
 
@@ -2903,6 +3367,29 @@ function syncAntigravityHooks(
         nextDoc['pharos-report-nudge'] = existingNudge;
       }
 
+      if (guardManaged) {
+        const existingGuard =
+          nextDoc['pharos-delivery-guard'] &&
+          typeof nextDoc['pharos-delivery-guard'] === 'object' &&
+          !Array.isArray(nextDoc['pharos-delivery-guard'])
+            ? { ...(nextDoc['pharos-delivery-guard'] as Record<string, unknown>) }
+            : {};
+        const existingStop = Array.isArray(existingGuard.Stop) ? [...existingGuard.Stop] : [];
+        const nonPharosStop = existingStop.filter(
+          (h) => !isPharosAntigravityDeliveryGuardHandler(h),
+        );
+        const pharosStopCount = existingStop.length - nonPharosStop.length;
+        const alreadyCanonical =
+          pharosStopCount === 1 &&
+          existingStop.some(
+            (h) => JSON.stringify(h) === JSON.stringify(ANTIGRAVITY_DELIVERY_GUARD_HANDLER),
+          );
+        existingGuard.Stop = alreadyCanonical
+          ? existingStop
+          : [...nonPharosStop, ANTIGRAVITY_DELIVERY_GUARD_HANDLER];
+        nextDoc['pharos-delivery-guard'] = existingGuard;
+      }
+
       const nextSerialized = `${JSON.stringify(nextDoc, null, 2)}\n`;
       if (existingRaw === nextSerialized) {
         actions.push({
@@ -2920,7 +3407,7 @@ function syncAntigravityHooks(
           client: 'antigravity',
           action: hooksJsonExisted ? 'update' : 'create',
           path: hooksJsonPath,
-          detail: 'SessionStart orientation and PostToolUse report-nudge hooks',
+          detail: 'SessionStart orientation, PostToolUse report-nudge, and Stop delivery-guard hooks',
         });
       }
     } catch (err) {
@@ -2981,6 +3468,25 @@ function syncAntigravityHooks(
       }
     }
 
+    if (
+      guardManaged &&
+      nextDoc['pharos-delivery-guard'] &&
+      typeof nextDoc['pharos-delivery-guard'] === 'object' &&
+      !Array.isArray(nextDoc['pharos-delivery-guard'])
+    ) {
+      const guardObj = { ...(nextDoc['pharos-delivery-guard'] as Record<string, unknown>) };
+      if (Array.isArray(guardObj.Stop)) {
+        const kept = guardObj.Stop.filter((h) => !isPharosAntigravityDeliveryGuardHandler(h));
+        if (kept.length !== guardObj.Stop.length) {
+          changed = true;
+          if (kept.length > 0) guardObj.Stop = kept;
+          else delete guardObj.Stop;
+          if (Object.keys(guardObj).length > 0) nextDoc['pharos-delivery-guard'] = guardObj;
+          else delete nextDoc['pharos-delivery-guard'];
+        }
+      }
+    }
+
     if (changed) {
       if (Object.keys(nextDoc).length > 0) {
         keepsNonEmptyFiles = true;
@@ -2999,7 +3505,10 @@ function syncAntigravityHooks(
         });
       } else {
         // Backup customized hooks.json before removing when content differs from unmodified stock Pharos output.
-        if (hooksJsonSnapshot.content !== STOCK_ANTIGRAVITY_HOOKS_JSON) {
+        if (
+          hooksJsonSnapshot.content !== STOCK_ANTIGRAVITY_HOOKS_JSON &&
+          hooksJsonSnapshot.content !== STOCK_ANTIGRAVITY_HOOKS_JSON_V2
+        ) {
           assertValidPreservingBackupTarget(hooksJsonPath, userHome);
           keepsNonEmptyFiles = true;
           if (!opts.dryRun) createPreservingBackup(hooksJsonPath, userHome);
@@ -3024,6 +3533,7 @@ function syncAntigravityHooks(
     for (const entry of [
       { path: sessionHookPath, existed: sessionExisted, managed: sessionManaged, label: 'SessionStart' },
       { path: nudgeHookPath, existed: nudgeExisted, managed: nudgeManaged, label: 'PostToolUse' },
+      { path: guardHookPath, existed: guardExisted, managed: guardManaged, label: 'Stop' },
     ]) {
       if (!entry.existed) continue;
       if (!entry.managed) {

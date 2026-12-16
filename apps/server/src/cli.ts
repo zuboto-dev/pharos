@@ -1,8 +1,18 @@
 #!/usr/bin/env node
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import type { FrictionSummary } from '@pharos/schema';
+import {
+  DocumentKindSchema,
+  formatReportValidationError,
+  MAX_REPORT_HTML_BYTES,
+  prepareReportForDisplay,
+  validateAndLintReport,
+  type DocumentKind,
+  type FrictionSummary,
+  type ReportVideoSuggestion,
+  type VisualReportLintResult,
+} from '@pharos/schema';
 import { PharosStore } from './db.js';
 import {
   inspectFrictionDbReadOnly,
@@ -39,6 +49,14 @@ export type ParsedCliCommand =
   | { command: 'backup'; homeDir?: string }
   | { command: 'backups'; homeDir?: string }
   | { command: 'restore'; file: string; homeDir?: string }
+  | {
+      command: 'check';
+      file: string;
+      takeaway?: string;
+      kind?: DocumentKind;
+      strict?: boolean;
+      json?: boolean;
+    }
   | {
       command: 'setup';
       agents?: SupportedAgentClient[];
@@ -82,6 +100,7 @@ const KNOWN_COMMANDS = new Set([
   'mcp',
   'setup',
   'impulse',
+  'check',
   'status',
   'backup',
   'backups',
@@ -124,7 +143,7 @@ function readRequiredOptionValue(
   return { value: next, nextIndex: index + 1 };
 }
 
-type CliSubcommand = 'start' | 'mcp' | 'setup' | 'status' | 'backup' | 'backups' | 'restore';
+type CliSubcommand = 'start' | 'mcp' | 'setup' | 'check' | 'status' | 'backup' | 'backups' | 'restore';
 
 function parseAgentList(raw: string): SupportedAgentClient[] {
   const parts = raw
@@ -197,6 +216,10 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   let includeHook: boolean | undefined;
   let dryRun: boolean | undefined;
   let uninstall: boolean | undefined;
+  let takeaway: string | undefined;
+  let kind: DocumentKind | undefined;
+  let strict: boolean | undefined;
+  let jsonOutput: boolean | undefined;
   const positionals: string[] = [];
   let endOfOptions = false;
 
@@ -219,12 +242,56 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
         return { command: 'version' };
       }
       if (flag === '--home') {
-        if (command === 'setup') {
-          throw new CliUsageError('Option "--home" is not supported for the "setup" command.');
+        if (command === 'setup' || command === 'check') {
+          throw new CliUsageError(`Option "--home" is not supported for the "${command}" command.`);
         }
         const res = readRequiredOptionValue(argv, i, '--home', inlineValue);
         homeDir = res.value;
         i = res.nextIndex;
+        continue;
+      }
+      if (flag === '--takeaway') {
+        if (command !== 'check') {
+          throw new CliUsageError('Option "--takeaway" is only supported for the "check" command.');
+        }
+        const res = readRequiredOptionValue(argv, i, '--takeaway', inlineValue);
+        takeaway = res.value;
+        i = res.nextIndex;
+        continue;
+      }
+      if (flag === '--kind') {
+        if (command !== 'check') {
+          throw new CliUsageError('Option "--kind" is only supported for the "check" command.');
+        }
+        const res = readRequiredOptionValue(argv, i, '--kind', inlineValue);
+        const parsedKind = DocumentKindSchema.safeParse(res.value.trim());
+        if (!parsedKind.success) {
+          throw new CliUsageError(
+            `Invalid --kind value "${res.value}": expected one of ${DocumentKindSchema.options.join(', ')}.`,
+          );
+        }
+        kind = parsedKind.data;
+        i = res.nextIndex;
+        continue;
+      }
+      if (flag === '--strict') {
+        if (command !== 'check') {
+          throw new CliUsageError('Option "--strict" is only supported for the "check" command.');
+        }
+        if (inlineValue !== undefined) {
+          throw new CliUsageError('Option "--strict" does not take a value.');
+        }
+        strict = true;
+        continue;
+      }
+      if (flag === '--json') {
+        if (command !== 'check') {
+          throw new CliUsageError('Option "--json" is only supported for the "check" command.');
+        }
+        if (inlineValue !== undefined) {
+          throw new CliUsageError('Option "--json" does not take a value.');
+        }
+        jsonOutput = true;
         continue;
       }
       if (flag === '--agent') {
@@ -364,6 +431,27 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     };
   }
 
+  if (command === 'check') {
+    if (positionals.length === 0) {
+      throw new CliUsageError(
+        'Missing report HTML file path. Usage: pharos check <report.html> [--takeaway <text>] [--kind <kind>] [--strict] [--json]',
+      );
+    }
+    if (positionals.length > 1) {
+      throw new CliUsageError(
+        `Unexpected argument "${positionals[1]!}". Usage: pharos check <report.html> [--takeaway <text>] [--kind <kind>] [--strict] [--json]`,
+      );
+    }
+    return {
+      command: 'check',
+      file: positionals[0]!,
+      ...(takeaway !== undefined ? { takeaway } : {}),
+      ...(kind !== undefined ? { kind } : {}),
+      ...(strict !== undefined ? { strict } : {}),
+      ...(jsonOutput !== undefined ? { json: jsonOutput } : {}),
+    };
+  }
+
   if (positionals.length > 0) {
     throw new CliUsageError(
       `Unexpected argument "${positionals[0]!}" for "${command}". Run "pharos --help" for usage.`,
@@ -411,6 +499,7 @@ export function formatCliHelp(version = readServerPackageVersion()): string {
     'Usage:',
     '  pharos [start] [options]        Start the local web viewer, API, SSE, and /mcp server',
     '  pharos setup [options]          Install Pharos rules, pharos-reporter skill & MCP config for AI agents',
+    '  pharos check <report.html>      Validate report HTML, diagrams, charts, Swiss quality lint & video bar (no DB)',
     '  pharos impulse <cmd> [args]     Run live Impulse video CLI (status, sync-skill, embed, formats, build, ...)',
     '  pharos mcp [--home <dir>]       Start the 7-tool stdio MCP server (for Claude Desktop & IDEs)',
     '  pharos status [--home <dir>]    Show workspace paths, database size, and counts',
@@ -432,6 +521,10 @@ export function formatCliHelp(version = readServerPackageVersion()): string {
     '      --no-hook                   For `setup`: skip Antigravity and Claude Code proactive hooks',
     '      --dry-run                   For `setup`: print planned changes without modifying files',
     '      --uninstall                 For `setup`: remove Pharos-managed rules, skills, and plugins',
+    '      --takeaway <text>           For `check`: validate the planned takeaway alongside report HTML',
+    '      --kind <kind>               For `check`: report kind (report, brief, checklist, reference, board)',
+    '      --strict                    For `check`: exit 1 when any quality lint warnings are reported',
+    '      --json                      For `check`: emit compact structured JSON report on stdout',
     '  -v, --version                   Print the Pharos version',
     '  -h, --help                      Show this help message',
     '',
@@ -631,6 +724,218 @@ export function runRestoreCommand(
   };
 }
 
+export interface CheckReportResult {
+  ok: boolean;
+  file: string;
+  byteLength: number;
+  maxBytes: number;
+  stage?: 'io' | 'html' | 'diagram' | 'chart' | 'motion' | 'compile';
+  errors: string[];
+  warnings: string[];
+  lintHints: string[];
+  diagramCount: number;
+  chartCount: number;
+  references: { fileIds: string[]; itemIds: string[] };
+  metrics?: VisualReportLintResult['metrics'];
+  videoSuggestion: ReportVideoSuggestion | null;
+}
+
+/**
+ * Pure, SQLite-free visual report gate (`pharos check <report.html>`).
+ * Runs the exact `@pharos/schema` `validateAndLintReport` pipeline + display compilation check
+ * so agents can verify HTML safety, declarative diagrams/charts, Swiss editorial quality, and
+ * Impulse video thresholds locally before publishing.
+ */
+export function runCheckCommand(
+  file: string,
+  options?: {
+    takeaway?: string;
+    kind?: string;
+    strict?: boolean;
+    json?: boolean;
+    writeOut?: (line: string) => void;
+    writeErr?: (line: string) => void;
+  },
+): CheckReportResult {
+  const resolved = resolve(file);
+  const strict = Boolean(options?.strict);
+  const emit = (result: CheckReportResult): CheckReportResult => {
+    if (options?.json) {
+      options.writeOut?.(JSON.stringify(result, null, 2));
+      return result;
+    }
+    const kb = (result.byteLength / 1024).toFixed(1);
+    const statusTag = result.ok ? 'PASS' : 'FAIL';
+    const counts = `${kb} KB · ${result.diagramCount} diagram${result.diagramCount === 1 ? '' : 's'} · ${result.chartCount} chart${result.chartCount === 1 ? '' : 's'} · ${result.warnings.length} warning${result.warnings.length === 1 ? '' : 's'}`;
+    options?.writeOut?.(`[${statusTag}] ${basename(result.file)} (${counts})`);
+    for (const err of result.errors) {
+      options?.writeOut?.(`  error: ${err}`);
+    }
+    for (const warn of result.warnings) {
+      options?.writeOut?.(`  warn:  ${warn}`);
+    }
+    for (const hint of result.lintHints) {
+      options?.writeOut?.(`  hint:  ${hint}`);
+    }
+    if (result.videoSuggestion) {
+      options?.writeOut?.(
+        `  video: ${result.videoSuggestion.reason} (skill: ${result.videoSuggestion.skill})`,
+      );
+    }
+    return result;
+  };
+
+  if (!existsSync(resolved)) {
+    return emit({
+      ok: false,
+      file: resolved,
+      byteLength: 0,
+      maxBytes: MAX_REPORT_HTML_BYTES,
+      stage: 'io',
+      errors: [`Report HTML file not found: ${resolved}`],
+      warnings: [],
+      lintHints: [],
+      diagramCount: 0,
+      chartCount: 0,
+      references: { fileIds: [], itemIds: [] },
+      videoSuggestion: null,
+    });
+  }
+
+  let stat: ReturnType<typeof statSync>;
+  try {
+    stat = statSync(resolved);
+  } catch (err) {
+    return emit({
+      ok: false,
+      file: resolved,
+      byteLength: 0,
+      maxBytes: MAX_REPORT_HTML_BYTES,
+      stage: 'io',
+      errors: [err instanceof Error ? err.message : String(err)],
+      warnings: [],
+      lintHints: [],
+      diagramCount: 0,
+      chartCount: 0,
+      references: { fileIds: [], itemIds: [] },
+      videoSuggestion: null,
+    });
+  }
+  if (!stat.isFile()) {
+    return emit({
+      ok: false,
+      file: resolved,
+      byteLength: 0,
+      maxBytes: MAX_REPORT_HTML_BYTES,
+      stage: 'io',
+      errors: [`Path is not a regular file: ${resolved}`],
+      warnings: [],
+      lintHints: [],
+      diagramCount: 0,
+      chartCount: 0,
+      references: { fileIds: [], itemIds: [] },
+      videoSuggestion: null,
+    });
+  }
+  if (stat.size > MAX_REPORT_HTML_BYTES) {
+    return emit({
+      ok: false,
+      file: resolved,
+      byteLength: stat.size,
+      maxBytes: MAX_REPORT_HTML_BYTES,
+      stage: 'html',
+      errors: [
+        `Report HTML exceeds ${Math.round(MAX_REPORT_HTML_BYTES / 1024)} KB limit (${Math.round(stat.size / 1024)} KB).`,
+      ],
+      warnings: [],
+      lintHints: [],
+      diagramCount: 0,
+      chartCount: 0,
+      references: { fileIds: [], itemIds: [] },
+      videoSuggestion: null,
+    });
+  }
+
+  let rawBuf: Buffer;
+  try {
+    rawBuf = readFileSync(resolved);
+  } catch (err) {
+    return emit({
+      ok: false,
+      file: resolved,
+      byteLength: 0,
+      maxBytes: MAX_REPORT_HTML_BYTES,
+      stage: 'io',
+      errors: [err instanceof Error ? err.message : String(err)],
+      warnings: [],
+      lintHints: [],
+      diagramCount: 0,
+      chartCount: 0,
+      references: { fileIds: [], itemIds: [] },
+      videoSuggestion: null,
+    });
+  }
+  const html = rawBuf.toString('utf-8');
+  const validation = validateAndLintReport(html, {
+    ...(options?.takeaway !== undefined ? { takeaway: options.takeaway } : {}),
+    ...(options?.kind !== undefined ? { kind: options.kind } : {}),
+  });
+
+  if (!validation.ok) {
+    return emit({
+      ok: false,
+      file: resolved,
+      byteLength: rawBuf.byteLength,
+      maxBytes: MAX_REPORT_HTML_BYTES,
+      stage: validation.stage,
+      errors: [formatReportValidationError(validation)],
+      warnings: [],
+      lintHints: [],
+      diagramCount: 0,
+      chartCount: 0,
+      references: { fileIds: [], itemIds: [] },
+      videoSuggestion: null,
+    });
+  }
+
+  // Dry-run display compilation to guarantee diagrams/charts/frame framing never throw at serve time
+  try {
+    prepareReportForDisplay(html, basename(resolved));
+  } catch (err) {
+    return emit({
+      ok: false,
+      file: resolved,
+      byteLength: rawBuf.byteLength,
+      maxBytes: MAX_REPORT_HTML_BYTES,
+      stage: 'compile',
+      errors: [`Display compilation failed: ${err instanceof Error ? err.message : String(err)}`],
+      warnings: validation.lint.warnings,
+      lintHints: validation.lintHints,
+      diagramCount: validation.diagramCount,
+      chartCount: validation.chartCount,
+      references: validation.references,
+      metrics: validation.lint.metrics,
+      videoSuggestion: validation.videoSuggestion,
+    });
+  }
+
+  const ok = !strict || validation.lint.warnings.length === 0;
+  return emit({
+    ok,
+    file: resolved,
+    byteLength: rawBuf.byteLength,
+    maxBytes: MAX_REPORT_HTML_BYTES,
+    errors: [],
+    warnings: validation.lint.warnings,
+    lintHints: validation.lintHints,
+    diagramCount: validation.diagramCount,
+    chartCount: validation.chartCount,
+    references: validation.references,
+    metrics: validation.lint.metrics,
+    videoSuggestion: validation.videoSuggestion,
+  });
+}
+
 const DEFAULT_IO: CliIo = {
   stdout: (line) => {
     process.stdout.write(`${line}\n`);
@@ -720,6 +1025,18 @@ export async function runCli(
           stdout: io.stdout,
           stderr: io.stderr,
         });
+
+      case 'check': {
+        const res = runCheckCommand(parsed.file, {
+          ...(parsed.takeaway !== undefined ? { takeaway: parsed.takeaway } : {}),
+          ...(parsed.kind !== undefined ? { kind: parsed.kind } : {}),
+          ...(parsed.strict !== undefined ? { strict: parsed.strict } : {}),
+          ...(parsed.json !== undefined ? { json: parsed.json } : {}),
+          writeOut: io.stdout,
+          writeErr: io.stderr,
+        });
+        return res.ok ? 0 : 1;
+      }
 
       case 'start':
         await startPharosServer({

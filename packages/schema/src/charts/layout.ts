@@ -3,9 +3,11 @@ import {
   QUADRANT_PLACES,
   computeSankeyColumns,
   resolveQuadrantHighlight,
+  type BarChartSpec,
   type ChartTone,
   type ChartType,
   type DumbbellChartSpec,
+  type LineChartSpec,
   type PlanBarsChartSpec,
   type QuadrantChartSpec,
   type QuadrantPlace,
@@ -25,7 +27,7 @@ import {
 
 export const CHART_MIN_SCALE = 0.72;
 
-export type SemanticTone = ChartTone | 'total' | 'ok' | 'todo';
+export type SemanticTone = ChartTone | 'total' | 'ok' | 'todo' | 'muted';
 
 export interface BoundingBox {
   id: string;
@@ -2173,6 +2175,923 @@ export function layoutDumbbell(spec: DumbbellChartSpec): DumbbellScene {
   };
 }
 
+// ── 7. Bar layout ────────────────────────────────────────────────────────────
+
+const SERIES_DEFAULT_TONES: readonly SemanticTone[] = ['accent', 'neutral', 'warn', 'muted'];
+
+export interface BarRectItem {
+  index: number;
+  seriesIndex: number;
+  categoryIndex: number;
+  key: string;
+  categoryLabel: string;
+  seriesLabel?: string;
+  value: number;
+  valueText: string;
+  tone: SemanticTone;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  valLabel?: { x: number; y: number; anchor: 'start' | 'middle' | 'end'; text: string };
+  note?: string;
+}
+
+export interface BarCategoryLabel {
+  categoryIndex: number;
+  x: number;
+  y: number;
+  anchor: 'start' | 'middle' | 'end';
+  lines: string[];
+}
+
+export interface BarTotalLabel {
+  categoryIndex: number;
+  x: number;
+  y: number;
+  anchor: 'start' | 'middle' | 'end';
+  text: string;
+}
+
+export interface BarScene {
+  type: 'bar';
+  orientation: 'vertical' | 'horizontal';
+  mode: 'grouped' | 'stacked';
+  width: number;
+  height: number;
+  minWidth: number;
+  plot: { left: number; right: number; top: number; bottom: number };
+  zeroPos: number;
+  ticks: Array<{ pos: number; label: string }>;
+  keyItems: Array<{ label: string; tone: SemanticTone; seriesIndex: number }>;
+  categories: BarCategoryLabel[];
+  bars: BarRectItem[];
+  stackTotals: BarTotalLabel[];
+  target?: { pos: number; label: string; tone: SemanticTone; labelX: number; labelY: number; anchor: 'start' | 'end' };
+  itemBoxes: BoundingBox[];
+  labelBoxes: BoundingBox[];
+}
+
+function boxesOverlapPadded(a: BoundingBox, b: BoundingBox, pad = 2): boolean {
+  return !(
+    a.x + a.w + pad <= b.x ||
+    b.x + b.w + pad <= a.x ||
+    a.y + a.h + pad <= b.y ||
+    b.y + b.h + pad <= a.y
+  );
+}
+
+export function layoutBar(spec: BarChartSpec): BarScene {
+  const fmtOpts: NumberFormatOpts = {
+    unit: spec.unit,
+    prefix: spec.prefix,
+    suffix: spec.suffix,
+  };
+  const orientation = spec.orientation ?? 'vertical';
+  const isSingleItems = Boolean(spec.items && spec.items.length > 0);
+  const categories = isSingleItems ? spec.items!.map((it) => it.label) : (spec.categories ?? []);
+  const rawSeries = isSingleItems
+    ? [
+        {
+          key: 's0',
+          label: '',
+          tone: 'accent' as SemanticTone,
+          values: spec.items!.map((it) => it.value),
+          tones: spec.items!.map((it) => (it.tone ?? 'accent') as SemanticTone),
+          notes: spec.items!.map((it) => it.note),
+          keys: spec.items!.map((it, idx) => it.key ?? `i${idx}`),
+        },
+      ]
+    : (spec.series ?? []).map((s, si) => ({
+        key: s.key ?? `s${si}`,
+        label: s.label,
+        tone: (s.tone ?? SERIES_DEFAULT_TONES[si % SERIES_DEFAULT_TONES.length]!) as SemanticTone,
+        values: s.values,
+        tones: null as SemanticTone[] | null,
+        notes: null as Array<string | undefined> | null,
+        keys: null as string[] | null,
+      }));
+
+  const mode: 'grouped' | 'stacked' =
+    !isSingleItems && rawSeries.length > 1 && spec.mode === 'stacked' ? 'stacked' : 'grouped';
+  const keyItems =
+    !isSingleItems && rawSeries.length > 1
+      ? rawSeries.map((s, si) => ({ label: s.label, tone: s.tone, seriesIndex: si }))
+      : [];
+
+  // Value domain (always includes 0 and optional target)
+  const domainVals: number[] = [0];
+  if (spec.target) domainVals.push(spec.target.value);
+  if (mode === 'stacked') {
+    for (let ci = 0; ci < categories.length; ci++) {
+      let pos = 0;
+      let neg = 0;
+      for (const s of rawSeries) {
+        const v = s.values[ci] ?? 0;
+        if (v >= 0) pos += v;
+        else neg += v;
+      }
+      domainVals.push(pos, neg);
+    }
+  } else {
+    for (const s of rawSeries) {
+      for (const v of s.values) domainVals.push(v);
+    }
+  }
+
+  const scale = niceLinearScale(Math.min(...domainVals), Math.max(...domainVals), 5, true);
+  const hasNeg = scale.min < 0;
+  const itemBoxes: BoundingBox[] = [];
+  const labelBoxes: BoundingBox[] = [];
+  const bars: BarRectItem[] = [];
+  const catLabels: BarCategoryLabel[] = [];
+  const stackTotals: BarTotalLabel[] = [];
+
+  if (orientation === 'horizontal') {
+    const width = 760;
+    const labelMaxW = 190;
+    const wrappedCats = categories.map((c) => wrapChartLines(c, labelMaxW, 2, 12, false));
+    const maxCatW = Math.max(
+      ...wrappedCats.flat().map((line) => measureChartText(line, 12, false)),
+      60,
+    );
+    const labelColW = Math.min(labelMaxW + 18, Math.max(96, Math.ceil(maxCatW) + 18));
+
+    const allFormattedVals = domainVals.map((v) => formatChartValue(v, fmtOpts, false));
+    const maxValW = Math.max(...allFormattedVals.map((t) => measureChartText(t, 11.5, true)), 36);
+    const negPad = hasNeg ? Math.min(82, Math.ceil(maxValW) + 12) : 0;
+    const rightMargin = Math.min(104, Math.ceil(maxValW) + 18);
+    const plotLeft = labelColW + negPad;
+    const plotRight = Math.max(plotLeft + 220, width - rightMargin);
+    const topPad = (keyItems.length > 0 ? 34 : 18) + (spec.target ? 16 : 0);
+    const bottomPad = 30;
+
+    const xAt = (v: number) =>
+      plotLeft + ((v - scale.min) / (scale.max - scale.min)) * (plotRight - plotLeft);
+    const zeroPos = round1(xAt(0));
+
+    let curY = topPad + 4;
+    let barIdx = 0;
+
+    for (let ci = 0; ci < categories.length; ci++) {
+      const lines = wrappedCats[ci]!;
+      const labelBlockH = lines.length * 15;
+      const subBarH =
+        mode === 'grouped' && rawSeries.length > 1
+          ? Math.max(10, Math.min(16, Math.floor(42 / rawSeries.length)))
+          : 22;
+      const groupH =
+        mode === 'grouped' && rawSeries.length > 1
+          ? rawSeries.length * (subBarH + 3) - 3
+          : subBarH;
+      const rowH = Math.max(labelBlockH + 10, groupH + 14);
+      const rowMidY = curY + rowH / 2;
+
+      catLabels.push({
+        categoryIndex: ci,
+        x: round1(labelColW - 10),
+        y: round1(rowMidY),
+        anchor: 'end',
+        lines,
+      });
+      const lw = Math.max(...lines.map((l) => measureChartText(l, 12, false)));
+      labelBoxes.push({
+        id: `bar-cat:${ci}`,
+        x: round1(labelColW - 10 - lw),
+        y: round1(rowMidY - labelBlockH / 2),
+        w: round1(lw),
+        h: labelBlockH,
+      });
+
+      if (mode === 'stacked') {
+        let posAcc = 0;
+        let negAcc = 0;
+        const barY = round1(rowMidY - subBarH / 2);
+        for (let si = 0; si < rawSeries.length; si++) {
+          const s = rawSeries[si]!;
+          const val = s.values[ci] ?? 0;
+          const from = val >= 0 ? posAcc : negAcc;
+          const to = from + val;
+          if (val >= 0) posAcc = to;
+          else negAcc = to;
+          const x1 = round1(xAt(Math.min(from, to)));
+          const x2 = round1(xAt(Math.max(from, to)));
+          const w = Math.max(1.5, round1(x2 - x1));
+          bars.push({
+            index: barIdx++,
+            seriesIndex: si,
+            categoryIndex: ci,
+            key: `${s.key}:${ci}`,
+            categoryLabel: categories[ci]!,
+            seriesLabel: s.label || undefined,
+            value: val,
+            valueText: formatChartValue(val, fmtOpts, false),
+            tone: s.tone,
+            x: x1,
+            y: barY,
+            w,
+            h: subBarH,
+          });
+          itemBoxes.push({ id: `bar:${si}:${ci}`, x: x1, y: barY, w, h: subBarH });
+        }
+        const netSum = posAcc + negAcc;
+        const sumText = formatChartValue(netSum, fmtOpts, false);
+        const endVal = posAcc > 0 ? posAcc : negAcc;
+        const anchor: 'start' | 'end' = endVal >= 0 ? 'start' : 'end';
+        const tx = round1(endVal >= 0 ? xAt(posAcc) + 6 : xAt(negAcc) - 6);
+        const tw = measureChartText(sumText, 11.5, true);
+        const boxX = anchor === 'start' ? tx : tx - tw;
+        if (boxX >= labelColW + 2 && boxX + tw <= width - 2) {
+          stackTotals.push({
+            categoryIndex: ci,
+            x: tx,
+            y: round1(rowMidY + 4),
+            anchor,
+            text: sumText,
+          });
+          labelBoxes.push({
+            id: `bar-sum:${ci}`,
+            x: round1(boxX),
+            y: round1(rowMidY - 7),
+            w: round1(tw),
+            h: 14,
+          });
+        }
+      } else {
+        const groupTop = rowMidY - groupH / 2;
+        for (let si = 0; si < rawSeries.length; si++) {
+          const s = rawSeries[si]!;
+          const val = s.values[ci] ?? 0;
+          const tone = s.tones ? s.tones[ci]! : s.tone;
+          const note = s.notes ? s.notes[ci] : undefined;
+          const key = s.keys ? s.keys[ci]! : `${s.key}:${ci}`;
+          const barY = round1(groupTop + si * (subBarH + 3));
+          const x1 = round1(xAt(Math.min(0, val)));
+          const x2 = round1(xAt(Math.max(0, val)));
+          const w = Math.max(1.5, round1(x2 - x1));
+          const fullText = formatChartValue(val, fmtOpts, false);
+          const compactText = formatChartValue(val, fmtOpts, true);
+          const anchor: 'start' | 'end' = val >= 0 ? 'start' : 'end';
+          const tx = round1(val >= 0 ? x2 + 6 : x1 - 6);
+          const chosenText =
+            (anchor === 'start'
+              ? tx + measureChartText(fullText, 11.5, true) <= width - 4
+              : tx - measureChartText(fullText, 11.5, true) >= labelColW + 2)
+              ? fullText
+              : compactText;
+          const tw = measureChartText(chosenText, 11.5, true);
+          const box: BoundingBox = {
+            id: `bar-val:${si}:${ci}`,
+            x: round1(anchor === 'start' ? tx : tx - tw),
+            y: round1(barY + subBarH / 2 - 6.5),
+            w: round1(tw),
+            h: 13,
+          };
+          const fits =
+            box.x >= labelColW + 2 &&
+            box.x + box.w <= width - 2 &&
+            !labelBoxes.some((b) => boxesOverlapPadded(b, box, 1));
+          if (fits) labelBoxes.push(box);
+          bars.push({
+            index: barIdx++,
+            seriesIndex: si,
+            categoryIndex: ci,
+            key,
+            categoryLabel: categories[ci]!,
+            seriesLabel: s.label || undefined,
+            value: val,
+            valueText: fullText,
+            tone,
+            x: x1,
+            y: barY,
+            w,
+            h: subBarH,
+            ...(fits
+              ? { valLabel: { x: tx, y: round1(barY + subBarH / 2 + 4), anchor, text: chosenText } }
+              : {}),
+            note,
+          });
+          itemBoxes.push({ id: `bar:${si}:${ci}`, x: x1, y: barY, w, h: subBarH });
+        }
+      }
+      curY += rowH;
+    }
+
+    const plotBottom = Math.ceil(curY + 4);
+    const height = plotBottom + bottomPad;
+
+    const ticks: Array<{ pos: number; label: string }> = [];
+    let lastRight = plotLeft - 12;
+    for (const v of scale.ticks) {
+      const tx = round1(xAt(v));
+      const label = formatChartValue(v, fmtOpts, false);
+      const tw = measureChartText(label, 11);
+      if (tx - tw / 2 >= lastRight + 8 && tx + tw / 2 <= plotRight + 10) {
+        ticks.push({ pos: tx, label });
+        labelBoxes.push({
+          id: `bar-tick:${ticks.length}`,
+          x: round1(tx - tw / 2),
+          y: plotBottom + 8,
+          w: round1(tw),
+          h: 13,
+        });
+        lastRight = tx + tw / 2;
+      }
+    }
+
+    let target: BarScene['target'];
+    if (spec.target) {
+      const tPos = round1(xAt(spec.target.value));
+      const tLabel = spec.target.label
+        ? `${spec.target.label} (${formatChartValue(spec.target.value, fmtOpts, false)})`
+        : formatChartValue(spec.target.value, fmtOpts, false);
+      const tw = measureChartText(tLabel, 10.5, true);
+      const anchor: 'start' | 'end' = tPos + tw + 6 <= plotRight ? 'start' : 'end';
+      const labelX = round1(anchor === 'start' ? tPos + 4 : tPos - 4);
+      const labelY = round1(topPad - 4);
+      target = {
+        pos: tPos,
+        label: tLabel,
+        tone: (spec.target.tone ?? 'warn') as SemanticTone,
+        labelX,
+        labelY,
+        anchor,
+      };
+      labelBoxes.push({
+        id: 'bar-target',
+        x: round1(anchor === 'start' ? labelX : labelX - tw),
+        y: round1(labelY - 11),
+        w: round1(tw),
+        h: 12,
+      });
+    }
+
+    return {
+      type: 'bar',
+      orientation,
+      mode,
+      width,
+      height,
+      minWidth: Math.ceil(width * CHART_MIN_SCALE),
+      plot: { left: plotLeft, right: plotRight, top: topPad, bottom: plotBottom },
+      zeroPos,
+      ticks,
+      keyItems,
+      categories: catLabels,
+      bars,
+      stackTotals,
+      target,
+      itemBoxes,
+      labelBoxes,
+    };
+  }
+
+  // Vertical bar layout
+  const yTickLabels = scale.ticks.map((v) => formatChartValue(v, fmtOpts, false));
+  const maxYTickW = Math.max(...yTickLabels.map((t) => measureChartText(t, 11)), 32);
+  const leftMargin = Math.min(108, Math.max(54, Math.ceil(maxYTickW) + 18));
+  const rightMargin = 20;
+  const minSlotW = mode === 'grouped' && rawSeries.length > 1 ? Math.max(58, rawSeries.length * 24 + 22) : 56;
+  const width = Math.max(660, Math.min(920, leftMargin + categories.length * minSlotW + rightMargin));
+  const plotLeft = leftMargin;
+  const plotRight = width - rightMargin;
+  const topPad = (keyItems.length > 0 ? 34 : 18) + 20;
+  const plotH = 236;
+  const plotTop = topPad;
+  const plotBottom = plotTop + plotH;
+
+  const slotW = (plotRight - plotLeft) / Math.max(1, categories.length);
+  const catMaxW = Math.max(40, slotW - 10);
+  const wrappedCats = categories.map((c) => wrapChartLines(c, catMaxW, 2, 11.5, false));
+  const maxCatLines = Math.max(...wrappedCats.map((l) => l.length), 1);
+  const bottomHeadroom = hasNeg ? 18 : 0;
+  const height = Math.ceil(plotBottom + bottomHeadroom + maxCatLines * 14 + 24);
+
+  const yAt = (v: number) =>
+    plotBottom - ((v - scale.min) / (scale.max - scale.min)) * (plotBottom - plotTop);
+  const zeroPos = round1(yAt(0));
+
+  const ticks = scale.ticks.map((v, ti) => {
+    const ty = round1(yAt(v));
+    const label = yTickLabels[ti]!;
+    const tw = measureChartText(label, 11);
+    labelBoxes.push({
+      id: `bar-ytick:${ti}`,
+      x: round1(plotLeft - 8 - tw),
+      y: round1(ty - 6),
+      w: round1(tw),
+      h: 12,
+    });
+    return { pos: ty, label };
+  });
+
+  let barIdx = 0;
+  for (let ci = 0; ci < categories.length; ci++) {
+    const slotCenter = plotLeft + slotW * (ci + 0.5);
+    const lines = wrappedCats[ci]!;
+    const catBaseY = round1(plotBottom + bottomHeadroom + 15);
+    catLabels.push({
+      categoryIndex: ci,
+      x: round1(slotCenter),
+      y: catBaseY,
+      anchor: 'middle',
+      lines,
+    });
+    const lw = Math.max(...lines.map((l) => measureChartText(l, 11.5, false)));
+    labelBoxes.push({
+      id: `bar-cat:${ci}`,
+      x: round1(slotCenter - lw / 2),
+      y: round1(catBaseY - 11),
+      w: round1(lw),
+      h: lines.length * 14,
+    });
+
+    if (mode === 'stacked') {
+      const barW = Math.min(46, Math.max(18, Math.floor(slotW * 0.58)));
+      const barX = round1(slotCenter - barW / 2);
+      let posAcc = 0;
+      let negAcc = 0;
+      for (let si = 0; si < rawSeries.length; si++) {
+        const s = rawSeries[si]!;
+        const val = s.values[ci] ?? 0;
+        const from = val >= 0 ? posAcc : negAcc;
+        const to = from + val;
+        if (val >= 0) posAcc = to;
+        else negAcc = to;
+        const y1 = round1(yAt(Math.max(from, to)));
+        const y2 = round1(yAt(Math.min(from, to)));
+        const h = Math.max(1.5, round1(y2 - y1));
+        bars.push({
+          index: barIdx++,
+          seriesIndex: si,
+          categoryIndex: ci,
+          key: `${s.key}:${ci}`,
+          categoryLabel: categories[ci]!,
+          seriesLabel: s.label || undefined,
+          value: val,
+          valueText: formatChartValue(val, fmtOpts, false),
+          tone: s.tone,
+          x: barX,
+          y: y1,
+          w: barW,
+          h,
+        });
+        itemBoxes.push({ id: `bar:${si}:${ci}`, x: barX, y: y1, w: barW, h });
+      }
+      const netSum = posAcc + negAcc;
+      const sumText = formatChartValue(netSum, fmtOpts, slotW < 64);
+      const tw = measureChartText(sumText, 11, true);
+      const ty = round1(posAcc >= Math.abs(negAcc) ? yAt(posAcc) - 6 : yAt(negAcc) + 13);
+      const box: BoundingBox = {
+        id: `bar-sum:${ci}`,
+        x: round1(slotCenter - tw / 2),
+        y: round1(ty - 10),
+        w: round1(tw),
+        h: 12,
+      };
+      if (
+        box.x >= plotLeft &&
+        box.x + box.w <= width - 2 &&
+        box.y >= 4 &&
+        !labelBoxes.some((b) => boxesOverlapPadded(b, box, 1))
+      ) {
+        stackTotals.push({ categoryIndex: ci, x: round1(slotCenter), y: ty, anchor: 'middle', text: sumText });
+        labelBoxes.push(box);
+      }
+    } else {
+      const innerGap = rawSeries.length > 1 ? 3 : 0;
+      const groupMaxW = Math.min(slotW * 0.74, rawSeries.length === 1 ? 48 : rawSeries.length * 30);
+      const barW = Math.max(
+        10,
+        Math.floor((groupMaxW - innerGap * (rawSeries.length - 1)) / rawSeries.length),
+      );
+      const groupW = barW * rawSeries.length + innerGap * (rawSeries.length - 1);
+      const groupLeft = slotCenter - groupW / 2;
+
+      for (let si = 0; si < rawSeries.length; si++) {
+        const s = rawSeries[si]!;
+        const val = s.values[ci] ?? 0;
+        const tone = s.tones ? s.tones[ci]! : s.tone;
+        const note = s.notes ? s.notes[ci] : undefined;
+        const key = s.keys ? s.keys[ci]! : `${s.key}:${ci}`;
+        const barX = round1(groupLeft + si * (barW + innerGap));
+        const y1 = round1(yAt(Math.max(0, val)));
+        const y2 = round1(yAt(Math.min(0, val)));
+        const h = Math.max(1.5, round1(y2 - y1));
+        const fullText = formatChartValue(val, fmtOpts, false);
+        const compactText = formatChartValue(val, fmtOpts, true);
+        const chosenText = measureChartText(fullText, 11, true) <= barW + 14 ? fullText : compactText;
+        const tw = measureChartText(chosenText, 11, true);
+        const cx = round1(barX + barW / 2);
+        const ty = round1(val >= 0 ? y1 - 6 : y2 + 13);
+        const box: BoundingBox = {
+          id: `bar-val:${si}:${ci}`,
+          x: round1(cx - tw / 2),
+          y: round1(ty - 10),
+          w: round1(tw),
+          h: 12,
+        };
+        const fits =
+          box.x >= plotLeft &&
+          box.x + box.w <= width - 2 &&
+          box.y >= 4 &&
+          box.y + box.h <= plotBottom + bottomHeadroom &&
+          !labelBoxes.some((b) => boxesOverlapPadded(b, box, 2));
+        if (fits) labelBoxes.push(box);
+
+        bars.push({
+          index: barIdx++,
+          seriesIndex: si,
+          categoryIndex: ci,
+          key,
+          categoryLabel: categories[ci]!,
+          seriesLabel: s.label || undefined,
+          value: val,
+          valueText: fullText,
+          tone,
+          x: barX,
+          y: y1,
+          w: barW,
+          h,
+          ...(fits ? { valLabel: { x: cx, y: ty, anchor: 'middle', text: chosenText } } : {}),
+          note,
+        });
+        itemBoxes.push({ id: `bar:${si}:${ci}`, x: barX, y: y1, w: barW, h });
+      }
+    }
+  }
+
+  let target: BarScene['target'];
+  if (spec.target) {
+    const tPos = round1(yAt(spec.target.value));
+    const tLabel = spec.target.label
+      ? `${spec.target.label} (${formatChartValue(spec.target.value, fmtOpts, false)})`
+      : formatChartValue(spec.target.value, fmtOpts, false);
+    const tw = measureChartText(tLabel, 10.5, true);
+    const labelX = round1(plotRight - 2);
+    const candidateY = round1(tPos - 5);
+    const box: BoundingBox = {
+      id: 'bar-target',
+      x: round1(labelX - tw),
+      y: round1(candidateY - 10),
+      w: round1(tw),
+      h: 12,
+    };
+    const labelY = labelBoxes.some((b) => boxesOverlapPadded(b, box, 1)) ? round1(tPos + 13) : candidateY;
+    target = {
+      pos: tPos,
+      label: tLabel,
+      tone: (spec.target.tone ?? 'warn') as SemanticTone,
+      labelX,
+      labelY,
+      anchor: 'end',
+    };
+    labelBoxes.push({
+      id: 'bar-target',
+      x: round1(labelX - tw),
+      y: round1(labelY - 10),
+      w: round1(tw),
+      h: 12,
+    });
+  }
+
+  return {
+    type: 'bar',
+    orientation,
+    mode,
+    width,
+    height,
+    minWidth: Math.ceil(width * CHART_MIN_SCALE),
+    plot: { left: plotLeft, right: plotRight, top: plotTop, bottom: plotBottom },
+    zeroPos,
+    ticks,
+    keyItems,
+    categories: catLabels,
+    bars,
+    stackTotals,
+    target,
+    itemBoxes,
+    labelBoxes,
+  };
+}
+
+// ── 8. Line layout ───────────────────────────────────────────────────────────
+
+export interface LinePoint {
+  index: number;
+  xLabel: string;
+  value: number;
+  valueText: string;
+  x: number;
+  y: number;
+}
+
+export interface LineSeriesScene {
+  index: number;
+  key: string;
+  label: string;
+  tone: SemanticTone;
+  dashed: boolean;
+  segments: LinePoint[][];
+  points: LinePoint[];
+  areaPath?: string;
+  endLabel: {
+    x: number;
+    y: number;
+    anchorY: number;
+    pointX: number;
+    text: string;
+    valueText: string;
+  };
+  note?: string;
+}
+
+export interface LineScene {
+  type: 'line';
+  width: number;
+  height: number;
+  minWidth: number;
+  plot: { left: number; right: number; top: number; bottom: number };
+  showDots: boolean;
+  zeroY: number | null;
+  yTicks: Array<{ y: number; label: string }>;
+  xTicks: Array<{ x: number; labelX: number; label: string }>;
+  series: LineSeriesScene[];
+  target?: { y: number; label: string; tone: SemanticTone; labelX: number; labelY: number };
+  itemBoxes: BoundingBox[];
+  labelBoxes: BoundingBox[];
+}
+
+export function layoutLine(spec: LineChartSpec): LineScene {
+  const fmtOpts: NumberFormatOpts = {
+    unit: spec.unit,
+    prefix: spec.prefix,
+    suffix: spec.suffix,
+  };
+  const width = 760;
+  const plotH = 256;
+  const topPad = 24;
+  const bottomPad = 36;
+
+  const allVals: number[] = [];
+  for (const s of spec.series) {
+    for (const v of s.values) {
+      if (v !== null) allVals.push(v);
+    }
+  }
+  if (spec.target) allVals.push(spec.target.value);
+
+  const dataMin = Math.min(...allVals);
+  const dataMax = Math.max(...allVals);
+  const includeZero = spec.yMin === undefined && dataMin >= 0 && dataMin <= dataMax * 0.25;
+  let rawMin = spec.yMin !== undefined ? Math.min(spec.yMin, dataMin) : includeZero ? 0 : dataMin;
+  let rawMax = spec.yMax !== undefined ? Math.max(spec.yMax, dataMax) : dataMax;
+  if (rawMin >= rawMax) {
+    rawMax = rawMin + Math.max(1, Math.abs(rawMin) * 0.1);
+  }
+  const scale = niceLinearScale(rawMin, rawMax, 5, false);
+  const domMin = spec.yMin !== undefined ? Math.min(rawMin, scale.min) : scale.min;
+  const domMax = spec.yMax !== undefined ? Math.max(rawMax, scale.max) : scale.max;
+  const span = Math.max(1e-9, domMax - domMin);
+
+  const yTickLabels = scale.ticks.map((v) => formatChartValue(v, fmtOpts, false));
+  const maxYTickW = Math.max(...yTickLabels.map((t) => measureChartText(t, 11)), 34);
+  const leftMargin = Math.min(112, Math.max(54, Math.ceil(maxYTickW) + 18));
+
+  // Direct end-of-line label column on the right (zero detached legend box)
+  const endLabelMaxW = 166;
+  const endTexts = spec.series.map((s) => {
+    let lastVal: number | null = null;
+    for (let i = s.values.length - 1; i >= 0; i--) {
+      if (s.values[i] !== null) {
+        lastVal = s.values[i]!;
+        break;
+      }
+    }
+    const vText = lastVal !== null ? formatChartValue(lastVal, fmtOpts, true) : '';
+    const full = vText ? `${s.label} · ${vText}` : s.label;
+    return {
+      text: fitChartText(full, endLabelMaxW, 11.5, true),
+      valueText: vText,
+    };
+  });
+  const maxEndW = Math.max(...endTexts.map((e) => measureChartText(e.text, 11.5, true)), 64);
+  const rightMargin = Math.min(endLabelMaxW + 20, Math.max(88, Math.ceil(maxEndW) + 20));
+
+  const plotLeft = leftMargin;
+  const plotRight = Math.max(plotLeft + 260, width - rightMargin);
+  const plotTop = topPad;
+  const plotBottom = plotTop + plotH;
+  const height = plotBottom + bottomPad;
+
+  const padX = 12;
+  const xCount = spec.xLabels.length;
+  const xAt = (idx: number) =>
+    xCount <= 1
+      ? (plotLeft + plotRight) / 2
+      : plotLeft + padX + (idx / (xCount - 1)) * (plotRight - plotLeft - padX * 2);
+  const yAt = (v: number) => plotBottom - ((v - domMin) / span) * (plotBottom - plotTop);
+
+  const itemBoxes: BoundingBox[] = [];
+  const labelBoxes: BoundingBox[] = [];
+
+  const yTicks = scale.ticks
+    .filter((v) => v >= domMin - 1e-9 && v <= domMax + 1e-9)
+    .map((v, ti) => {
+      const ty = round1(yAt(v));
+      const label = formatChartValue(v, fmtOpts, false);
+      const tw = measureChartText(label, 11);
+      labelBoxes.push({
+        id: `line-ytick:${ti}`,
+        x: round1(plotLeft - 8 - tw),
+        y: round1(ty - 6),
+        w: round1(tw),
+        h: 12,
+      });
+      return { y: ty, label };
+    });
+
+  // Thinned non-overlapping X-axis tick labels (tick mark stays at exact data x; only labelX clamps inside plot bounds)
+  const xTicks: Array<{ x: number; labelX: number; label: string }> = [];
+  let lastXRight = plotLeft - 8;
+  for (let i = 0; i < xCount; i++) {
+    const rawX = round1(xAt(i));
+    const label = fitChartText(spec.xLabels[i]!, 86, 11, false);
+    const tw = measureChartText(label, 11);
+    const labelX = round1(Math.max(plotLeft + tw / 2, Math.min(plotRight - tw / 2, rawX)));
+    const isLast = i === xCount - 1;
+    if (isLast && xTicks.length > 0 && labelX - tw / 2 < lastXRight + 8) {
+      // Drop previous tick if needed so the final X-axis endpoint stays visible cleanly
+      const prev = xTicks[xTicks.length - 1]!;
+      const prevTw = measureChartText(prev.label, 11);
+      if (xTicks.length > 1) {
+        xTicks.pop();
+        labelBoxes.pop();
+        const prev2 = xTicks[xTicks.length - 1]!;
+        lastXRight = prev2.labelX + measureChartText(prev2.label, 11) / 2;
+      } else if (prev.labelX + prevTw / 2 + 8 > labelX - tw / 2) {
+        continue;
+      }
+    }
+    if (labelX - tw / 2 >= lastXRight + 4 && labelX + tw / 2 <= plotRight + 2) {
+      xTicks.push({ x: rawX, labelX, label });
+      labelBoxes.push({
+        id: `line-xtick:${i}`,
+        x: round1(labelX - tw / 2),
+        y: plotBottom + 8,
+        w: round1(tw),
+        h: 13,
+      });
+      lastXRight = labelX + tw / 2;
+    }
+  }
+
+  const zeroY = domMin <= 0 && domMax >= 0 ? round1(yAt(0)) : null;
+  const showDots = xCount <= 16;
+  const baselineY = round1(Math.min(plotBottom, Math.max(plotTop, yAt(Math.max(domMin, 0)))));
+
+  const builtSeries: LineSeriesScene[] = spec.series.map((s, si) => {
+    const tone = (s.tone ?? SERIES_DEFAULT_TONES[si % SERIES_DEFAULT_TONES.length]!) as SemanticTone;
+    const dashed = s.style === 'dashed' || (s.style === undefined && si >= 2);
+    const segments: LinePoint[][] = [];
+    const points: LinePoint[] = [];
+    let currentSeg: LinePoint[] = [];
+
+    for (let i = 0; i < xCount; i++) {
+      const val = s.values[i];
+      if (val === null || val === undefined) {
+        if (currentSeg.length > 0) {
+          segments.push(currentSeg);
+          currentSeg = [];
+        }
+        continue;
+      }
+      const pt: LinePoint = {
+        index: i,
+        xLabel: spec.xLabels[i]!,
+        value: val,
+        valueText: formatChartValue(val, fmtOpts, false),
+        x: round1(xAt(i)),
+        y: round1(yAt(val)),
+      };
+      currentSeg.push(pt);
+      points.push(pt);
+      itemBoxes.push({
+        id: `line-pt:${si}:${i}`,
+        x: round1(pt.x - 4),
+        y: round1(pt.y - 4),
+        w: 8,
+        h: 8,
+      });
+    }
+    if (currentSeg.length > 0) segments.push(currentSeg);
+
+    const lastPt = points[points.length - 1]!;
+    let areaPath: string | undefined;
+    if (spec.area && spec.series.length === 1 && segments.length === 1 && points.length >= 2) {
+      const first = points[0]!;
+      const last = points[points.length - 1]!;
+      const lineCoords = points.map((p) => `${p.x},${p.y}`).join(' L');
+      areaPath = `M${first.x},${baselineY} L${lineCoords} L${last.x},${baselineY} Z`;
+    }
+
+    return {
+      index: si,
+      key: s.key ?? `s${si}`,
+      label: s.label,
+      tone,
+      dashed,
+      segments,
+      points,
+      areaPath,
+      endLabel: {
+        x: round1(plotRight + 10),
+        y: lastPt.y,
+        anchorY: lastPt.y,
+        pointX: lastPt.x,
+        text: endTexts[si]!.text,
+        valueText: endTexts[si]!.valueText,
+      },
+      note: s.note,
+    };
+  });
+
+  // Deterministic vertical push-apart relaxation so direct end-of-line labels NEVER overlap
+  const sortedEnds = [...builtSeries].sort((a, b) => a.endLabel.y - b.endLabel.y || a.index - b.index);
+  const minEndGap = 16;
+  const minEndY = plotTop + 7;
+  const maxEndY = plotBottom - 7;
+  for (let i = 0; i < sortedEnds.length; i++) {
+    const cur = sortedEnds[i]!.endLabel;
+    cur.y = Math.max(minEndY, Math.min(maxEndY, cur.y));
+    if (i > 0) {
+      const prev = sortedEnds[i - 1]!.endLabel;
+      if (cur.y < prev.y + minEndGap) cur.y = prev.y + minEndGap;
+    }
+  }
+  for (let i = sortedEnds.length - 1; i >= 0; i--) {
+    const cur = sortedEnds[i]!.endLabel;
+    if (cur.y > maxEndY) cur.y = maxEndY;
+    if (i < sortedEnds.length - 1) {
+      const next = sortedEnds[i + 1]!.endLabel;
+      if (cur.y > next.y - minEndGap) cur.y = next.y - minEndGap;
+    }
+    cur.y = round1(Math.max(minEndY, Math.min(maxEndY, cur.y)));
+  }
+
+  for (const s of builtSeries) {
+    const tw = measureChartText(s.endLabel.text, 11.5, true);
+    labelBoxes.push({
+      id: `line-end:${s.index}`,
+      x: s.endLabel.x,
+      y: round1(s.endLabel.y - 6.5),
+      w: round1(tw),
+      h: 13,
+    });
+  }
+
+  let target: LineScene['target'];
+  if (spec.target) {
+    const ty = round1(yAt(spec.target.value));
+    const tLabel = spec.target.label
+      ? `${spec.target.label} (${formatChartValue(spec.target.value, fmtOpts, false)})`
+      : formatChartValue(spec.target.value, fmtOpts, false);
+    const tw = measureChartText(tLabel, 10.5, true);
+    const labelX = round1(plotLeft + 6);
+    const labelY = ty - 14 >= plotTop ? round1(ty - 5) : round1(ty + 13);
+    target = {
+      y: ty,
+      label: tLabel,
+      tone: (spec.target.tone ?? 'warn') as SemanticTone,
+      labelX,
+      labelY,
+    };
+    labelBoxes.push({
+      id: 'line-target',
+      x: labelX,
+      y: round1(labelY - 10),
+      w: round1(tw),
+      h: 12,
+    });
+  }
+
+  return {
+    type: 'line',
+    width,
+    height,
+    minWidth: Math.ceil(width * CHART_MIN_SCALE),
+    plot: { left: plotLeft, right: plotRight, top: plotTop, bottom: plotBottom },
+    showDots,
+    zeroY,
+    yTicks,
+    xTicks,
+    series: builtSeries,
+    target,
+    itemBoxes,
+    labelBoxes,
+  };
+}
+
 // ── Unified scene type & dispatcher ──────────────────────────────────────────
 
 export type ChartScene =
@@ -2181,7 +3100,9 @@ export type ChartScene =
   | QuadrantScene
   | SwimlaneScene
   | PlanBarsScene
-  | DumbbellScene;
+  | DumbbellScene
+  | BarScene
+  | LineScene;
 
 export function layoutChart(typed: TypedChartSpec): ChartScene {
   switch (typed.type) {
@@ -2197,6 +3118,10 @@ export function layoutChart(typed: TypedChartSpec): ChartScene {
       return layoutPlanBars(typed.spec);
     case 'dumbbell':
       return layoutDumbbell(typed.spec);
+    case 'bar':
+      return layoutBar(typed.spec);
+    case 'line':
+      return layoutLine(typed.spec);
   }
 }
 
@@ -2214,6 +3139,10 @@ export function chartTypeLabel(type: ChartType): string {
       return 'Schedule plan bars';
     case 'dumbbell':
       return 'Dumbbell comparison chart';
+    case 'bar':
+      return 'Bar chart';
+    case 'line':
+      return 'Line trend chart';
   }
 }
 

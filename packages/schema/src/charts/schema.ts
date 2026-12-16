@@ -16,6 +16,8 @@ export const CHART_TYPES = [
   'swimlane',
   'plan-bars',
   'dumbbell',
+  'bar',
+  'line',
 ] as const;
 
 export type ChartType = (typeof CHART_TYPES)[number];
@@ -51,6 +53,16 @@ export const CHART_LIMITS = {
   planGates: 6,
   /** Max rows in a dumbbell chart. */
   dumbbellItems: 30,
+  /** Max items in a single-series bar chart. */
+  barItems: 24,
+  /** Max categories in a multi-series bar chart. */
+  barCategories: 16,
+  /** Max series in a bar chart. */
+  barSeries: 4,
+  /** Max X points in a line chart. */
+  linePoints: 36,
+  /** Max series in a line chart. */
+  lineSeries: 4,
   /** Max label characters. */
   labelChars: 80,
   /** Max note characters. */
@@ -370,6 +382,107 @@ export const DumbbellChartSpecSchema = z.strictObject({
 
 export type DumbbellChartSpec = z.infer<typeof DumbbellChartSpecSchema>;
 
+// ── Shared target/threshold line ─────────────────────────────────────────────
+
+const ChartTargetLineSchema = z.strictObject({
+  value: FiniteNumberSchema,
+  label: ChartLabelSchema.optional(),
+  tone: ChartToneSchema.optional(),
+});
+
+// ── 7. Bar (vertical/horizontal, single or multi-series grouped/stacked) ─────
+
+export const BarChartSpecSchema = z.strictObject({
+  title: ChartTitleSchema.optional(),
+  orientation: z.enum(['vertical', 'horizontal']).optional(),
+  mode: z.enum(['grouped', 'stacked']).optional(),
+  unit: ChartUnitSchema.optional(),
+  prefix: ChartUnitSchema.optional(),
+  suffix: ChartUnitSchema.optional(),
+  target: ChartTargetLineSchema.optional(),
+  items: z
+    .array(
+      z.strictObject({
+        key: ChartKeySchema.optional(),
+        label: ChartLabelSchema,
+        value: FiniteNumberSchema,
+        tone: ChartToneSchema.optional(),
+        note: ChartNoteSchema.optional(),
+      }),
+    )
+    .min(1)
+    .max(
+      CHART_LIMITS.barItems,
+      `a bar chart has at most ${CHART_LIMITS.barItems} items; group the long tail`,
+    )
+    .optional(),
+  categories: z
+    .array(ChartLabelSchema)
+    .min(1)
+    .max(
+      CHART_LIMITS.barCategories,
+      `a multi-series bar chart has at most ${CHART_LIMITS.barCategories} categories`,
+    )
+    .optional(),
+  series: z
+    .array(
+      z.strictObject({
+        key: ChartKeySchema.optional(),
+        label: ChartLabelSchema,
+        tone: ChartToneSchema.optional(),
+        values: z.array(FiniteNumberSchema).min(1).max(CHART_LIMITS.barCategories),
+      }),
+    )
+    .min(1)
+    .max(
+      CHART_LIMITS.barSeries,
+      `a bar chart supports at most ${CHART_LIMITS.barSeries} series to keep comparisons readable`,
+    )
+    .optional(),
+  sources: ChartSourcesSchema.optional(),
+});
+
+export type BarChartSpec = z.infer<typeof BarChartSpecSchema>;
+
+// ── 8. Line (single or multi-series with direct end-of-line labels) ──────────
+
+export const LineChartSpecSchema = z.strictObject({
+  title: ChartTitleSchema.optional(),
+  xLabels: z
+    .array(ChartLabelSchema)
+    .min(2, 'a line chart needs at least 2 points along the X-axis')
+    .max(
+      CHART_LIMITS.linePoints,
+      `a line chart supports at most ${CHART_LIMITS.linePoints} X-axis points; aggregate to coarser buckets`,
+    ),
+  series: z
+    .array(
+      z.strictObject({
+        key: ChartKeySchema.optional(),
+        label: ChartLabelSchema,
+        tone: ChartToneSchema.optional(),
+        style: z.enum(['solid', 'dashed']).optional(),
+        values: z.array(FiniteNumberSchema.nullable()).min(2).max(CHART_LIMITS.linePoints),
+        note: ChartNoteSchema.optional(),
+      }),
+    )
+    .min(1)
+    .max(
+      CHART_LIMITS.lineSeries,
+      `a line chart supports at most ${CHART_LIMITS.lineSeries} series to avoid spaghetti plots`,
+    ),
+  area: z.boolean().optional(),
+  yMin: FiniteNumberSchema.optional(),
+  yMax: FiniteNumberSchema.optional(),
+  target: ChartTargetLineSchema.optional(),
+  unit: ChartUnitSchema.optional(),
+  prefix: ChartUnitSchema.optional(),
+  suffix: ChartUnitSchema.optional(),
+  sources: ChartSourcesSchema.optional(),
+});
+
+export type LineChartSpec = z.infer<typeof LineChartSpecSchema>;
+
 // ── Discriminated union ──────────────────────────────────────────────────────
 
 export type ChartSpecByType = {
@@ -379,6 +492,8 @@ export type ChartSpecByType = {
   swimlane: SwimlaneChartSpec;
   'plan-bars': PlanBarsChartSpec;
   dumbbell: DumbbellChartSpec;
+  bar: BarChartSpec;
+  line: LineChartSpec;
 };
 
 export type TypedChartSpec = {
@@ -835,6 +950,94 @@ export function findChartProblems(typed: TypedChartSpec): ChartProblem[] {
       });
       return out;
     }
+
+    case 'bar': {
+      const spec = typed.spec;
+      const out: ChartProblem[] = [];
+      const hasItems = Boolean(spec.items && spec.items.length > 0);
+      const hasMulti = Boolean(spec.categories || spec.series);
+      if (!hasItems && !hasMulti) {
+        out.push({
+          path: '',
+          message: 'A bar chart must provide either `items` or both `categories` and `series`.',
+        });
+        return out;
+      }
+      if (hasItems && hasMulti) {
+        out.push({
+          path: '',
+          message: 'Provide either `items` (single-series) or `categories` + `series` (multi-series), not both.',
+        });
+        return out;
+      }
+      if (spec.items) {
+        const seenKeys = new Set<string>();
+        spec.items.forEach((item, i) => {
+          if (!item.key) return;
+          if (seenKeys.has(item.key)) {
+            out.push({ path: `items[${i}].key`, message: `Two items have the key "${item.key}"` });
+          }
+          seenKeys.add(item.key);
+        });
+      } else {
+        if (!spec.categories || !spec.series) {
+          out.push({
+            path: '',
+            message: 'Multi-series bar charts require both `categories` and `series`.',
+          });
+          return out;
+        }
+        const seenKeys = new Set<string>();
+        spec.series.forEach((s, i) => {
+          if (s.key) {
+            if (seenKeys.has(s.key)) {
+              out.push({ path: `series[${i}].key`, message: `Two series have the key "${s.key}"` });
+            }
+            seenKeys.add(s.key);
+          }
+          if (s.values.length !== spec.categories!.length) {
+            out.push({
+              path: `series[${i}].values`,
+              message: `Series "${s.label}" has ${s.values.length} values but categories has ${spec.categories!.length} entries.`,
+            });
+          }
+        });
+      }
+      return out;
+    }
+
+    case 'line': {
+      const spec = typed.spec;
+      const out: ChartProblem[] = [];
+      if (spec.yMin !== undefined && spec.yMax !== undefined && spec.yMin >= spec.yMax) {
+        out.push({
+          path: 'yMin',
+          message: `yMin (${spec.yMin}) must be less than yMax (${spec.yMax}).`,
+        });
+      }
+      const seenKeys = new Set<string>();
+      spec.series.forEach((s, i) => {
+        if (s.key) {
+          if (seenKeys.has(s.key)) {
+            out.push({ path: `series[${i}].key`, message: `Two series have the key "${s.key}"` });
+          }
+          seenKeys.add(s.key);
+        }
+        if (s.values.length !== spec.xLabels.length) {
+          out.push({
+            path: `series[${i}].values`,
+            message: `Series "${s.label}" has ${s.values.length} points but xLabels has ${spec.xLabels.length} labels.`,
+          });
+        }
+        if (!s.values.some((v) => v !== null)) {
+          out.push({
+            path: `series[${i}].values`,
+            message: `Series "${s.label}" must contain at least one non-null numeric value.`,
+          });
+        }
+      });
+      return out;
+    }
   }
 }
 
@@ -860,6 +1063,8 @@ const SCHEMA_BY_TYPE: { [K in ChartType]: z.ZodType<ChartSpecByType[K]> } = {
   swimlane: SwimlaneChartSpecSchema,
   'plan-bars': PlanBarsChartSpecSchema,
   dumbbell: DumbbellChartSpecSchema,
+  bar: BarChartSpecSchema,
+  line: LineChartSpecSchema,
 };
 
 export type ParseChartSpecResult =
@@ -897,6 +1102,16 @@ const ARRAY_LIMITS_BY_TYPE: Record<
     { key: 'gates', max: CHART_LIMITS.planGates, label: 'gates' },
   ],
   dumbbell: [{ key: 'items', max: CHART_LIMITS.dumbbellItems, label: 'items' }],
+  bar: [
+    { key: 'items', max: CHART_LIMITS.barItems, label: 'items' },
+    { key: 'categories', max: CHART_LIMITS.barCategories, label: 'categories' },
+    { key: 'series', max: CHART_LIMITS.barSeries, label: 'series' },
+  ],
+  line: [
+    { key: 'xLabels', max: CHART_LIMITS.linePoints, label: 'X-axis points' },
+    { key: 'labels', max: CHART_LIMITS.linePoints, label: 'X-axis points' },
+    { key: 'series', max: CHART_LIMITS.lineSeries, label: 'series' },
+  ],
 };
 
 /**
@@ -941,6 +1156,10 @@ function normalizeFriendlyAliases(type: ChartType, obj: Record<string, unknown>)
     }
     return next;
   }
+  if (type === 'line' && obj.xLabels === undefined && obj.labels !== undefined) {
+    const { labels, ...rest } = obj;
+    return { ...rest, xLabels: labels };
+  }
   return obj;
 }
 
@@ -968,7 +1187,7 @@ export function parseChartSpec(type: ChartType, raw: unknown): ParseChartSpecRes
     }
   }
 
-  // Also guard nested plan-bars items[].dependsOn in O(items.length) before Zod
+  // Also guard nested plan-bars items[].dependsOn and bar/line series[].values in O(n) before Zod
   if (type === 'plan-bars' && Array.isArray(obj.items)) {
     for (let i = 0; i < obj.items.length; i++) {
       const it = obj.items[i] as Record<string, unknown> | null | undefined;
@@ -977,6 +1196,20 @@ export function parseChartSpec(type: ChartType, raw: unknown): ParseChartSpecRes
           ok: false,
           errors: [
             `items[${i}].dependsOn: ${it.dependsOn.length} dependencies exceeds maximum ${CHART_LIMITS.planItems}.`,
+          ],
+        };
+      }
+    }
+  }
+  if ((type === 'bar' || type === 'line') && Array.isArray(obj.series)) {
+    const maxLen = type === 'bar' ? CHART_LIMITS.barCategories : CHART_LIMITS.linePoints;
+    for (let i = 0; i < obj.series.length; i++) {
+      const s = obj.series[i] as Record<string, unknown> | null | undefined;
+      if (s && typeof s === 'object' && Array.isArray(s.values) && s.values.length > maxLen) {
+        return {
+          ok: false,
+          errors: [
+            `series[${i}].values: ${s.values.length} points exceeds maximum ${maxLen}.`,
           ],
         };
       }

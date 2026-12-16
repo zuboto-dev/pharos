@@ -1231,6 +1231,71 @@ export const PHAROS_MEDIA_RUNTIME_BODY = `
         if (autoplay) play();
       })(shells[si]);
     }
+    wireChartSwitchers();
+  }
+  function wireChartSwitchers(){
+    var figs = document.querySelectorAll('figure.pharos-ch[data-pharos-chart]');
+    for (var fi = 0; fi < figs.length; fi++) {
+      (function(fig){
+        if (fig.getAttribute('data-pharos-chart-compiled') !== '1') return;
+        if (fig.getAttribute('data-ch-sw-ready') === '1') return;
+        var tabs = fig.querySelectorAll('[data-ch-tab]');
+        var panels = fig.querySelectorAll('[data-ch-panel]');
+        if (!tabs.length || !panels.length) return;
+        fig.setAttribute('data-ch-sw-ready', '1');
+        function notifyResize(){
+          try {
+            if (typeof scheduleLayout === 'function') {
+              scheduleLayout(20, true);
+            } else {
+              window.dispatchEvent(new Event('resize'));
+              if (window.parent && window.parent !== window) {
+                var h = Math.max(
+                  document.documentElement ? document.documentElement.scrollHeight : 0,
+                  document.body ? document.body.scrollHeight : 0
+                );
+                if (h > 0) window.parent.postMessage({ type: 'pharos:height', height: h }, '*');
+              }
+            }
+          } catch (e) {}
+        }
+        function selectTab(name, focusTab){
+          for (var ti = 0; ti < tabs.length; ti++) {
+            var tab = tabs[ti];
+            var active = tab.getAttribute('data-ch-tab') === name;
+            tab.setAttribute('aria-selected', active ? 'true' : 'false');
+            tab.setAttribute('tabindex', active ? '0' : '-1');
+            if (active && focusTab && typeof tab.focus === 'function') tab.focus();
+          }
+          for (var pi = 0; pi < panels.length; pi++) {
+            var panel = panels[pi];
+            if (panel.getAttribute('data-ch-panel') === name) panel.removeAttribute('hidden');
+            else panel.setAttribute('hidden', '');
+          }
+          notifyResize();
+        }
+        for (var i = 0; i < tabs.length; i++) {
+          (function(idx){
+            var btn = tabs[idx];
+            btn.addEventListener('click', function(){
+              var target = btn.getAttribute('data-ch-tab');
+              if (target) selectTab(target, false);
+            });
+            btn.addEventListener('keydown', function(ev){
+              if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft' && ev.key !== 'Home' && ev.key !== 'End') return;
+              ev.preventDefault();
+              var nextIdx = idx;
+              if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+              else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+              else if (ev.key === 'Home') nextIdx = 0;
+              else if (ev.key === 'End') nextIdx = tabs.length - 1;
+              var nextName = tabs[nextIdx] && tabs[nextIdx].getAttribute('data-ch-tab');
+              if (nextName) selectTab(nextName, true);
+            });
+          })(i);
+        }
+      })(figs[fi]);
+    }
   }`;
 
 export const PHAROS_STANDALONE_MEDIA_RUNTIME_SCRIPT = `<script ${PHAROS_MEDIA_RUNTIME_MARKER}>

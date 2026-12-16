@@ -179,6 +179,32 @@ const VALID_CHART_SPECS: Record<ChartType, Record<string, unknown>> = {
       { label: 'Plan schedule', first: 118, second: 16 },
     ],
   },
+  bar: {
+    title: 'Latency by Storage Backend',
+    orientation: 'horizontal',
+    suffix: 'ms',
+    target: { value: 120, label: 'SLA Target', tone: 'warn' },
+    items: [
+      { label: 'In-memory cache', value: 14, tone: 'accent', note: 'Pre-gzipped hit' },
+      { label: 'SQLite WAL read', value: 48 },
+      { label: 'Remote replica', value: 136, tone: 'danger' },
+    ],
+    sources: [
+      { fileId: 'file_bench_csv', label: 'Benchmark CSV' },
+      { label: 'Staging telemetry run (Dec 2026)' },
+    ],
+  },
+  line: {
+    title: 'Bundle & Storage Footprint Over Releases',
+    xLabels: ['v0.1', 'v0.2', 'v0.3', 'v0.4'],
+    suffix: ' KB',
+    target: { value: 200, label: 'Target cap', tone: 'warn' },
+    series: [
+      { label: 'Stored HTML', tone: 'accent', values: [210, 198, 192, 24] },
+      { label: 'Bridge payload', tone: 'neutral', values: [140, 155, 165, 165] },
+    ],
+    sources: [{ fileId: 'file_size_audit', label: 'Payload Size Audit' }],
+  },
 };
 
 function wrapEditorialHtml(bodyInner: string): string {
@@ -202,8 +228,8 @@ ${bodyInner}
 </html>`;
 }
 
-describe('Report Chart Kit (6 declarative chart types)', () => {
-  it('validates, lays out cleanly, and deterministically compiles all 6 chart types', () => {
+describe('Report Chart Kit (8 declarative chart types)', () => {
+  it('validates, lays out cleanly, and deterministically compiles all 8 chart types', () => {
     expect(CHART_TYPES).toEqual([
       'waterfall',
       'sankey',
@@ -211,6 +237,8 @@ describe('Report Chart Kit (6 declarative chart types)', () => {
       'swimlane',
       'plan-bars',
       'dumbbell',
+      'bar',
+      'line',
     ]);
 
     for (const type of CHART_TYPES) {
@@ -1353,5 +1381,116 @@ describe('Report Chart Kit (6 declarative chart types)', () => {
     const refs = extractReportReferences(html);
     expect(refs.fileIds).toContain('file_live_bench');
     expect(refs.fileIds).not.toContain('file_inert_doc');
+  });
+
+  it('lays out vertical/horizontal grouped/stacked bars and multi-series lines with 0 overlaps and Chart/Table/Sources switcher', () => {
+    // 1. Grouped vertical bar + negative values + stacked vertical bar
+    const groupedBar = parseChartSpec('bar', {
+      title: 'Quarterly Revenue vs Cost',
+      orientation: 'vertical',
+      mode: 'grouped',
+      prefix: '$',
+      suffix: 'K',
+      categories: ['Q1', 'Q2', 'Q3', 'Q4'],
+      series: [
+        { label: 'Revenue', values: [120, 145, 180, 210] },
+        { label: 'Cost', values: [95, 102, 118, 130] },
+      ],
+    });
+    expect(groupedBar.ok).toBe(true);
+    if (groupedBar.ok) {
+      const scene = layoutChart(groupedBar.value);
+      assertBoxesValid(scene.itemBoxes, scene.width, scene.height, 'bar:grouped:items', false);
+      assertBoxesValid(scene.labelBoxes, scene.width, scene.height, 'bar:grouped:labels', true);
+      const table = extractChartTableData(groupedBar.value);
+      expect(table.columns.map((c) => c.label)).toEqual(['Category', 'Revenue', 'Cost']);
+      expect(table.rows[3]).toEqual(['Q4', '$210K', '$130K']);
+    }
+
+    const stackedBar = parseChartSpec('bar', {
+      orientation: 'horizontal',
+      mode: 'stacked',
+      categories: ['Core', 'Web', 'Desktop'],
+      series: [
+        { label: 'Passed', values: [112, 68, 28] },
+        { label: 'Added', values: [18, 9, 4] },
+      ],
+    });
+    expect(stackedBar.ok).toBe(true);
+    if (stackedBar.ok) {
+      const scene = layoutChart(stackedBar.value);
+      assertBoxesValid(scene.itemBoxes, scene.width, scene.height, 'bar:stacked:items', false);
+      assertBoxesValid(scene.labelBoxes, scene.width, scene.height, 'bar:stacked:labels', true);
+      const table = extractChartTableData(stackedBar.value);
+      expect(table.columns.map((c) => c.label)).toEqual(['Category', 'Passed', 'Added', 'Total']);
+      expect(table.rows[0]).toEqual(['Core', '112', '18', '130']);
+    }
+
+    // 2. Multi-series line chart with null gaps AND 4 series terminating at the exact same value (end-label relaxation!)
+    const denseLine = parseChartSpec('line', {
+      title: 'Convergence Test',
+      labels: ['W1', 'W2', 'W3', 'W4', 'W5', 'W6'],
+      suffix: '%',
+      series: [
+        { label: 'Alpha Team', values: [40, 55, 62, 70, 75, 80] },
+        { label: 'Beta Team', values: [30, 48, null, 68, 76, 80] },
+        { label: 'Gamma Team', values: [20, 42, 58, 66, 78, 80] },
+        { label: 'Delta Team', values: [60, 65, 70, 72, 79, 80] },
+      ],
+    });
+    expect(denseLine.ok).toBe(true);
+    if (denseLine.ok) {
+      const scene = layoutChart(denseLine.value);
+      assertBoxesValid(scene.itemBoxes, scene.width, scene.height, 'line:dense:items', false);
+      assertBoxesValid(scene.labelBoxes, scene.width, scene.height, 'line:dense:labels', true);
+      const table = extractChartTableData(denseLine.value);
+      expect(table.rows[2]).toEqual(['W3', '62%', '—', '58%', '70%']);
+    }
+
+    // 3. Built-in Chart / Table / Sources switcher compiles cleanly with ARIA IDs & clickable data-file-id button
+    const compiledBar = compileReportCharts(
+      wrapEditorialHtml(
+        `<figure data-pharos-chart="bar">${JSON.stringify(VALID_CHART_SPECS.bar)}<figcaption>FIG. 1 · Latency</figcaption></figure>`,
+      ),
+    );
+    expect(compiledBar).toContain('data-ch-tab="chart"');
+    expect(compiledBar).toContain('data-ch-tab="table"');
+    expect(compiledBar).toContain('data-ch-tab="sources"');
+    expect(compiledBar).toContain('aria-controls="pharos-ch-1-panel-table"');
+    expect(compiledBar).toContain('aria-labelledby="pharos-ch-1-tab-table"');
+    expect(compiledBar).toContain('Sources (2)');
+    expect(compiledBar).toContain('id="pharos-ch-1-panel-table"');
+    expect(compiledBar).toContain('data-file-id="file_bench_csv"');
+    expect(compiledBar).toContain('<table class="pharos-ch-table"');
+
+    // 4. Line chart edge cases: 2 ISO-date X-labels, one-sided yMin > data, isolated observation on > 16 points, focus ring
+    const isoLine = parseChartSpec('line', {
+      xLabels: ['2026-01-01', '2026-02-01'],
+      yMin: 10,
+      series: [{ label: 'Baseline', values: [1, 2] }],
+    });
+    expect(isoLine.ok).toBe(true);
+    if (isoLine.ok) {
+      const scene = layoutChart(isoLine.value);
+      expect(scene.type === 'line' && scene.xTicks.length).toBe(2);
+      assertBoxesValid(scene.labelBoxes, scene.width, scene.height, 'line:iso:labels', true);
+      expect(renderChartSvg(isoLine.value, {}, scene)).toContain('pharos-ch-ring');
+    }
+
+    const sparseLongLine = parseChartSpec('line', {
+      xLabels: Array.from({ length: 20 }, (_, i) => `D${i + 1}`),
+      series: [
+        {
+          label: 'Pulse',
+          values: [null, null, 5, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, 12, 14],
+        },
+      ],
+    });
+    expect(sparseLongLine.ok).toBe(true);
+    if (sparseLongLine.ok) {
+      const svg = renderChartSvg(sparseLongLine.value);
+      // Isolated observation at D3 (value 5) must still render a dot even with 20 X points
+      expect(svg).toContain('D3: 5');
+    }
   });
 });

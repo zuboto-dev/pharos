@@ -478,3 +478,96 @@ describe('Claude Desktop .mcpb manifest and packager', () => {
     assertNoSymlinks(stageDir);
   }, 30_000);
 });
+
+describe('pharos check <report.html> CLI visual gate', () => {
+  it('validates reports locally via `pharos check <report.html>` without touching SQLite', async () => {
+    const dir = makeTempDir('pharos-check-');
+    const cleanPath = join(dir, 'clean.html');
+    writeFileSync(
+      cleanPath,
+      `<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>Release Brief</title></head>
+<body><main class="page pharos-editorial">
+  <h1>Storage shrunk 87% after removing persisted bridges</h1>
+  <p class="lead">Every revision now stores lean authored markup while serving live interactive charts.</p>
+  <figure data-pharos-chart="bar">
+    <script type="application/json">{
+      "title": "Stored bytes per revision",
+      "orientation": "horizontal",
+      "suffix": " KB",
+      "items": [
+        { "label": "Before Wave 2", "value": 185 },
+        { "label": "After Wave 2", "value": 20, "tone": "accent" }
+      ],
+      "sources": [{ "fileId": "file_bench_1", "label": "Payload Audit" }]
+    }</script>
+    <figcaption>FIG. 1 · Revision storage drop</figcaption>
+  </figure>
+</main></body></html>`,
+    );
+
+    const parsed = parseCliArgs([
+      'check',
+      cleanPath,
+      '--takeaway',
+      'Storage dropped 87% across multi-revision reports.',
+      '--strict',
+      '--json',
+    ]);
+    expect(parsed).toEqual({
+      command: 'check',
+      file: cleanPath,
+      takeaway: 'Storage dropped 87% across multi-revision reports.',
+      strict: true,
+      json: true,
+    });
+    expect(() => parseCliArgs(['check'])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['check', cleanPath, '--home', dir])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['check', cleanPath, '--kind', 'plan'])).toThrow(CliUsageError);
+
+    const passIo = createCaptureIo();
+    const passCode = await runCli(
+      ['check', cleanPath, '--takeaway', 'Storage dropped 87% across multi-revision reports.', '--strict', '--json'],
+      passIo.io,
+    );
+    expect(passCode).toBe(0);
+    const report = JSON.parse(passIo.stdout.join('\n')) as {
+      ok: boolean;
+      chartCount: number;
+      warnings: string[];
+      references: { fileIds: string[] };
+    };
+    expect(report.ok).toBe(true);
+    expect(report.chartCount).toBe(1);
+    expect(report.warnings).toEqual([]);
+    expect(report.references.fileIds).toContain('file_bench_1');
+
+    // Warning-only report passes by default (exit 0) and fails under --strict (exit 1)
+    const warnPath = join(dir, 'warn.html');
+    writeFileSync(warnPath, '<main><h1>Plain prose only</h1><p>No visuals yet.</p></main>');
+    const warnDefaultIo = createCaptureIo();
+    expect(await runCli(['check', warnPath], warnDefaultIo.io)).toBe(0);
+    expect(warnDefaultIo.stdout.join('\n')).toContain('[PASS]');
+    expect(warnDefaultIo.stdout.join('\n')).toContain('warn:');
+
+    const warnStrictIo = createCaptureIo();
+    expect(await runCli(['check', warnPath, '--strict'], warnStrictIo.io)).toBe(1);
+    expect(warnStrictIo.stdout.join('\n')).toContain('[FAIL]');
+
+    // Forbidden slideshow or unsafe HTML fails immediately (exit 1)
+    const badPath = join(dir, 'slideshow.html');
+    writeFileSync(
+      badPath,
+      '<main><h1>Blocked</h1><figure data-pharos-motion="walkthrough">{"scenes":[{"title":"S1","body":"B1"}]}</figure></main>',
+    );
+    const badIo = createCaptureIo();
+    expect(await runCli(['check', badPath, '--json'], badIo.io)).toBe(1);
+    const badJson = JSON.parse(badIo.stdout.join('\n')) as { ok: boolean; stage: string; errors: string[] };
+    expect(badJson.ok).toBe(false);
+    expect(badJson.errors.join(' ')).toMatch(/slideshow|motion/i);
+
+    // Missing file exits 1 cleanly
+    const missingIo = createCaptureIo();
+    expect(await runCli(['check', join(dir, 'nope.html')], missingIo.io)).toBe(1);
+    expect(missingIo.stdout.join('\n')).toContain('not found');
+  });
+});

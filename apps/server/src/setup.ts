@@ -100,6 +100,7 @@ const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> =
     'ad1857ddb3513e8334822eba432d31619bab103759f2e0a23ee02bd196d0db1f',
     '8310627c7608046fd09f8b59763af78ad99fa2d8962925c295f4acb6e560729d',
     '8d8361ce98e926edfef01a0b695c8e78a68c73649fd4a2bd89761def4270ad11',
+    'fc33f0c5500a4c8314105fabeb04b20f116792e768d9e683acceec7eb684f260',
   ],
   'examples/01-capital-readiness-report.html': [
     'f8592e110f9cd03d83297d53c84d26202f1dc813a2a8ef59c279ee74c902daa1',
@@ -133,6 +134,7 @@ const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> =
     '2d7c7a6512f26063ca089006a295b62ab59db6a564e7fa50b6523d06d8669387',
     'a979dedc63910cba38d6c288a4e61ae6013d4fa0f53ae3787aaa808183f9bfa9',
     '99ab45e8d790f71d4c117d4283929256afccc5e02bda79574236447bc25d8fb7',
+    '66be7c0cd185497a76bd35701bc399f6f78aa17186d80ebbf5eba1c6e8a5db37',
   ],
   'references/WRITING-CRAFT.md': [
     '351a0c7f97728b70a3bbb871d7ca2b0a4a777aa92769f2c6a761c990442c8e48',

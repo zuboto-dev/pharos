@@ -1,3 +1,4 @@
+import { hasDeclarativeCharts } from '../charts/html.js';
 import { hasDeclarativeMotions } from '../motion/html.js';
 import { buildReportCspMeta } from './csp.js';
 import {
@@ -1767,6 +1768,8 @@ ${doc}
   } else if (
     PHAROS_MEDIA_RUNTIME_TAG_RE.test(doc) ||
     hasDeclarativeMotions(doc) ||
+    hasDeclarativeCharts(doc) ||
+    /\bdata-pharos-chart-compiled\b/i.test(doc) ||
     /\bclass\s*=\s*["'][^"']*\bvideo-brief\b/i.test(doc) ||
     /\bdata-pharos-(?:impulse|player)\b/i.test(doc) ||
     /\bdata-(?:file|item)-id\s*=/i.test(doc) ||

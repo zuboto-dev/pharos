@@ -260,5 +260,67 @@ export function extractChartTableData(typed: TypedChartSpec): ChartTableData {
       const pruned = pruneEmptyNoteColumn(columns, rows);
       return { ...pruned, sources };
     }
+
+    case 'bar': {
+      const { spec } = typed;
+      const fmtOpts: NumberFormatOpts = {
+        ...(spec.prefix ? { prefix: spec.prefix } : {}),
+        ...(spec.suffix ? { suffix: spec.suffix } : {}),
+        ...(spec.unit ? { unit: spec.unit } : {}),
+      };
+      if (spec.items) {
+        const columns: ChartTableColumn[] = [
+          { label: 'Item', align: 'left' },
+          { label: 'Value', align: 'right' },
+          { label: 'Note', align: 'left' },
+        ];
+        const rows = spec.items.map((item) => [
+          item.label,
+          formatChartValue(item.value, fmtOpts, false),
+          item.note ?? '',
+        ]);
+        const pruned = pruneEmptyNoteColumn(columns, rows);
+        return { ...pruned, sources };
+      }
+      const categories = spec.categories ?? [];
+      const series = spec.series ?? [];
+      const isStacked = spec.mode === 'stacked' && series.length > 1;
+      const columns: ChartTableColumn[] = [
+        { label: 'Category', align: 'left' },
+        ...series.map((s): ChartTableColumn => ({ label: s.label, align: 'right' })),
+        ...(isStacked ? [{ label: 'Total', align: 'right' as const }] : []),
+      ];
+      const rows = categories.map((cat, ci) => {
+        const vals = series.map((s) => s.values[ci] ?? 0);
+        const cells = vals.map((v) => formatChartValue(v, fmtOpts, false));
+        if (isStacked) {
+          const sum = vals.reduce((acc, v) => acc + v, 0);
+          cells.push(formatChartValue(sum, fmtOpts, false));
+        }
+        return [cat, ...cells];
+      });
+      return { columns, rows, sources };
+    }
+
+    case 'line': {
+      const { spec } = typed;
+      const fmtOpts: NumberFormatOpts = {
+        ...(spec.prefix ? { prefix: spec.prefix } : {}),
+        ...(spec.suffix ? { suffix: spec.suffix } : {}),
+        ...(spec.unit ? { unit: spec.unit } : {}),
+      };
+      const columns: ChartTableColumn[] = [
+        { label: 'Period', align: 'left' },
+        ...spec.series.map((s): ChartTableColumn => ({ label: s.label, align: 'right' })),
+      ];
+      const rows = spec.xLabels.map((xLabel, xi) => [
+        xLabel,
+        ...spec.series.map((s) => {
+          const v = s.values[xi];
+          return v === null || v === undefined ? '—' : formatChartValue(v, fmtOpts, false);
+        }),
+      ]);
+      return { columns, rows, sources };
+    }
   }
 }

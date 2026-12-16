@@ -204,7 +204,7 @@ Syntax (prefer `<script type="application/json">`; raw JSON inside `<figure>` is
 </figure>
 ```
 
-All 6 declarative chart types:
+All 8 declarative chart types (every compiled chart automatically includes a built-in `Chart / Table / Sources` switcher derived from the same canonical spec):
 
 | `data-pharos-chart` | Required keys                                                                                         | Optional keys & notes                                                                                                                                                                                                 | Limits                                    |
 | :------------------ | :---------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------- |
@@ -214,8 +214,10 @@ All 6 declarative chart types:
 | `swimlane`          | `lanes: [{ key, label }]`, `steps: [{ key, lane, label }]`                                            | `step.kind`: `step` \| `milestone`; `step.status`: `done` \| `active` \| `waiting` \| `blocked`; `step.wait` (e.g. `"9 h"`); `handoffs` (or alias `arrows`): `[{ from, to, label?, style? }]` (chains in order if omitted) | ≤ 8 lanes, ≤ 30 steps, ≤ 60 handoffs      |
 | `plan-bars`         | `items: [{ key, label, start+end \| date }]`                                                          | Calendar dates `YYYY-MM-DD`; `lanes: [...]`; `today: "YYYY-MM-DD"`; `gates: [{ date, label }]`; `item.status`: `todo` \| `doing` \| `blocked` \| `done` \| `late`; `item.dependsOn: [keys]`; `item.note`              | ≤ 40 items, ≤ 12 lanes, ≤ 6 gates         |
 | `dumbbell`          | `items: [{ label, first, second }]` (aliases `before` / `after` accepted)                             | `firstLabel` / `secondLabel` (or `beforeLabel` / `afterLabel`, defaults `"Before"` / `"After"`); `better`: `up` \| `down`; `sort`: `gap` (default, biggest shift first) \| `input`; `unit` / `prefix` / `suffix`      | ≤ 30 items                                |
+| `bar`               | `items: [{ label, value }]` **or** `categories: [...]` + `series: [{ label, values }]`                | `orientation`: `vertical` (default) \| `horizontal`; `mode`: `grouped` (default) \| `stacked`; `target: { value, label?, tone? }`; direct value labels at bar ends; `unit` / `prefix` / `suffix`                      | ≤ 24 items, ≤ 16 categories, ≤ 4 series   |
+| `line`              | `xLabels: [...]` (alias `labels`), `series: [{ label, values }]` (`null` creates gaps)                | Direct end-of-line series labels (zero detached legend box); `series.style`: `solid` \| `dashed`; `area: true` (single-series tint); `yMin` / `yMax`; `target: { value, label?, tone? }`; `unit` / `prefix` / `suffix` | ≤ 36 X points, ≤ 4 series                 |
 
-All 6 types accept an optional top-level `title` (used as SVG `aria-label`; otherwise `<figcaption>` text is used). Clicking or pressing `Enter`/`Space` on any bar, node, flow ribbon, scatter point, swimlane step, schedule bar, or dumbbell row focuses it (and its connected upstream/downstream path); clicking again or pressing `Escape` resets. Declarative charts count as visual elements in Pharos's quality linter just like inline `<svg>`.
+All 8 types accept an optional top-level `title` (rendered above the chart and used as SVG `aria-label`; otherwise `<figcaption>` text is used) and optional `sources: [{ fileId?, label, note? }]` (≤ 12 entries; `fileId` auto-links into `sourceFileIds` and opens in the Pharos file viewer from the `Sources` tab). Clicking or pressing `Enter`/`Space` on any bar, line series, node, flow ribbon, scatter point, swimlane step, schedule bar, or dumbbell row focuses it (and its connected upstream/downstream path); clicking again or pressing `Escape` resets. Declarative charts count as visual elements in Pharos's quality linter just like inline `<svg>`.
 
 ## 11c. Impulse narrated explainers & rendered video briefs (`.video-brief`)
 
@@ -291,6 +293,8 @@ Reports may embed generated illustrations (for example from Nano Banana or anoth
   - `.compare` side-by-side plates showing the exact broken output vs. verified fixed output (or cropped before/after screenshots).
 
 ## 13. Checks Pharos runs
+
+Before calling `publish_document`, you can run `pharos check <report.html> --takeaway "..." --strict` locally (SQLite-free; add `--json` for structured output) to execute the exact same validation, declarative compilation, quality lint, and Impulse video-threshold checks.
 
 `publish_document` **rejects** a report that has:
 

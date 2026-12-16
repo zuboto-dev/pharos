@@ -3,8 +3,10 @@ import {
   chartTypeLabel,
   layoutChart,
   measureChartText,
+  type BarScene,
   type ChartScene,
   type DumbbellScene,
+  type LineScene,
   type PlanBarsScene,
   type QuadrantScene,
   type SankeyScene,
@@ -12,7 +14,8 @@ import {
   type SwimlaneScene,
   type WaterfallScene,
 } from './layout.js';
-import type { TypedChartSpec } from './schema.js';
+import type { ChartSourceRef, TypedChartSpec } from './schema.js';
+import type { ChartTableData } from './table.js';
 
 export const PHAROS_CHART_STYLE_MARKER = 'data-pharos-chart-style="1"';
 
@@ -97,18 +100,49 @@ export const PHAROS_CHART_STYLE = `<style ${PHAROS_CHART_STYLE_MARKER}>
 :where(.pharos-ch .pharos-ch-tone-danger){fill:var(--ch-danger)}
 :where(.pharos-ch .pharos-ch-tone-total){fill:var(--ch-total)}
 :where(.pharos-ch .pharos-ch-tone-ok){fill:var(--ch-ok)}
+:where(.pharos-ch .pharos-ch-tone-muted){fill:var(--ch-mute)}
 :where(.pharos-ch .pharos-ch-tone-neutral){fill:var(--ch-total)}
 :where(.pharos-ch .pharos-ch-tone-todo){fill:var(--ch-subtle);stroke:var(--ch-border);stroke-width:1.25}
 :where(.pharos-ch .pharos-ch-stroke-accent){stroke:var(--ch-accent)}
 :where(.pharos-ch .pharos-ch-stroke-warn){stroke:var(--ch-warn)}
 :where(.pharos-ch .pharos-ch-stroke-danger){stroke:var(--ch-danger)}
+:where(.pharos-ch .pharos-ch-stroke-muted){stroke:var(--ch-mute)}
 :where(.pharos-ch .pharos-ch-stroke-neutral){stroke:var(--ch-total)}
 :where(.pharos-ch .pharos-ch-text-accent){fill:var(--ch-accent)}
 :where(.pharos-ch .pharos-ch-text-warn){fill:var(--ch-warn)}
 :where(.pharos-ch .pharos-ch-text-danger){fill:var(--ch-danger)}
+:where(.pharos-ch .pharos-ch-text-muted){fill:var(--ch-mute)}
 :where(.pharos-ch .pharos-ch-text-neutral){fill:var(--ch-mute)}
 :where(.pharos-ch .pharos-ch-dot-hollow){fill:var(--ch-bg);stroke-width:2.25}
 :where(.pharos-ch .pharos-ch-db-line){fill:none;stroke-width:2.5;stroke-linecap:round}
+:where(.pharos-ch .pharos-ch-line){fill:none;stroke-width:2.25;stroke-linecap:round;stroke-linejoin:round}
+:where(.pharos-ch .pharos-ch-line-dashed){stroke-dasharray:5 3.5}
+:where(.pharos-ch .pharos-ch-area){fill-opacity:.09}
+:where(.pharos-ch .pharos-ch-target){fill:none;stroke-width:1.25;stroke-dasharray:4 3}
+:where(.pharos-ch .pharos-ch-target-text){font-size:10.5px;font-weight:600;font-variant-numeric:tabular-nums}
+:where(.pharos-ch .pharos-ch-head){display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:0 0 8px;flex-wrap:wrap}
+:where(.pharos-ch .pharos-ch-head-only-tabs){justify-content:flex-end}
+:where(.pharos-ch .pharos-ch-title){font-size:13px;font-weight:600;color:var(--ch-ink);line-height:1.35}
+:where(.pharos-ch .pharos-ch-tabs){display:inline-flex;align-items:center;border:1px solid var(--ch-rule);border-radius:2px;overflow:hidden;flex-shrink:0}
+:where(.pharos-ch .pharos-ch-tab){appearance:none;background:transparent;border:0;border-left:1px solid var(--ch-rule);color:var(--ch-mute);font-family:var(--ch-sans);font-size:11px;font-weight:400;line-height:1.2;padding:4px 9px;cursor:pointer}
+:where(.pharos-ch .pharos-ch-tab:first-child){border-left:0}
+:where(.pharos-ch .pharos-ch-tab:hover){color:var(--ch-ink);background:var(--ch-subtle)}
+:where(.pharos-ch .pharos-ch-tab[aria-selected="true"]){background:var(--ch-subtle);color:var(--ch-ink);font-weight:600}
+:where(.pharos-ch .pharos-ch-tab:focus-visible){outline:2px solid var(--ch-accent);outline-offset:-2px}
+:where(.pharos-ch .pharos-ch-panel[hidden]){display:none}
+:where(.pharos-ch .pharos-ch-table-wrap){overflow-x:auto;max-width:100%;border-top:1px solid var(--ch-rule)}
+:where(.pharos-ch .pharos-ch-table){width:100%;border-collapse:collapse;font-family:var(--ch-sans);font-size:12px;line-height:1.45;color:var(--ch-ink);font-variant-numeric:tabular-nums}
+:where(.pharos-ch .pharos-ch-table th){text-align:left;font-weight:600;color:var(--ch-mute);padding:7px 10px 6px 0;border-bottom:1px solid var(--ch-border);white-space:nowrap}
+:where(.pharos-ch .pharos-ch-table td){text-align:left;padding:6px 10px 6px 0;border-bottom:1px solid var(--ch-rule);vertical-align:top}
+:where(.pharos-ch .pharos-ch-table .num){text-align:right;white-space:nowrap}
+:where(.pharos-ch .pharos-ch-table th:last-child,.pharos-ch .pharos-ch-table td:last-child){padding-right:0}
+:where(.pharos-ch .pharos-ch-sources){list-style:none;margin:0;padding:4px 0 0;border-top:1px solid var(--ch-rule);font-family:var(--ch-sans);font-size:12px;line-height:1.5;color:var(--ch-ink)}
+:where(.pharos-ch .pharos-ch-src-item){display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 10px;padding:7px 0;border-bottom:1px solid var(--ch-rule)}
+:where(.pharos-ch .pharos-ch-src-btn){appearance:none;background:transparent;border:0;padding:0;font-family:var(--ch-sans);font-size:12px;font-weight:600;color:var(--ch-accent);cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+:where(.pharos-ch .pharos-ch-src-btn:hover){opacity:.8}
+:where(.pharos-ch .pharos-ch-src-label){font-weight:600;color:var(--ch-ink)}
+:where(.pharos-ch .pharos-ch-src-note){color:var(--ch-mute)}
+@media print{:where(.pharos-ch .pharos-ch-tabs){display:none}}
 :where(.pharos-ch .pharos-ch-badge-num){fill:var(--ch-bg);font-size:10.5px;font-weight:700;font-variant-numeric:tabular-nums}
 :where(.pharos-ch .pharos-ch-ribbon){fill-opacity:.2;cursor:pointer;outline:none}
 :where(.pharos-ch .pharos-ch-ribbon.pharos-ch-tone-accent){fill-opacity:.26}
@@ -141,12 +175,16 @@ function fillToneClass(tone: SemanticTone): string {
 }
 
 function strokeToneClass(tone: SemanticTone): string {
-  if (tone === 'accent' || tone === 'warn' || tone === 'danger') return `pharos-ch-stroke-${tone}`;
+  if (tone === 'accent' || tone === 'warn' || tone === 'danger' || tone === 'muted') {
+    return `pharos-ch-stroke-${tone}`;
+  }
   return 'pharos-ch-stroke-neutral';
 }
 
 function textToneClass(tone: SemanticTone): string {
-  if (tone === 'accent' || tone === 'warn' || tone === 'danger') return `pharos-ch-text-${tone}`;
+  if (tone === 'accent' || tone === 'warn' || tone === 'danger' || tone === 'muted') {
+    return `pharos-ch-text-${tone}`;
+  }
   return 'pharos-ch-text-neutral';
 }
 
@@ -626,6 +664,236 @@ function renderDumbbell(scene: DumbbellScene): string {
   return parts.join('');
 }
 
+// ── 7. Bar renderer ──────────────────────────────────────────────────────────
+
+function renderBar(scene: BarScene): string {
+  const parts: string[] = [];
+
+  // Compact inline top-right series key (zero detached legend box)
+  if (scene.keyItems.length > 1) {
+    let keyX = scene.plot.right;
+    for (let i = scene.keyItems.length - 1; i >= 0; i--) {
+      const item = scene.keyItems[i]!;
+      const approxW = Math.ceil(measureChartText(item.label, 11));
+      keyX -= approxW;
+      parts.push(
+        `<text class="pharos-ch-key" x="${n(keyX)}" y="16">${escapeXml(item.label)}</text>`,
+        `<rect aria-hidden="true" class="${fillToneClass(item.tone)}" x="${n(keyX - 12)}" y="8" width="8" height="8" rx="1"/>`,
+      );
+      keyX -= 26;
+    }
+  }
+
+  if (scene.orientation === 'horizontal') {
+    for (const tick of scene.ticks) {
+      parts.push(
+        `<line aria-hidden="true" class="pharos-ch-grid" x1="${n(tick.pos)}" y1="${n(scene.plot.top)}" x2="${n(tick.pos)}" y2="${n(scene.plot.bottom)}"/>`,
+        `<text class="pharos-ch-tick" x="${n(tick.pos)}" y="${n(scene.plot.bottom + 18)}" text-anchor="middle">${escapeXml(tick.label)}</text>`,
+      );
+    }
+    parts.push(
+      `<line aria-hidden="true" class="pharos-ch-zero" x1="${n(scene.zeroPos)}" y1="${n(scene.plot.top)}" x2="${n(scene.zeroPos)}" y2="${n(scene.plot.bottom)}"/>`,
+    );
+  } else {
+    for (const tick of scene.ticks) {
+      parts.push(
+        `<line aria-hidden="true" class="pharos-ch-grid" x1="${n(scene.plot.left)}" y1="${n(tick.pos)}" x2="${n(scene.plot.right)}" y2="${n(tick.pos)}"/>`,
+        `<text class="pharos-ch-tick" x="${n(scene.plot.left - 8)}" y="${n(tick.pos + 3.5)}" text-anchor="end">${escapeXml(tick.label)}</text>`,
+      );
+    }
+    parts.push(
+      `<line aria-hidden="true" class="pharos-ch-zero" x1="${n(scene.plot.left)}" y1="${n(scene.zeroPos)}" x2="${n(scene.plot.right)}" y2="${n(scene.zeroPos)}"/>`,
+    );
+  }
+
+  // Category labels
+  for (const cat of scene.categories) {
+    const lineH = scene.orientation === 'horizontal' ? 15 : 14;
+    const baseY =
+      scene.orientation === 'horizontal'
+        ? cat.y - ((cat.lines.length - 1) * lineH) / 2 + 4
+        : cat.y;
+    for (let li = 0; li < cat.lines.length; li++) {
+      parts.push(
+        `<text class="pharos-ch-label" x="${n(cat.x)}" y="${n(baseY + li * lineH)}" text-anchor="${cat.anchor}">${escapeXml(cat.lines[li]!)}</text>`,
+      );
+    }
+  }
+
+  // Bars
+  const multiSeries = scene.keyItems.length > 1;
+  for (const bar of scene.bars) {
+    const reachItems = multiSeries
+      ? scene.bars
+          .filter((b) => b.seriesIndex === bar.seriesIndex)
+          .map((b) => b.index)
+          .join(',')
+      : String(bar.index);
+    const titleLabel = bar.seriesLabel
+      ? `${bar.categoryLabel} · ${bar.seriesLabel}: ${bar.valueText}`
+      : `${bar.categoryLabel}: ${bar.valueText}`;
+    const tip = `${titleLabel}${bar.note ? ` — ${bar.note}` : ''}\n${FOCUS_HINT}`;
+    const valEl = bar.valLabel
+      ? `<text class="pharos-ch-val pharos-ch-halo" x="${n(bar.valLabel.x)}" y="${n(bar.valLabel.y)}" text-anchor="${bar.valLabel.anchor}">${escapeXml(bar.valLabel.text)}</text>`
+      : '';
+    parts.push(
+      `<g class="pharos-ch-item" role="button" tabindex="0" aria-pressed="false" aria-label="${escapeXml(titleLabel)}" data-ch-focus="b-${bar.index}" data-ch-item="${bar.index}" data-ch-reach-items="${reachItems}" data-ch-reach-links="">` +
+        `<title>${escapeXml(tip)}</title>` +
+        `<rect class="${fillToneClass(bar.tone)}" x="${n(bar.x)}" y="${n(bar.y)}" width="${n(bar.w)}" height="${n(bar.h)}" rx="1.5"/>` +
+        `<rect aria-hidden="true" class="pharos-ch-ring" x="${n(bar.x - 2)}" y="${n(bar.y - 2)}" width="${n(bar.w + 4)}" height="${n(bar.h + 4)}" rx="2"/>` +
+        `${valEl}</g>`,
+    );
+  }
+
+  // Stacked totals
+  for (const tot of scene.stackTotals) {
+    parts.push(
+      `<text class="pharos-ch-val pharos-ch-halo" x="${n(tot.x)}" y="${n(tot.y)}" text-anchor="${tot.anchor}">${escapeXml(tot.text)}</text>`,
+    );
+  }
+
+  // Optional target threshold line
+  if (scene.target) {
+    const strokeCls = strokeToneClass(scene.target.tone);
+    const textCls = textToneClass(scene.target.tone);
+    if (scene.orientation === 'horizontal') {
+      parts.push(
+        `<line aria-hidden="true" class="pharos-ch-target ${strokeCls}" x1="${n(scene.target.pos)}" y1="${n(scene.plot.top)}" x2="${n(scene.target.pos)}" y2="${n(scene.plot.bottom)}"/>`,
+        `<text class="pharos-ch-target-text pharos-ch-halo ${textCls}" x="${n(scene.target.labelX)}" y="${n(scene.target.labelY)}" text-anchor="${scene.target.anchor}">${escapeXml(scene.target.label)}</text>`,
+      );
+    } else {
+      parts.push(
+        `<line aria-hidden="true" class="pharos-ch-target ${strokeCls}" x1="${n(scene.plot.left)}" y1="${n(scene.target.pos)}" x2="${n(scene.plot.right)}" y2="${n(scene.target.pos)}"/>`,
+        `<text class="pharos-ch-target-text pharos-ch-halo ${textCls}" x="${n(scene.target.labelX)}" y="${n(scene.target.labelY)}" text-anchor="${scene.target.anchor}">${escapeXml(scene.target.label)}</text>`,
+      );
+    }
+  }
+
+  return parts.join('');
+}
+
+// ── 8. Line renderer ─────────────────────────────────────────────────────────
+
+function renderLine(scene: LineScene): string {
+  const parts: string[] = [];
+
+  for (const tick of scene.yTicks) {
+    parts.push(
+      `<line aria-hidden="true" class="pharos-ch-grid" x1="${n(scene.plot.left)}" y1="${n(tick.y)}" x2="${n(scene.plot.right)}" y2="${n(tick.y)}"/>`,
+      `<text class="pharos-ch-tick" x="${n(scene.plot.left - 8)}" y="${n(tick.y + 3.5)}" text-anchor="end">${escapeXml(tick.label)}</text>`,
+    );
+  }
+  if (scene.zeroY !== null) {
+    parts.push(
+      `<line aria-hidden="true" class="pharos-ch-zero" x1="${n(scene.plot.left)}" y1="${n(scene.zeroY)}" x2="${n(scene.plot.right)}" y2="${n(scene.zeroY)}"/>`,
+    );
+  }
+  parts.push(
+    `<line aria-hidden="true" class="pharos-ch-axis" x1="${n(scene.plot.left)}" y1="${n(scene.plot.bottom)}" x2="${n(scene.plot.right)}" y2="${n(scene.plot.bottom)}"/>`,
+  );
+  for (const tick of scene.xTicks) {
+    parts.push(
+      `<line aria-hidden="true" class="pharos-ch-axis" x1="${n(tick.x)}" y1="${n(scene.plot.bottom)}" x2="${n(tick.x)}" y2="${n(scene.plot.bottom + 4)}"/>`,
+      `<text class="pharos-ch-tick" x="${n(tick.labelX)}" y="${n(scene.plot.bottom + 18)}" text-anchor="middle">${escapeXml(tick.label)}</text>`,
+    );
+  }
+
+  // Optional target threshold line
+  if (scene.target) {
+    const strokeCls = strokeToneClass(scene.target.tone);
+    const textCls = textToneClass(scene.target.tone);
+    parts.push(
+      `<line aria-hidden="true" class="pharos-ch-target ${strokeCls}" x1="${n(scene.plot.left)}" y1="${n(scene.target.y)}" x2="${n(scene.plot.right)}" y2="${n(scene.target.y)}"/>`,
+      `<text class="pharos-ch-target-text pharos-ch-halo ${textCls}" x="${n(scene.target.labelX)}" y="${n(scene.target.labelY)}" text-anchor="start">${escapeXml(scene.target.label)}</text>`,
+    );
+  }
+
+  for (const s of scene.series) {
+    const strokeCls = strokeToneClass(s.tone);
+    const fillCls = fillToneClass(s.tone);
+    const textCls = textToneClass(s.tone);
+    const dashCls = s.dashed ? ' pharos-ch-line-dashed' : '';
+    const lastPt = s.points[s.points.length - 1]!;
+    const summaryLabel = `${s.label}: latest ${lastPt.valueText} (${lastPt.xLabel})`;
+    const tip = `${summaryLabel}${s.note ? ` — ${s.note}` : ''}\n${FOCUS_HINT}`;
+
+    const areaEl = s.areaPath
+      ? `<path aria-hidden="true" class="pharos-ch-area ${fillCls}" d="${s.areaPath}"/>`
+      : '';
+    const lineEls = s.segments
+      .map((seg) => {
+        if (seg.length === 1) return '';
+        const d = seg.map((p, idx) => `${idx === 0 ? 'M' : 'L'}${n(p.x)},${n(p.y)}`).join(' ');
+        return `<path aria-hidden="true" class="pharos-ch-line ${strokeCls}${dashCls}" d="${d}"/>`;
+      })
+      .join('');
+
+    const isolatedPts = s.segments.filter((seg) => seg.length === 1).map((seg) => seg[0]!);
+    const dotPts = scene.showDots
+      ? s.points
+      : [...new Set([...isolatedPts, lastPt])];
+    const dotEls = dotPts
+      .map(
+        (p) =>
+          `<circle class="${fillCls}" cx="${n(p.x)}" cy="${n(p.y)}" r="${p === lastPt ? '3.5' : '2.8'}"><title>${escapeXml(`${s.label} · ${p.xLabel}: ${p.valueText}`)}</title></circle>`,
+      )
+      .join('');
+
+    const leaderEl =
+      Math.abs(s.endLabel.y - s.endLabel.anchorY) > 3
+        ? `<path aria-hidden="true" class="pharos-ch-leader" d="M${n(s.endLabel.pointX + 4)},${n(s.endLabel.anchorY)} L${n(s.endLabel.x - 3)},${n(s.endLabel.y)}"/>`
+        : '';
+    const endRingW = Math.ceil(measureChartText(s.endLabel.text, 11.5, true)) + 8;
+
+    parts.push(
+      `<g class="pharos-ch-item" role="button" tabindex="0" aria-pressed="false" aria-label="${escapeXml(summaryLabel)}" data-ch-focus="s-${s.index}" data-ch-item="${s.index}" data-ch-reach-items="${s.index}" data-ch-reach-links="">` +
+        `<title>${escapeXml(tip)}</title>` +
+        `${areaEl}${lineEls}${dotEls}${leaderEl}` +
+        `<rect aria-hidden="true" class="pharos-ch-ring" x="${n(s.endLabel.x - 4)}" y="${n(s.endLabel.y - 9)}" width="${n(endRingW)}" height="18" rx="2"/>` +
+        `<text class="pharos-ch-val ${textCls}" x="${n(s.endLabel.x)}" y="${n(s.endLabel.y + 4)}" text-anchor="start">${escapeXml(s.endLabel.text)}</text>` +
+        `</g>`,
+    );
+  }
+
+  return parts.join('');
+}
+
+// ── Canonical Table & Sources HTML renderers (for Chart / Table / Sources) ───
+
+export function renderChartDataTable(data: ChartTableData, caption?: string): string {
+  const ths = data.columns
+    .map((col) => `<th${col.align === 'right' ? ' class="num"' : ''}>${escapeXml(col.label)}</th>`)
+    .join('');
+  const trs = data.rows
+    .map((row) => {
+      const tds = row
+        .map((cell, ci) => {
+          const align = data.columns[ci]?.align;
+          return `<td${align === 'right' ? ' class="num"' : ''}>${escapeXml(cell)}</td>`;
+        })
+        .join('');
+      return `<tr>${tds}</tr>`;
+    })
+    .join('');
+  const aria = caption ? ` aria-label="${escapeXml(`${caption} data table`)}"` : '';
+  return `<div class="pharos-ch-table-wrap"><table class="pharos-ch-table"${aria}><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`;
+}
+
+export function renderChartSourcesList(sources: readonly ChartSourceRef[]): string {
+  const items = sources
+    .map((src) => {
+      const labelEl = src.fileId
+        ? `<button type="button" class="pharos-ch-src-btn" data-file-id="${escapeXml(src.fileId)}">${escapeXml(src.label)}</button>`
+        : `<span class="pharos-ch-src-label">${escapeXml(src.label)}</span>`;
+      const noteEl = src.note
+        ? `<span class="pharos-ch-src-note">${escapeXml(src.note)}</span>`
+        : '';
+      return `<li class="pharos-ch-src-item">${labelEl}${noteEl}</li>`;
+    })
+    .join('');
+  return `<ul class="pharos-ch-sources">${items}</ul>`;
+}
+
 // ── Public SVG compiler ──────────────────────────────────────────────────────
 
 export interface RenderChartOptions {
@@ -665,6 +933,12 @@ export function renderChartSvg(
       break;
     case 'dumbbell':
       body = renderDumbbell(scene);
+      break;
+    case 'bar':
+      body = renderBar(scene);
+      break;
+    case 'line':
+      body = renderLine(scene);
       break;
   }
 

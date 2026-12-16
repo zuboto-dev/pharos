@@ -1,5 +1,6 @@
 import {
   buildCompiledFigureOpenTag,
+  escapeXml,
   extractDeclarativeFigureParts,
   injectDeclarativeStyle,
   scanDeclarativeFigureBlocks,
@@ -7,7 +8,12 @@ import {
   type ExtractedFigureParts,
   type ScannedFigureBlock,
 } from '../declarative-html.js';
-import { PHAROS_CHART_STYLE, renderChartSvg } from './render.js';
+import {
+  PHAROS_CHART_STYLE,
+  renderChartDataTable,
+  renderChartSourcesList,
+  renderChartSvg,
+} from './render.js';
 import {
   CHART_LIMITS,
   CHART_TYPES,
@@ -16,6 +22,7 @@ import {
   type ChartType,
   type TypedChartSpec,
 } from './schema.js';
+import { extractChartTableData } from './table.js';
 
 export type ChartValidationResult = { ok: true; count: number } | { ok: false; errors: string[] };
 
@@ -203,15 +210,38 @@ export function compileReportCharts(html: string): string {
     const svgWrap = renderChartSvg(parsed.typed, {
       ...(captionText && !parsed.typed.spec.title ? { ariaLabel: captionText } : {}),
     });
+    const tableData = extractChartTableData(parsed.typed);
+    const hasSources = tableData.sources.length > 0;
+    const titleHtml = parsed.typed.spec.title
+      ? `<span class="pharos-ch-title">${escapeXml(parsed.typed.spec.title)}</span>`
+      : '';
+    const headClass = titleHtml ? 'pharos-ch-head' : 'pharos-ch-head pharos-ch-head-only-tabs';
+    const swId = `pharos-ch-${ordinal}`;
+    const tabsHtml =
+      `<div class="${headClass}">${titleHtml}` +
+      `<div class="pharos-ch-tabs" role="tablist" aria-label="Chart view">` +
+      `<button type="button" class="pharos-ch-tab" role="tab" id="${swId}-tab-chart" aria-controls="${swId}-panel-chart" aria-selected="true" tabindex="0" data-ch-tab="chart">Chart</button>` +
+      `<button type="button" class="pharos-ch-tab" role="tab" id="${swId}-tab-table" aria-controls="${swId}-panel-table" aria-selected="false" tabindex="-1" data-ch-tab="table">Table</button>` +
+      (hasSources
+        ? `<button type="button" class="pharos-ch-tab" role="tab" id="${swId}-tab-sources" aria-controls="${swId}-panel-sources" aria-selected="false" tabindex="-1" data-ch-tab="sources">Sources (${tableData.sources.length})</button>`
+        : '') +
+      `</div></div>`;
+    const panelsHtml =
+      `${tabsHtml}\n` +
+      `<div class="pharos-ch-panel" role="tabpanel" id="${swId}-panel-chart" aria-labelledby="${swId}-tab-chart" data-ch-panel="chart">${svgWrap}</div>\n` +
+      `<div class="pharos-ch-panel" role="tabpanel" id="${swId}-panel-table" aria-labelledby="${swId}-tab-table" data-ch-panel="table" hidden>${renderChartDataTable(tableData, parsed.typed.spec.title ?? captionText)}</div>` +
+      (hasSources
+        ? `\n<div class="pharos-ch-panel" role="tabpanel" id="${swId}-panel-sources" aria-labelledby="${swId}-tab-sources" data-ch-panel="sources" hidden>${renderChartSourcesList(tableData.sources)}</div>`
+        : '');
 
     const openTag = buildCompiledFigureOpenTag(block.openTag, 'pharos-ch', CHART_COMPILED_ATTR);
     const caption = parsed.parts.figcaptionHtml ?? '';
     const inner =
       caption && parsed.parts.captionPosition === 'before'
-        ? `${caption}\n${svgWrap}`
+        ? `${caption}\n${panelsHtml}`
         : caption
-          ? `${svgWrap}\n${caption}`
-          : svgWrap;
+          ? `${panelsHtml}\n${caption}`
+          : panelsHtml;
 
     out += html.slice(cursor, block.start);
     out += `${openTag}\n${inner}\n</figure>`;

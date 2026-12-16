@@ -1711,7 +1711,12 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
-    const priorNoSlideshowSkillMd = currentSkillMd
+    const priorPreBarLineSkillMd = currentSkillMd
+      .replace(
+        '- **Supported chart types (`data-pharos-chart`):** `waterfall`, `sankey`, `quadrant`, `swimlane`, `plan-bars`, `dumbbell`, `bar`, `line` — every chart compiles with a built-in `Chart / Table / Sources` switcher and auto-links optional `sources: [{ fileId?, label, note? }]` (full JSON reference in `references/VISUAL-REPORT-STYLE-GUIDE.md` §11a–§11b).\n- **Two valid payload forms:** wrap JSON in `<script type="application/json">{...}</script>` (recommended) or place raw JSON directly inside `<figure data-pharos-diagram="...">` / `<figure data-pharos-chart="...">`, alongside an optional `<figcaption>`.\n- **Fail-fast validation, local CLI gate & automatic compilation:** Run `pharos check <report.html> --strict` locally (SQLite-free) to verify HTML safety, declarative diagrams/charts, Swiss quality lint, and Impulse video thresholds before publishing. `publish_document` enforces the same checks fail-fast on save (400 error naming the exact field path and known keys if malformed) and compiles charts/diagrams deterministically at serve time into responsive, `html.dark`-aware, click-to-focus inline `<svg>` with zero overlap and zero linter warnings.',
+        '- **Supported chart types (`data-pharos-chart`):** `waterfall`, `sankey`, `quadrant`, `swimlane`, `plan-bars`, `dumbbell` (full JSON reference in `references/VISUAL-REPORT-STYLE-GUIDE.md` §11a–§11b).\n- **Two valid payload forms:** wrap JSON in `<script type="application/json">{...}</script>` (recommended) or place raw JSON directly inside `<figure data-pharos-diagram="...">` / `<figure data-pharos-chart="...">`, alongside an optional `<figcaption>`.\n- **Fail-fast validation & automatic compilation:** `publish_document` validates every declarative diagram and chart block on save (400 error naming the exact field path and known keys if malformed) and compiles it deterministically at serve time into a responsive, `html.dark`-aware, click-to-focus inline `<svg>` with zero overlap and zero linter warnings.',
+      );
+    const priorNoSlideshowSkillMd = priorPreBarLineSkillMd
       .replace(
         'If the report is long or multi-section (**`>= 700` words**, or **`>= 4` substantive sections and `>= 450` words**, excluding map boards and short interactive fill-in checklists), proactively load the `impulse-pharos-video` skill (see §8) and embed a 45–90s narrated Impulse explainer video near the top (never substitute a declarative `<figure data-pharos-motion>` slideshow — slideshows are disabled and rejected on publish).',
         'If the report is long or multi-section (**`>= 700` words**, or **`>= 4` substantive sections and `>= 450` words**, excluding map boards and short interactive fill-in checklists), proactively load the `impulse-pharos-video` skill (see §8 Tier C) and embed a 45–90s narrated Impulse explainer video near the top (falling back to `<figure data-pharos-motion="walkthrough">` if Impulse is unavailable).',
@@ -1901,7 +1906,24 @@ describe('runSetupCommand', () => {
       join(skillDir, 'references', 'VISUAL-REPORT-STYLE-GUIDE.md'),
       'utf8',
     ).replace(/\r\n/g, '\n');
-    const priorNoSlideshowStyleGuide = currentStyleGuide
+    const priorPreBarLineStyleGuide = currentStyleGuide
+      .replace(
+        'All 8 declarative chart types (every compiled chart automatically includes a built-in `Chart / Table / Sources` switcher derived from the same canonical spec):',
+        'All 6 declarative chart types:',
+      )
+      .replace(
+        "\n| `bar`               | `items: [{ label, value }]` **or** `categories: [...]` + `series: [{ label, values }]`                | `orientation`: `vertical` (default) \\| `horizontal`; `mode`: `grouped` (default) \\| `stacked`; `target: { value, label?, tone? }`; direct value labels at bar ends; `unit` / `prefix` / `suffix`                      | ≤ 24 items, ≤ 16 categories, ≤ 4 series   |\n| `line`              | `xLabels: [...]` (alias `labels`), `series: [{ label, values }]` (`null` creates gaps)                | Direct end-of-line series labels (zero detached legend box); `series.style`: `solid` \\| `dashed`; `area: true` (single-series tint); `yMin` / `yMax`; `target: { value, label?, tone? }`; `unit` / `prefix` / `suffix` | ≤ 36 X points, ≤ 4 series                 |",
+        '',
+      )
+      .replace(
+        'All 8 types accept an optional top-level `title` (rendered above the chart and used as SVG `aria-label`; otherwise `<figcaption>` text is used) and optional `sources: [{ fileId?, label, note? }]` (≤ 12 entries; `fileId` auto-links into `sourceFileIds` and opens in the Pharos file viewer from the `Sources` tab). Clicking or pressing `Enter`/`Space` on any bar, line series, node, flow ribbon, scatter point, swimlane step, schedule bar, or dumbbell row focuses it (and its connected upstream/downstream path); clicking again or pressing `Escape` resets. Declarative charts count as visual elements in Pharos\'s quality linter just like inline `<svg>`.',
+        'All 6 types accept an optional top-level `title` (used as SVG `aria-label`; otherwise `<figcaption>` text is used). Clicking or pressing `Enter`/`Space` on any bar, node, flow ribbon, scatter point, swimlane step, schedule bar, or dumbbell row focuses it (and its connected upstream/downstream path); clicking again or pressing `Escape` resets. Declarative charts count as visual elements in Pharos\'s quality linter just like inline `<svg>`.',
+      )
+      .replace(
+        '## 13. Checks Pharos runs\n\nBefore calling `publish_document`, you can run `pharos check <report.html> --takeaway "..." --strict` locally (SQLite-free; add `--json` for structured output) to execute the exact same validation, declarative compilation, quality lint, and Impulse video-threshold checks.\n\n`publish_document` **rejects** a report that has:',
+        '## 13. Checks Pharos runs\n\n`publish_document` **rejects** a report that has:',
+      );
+    const priorNoSlideshowStyleGuide = priorPreBarLineStyleGuide
       .replace(
         /## 11c\. Impulse narrated explainers & rendered video briefs \(\`\.video-brief\`\)[\s\S]*?(?=### Rendered video brief)/,
         [

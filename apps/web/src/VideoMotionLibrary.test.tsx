@@ -993,4 +993,86 @@ describe('Library video poster thumbnails and declarative motion previews', () =
       delete (window as unknown as Record<string, unknown>).__pharosBridgeReady;
     }
   });
+
+  it('wires Chart / Table / Sources switcher in both standard-bridge and custom-bridge compiled reports', () => {
+    const rawReport = `<!doctype html><html><head><title>Chart Switcher</title></head><body>
+      <main class="page pharos-editorial">
+        <h1>Latency drop</h1>
+        <figure data-pharos-chart="bar">
+          <script type="application/json">{
+            "title": "P95 Latency",
+            "orientation": "horizontal",
+            "suffix": "ms",
+            "items": [
+              { "label": "Before", "value": 240 },
+              { "label": "After", "value": 45, "tone": "accent" }
+            ],
+            "sources": [{ "fileId": "file_latency_csv", "label": "Latency CSV" }]
+          }</script>
+          <figcaption>FIG. 1 · P95 drop</figcaption>
+        </figure>
+      </main>
+    </body></html>`;
+
+    const customBridgeReport = rawReport.replace(
+      '</body>',
+      '<script>window.parent.postMessage({ type: "pharos:height" }, "*"); window.parent.postMessage({ type: "pharos:open-file" }, "*");</script></body>',
+    );
+
+    for (const [label, sourceHtml, scriptRe] of [
+      [
+        'standard bridge',
+        withPharosFrameStyle(normalizeVisualReportHtml(rawReport, 'Chart Switcher')),
+        /<script\b[^>]*data-pharos-bridge="1"[^>]*>([\s\S]*?)<\/script>/i,
+      ],
+      [
+        'custom bridge standalone media runtime',
+        withPharosFrameStyle(normalizeVisualReportHtml(customBridgeReport, 'Chart Switcher')),
+        /<script\b[^>]*data-pharos-media-runtime="1"[^>]*>([\s\S]*?)<\/script>/i,
+      ],
+    ] as const) {
+      const runtimeMatch = scriptRe.exec(sourceHtml);
+      expect(runtimeMatch, `${label} missing runtime script`).toBeTruthy();
+      const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(sourceHtml);
+      const host = document.createElement('div');
+      host.innerHTML = bodyMatch![1]!.replace(/<script\b[\s\S]*?<\/script>/gi, '');
+      document.body.appendChild(host);
+      try {
+        delete (window as unknown as Record<string, unknown>).__pharosBridgeReady;
+        new Function(runtimeMatch![1]!)();
+
+        const chartTab = host.querySelector('[data-ch-tab="chart"]') as HTMLButtonElement;
+        const tableTab = host.querySelector('[data-ch-tab="table"]') as HTMLButtonElement;
+        const sourcesTab = host.querySelector('[data-ch-tab="sources"]') as HTMLButtonElement;
+        const chartPanel = host.querySelector('[data-ch-panel="chart"]') as HTMLElement;
+        const tablePanel = host.querySelector('[data-ch-panel="table"]') as HTMLElement;
+        const sourcesPanel = host.querySelector('[data-ch-panel="sources"]') as HTMLElement;
+
+        expect(chartPanel.hidden, `${label} initial chart`).toBe(false);
+        expect(tablePanel.hidden, `${label} initial table`).toBe(true);
+        expect(sourcesPanel.hidden, `${label} initial sources`).toBe(true);
+
+        tableTab.click();
+        expect(chartPanel.hidden).toBe(true);
+        expect(tablePanel.hidden).toBe(false);
+        expect(tableTab.getAttribute('aria-selected')).toBe('true');
+        expect(tablePanel.textContent).toContain('240ms');
+
+        // Keyboard ArrowRight from Table moves cleanly to Sources
+        tableTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+        expect(sourcesPanel.hidden).toBe(false);
+        expect(tablePanel.hidden).toBe(true);
+        expect(sourcesTab.getAttribute('aria-selected')).toBe('true');
+        expect(sourcesPanel.querySelector('[data-file-id="file_latency_csv"]')).toBeTruthy();
+
+        // Click back to Chart
+        chartTab.click();
+        expect(chartPanel.hidden).toBe(false);
+        expect(sourcesPanel.hidden).toBe(true);
+      } finally {
+        host.remove();
+        delete (window as unknown as Record<string, unknown>).__pharosBridgeReady;
+      }
+    }
+  });
 });

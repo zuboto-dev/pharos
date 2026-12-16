@@ -495,7 +495,7 @@ import { basename } from 'node:path';
 const MAX_STDIN_BYTES = 65536;
 const MAX_TRANSCRIPT_TAIL_BYTES = 1024 * 1024;
 const CHAT_ONLY_OPT_OUT_RE =
-  /(?:\\bchat[-\\s]only\\b|(?<!\\bnot\\s)(?<!\\bdon't\\s)(?<!\\bdo\\snot\\s)(?<!\\bnever\\s)\\b(?:reply|answer|respond|keep(?:\\s+it)?|stay|leave(?:\\s+it)?)\\s+(?:only\\s+)?in\\s+chat\\b|\\bonly\\s+in\\s+chat\\b|\\bdon'?t\\s+publish\\b|\\bdo\\s+not\\s+publish\\b|\\bno\\s+pharos\\b|\\bskip\\s+pharos\\b|\\bwithout\\s+pharos\\b|\\blocal\\s+file\\s+only\\b|\\bjust\\s+tell\\s+me\\b|\\bquick\\s+question\\b|\\byes\\s+or\\s+no\\b)/i;
+  /(?:\\bchat[-\\s]only\\b|(?:\\bstay|\\bkeep(?:\\s+(?:this|it))?|\\brun(?:\\s+(?:in|as))?|\\bin)\\s+read[-\\s]only\\b|\\bread[-\\s]only\\s+(?:mode|pass|session|check|audit|review|inspection|only)\\b|\\bno\\s+(?:file\\s+)?edits?\\b|\\bdo\\s+not\\s+(?:edit|write|modify)\\s+(?:any\\s+)?(?:files?|code|repo|disk|anything)\\b|(?<!\\bnot\\s)(?<!\\bdon't\\s)(?<!\\bdo\\snot\\s)(?<!\\bnever\\s)\\b(?:reply|answer|respond|keep(?:\\s+it)?|stay|leave(?:\\s+it)?)\\s+(?:only\\s+)?in\\s+chat\\b|\\bonly\\s+in\\s+chat\\b|\\bdon'?t\\s+publish\\b|\\bdo\\s+not\\s+publish\\b|\\bno\\s+pharos\\b|\\bskip\\s+pharos\\b|\\bwithout\\s+pharos\\b|\\blocal\\s+file\\s+only\\b|\\bjust\\s+tell\\s+me\\b|\\bquick\\s+question\\b|\\byes\\s+or\\s+no\\b)/i;
 const REPORT_INTENT_RE =
   /\\b(report|audit|review|research|analy[sz](?:e|is)|plan|roadmap|spec|blueprint|scorecard|summar(?:y|ize|ise)|brief|compar(?:e|ison)|evaluat(?:e|ion)|investigat(?:e|ion)|architecture)\\b/i;
 

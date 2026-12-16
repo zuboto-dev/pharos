@@ -126,7 +126,7 @@ export type PharosAuthHook = (
 ) => boolean | Promise<boolean>;
 ```
 
-When `authenticate` is supplied, it overrides built-in `authToken` checks for every route. Returning `false` yields:
+When `authenticate` is supplied, it overrides built-in `authToken` checks for every route except liveness probes (`/api/health`, which always returns redacted HTTP 200 when unauthenticated) and pre-authorized short-lived HMAC-signed grants (`GET /api/files/:id/content?mt=...`, `PUT /api/files/:id/content?ut=...`, and `PUT /api/report-uploads/:uploadId?ut=...`). Returning `false` yields:
 
 - HTTP `401` JSON-RPC error (`-32001`) with `WWW-Authenticate: Bearer realm="Pharos MCP"` on `/mcp`.
 - HTTP `401` JSON `{ "error": "Unauthorized" }` on `/api/*` and plain text `Unauthorized` on UI/report routes with `WWW-Authenticate: Basic realm="Pharos", charset="UTF-8"`.
@@ -145,8 +145,9 @@ When `authenticate` is supplied, it overrides built-in `authToken` checks for ev
 Visual reports served from `/reports/:docId` are isolated with a strict Content Security Policy:
 
 ```text
-default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; frame-ancestors 'self' http://localhost:* http://127.0.0.1:*;
+default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src data:; sandbox allow-scripts; form-action 'none'; frame-ancestors 'self' http://localhost:* http://127.0.0.1:*;
 ```
+*(When serving reports over HTTP, the exact validated server `mediaOrigin` is also added to `img-src` and `media-src` so opaque sandboxed frames can load same-server signed media, posters, and WebVTT tracks without relaxing `sandbox allow-scripts`; the app HTML shell additionally sends `Content-Security-Policy: frame-src 'self'` to block external iframe navigation.)*
 
 When the web UI and report sandbox are served from distinct origins (for example a dedicated report origin for stronger iframe isolation), extend `frame-ancestors` explicitly:
 

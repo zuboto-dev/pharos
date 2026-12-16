@@ -8,6 +8,7 @@ import {
   extractReportReferences,
   hasLiveOnclickOpenFile,
   stripCommentsAndInertHtml,
+  stripJsCommentsAndStrings,
   stripJsCommentsPreservingStrings,
 } from './connections.js';
 import {
@@ -154,6 +155,20 @@ function utf8ByteLength(str: string): number {
   return bytes;
 }
 
+const FORBIDDEN_SCRIPT_NAV_ALWAYS_RE =
+  /(?:\b(?:window|self|globalThis|document)\s*\.\s*location\b|(?<![.\w$])location\s*\.\s*(?:href|assign|replace|reload)\b|\b(?:window|self|globalThis)\s*\.\s*open\s*\()/i;
+const FORBIDDEN_BARE_LOCATION_ASSIGN_RE = /(?<![.\w$])location\s*=(?!=)/i;
+const LOCAL_LOCATION_DECL_RE = /\b(?:const|let|var)\s+location\b/;
+
+function hasForbiddenScriptNavigation(scriptBody: string): boolean {
+  const codeOnly = stripJsCommentsAndStrings(scriptBody);
+  if (FORBIDDEN_SCRIPT_NAV_ALWAYS_RE.test(codeOnly)) return true;
+  if (FORBIDDEN_BARE_LOCATION_ASSIGN_RE.test(codeOnly) && !LOCAL_LOCATION_DECL_RE.test(codeOnly)) {
+    return true;
+  }
+  return false;
+}
+
 export function validateVisualReportHtml(html: string): HtmlValidationResult {
   const errors: string[] = [];
   const trimmed = html.trim();
@@ -186,6 +201,17 @@ export function validateVisualReportHtml(html: string): HtmlValidationResult {
     if (rule.re.test(trimmed)) {
       errors.push(rule.reason);
     }
+  }
+
+  const authorScripts = extractExecutableScriptBodies(
+    trimmed
+      .replace(/<script\b[^>]*data-pharos-bridge="1"[^>]*>[\s\S]*?<\/script>/gi, '')
+      .replace(/<script\b[^>]*data-pharos-media-runtime="1"[^>]*>[\s\S]*?<\/script>/gi, ''),
+  );
+  if (authorScripts.some((body) => hasForbiddenScriptNavigation(body))) {
+    errors.push(
+      'Scripted frame navigation and popup calls (location redirects, window.open) are forbidden in sandboxed reports.',
+    );
   }
 
   if (hasLiveMotionSlideshowMarkup(trimmed)) {

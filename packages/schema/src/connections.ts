@@ -354,7 +354,7 @@ const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
  * nested template literals (`` `...${`...`}...` ``), and JS regex literals (`/.../`, including
  * after control-flow `if (...) /'/` and closed statement blocks `if (ok) {} /'/`).
  */
-export function stripJsCommentsPreservingStrings(code: string): string {
+function stripJsCommentsInternal(code: string, stripStrings: boolean): string {
   const parts: string[] = [];
   const len = code.length;
   let i = 0;
@@ -377,7 +377,7 @@ export function stripJsCommentsPreservingStrings(code: string): string {
       }
       if (c === '$' && p + 1 < len && code[p + 1] === '{') {
         p += 2;
-        parts.push(code.slice(startIdx, p));
+        parts.push(stripStrings ? '${' : code.slice(startIdx, p));
         braceKinds.push('template');
         expectRegex = true;
         prevKind = 'expr-op';
@@ -387,7 +387,7 @@ export function stripJsCommentsPreservingStrings(code: string): string {
       }
       p += 1;
       if (c === '`') {
-        parts.push(code.slice(startIdx, p));
+        parts.push(stripStrings ? '`' : code.slice(startIdx, p));
         expectRegex = false;
         prevKind = 'value';
         pendingControlParen = false;
@@ -395,7 +395,7 @@ export function stripJsCommentsPreservingStrings(code: string): string {
         return;
       }
     }
-    parts.push(code.slice(startIdx, len));
+    parts.push(stripStrings ? '' : code.slice(startIdx, len));
     i = len;
   };
 
@@ -414,7 +414,7 @@ export function stripJsCommentsPreservingStrings(code: string): string {
         i += 1;
         if (c === quote) break;
       }
-      parts.push(code.slice(start, i));
+      parts.push(stripStrings ? `${quote}${quote}` : code.slice(start, i));
       expectRegex = false;
       prevKind = 'value';
       pendingControlParen = false;
@@ -457,7 +457,7 @@ export function stripJsCommentsPreservingStrings(code: string): string {
           if (!inClass && c === '/') break;
           if (c === '\n' || c === '\r') break;
         }
-        parts.push(code.slice(start, i));
+        parts.push(stripStrings ? '//' : code.slice(start, i));
         expectRegex = false;
         prevKind = 'value';
         pendingControlParen = false;
@@ -554,6 +554,14 @@ export function stripJsCommentsPreservingStrings(code: string): string {
     i += 1;
   }
   return parts.join('');
+}
+
+export function stripJsCommentsPreservingStrings(code: string): string {
+  return stripJsCommentsInternal(code, false);
+}
+
+export function stripJsCommentsAndStrings(code: string): string {
+  return stripJsCommentsInternal(code, true);
 }
 
 /**

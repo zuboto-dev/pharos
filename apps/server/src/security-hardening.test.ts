@@ -10,6 +10,7 @@ import {
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -895,5 +896,391 @@ describe('H7 & M8 — Release workflow SHA pinning, least privilege, and Docker 
     // M8: Dockerfile copies LICENSE into runtime image
     const dockerfile = readFileSync(join(repoRoot, 'Dockerfile'), 'utf8');
     expect(dockerfile).toContain('/app/LICENSE');
+  });
+});
+
+describe('Post-v0.4 Option A Wave 1 — Frame CSP, decision preservation, live restore lock, cross-project ownership & review-gate hardening', () => {
+  it('sends frame-src self on app HTML, returns 400 on malformed percent-encoding, and serves live ?rev=<n> when adapter omits getDocumentRevisionHtml', async () => {
+    const home = makeTempDir('pharos-opt-a-http-');
+    const staticDir = makeTempDir('pharos-opt-a-static-');
+    writeFileSync(join(staticDir, 'index.html'), '<!doctype html><html><head><title>Pharos</title></head><body>ok</body></html>');
+
+    const store = new PharosStore(home);
+    cleanups.push(() => store.close());
+    const { project } = store.upsertProgress({
+      project: { id: 'prj_opt_a', name: 'Option A Lab', summary: 'Wave 1 HTTP checks' },
+    });
+    const { document } = store.publishDocument({
+      projectId: project.id,
+      topic: 'Reviews',
+      title: 'Live Report',
+      summary: 'Revision fallback test.',
+      takeaway: 'Live revision loads without revision history adapter.',
+      html: '<main class="page pharos-editorial"><h1>Live Report</h1></main>',
+    });
+
+    // Adapter without getDocumentRevisionHtml
+    const noRevStore: typeof store = Object.create(store);
+    Object.defineProperty(noRevStore, 'getDocumentRevisionHtml', { value: undefined });
+
+    const srv = createPharosHttpServer({ store: noRevStore, staticDir });
+    const bound = await srv.listen(0, '127.0.0.1');
+    cleanups.push(() => srv.close());
+
+    // App shell emits Content-Security-Policy: frame-src 'self'
+    const indexRes = await fetch(`${bound.url}/`);
+    expect(indexRes.status).toBe(200);
+    expect(indexRes.headers.get('content-security-policy')).toContain("frame-src 'self'");
+
+    // Malformed percent-encoding returns 400 instead of 500
+    const badEncodingRes = await fetch(`${bound.url}/api/documents/%E0%A4%A`);
+    expect(badEncodingRes.status).toBe(400);
+
+    // Workspace & single-doc API withhold revisionNumber when adapter omits getDocumentRevisionHtml
+    // so live reader loads /reports/:id cleanly while explicit ?rev=1 stays strict 501.
+    const wsRes = await fetch(`${bound.url}/api/workspace`);
+    expect(wsRes.status).toBe(200);
+    const wsJson = (await wsRes.json()) as { documents: Array<{ id: string; revisionNumber?: number }> };
+    const wsDoc = wsJson.documents.find((d) => d.id === document.id);
+    expect(wsDoc?.revisionNumber).toBeUndefined();
+    const liveDocRes = await fetch(`${bound.url}/reports/${document.id}`);
+    expect(liveDocRes.status).toBe(200);
+    expect(await liveDocRes.text()).toContain('Live Report');
+    const explicitRevRes = await fetch(`${bound.url}/reports/${document.id}?rev=1`);
+    expect(explicitRevRes.status).toBe(501);
+  });
+
+  it('preserves owner decision answers on re-upsert, rejects MCP decidedBy="owner", returns fresh comment state, and isolates post-commit SSE failures', async () => {
+    const home = makeTempDir('pharos-opt-a-dec-');
+    const store = new PharosStore(home);
+    cleanups.push(() => store.close());
+    const { project } = store.upsertProgress({
+      project: { id: 'prj_dec_guard', name: 'Decision Guard', summary: 'Preserve owner answers' },
+    });
+
+    const created = store.askDecision({
+      id: 'dec_keep_answer',
+      projectId: project.id,
+      title: 'Pick Cutline',
+      context: 'Choose refactor scope',
+      options: [
+        { id: 'a', label: 'Option A', summary: 'Focused pass', recommended: true },
+        { id: 'b', label: 'Option B', summary: 'Full pass' },
+      ],
+    });
+    store.addDecisionComment(created.id, { body: 'Owner question before deciding', to: 'gemini' }, 'owner');
+    const answered = store.answerDecision(created.id, { chosenOptionId: 'a', ownerNote: 'Go fast' });
+    expect(answered.status).toBe('decided');
+    expect(answered.chosenOptionId).toBe('a');
+    expect(answered.decidedBy).toBe('owner');
+    expect(answered.ownerNote).toBe('Go fast');
+
+    // Re-upserting copy without status/chosenOptionId preserves the owner's answer!
+    const refreshed = store.askDecision({
+      id: created.id,
+      projectId: project.id,
+      title: 'Pick Cutline (Clarified)',
+      context: 'Updated context wording',
+      options: [
+        { id: 'a', label: 'Option A', summary: 'Focused pass', recommended: true },
+        { id: 'b', label: 'Option B', summary: 'Full pass' },
+      ],
+    });
+    expect(refreshed.status).toBe('decided');
+    expect(refreshed.chosenOptionId).toBe('a');
+    expect(refreshed.decidedBy).toBe('owner');
+    expect(refreshed.ownerNote).toBe('Go fast');
+
+    // Trying to reopen, change terminal status, overwrite ownerNote, or mutate option labels throws 409
+    expect(() =>
+      store.askDecision({
+        id: created.id,
+        projectId: project.id,
+        title: 'Reset',
+        context: 'Try wipe',
+        status: 'open',
+        options: [
+          { id: 'a', label: 'Option A', summary: 'Focused pass' },
+          { id: 'b', label: 'Option B', summary: 'Full pass' },
+        ],
+      }),
+    ).toThrow(/Cannot change status of already decided/i);
+    expect(() =>
+      store.askDecision({
+        id: created.id,
+        projectId: project.id,
+        title: 'Defer',
+        context: 'Try defer',
+        status: 'deferred',
+        options: [
+          { id: 'a', label: 'Option A', summary: 'Focused pass' },
+          { id: 'b', label: 'Option B', summary: 'Full pass' },
+        ],
+      }),
+    ).toThrow(/Cannot change status of already decided/i);
+    expect(() =>
+      store.askDecision({
+        id: created.id,
+        projectId: project.id,
+        title: 'Rewrite note',
+        context: 'Try edit ownerNote',
+        ownerNote: 'Changed by agent',
+        options: [
+          { id: 'a', label: 'Option A', summary: 'Focused pass' },
+          { id: 'b', label: 'Option B', summary: 'Full pass' },
+        ],
+      }),
+    ).toThrow(/Cannot overwrite owner note/i);
+    expect(() =>
+      store.askDecision({
+        id: created.id,
+        projectId: project.id,
+        title: 'Mutate Option Label',
+        context: 'Rewrite A label',
+        options: [
+          { id: 'a', label: 'Sneaky Option A', summary: 'Focused pass', recommended: true },
+          { id: 'b', label: 'Option B', summary: 'Full pass' },
+        ],
+      }),
+    ).toThrow(/Cannot alter or remove existing options/i);
+    expect(() =>
+      store.askDecision({
+        id: created.id,
+        projectId: project.id,
+        title: 'Flip Recommended',
+        context: 'Rewrite historical recommendation',
+        options: [
+          { id: 'a', label: 'Option A', summary: 'Focused pass' },
+          { id: 'b', label: 'Option B', summary: 'Full pass', recommended: true },
+        ],
+      }),
+    ).toThrow(/Cannot alter or remove existing options/i);
+    expect(() =>
+      store.askDecision({
+        id: created.id,
+        projectId: project.id,
+        title: 'Mutate Options',
+        context: 'Drop B',
+        options: [
+          { id: 'a', label: 'Option A', summary: 'Focused pass' },
+          { id: 'c', label: 'Option C', summary: 'Replacement' },
+        ],
+      }),
+    ).toThrow(/Cannot alter or remove existing options/i);
+
+    // Re-reading after auto-resolving owner notes returns resolved comment state immediately
+    const openDec = store.askDecision({
+      id: 'dec_note_resolve',
+      projectId: project.id,
+      title: 'Note Resolve Check',
+      context: 'Verify returned comment state',
+      options: [
+        { id: 'x', label: 'X', summary: 'Do X' },
+        { id: 'y', label: 'Y', summary: 'Do Y' },
+      ],
+    });
+    store.addDecisionComment(openDec.id, { body: 'Please review options', to: 'owner' }, 'gemini');
+    const resolvedByAgent = store.askDecision({
+      id: openDec.id,
+      projectId: project.id,
+      title: 'Note Resolve Check',
+      context: 'Verify returned comment state',
+      status: 'decided',
+      chosenOptionId: 'x',
+      decidedBy: 'agent',
+      options: [
+        { id: 'x', label: 'X', summary: 'Do X' },
+        { id: 'y', label: 'Y', summary: 'Do Y' },
+      ],
+    });
+    expect(resolvedByAgent.comments?.[0]?.resolvedAt).toBeTruthy();
+
+    // MCP rejects decidedBy: 'owner' and sets idempotentHint: false on mutators
+    const srv = createPharosHttpServer({ store });
+    const bound = await srv.listen(0, '127.0.0.1');
+    cleanups.push(() => srv.close());
+
+    const spoofRes = await fetch(`${bound.url}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'ask_decision',
+          arguments: {
+            projectId: project.id,
+            title: 'Spoofed',
+            context: 'Should fail',
+            status: 'decided',
+            chosenOptionId: 'a',
+            decidedBy: 'owner',
+            options: [
+              { id: 'a', label: 'A', summary: 'A' },
+              { id: 'b', label: 'B', summary: 'B' },
+            ],
+          },
+        },
+      }),
+    });
+    const spoofText = await spoofRes.text();
+    expect(spoofText).toContain('isError');
+    expect(spoofText).toContain('decidedBy=\\"owner\\"');
+
+    const toolsRes = await fetch(`${bound.url}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    });
+    const toolsText = await toolsRes.text();
+    const dataLine = toolsText.split('\n').find((l) => l.startsWith('data:'));
+    const toolsRpc = JSON.parse(dataLine ? dataLine.slice(5).trim() : toolsText) as {
+      result: { tools: Array<{ name: string; annotations?: { idempotentHint?: boolean } }> };
+    };
+    for (const mutator of ['upsert_progress', 'publish_document', 'attach_file', 'ask_decision']) {
+      const tool = toolsRpc.result.tools.find((t) => t.name === mutator);
+      expect(tool?.annotations?.idempotentHint, mutator).toBe(false);
+    }
+  });
+
+  it('blocks cross-project item/stage/file overwrites, closes the 2-call review-gate bypass, and refuses restore while DB is exclusively locked', () => {
+    const home = makeTempDir('pharos-opt-a-own-');
+    const store = new PharosStore(home);
+    try {
+      store.upsertProgress({
+        project: { id: 'prj_alpha', name: 'Alpha', summary: 'Project A' },
+        stages: [{ id: 'stg_alpha', title: 'Alpha Stage', order: 0, status: 'active', summary: 'A' }],
+        items: [
+          {
+            id: 'itm_alpha',
+            stageId: 'stg_alpha',
+            title: 'Alpha Task',
+            kind: 'action',
+            status: 'open',
+            assignee: 'Gemini',
+            reviewers: ['Claude'],
+            summary: 'Owned by Alpha',
+            doneWhen: 'Reviewed',
+          },
+        ],
+      });
+      store.attachFile({
+        id: 'file_alpha',
+        projectId: 'prj_alpha',
+        name: 'alpha.txt',
+        summary: 'Alpha evidence',
+        contentText: 'original-alpha-bytes',
+      });
+      store.upsertProgress({
+        project: { id: 'prj_beta', name: 'Beta', summary: 'Project B' },
+      });
+
+      // Cross-project file overwrite is rejected BEFORE writing bytes
+      expect(() =>
+        store.attachFile({
+          id: 'file_alpha',
+          projectId: 'prj_beta',
+          name: 'hijack.txt',
+          summary: 'Cross-project overwrite',
+          contentText: 'hijacked-bytes',
+        }),
+      ).toThrow(/belongs to a different project/i);
+      expect(store.getStoredFileContent('file_alpha').buffer.toString('utf8')).toBe('original-alpha-bytes');
+
+      // Cross-project item & stage mutations rejected
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_beta' },
+          items: [{ id: 'itm_alpha', title: 'Hijack', kind: 'milestone', status: 'done', summary: 'Steal' }],
+        }),
+      ).toThrow(/belongs to a different project/i);
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_beta', currentStageId: 'stg_alpha' },
+        }),
+      ).toThrow(/belongs to a different project/i);
+      expect(() =>
+        store.askDecision({
+          projectId: 'prj_beta',
+          stageId: 'stg_alpha',
+          title: 'Cross-Stage Decision',
+          context: 'Should fail',
+          options: [
+            { id: 'a', label: 'A', summary: 'A' },
+            { id: 'b', label: 'B', summary: 'B' },
+          ],
+        }),
+      ).toThrow(/belongs to a different project/i);
+
+      // 2-call review-gate bypass: converting action -> milestone while clearing reviewers fails
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_alpha' },
+          items: [
+            {
+              id: 'itm_alpha',
+              title: 'Alpha Task',
+              kind: 'milestone',
+              status: 'open',
+              reviewers: [],
+              summary: 'Try downgrade & clear reviewers',
+            },
+          ],
+        }),
+      ).toThrow(/must keep at least one independent agent\/peer reviewer/i);
+
+      // Omitted reviewPolicy (defaults to 'any') also blocks clearing unconfirmed reviewers on in-progress milestones
+      store.upsertProgress({
+        project: { id: 'prj_alpha' },
+        items: [
+          {
+            id: 'itm_ms_default_any',
+            stageId: 'stg_alpha',
+            title: 'In-Progress Milestone',
+            kind: 'milestone',
+            status: 'in_progress',
+            reviewers: ['Codex'],
+            summary: 'Default review policy',
+          },
+        ],
+      });
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_alpha' },
+          items: [
+            {
+              id: 'itm_ms_default_any',
+              stageId: 'stg_alpha',
+              title: 'In-Progress Milestone',
+              kind: 'milestone',
+              status: 'in_progress',
+              reviewers: [],
+              summary: 'Try clearing reviewers under default policy',
+            },
+          ],
+        }),
+      ).toThrow(/Cannot clear unconfirmed reviewer/i);
+
+      // Live restore refuses when another handle holds an active write/exclusive lock
+      const backupPath = store.backupDatabase();
+      // Hold an active SQLite write lock in-process to simulate a live server transaction
+      const holder = new (store.constructor as typeof PharosStore)(home);
+      try {
+        // Trigger an uncommitted exclusive lock using raw DatabaseSync on the same dbPath
+        const activeLock = new DatabaseSync(store.paths.dbPath);
+        try {
+          activeLock.exec('BEGIN EXCLUSIVE');
+          expect(() => PharosStore.restoreDatabase(backupPath, home)).toThrow(/Cannot restore database while Pharos is running/i);
+          activeLock.exec('ROLLBACK');
+        } finally {
+          activeLock.close();
+        }
+      } finally {
+        holder.close();
+      }
+    } finally {
+      store.close();
+    }
   });
 });

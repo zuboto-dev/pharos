@@ -6,6 +6,7 @@ import {
   REPORT_CSP_META,
   buildReportCspHeader,
   normalizeVisualReportHtml,
+  validateVisualReportHtml,
   withPharosFrameStyle,
 } from './html-safety.js';
 
@@ -159,5 +160,27 @@ describe('Report CSP sandbox header (H4) and unbypassable offline CSP meta (M2)'
     expect(refreshedLight).toContain('data-pharos-light-only="1"');
     expect(refreshedLight).toContain('@container (max-width:280px)');
     expect(withPharosFrameStyle(refreshedLight)).toBe(refreshedLight);
+  });
+
+  it('blocks scripted location navigation and window.open in author scripts while allowing prose mentions', () => {
+    const blockedSamples = [
+      '<main><h1>Leak</h1><script>window.location = "https://evil.example";</script></main>',
+      '<main><h1>Leak</h1><script>location.href = "https://evil.example";</script></main>',
+      '<main><h1>Leak</h1><script>location.replace("https://evil.example");</script></main>',
+      '<main><h1>Leak</h1><script>document.location.assign("https://evil.example");</script></main>',
+      '<main><h1>Leak</h1><script>window.open("https://evil.example");</script></main>',
+    ];
+    for (const html of blockedSamples) {
+      const res = validateVisualReportHtml(html);
+      expect(res.ok, html).toBe(false);
+      if (!res.ok) {
+        expect(res.errors.join(' ')).toMatch(/navigation|window\.open/i);
+      }
+    }
+
+    // Prose, comments, string literals, and local variables named location remain valid
+    const proseDoc =
+      '<main><h1>Office location</h1><p>This location sits near downtown; avoid <code>window.location</code>.</p><script>// window.location in comment\nconst msg = "window.location.href = \'https://evil.example\'";\nlet location = "Seoul";\nlocation = "Busan";\nconst x = 1;</script></main>';
+    expect(validateVisualReportHtml(proseDoc)).toEqual({ ok: true });
   });
 });

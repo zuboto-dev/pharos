@@ -176,6 +176,21 @@ function computeFinalizeRequestFingerprint(
     .digest('hex');
 }
 
+function notifyMutationBestEffort(
+  onMutation: MutationNotifier | undefined,
+  reason: string,
+  meta?: { projectId?: string; entityId?: string },
+): void {
+  if (!onMutation) return;
+  try {
+    void Promise.resolve(onMutation(reason, meta)).catch(() => {
+      // Post-commit SSE notification is best-effort and must never reject unhandled.
+    });
+  } catch {
+    // Post-commit SSE notification is best-effort and must never turn a committed write into an error.
+  }
+}
+
 async function runValidatedPublishDocument(
   store: PharosStorePort,
   input: PublishDocumentInput,
@@ -187,15 +202,10 @@ async function runValidatedPublishDocument(
   const res = opts?.precondition
     ? await store.publishDocumentWithPrecondition!(parsed, opts.precondition)
     : await store.publishDocument(parsed);
-  // Isolate post-commit broadcast failures so a committed publication never reports failure.
-  try {
-    onMutation?.('mcp:publish_document', {
-      projectId: res.document.projectId,
-      entityId: res.document.id,
-    });
-  } catch {
-    // Post-commit SSE notification is best-effort
-  }
+  notifyMutationBestEffort(onMutation, 'mcp:publish_document', {
+    projectId: res.document.projectId,
+    entityId: res.document.id,
+  });
   const { html: _html, ...docMeta } = res.document;
   let videoSuggestion: ReturnType<typeof evaluateReportVideoSuggestion> = null;
   try {
@@ -336,7 +346,7 @@ export function createPharosMcpServer(
       description:
         'Keep Pharos progress live proactively as substantive work starts, hits blockers, or finishes — do not wait to be reminded. Create or update a project (including optional 1-level parentProjectId), stages/phases, items (outcomes, dependencies, atomic claim/release, assignee, reviewers list, reviewPolicy "any"|"all", confirmReview/revokeReview, priority, createdBy), addressed comments on tasks (itemId), reports (documentId) or decisions (decisionId), and resolveComments. Tasks with listed reviewers can only move to status="done" after reviewer confirmation satisfies reviewPolicy ("any" by default = at least one listed reviewer confirms; "all" = every listed reviewer confirms); reviewers confirm via confirmReview (never self-approving as assignee or active claimant). Keep comments short and scannable (1–3 sentences, <= 280 chars) and use human-readable titles (never bare internal IDs like doc_… or file_… in visible prose) — for longer details, publish a visual report or attach a file and link it as [Report Title](doc_…), [File Name](file_…), or [label](url). Normal owner comments clear automatically like blue dots when opened; set requiresAck: true only when the owner must explicitly confirm reading a note. Address peer hand-offs to a specific agent via `to` (or inline `@claude`, `@codex`, `@reviewers`, `@assignee`, `@all` tags in `body`) rather than pinging everyone; comments without `to` or `@tags` stay quiet plain notes. Claim a task before working on it; send only the fields you mean to change.',
       inputSchema: UpsertProgressInputSchema,
-      annotations: { idempotentHint: true },
+      annotations: { idempotentHint: false },
     },
     async (args) => {
       try {
@@ -351,7 +361,7 @@ export function createPharosMcpServer(
           );
         }
         const res = await store.upsertProgress(args);
-        onMutation?.('mcp:upsert_progress', { projectId: res.project.id });
+        notifyMutationBestEffort(onMutation, 'mcp:upsert_progress', { projectId: res.project.id });
         return okJson(res);
       } catch (err) {
         return errResult(err);
@@ -368,8 +378,8 @@ export function createPharosMcpServer(
     ? 'Supports two transfer modes: (a) inline `html` for compact reports; (b) staged HTML upload for large reports or merged Impulse walkthroughs (> ~60 KB, up to 1.5 MB) without emitting large JS through MCP or needing PHAROS_AUTH_TOKEN in bash — first assemble report.html locally (e.g. `pharos impulse embed --dir <out> --into template.html --out report.html --audio-file-id <audioId> --poster-file-id <posterId>`), call publish_document with `{ projectId, id?, prepareHtmlUpload: { byteLength, sha256 } }`, HTTP PUT report.html (`Content-Type: text/html; charset=utf-8`) to the returned signed `htmlUploadUrl`, then call publish_document with full metadata and `htmlUploadId` instead of `html`. '
     : 'Pass inline self-contained `html` (staged HTTP uploads are only available on HTTP MCP servers whose storage adapter supports atomic preconditions). ';
   const publishImpulseHint = stagedUploadsEnabled
-    ? 'embed a 45–90s narrated Impulse explainer video near the top using `pharos impulse embed --into` + staged HTML upload (or fall back to <figure data-pharos-motion="walkthrough"> if no local Impulse installation is available)'
-    : 'embed a 45–90s narrated Impulse explainer video near the top (or fall back to <figure data-pharos-motion="walkthrough"> if publishing inline over stdio or no local Impulse installation is available)';
+    ? 'embed a 45–90s narrated Impulse explainer video near the top using `pharos impulse embed --into` + staged HTML upload (never substitute a declarative <figure data-pharos-motion> slideshow — slideshows are disabled and rejected on publish)'
+    : 'embed a 45–90s narrated Impulse explainer video near the top (never substitute a declarative <figure data-pharos-motion> slideshow — slideshows are disabled and rejected on publish)';
 
   // 5. publish_document
   server.registerTool(
@@ -379,7 +389,7 @@ export function createPharosMcpServer(
       description:
         `Proactively publish owner-facing research, audits, plans, scorecards, and milestone recaps here rather than leaving deliverables only in chat or local Markdown. Publishes a self-contained interactive HTML/CSS/SVG editorial visual report under a project topic (or folder; validated for CSP safety; rejects raw Markdown). ${publishTransferNote}First-pass 0-warning checklist: (1) write a reader-first executive brief (conclusions, impact, risks, and trade-offs — never a "What I did" / "Files changed" activity log; apply installed writing skills and WRITING-CRAFT.md, and keep file/commit lists in task outcomes or <details>); (2) wrap in <main class="page pharos-editorial"> and put .kpis or first visual within <=90 words; (3) for long reports (>= 700 words, or >= 4 sections and >= 450 words; excluding map boards and short interactive fill-in checklists), proactively load the impulse-pharos-video skill when installed (or verify \`pharos impulse status\` resolves a local source != "npx") and ${publishImpulseHint}; (4) cite attached sourceFileIds with <button data-file-id="..."> (group 2+ refs inside <div class="refs">); (5) use html.dark tokens only (never [data-theme="dark"] or fixed white diagram fills); (6) use readable claim-based data-section titles and short data-explain (<60 chars) with details in data-tip; (7) never print raw internal Pharos IDs in visible prose/takeaway or repeat KPI ratios in <h1>. Build on Pharos's Swiss Base Kit (.lead, .kpis/.kpi with .val/.lab/.delta, section.sec, .sec-grid, aside.side, .refs/.refs-label, open table with .num, .st/.dot, details, button[data-file-id]); avoid card soup, thick left-stripe boxes, eyebrows above <h1>, spaced capitals, rounded boxes above 4 px, more than 2 accent colours, pill walls, rainbow chart palettes, and step-circle cards. If the response includes revisionNeeded: true, apply every item in fixHints/qualityWarnings and re-call publish_document with the same id (at most 2 revision rounds, then report any remaining notes to the owner). If the response includes videoSuggestion.recommended: true and impulse-pharos-video is available, generate and embed the narrated Impulse walkthrough and re-publish with the same id. Pass requestId to fulfill an open request, or fieldValues to prefill/update data-field inputs; re-publishing with the same id preserves saved field values and comments. To draw a board on the project map, publish with kind "board" (topic "Boards") and put the board in the HTML as <script type="application/pharos-board+json">{"title":"…","nodes":[{"id":"a","ref":"task:<id>"},{"id":"g","label":"Goal","kind":"goal"}],"edges":[{"from":"a","to":"g","label":"…"}]}</script>; ref is task:, decision:, report: or file: plus an id in this project; x/y are optional (laid out by itself); at most 60 nodes; Pharos shows the live state of each ref. Draw only what no map view already shows.`,
       inputSchema: PublishDocumentMcpInputSchema,
-      annotations: { idempotentHint: true },
+      annotations: { idempotentHint: false },
     },
     async (args) => {
       try {
@@ -387,12 +397,6 @@ export function createPharosMcpServer(
 
         // Mode 2: Prepare staged HTML upload (writes nothing to SQLite)
         if (args.prepareHtmlUpload !== undefined) {
-          if (!options?.reportUploads) {
-            throw new PharosStoreError(
-              'Staged HTML uploads (prepareHtmlUpload) require an HTTP MCP server; pass inline html over stdio MCP.',
-              400,
-            );
-          }
           if (
             typeof store.inspectPublishTarget !== 'function' ||
             typeof store.publishDocumentWithPrecondition !== 'function'
@@ -400,6 +404,12 @@ export function createPharosMcpServer(
             throw new PharosStoreError(
               'Staged HTML uploads are not supported by this storage adapter; pass inline html instead.',
               501,
+            );
+          }
+          if (!options?.reportUploads) {
+            throw new PharosStoreError(
+              'Staged HTML uploads (prepareHtmlUpload) require an HTTP MCP server; pass inline html over stdio MCP.',
+              400,
             );
           }
           const target = await store.inspectPublishTarget(args.projectId, normalizedDocId);
@@ -435,12 +445,6 @@ export function createPharosMcpServer(
 
         // Mode 3: Finalize staged HTML upload via authenticated MCP
         if (args.htmlUploadId !== undefined) {
-          if (!options?.reportUploads) {
-            throw new PharosStoreError(
-              'Staged HTML uploads (htmlUploadId) require an HTTP MCP server; pass inline html over stdio MCP.',
-              400,
-            );
-          }
           if (
             typeof store.inspectPublishTarget !== 'function' ||
             typeof store.publishDocumentWithPrecondition !== 'function'
@@ -448,6 +452,12 @@ export function createPharosMcpServer(
             throw new PharosStoreError(
               'Staged HTML uploads are not supported by this storage adapter; pass inline html instead.',
               501,
+            );
+          }
+          if (!options?.reportUploads) {
+            throw new PharosStoreError(
+              'Staged HTML uploads (htmlUploadId) require an HTTP MCP server; pass inline html over stdio MCP.',
+              400,
             );
           }
           const target = await store.inspectPublishTarget(args.projectId);
@@ -559,7 +569,7 @@ export function createPharosMcpServer(
       description:
         'Register a project source file (pdf, spreadsheet, image, video, audio, document, note) under a topic (or folder): map its real location (local path, cloud link, remote host:/path, or web URL via locationType + location) and/or store a frozen proof copy in ~/.pharos-v2/files/ via sourcePath, contentBase64, or contentText. For videos, audio, or large binaries (> 1 MB) on remote/container Pharos hosts, call attach_file for metadata first and stream raw bytes directly via HTTP PUT to the returned uploadUrl (up to 100 MB, zero base64 token bloat; on authenticated HTTP servers uploadUrl carries a 5-minute single-use signed token so no PHAROS_AUTH_TOKEN is required in your shell); stored media streams with HTTP 206 byte ranges and plays inline in Pharos and same-origin <video>/<audio> tags inside reports.',
       inputSchema: AttachFileInputSchema,
-      annotations: { idempotentHint: true },
+      annotations: { idempotentHint: false },
     },
     async (args) => {
       try {
@@ -576,7 +586,10 @@ export function createPharosMcpServer(
           allowSourcePath,
           ...(importRoots !== undefined ? { importRoots } : {}),
         });
-        onMutation?.('mcp:attach_file', { projectId: file.projectId, entityId: file.id });
+        notifyMutationBestEffort(onMutation, 'mcp:attach_file', {
+          projectId: file.projectId,
+          entityId: file.id,
+        });
         const hadInlineUpload =
           Boolean(args.sourcePath) ||
           args.contentBase64 !== undefined ||
@@ -612,12 +625,18 @@ export function createPharosMcpServer(
       description:
         'Call automatically whenever substantive work reaches a trade-off or choice that awaits owner input instead of burying questions in chat. Posts a structured decision card with 2+ options, trade-offs, recommendation, and linked evidence/report/stage so the owner can decide in one click (or record an already-made decision). When documentId is provided, Pharos automatically inherits sourceFileIds (if omitted) and an unambiguous stageId from the linked report and its tasks.',
       inputSchema: AskDecisionInputSchema,
-      annotations: { idempotentHint: true },
+      annotations: { idempotentHint: false },
     },
     async (args) => {
       try {
+        if (args.decidedBy === 'owner') {
+          throw new PharosStoreError(
+            'Agents cannot set decidedBy="owner" over MCP; only the owner can record owner decisions in Pharos.',
+            400,
+          );
+        }
         const decision = await store.askDecision(args);
-        onMutation?.('mcp:ask_decision', {
+        notifyMutationBestEffort(onMutation, 'mcp:ask_decision', {
           projectId: decision.projectId,
           entityId: decision.id,
         });

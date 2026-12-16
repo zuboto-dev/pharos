@@ -859,9 +859,11 @@ export function ReportReaderPage() {
     if (!activeDocId) return;
     const acknowledgeViewed = () => {
       const displayedRev = displayedLiveRevisionRef.current;
-      if (displayedRev !== null) {
-        markDocumentViewed(activeDocId, displayedRev);
-      } else if (!hasExplicitRevisionRef.current) {
+      if (hasExplicitRevisionRef.current) {
+        if (displayedRev !== null) {
+          markDocumentViewed(activeDocId, displayedRev);
+        }
+      } else {
         markDocumentViewed(activeDocId);
       }
     };

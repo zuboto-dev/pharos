@@ -322,6 +322,10 @@ function sendError(res: ServerResponse, err: unknown): void {
     });
     return;
   }
+  if (err instanceof URIError) {
+    sendJson(res, 400, { error: 'Invalid percent-encoding in URL path' });
+    return;
+  }
   const msg = err instanceof Error ? err.message : 'Internal server error';
   sendJson(res, 500, { error: msg });
 }
@@ -469,6 +473,7 @@ async function serveHtmlIndex(
   const { envLabel, version, commitSha } = meta;
   const headers = {
     'Content-Type': 'text/html; charset=utf-8',
+    'Content-Security-Policy': "frame-src 'self'",
     'X-Frame-Options': 'SAMEORIGIN',
     'X-Content-Type-Options': 'nosniff',
     'Cache-Control': 'no-cache',
@@ -1431,7 +1436,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     let verifiedMediaGrantFileId: string | null = null;
     if (fileContentRouteMatch) {
       const rawMt = url.searchParams.get('mt');
-      if (rawMt) {
+      if (rawMt && REPORT_MEDIA_TOKEN_RE.test(rawMt.trim())) {
         try {
           const candidateFid = decodeURIComponent(fileContentRouteMatch[1]!);
           const desc = store.getStoredFileDescriptor
@@ -1972,7 +1977,15 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         slimParam === 'false';
       const slim = !wantFullHtml;
       const rawWs = await store.getWorkspace(slim ? { slim: true } : undefined);
-      const payload = slim ? slimWorkspaceFallback(rawWs) : rawWs;
+      const slimmed = slim ? slimWorkspaceFallback(rawWs) : rawWs;
+      // Withhold revisionNumber when the storage adapter omits getDocumentRevisionHtml so the web
+      // reader loads `/reports/:docId` directly instead of requesting `?rev=<n>` (which returns 501).
+      const payload = store.getDocumentRevisionHtml
+        ? slimmed
+        : {
+            ...slimmed,
+            documents: slimmed.documents.map(({ revisionNumber: _r, lastViewedRevision: _lvr, ...rest }) => rest),
+          };
       await sendJson(res, 200, payload, req);
       return;
     }
@@ -2064,7 +2077,10 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           ...(boardBlock ? { boardJson: boardBlock } : {}),
         };
       }
-      await sendJson(res, 200, { document }, req);
+      const safeDocument = store.getDocumentRevisionHtml
+        ? document
+        : (({ revisionNumber: _r, lastViewedRevision: _lvr, ...rest }) => rest)(document);
+      await sendJson(res, 200, { document: safeDocument }, req);
       return;
     }
 

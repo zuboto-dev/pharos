@@ -20,7 +20,7 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import {
@@ -987,6 +987,18 @@ export class PharosStore implements PharosStorePort {
         // Ignore rollback failure
       }
       throw err;
+    }
+  }
+
+  private assertStageOwnedByProjectInTx(stageId: string, projectId: string): void {
+    const row = this.db.prepare('SELECT project_id FROM stages WHERE id = ?').get(stageId) as
+      | { project_id: string }
+      | undefined;
+    if (!row) {
+      throw new PharosStoreError(`Stage not found: ${stageId}`, 404);
+    }
+    if (row.project_id !== projectId) {
+      throw new PharosStoreError(`Stage "${stageId}" belongs to a different project`, 409);
     }
   }
 
@@ -2813,6 +2825,9 @@ export class PharosStore implements PharosStorePort {
             .run(autoActiveStageId, projectId);
         }
       }
+      if (input.project.currentStageId !== undefined && input.project.currentStageId !== null) {
+        this.assertStageOwnedByProjectInTx(input.project.currentStageId, projectId);
+      }
 
       const upsertedItemIds: string[] = [];
       const findItem = this.db.prepare('SELECT * FROM items WHERE id = ?');
@@ -2909,6 +2924,9 @@ export class PharosStore implements PharosStorePort {
 
           const itemId = item.id ?? makeId('itm');
           const prevItem = item.id ? (findItem.get(item.id) as RawItemRow | undefined) : undefined;
+          if (prevItem && prevItem.project_id !== projectId) {
+            throw new PharosStoreError(`Item "${itemId}" belongs to a different project`, 409);
+          }
           if (item.confirmReview && !prevItem) {
             throw new PharosStoreError(
               `Cannot confirm review while creating task "${item.title}"; review and confirm after the task exists.`,
@@ -2922,6 +2940,9 @@ export class PharosStore implements PharosStorePort {
             );
           }
           const stageId = item.stageId !== undefined ? item.stageId : (prevItem?.stage_id ?? null);
+          if (item.stageId !== undefined && item.stageId !== null) {
+            this.assertStageOwnedByProjectInTx(item.stageId, projectId);
+          }
           const dueDate = item.dueDate !== undefined ? item.dueDate : (prevItem?.due_date ?? null);
           const doneWhen =
             item.doneWhen !== undefined
@@ -2967,7 +2988,7 @@ export class PharosStore implements PharosStorePort {
           }
           if (
             prevItem &&
-            item.kind === 'action' &&
+            (item.kind === 'action' || prevItem.kind === 'action') &&
             sentReviewers !== undefined &&
             !hasPeerReviewer
           ) {
@@ -3059,7 +3080,7 @@ export class PharosStore implements PharosStorePort {
               409,
             );
           }
-          if (prevReviewPolicy === 'all' && !sameReviewerSet) {
+          if (prevReviewers.length > 0 && !sameReviewerSet && prevItem) {
             const nextReviewerSet = new Set(reviewers.map((r) => r.trim().toLowerCase()));
             const confirmedSet = new Set(
               prevConfirmations.map((c) => c.reviewer.trim().toLowerCase()),
@@ -3068,9 +3089,21 @@ export class PharosStore implements PharosStorePort {
               const lower = r.trim().toLowerCase();
               return !nextReviewerSet.has(lower) && !confirmedSet.has(lower);
             });
-            if (removedPending.length > 0) {
+            const effectivePrevReviewPolicy = prevReviewPolicy ?? 'any';
+            if (effectivePrevReviewPolicy === 'all' && removedPending.length > 0) {
               throw new PharosStoreError(
                 `Cannot remove unconfirmed reviewer(s) (${removedPending.join(', ')}) from an "all"-reviewers task "${item.title}" via agent upsert_progress.`,
+                409,
+              );
+            }
+            if (
+              effectivePrevReviewPolicy === 'any' &&
+              prevItem.status === 'in_progress' &&
+              reviewers.length === 0 &&
+              removedPending.length > 0
+            ) {
+              throw new PharosStoreError(
+                `Cannot clear unconfirmed reviewer(s) (${removedPending.join(', ')}) on in-progress task "${item.title}" via agent upsert_progress.`,
                 409,
               );
             }
@@ -4045,14 +4078,22 @@ export class PharosStore implements PharosStorePort {
       );
     }
 
-    // Pre-validate location before writing any file bytes to disk so rejected calls never overwrite stored proof copies
+    // Pre-validate ownership and location before writing any file bytes to disk so rejected calls never overwrite stored proof copies
     const preExisting = input.id
       ? (this.db
-          .prepare('SELECT storage_key, location_type, location FROM files WHERE id = ?')
+          .prepare('SELECT project_id, storage_key, location_type, location FROM files WHERE id = ?')
           .get(input.id) as
-          | { storage_key: string | null; location_type: string | null; location: string | null }
+          | {
+              project_id: string;
+              storage_key: string | null;
+              location_type: string | null;
+              location: string | null;
+            }
           | undefined)
       : undefined;
+    if (preExisting && preExisting.project_id !== project.id) {
+      throw new PharosStoreError(`File "${input.id}" belongs to a different project`, 409);
+    }
     const preHasBytes = Boolean(willWriteBytes || preExisting?.storage_key);
     const inputLocation = input.location !== undefined ? input.location.trim() || null : undefined;
     const preLocation =
@@ -4144,10 +4185,11 @@ export class PharosStore implements PharosStorePort {
       const existing = input.id
         ? (this.db
             .prepare(
-              'SELECT folder, certainty, preview_sections_json, storage_key, location_type, location FROM files WHERE id = ?',
+              'SELECT project_id, folder, certainty, preview_sections_json, storage_key, location_type, location FROM files WHERE id = ?',
             )
             .get(input.id) as
             | {
+                project_id: string;
                 folder: string;
                 certainty: string;
                 preview_sections_json: string;
@@ -4157,6 +4199,9 @@ export class PharosStore implements PharosStorePort {
               }
             | undefined)
         : undefined;
+      if (existing && existing.project_id !== project.id) {
+        throw new PharosStoreError(`File "${input.id}" belongs to a different project`, 409);
+      }
       const folder = input.topic ?? input.folder ?? existing?.folder ?? 'Files';
       const certainty = input.certainty ?? existing?.certainty ?? 'confirmed';
       const previewSectionsJson =
@@ -4262,8 +4307,6 @@ export class PharosStore implements PharosStorePort {
     const decId = input.id ?? makeId('dec');
     const now = nowIso();
     const rec = input.options.find((o) => o.recommended)?.id ?? null;
-    const status = input.status ?? 'open';
-    const decidedBy = status === 'open' ? null : (input.decidedBy ?? 'agent');
 
     if (input.chosenOptionId && !input.options.some((o) => o.id === input.chosenOptionId)) {
       throw new PharosStoreError(`chosenOptionId "${input.chosenOptionId}" is not in options`, 400);
@@ -4273,7 +4316,9 @@ export class PharosStore implements PharosStorePort {
       const existingAny = input.id
         ? (this.db
             .prepare(
-              'SELECT project_id, document_id, stage_id, sources_json, status FROM decisions WHERE id = ?',
+              `SELECT project_id, document_id, stage_id, sources_json, status,
+                      options_json, chosen_option, decided_by, owner_note
+               FROM decisions WHERE id = ?`,
             )
             .get(input.id) as
             | {
@@ -4282,6 +4327,10 @@ export class PharosStore implements PharosStorePort {
                 stage_id: string | null;
                 sources_json: string;
                 status: string;
+                options_json: string;
+                chosen_option: string | null;
+                decided_by: string | null;
+                owner_note: string | null;
               }
             | undefined)
         : undefined;
@@ -4289,6 +4338,78 @@ export class PharosStore implements PharosStorePort {
         throw new PharosStoreError(`Decision "${input.id}" belongs to a different project`, 409);
       }
       const existing = existingAny;
+
+      // Preserve owner/recorded answers when updating an already-resolved decision card.
+      let status: Decision['status'];
+      let chosenOption: string | null;
+      let decidedBy: string | null;
+      let ownerNote: string | null;
+      if (existing && existing.status !== 'open') {
+        if (input.status !== undefined && input.status !== existing.status) {
+          throw new PharosStoreError(
+            `Cannot change status of already ${existing.status} decision "${decId}" to "${input.status}" via ask_decision; only the owner can update a resolved decision in Pharos.`,
+            409,
+          );
+        }
+        if (
+          input.chosenOptionId !== undefined &&
+          input.chosenOptionId !== existing.chosen_option
+        ) {
+          throw new PharosStoreError(
+            `Cannot overwrite chosen option on resolved decision "${decId}" via ask_decision.`,
+            409,
+          );
+        }
+        if (
+          input.decidedBy !== undefined &&
+          input.decidedBy !== existing.decided_by
+        ) {
+          throw new PharosStoreError(
+            `Cannot change decidedBy on resolved decision "${decId}" via ask_decision.`,
+            409,
+          );
+        }
+        if (
+          input.ownerNote !== undefined &&
+          input.ownerNote !== (existing.owner_note ?? undefined)
+        ) {
+          throw new PharosStoreError(
+            `Cannot overwrite owner note on resolved decision "${decId}" via ask_decision.`,
+            409,
+          );
+        }
+        const prevOptions = safeJsonParse<
+          Array<{ id?: string; label?: string; summary?: string; tradeoff?: string; recommended?: boolean }>
+        >(existing.options_json, []);
+        const optionsAltered =
+          prevOptions.length !== input.options.length ||
+          prevOptions.some((prevOpt, idx) => {
+            const nextOpt = input.options[idx];
+            if (!nextOpt || typeof prevOpt.id !== 'string') return true;
+            return (
+              nextOpt.id !== prevOpt.id ||
+              nextOpt.label !== prevOpt.label ||
+              nextOpt.summary !== prevOpt.summary ||
+              (nextOpt.tradeoff ?? null) !== (prevOpt.tradeoff ?? null) ||
+              Boolean(nextOpt.recommended) !== Boolean(prevOpt.recommended)
+            );
+          });
+        if (optionsAltered) {
+          throw new PharosStoreError(
+            `Cannot alter or remove existing options on resolved decision "${decId}" via ask_decision; create a new decision card instead.`,
+            409,
+          );
+        }
+        status = existing.status as Decision['status'];
+        chosenOption = existing.chosen_option;
+        decidedBy = existing.decided_by;
+        ownerNote = existing.owner_note;
+      } else {
+        status = input.status ?? 'open';
+        chosenOption = input.chosenOptionId ?? null;
+        decidedBy = status === 'open' ? null : (input.decidedBy ?? 'agent');
+        ownerNote = input.ownerNote ?? null;
+      }
 
       const resolvedDocId =
         input.documentId !== undefined ? input.documentId : (existing?.document_id ?? null);
@@ -4320,6 +4441,9 @@ export class PharosStore implements PharosStorePort {
 
       let resolvedStageId: string | null =
         input.stageId !== undefined ? input.stageId : (existing?.stage_id ?? null);
+      if (input.stageId !== undefined && input.stageId !== null) {
+        this.assertStageOwnedByProjectInTx(input.stageId, project.id);
+      }
       if (input.stageId === undefined && !resolvedStageId && linkedDoc) {
         const linkedItems = this.db
           .prepare(
@@ -4366,9 +4490,9 @@ export class PharosStore implements PharosStorePort {
           JSON.stringify(input.options),
           rec,
           status,
-          input.chosenOptionId ?? null,
+          chosenOption,
           decidedBy,
-          input.ownerNote ?? null,
+          ownerNote,
           JSON.stringify(resolvedSources),
           input.dueDate ?? null,
           now,
@@ -4376,12 +4500,16 @@ export class PharosStore implements PharosStorePort {
 
       this.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(now, project.id);
 
-      const saved = this.db
+      let saved = this.db
         .prepare('SELECT * FROM decisions WHERE id = ?')
         .get(decId) as unknown as RawDecisionRow;
       // An agent recording the answer to a decision that was waiting: same rule as the owner's
       if (existing?.status === 'open' && status !== 'open') {
         this.resolveOwnerNotesForDecisionInTx(saved, now);
+        // Re-read after auto-resolving owner notes so the returned decision matches persisted state.
+        saved = this.db
+          .prepare('SELECT * FROM decisions WHERE id = ?')
+          .get(decId) as unknown as RawDecisionRow;
       }
       return this.mapDecision(saved);
     });
@@ -6809,20 +6937,110 @@ export class PharosStore implements PharosStorePort {
     ensurePharosDirs(paths);
 
     let safetyBackupPath: string | null = null;
-    if (existsSync(paths.dbPath)) {
-      const existing = new PharosStore(homeOverride);
+    const tmpRestorePath = `${paths.dbPath}.restore-${randomBytes(6).toString('hex')}.tmp`;
+    const resolvedBackupSource = (() => {
       try {
-        if (existing.countProjects() > 0) {
-          safetyBackupPath = existing.backupDatabase(14);
+        return realpathSync(backupPath);
+      } catch {
+        return resolve(backupPath);
+      }
+    })();
+    let lockDb: DatabaseSync | null = null;
+    try {
+      // Stage the backup copy before taking locks or pruning old backups so retention cleanup
+      // can never delete the source file being restored.
+      copyFileSync(backupPath, tmpRestorePath);
+
+      if (existsSync(paths.dbPath)) {
+        // Acquire and hold an EXCLUSIVE SQLite lock across the safety backup AND atomic file swap
+        // (on POSIX; Windows releases right before rename because SQLite on Windows omits delete sharing).
+        lockDb = new DatabaseSync(paths.dbPath);
+        try {
+          lockDb.exec('PRAGMA busy_timeout = 0');
+          lockDb.exec('PRAGMA locking_mode = EXCLUSIVE');
+          lockDb.exec('BEGIN EXCLUSIVE');
+          lockDb.exec('COMMIT');
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/locked|busy/i.test(msg)) {
+            throw new PharosStoreError(
+              'Cannot restore database while Pharos is running (database is locked). Stop the active Pharos server first and retry.',
+              409,
+            );
+          }
+          throw err;
         }
-      } finally {
-        existing.close();
+
+        const hasProjectsTable = lockDb
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='projects'")
+          .get() as { name?: string } | undefined;
+        const projectCount = hasProjectsTable?.name
+          ? ((lockDb.prepare('SELECT COUNT(*) AS count FROM projects').get() as { count: number } | undefined)
+              ?.count ?? 0)
+          : 0;
+        if (projectCount > 0) {
+          mkdirSync(paths.backupsDir, { recursive: true, mode: 0o700 });
+          const stamp = new Date()
+            .toISOString()
+            .replace(/[-:]/g, '')
+            .replace('T', '-')
+            .replace(/\..+$/, '');
+          const suffix = randomBytes(2).toString('hex');
+          const dest = join(paths.backupsDir, `pharos-${stamp}-${suffix}.db`);
+          const escaped = dest.replace(/'/g, "''");
+          lockDb.exec(`VACUUM INTO '${escaped}'`);
+          safetyBackupPath = dest;
+
+          const existingBackups = readdirSync(paths.backupsDir)
+            .filter((f) => f.startsWith('pharos-') && f.endsWith('.db'))
+            .map((f) => join(paths.backupsDir, f))
+            .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs || b.localeCompare(a));
+          for (const old of existingBackups.slice(14)) {
+            const resolvedOld = (() => {
+              try {
+                return realpathSync(old);
+              } catch {
+                return resolve(old);
+              }
+            })();
+            if (resolvedOld === resolvedBackupSource) continue;
+            try {
+              rmSync(old, { force: true });
+            } catch {
+              // Ignore cleanup errors
+            }
+          }
+        }
+
+        // Switch the old inode out of WAL mode before swapping so closing lockDb never unlinks
+        // a newly-created -wal/-shm sidecar on the restored database.
+        lockDb.exec('PRAGMA journal_mode = DELETE');
+
+        if (process.platform === 'win32') {
+          lockDb.close();
+          lockDb = null;
+        }
+      }
+
+      rmSync(`${paths.dbPath}-wal`, { force: true });
+      rmSync(`${paths.dbPath}-shm`, { force: true });
+      renameSync(tmpRestorePath, paths.dbPath);
+    } catch (err) {
+      try {
+        rmSync(tmpRestorePath, { force: true });
+      } catch {
+        // Ignore temp cleanup errors
+      }
+      throw err;
+    } finally {
+      if (lockDb) {
+        try {
+          lockDb.close();
+        } catch {
+          // Ignore close error
+        }
       }
     }
-
-    rmSync(`${paths.dbPath}-wal`, { force: true });
-    rmSync(`${paths.dbPath}-shm`, { force: true });
-    copyFileSync(backupPath, paths.dbPath);
 
     return { restoredFrom: backupPath, safetyBackupPath };
   }

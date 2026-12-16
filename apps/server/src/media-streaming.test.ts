@@ -589,16 +589,28 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
     expect(second.qualityWarnings).toEqual([]);
     expect(second.videoSuggestion).toBeUndefined();
 
-    // 3. Long checklist report does NOT suggest a video — even when republished without repeating `kind`
+    // 3. Compact interactive fill-in checklist (< 700 words with data-field controls) does NOT suggest
+    // a video — even when republished without repeating `kind` — while a long narrative/gate checklist DOES.
+    const compactInteractiveChecklistHtml = `<!doctype html><html lang="en"><body><main class="page pharos-editorial">
+      <h1>Release Checklist</h1>
+      <p class="lead">Check each launch verification item before opening traffic.</p>
+      <div class="kpis"><div class="kpi"><div class="val">4</div><div class="lab">Gates</div></div></div>
+      ${[1, 2, 3, 4]
+        .map(
+          (n) =>
+            `<section class="sec" data-section="Gate ${n}"><h2>Gate ${n}</h2><label><input type="checkbox" data-field="gate_${n}" /> ${Array.from({ length: 120 }, (_, i) => `check${n}_${i}`).join(' ')}</label></section>`,
+        )
+        .join('\n')}
+    </main></body></html>`;
     const checklist = await callPublish(4, {
       projectId: 'prj_long',
       id: 'doc_long_checklist',
       title: 'Release Checklist',
       topic: 'Reliability',
       kind: 'checklist',
-      summary: 'Detailed operational launch checklist.',
+      summary: 'Interactive operational launch checklist.',
       takeaway: 'Complete every pre-launch verification box before opening traffic.',
-      html: longHtml,
+      html: compactInteractiveChecklistHtml,
     });
     expect(checklist.videoSuggestion).toBeUndefined();
 
@@ -609,9 +621,21 @@ describe('Video & audio binary upload + HTTP 206 byte-range streaming', () => {
       topic: 'Reliability',
       summary: 'Updated launch checklist without repeating kind.',
       takeaway: 'Complete every pre-launch verification box before opening traffic.',
-      html: longHtml,
+      html: compactInteractiveChecklistHtml,
     });
     expect(checklistRepublishedWithoutKind.videoSuggestion).toBeUndefined();
+
+    const narrativeGateChecklist = await callPublish(51, {
+      projectId: 'prj_long',
+      id: 'doc_narrative_gate_checklist',
+      title: 'Pre-Launch Gate Brief',
+      topic: 'Reliability',
+      kind: 'checklist',
+      summary: 'Long narrative gate checklist with no fill-in fields.',
+      takeaway: 'Four sequential readiness gates govern production launch.',
+      html: longHtml,
+    });
+    expect(narrativeGateChecklist.videoSuggestion?.recommended).toBe(true);
 
     // 4. Republishing with a declarative Motion Brief fallback also clears videoSuggestion cleanly
     const withMotionFallback = longHtml.replace(

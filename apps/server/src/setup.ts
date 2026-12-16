@@ -95,6 +95,7 @@ const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> =
     '88216c4341c6df3c292dba3b9a7826e8042959759df04c8066a7bed70fb8090c',
     'f79cb234ac9c6967994fd14a657c6633b02ab04513737082b7c03824ceb2fe74',
     'ea04cd911e6d91008e69be29c9faa91e17060f5a3dd086b68c4af5637c37f9ee',
+    'b4b4b8eb27f9e44213947aa78be8f16d5ff436e0f34620baa8bd61f07b40c611',
   ],
   'examples/01-capital-readiness-report.html': [
     'f8592e110f9cd03d83297d53c84d26202f1dc813a2a8ef59c279ee74c902daa1',
@@ -126,9 +127,11 @@ const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> =
     'c9d1707dcc39df50ab60305df792269639fdf95e2e7122c37872334e1e3c2ac2',
     '851fc577d0dfe3d70e65cdb0c920b18e6526d778e4806ee2c8491bc003cf6069',
     '2d7c7a6512f26063ca089006a295b62ab59db6a564e7fa50b6523d06d8669387',
+    'a979dedc63910cba38d6c288a4e61ae6013d4fa0f53ae3787aaa808183f9bfa9',
   ],
   'references/WRITING-CRAFT.md': [
     '351a0c7f97728b70a3bbb871d7ca2b0a4a777aa92769f2c6a761c990442c8e48',
+    '795f2ee92facabe4b6e2a6bd2aa394703103ac77d7e159c57dbc418e7213fa2f',
   ],
 };
 const PHAROS_BACKUP_FILENAME_RE = /\.pre-pharos(?:-[A-Za-z0-9_-]+)?\.bak$/;

@@ -1288,7 +1288,7 @@ export function evaluateReportVideoSuggestion(
   html: string,
   meta?: { kind?: string; stagedHtmlUploadSupported?: boolean },
 ): ReportVideoSuggestion | null {
-  if (meta?.kind === 'checklist' || meta?.kind === 'board') return null;
+  if (meta?.kind === 'board') return null;
 
   const liveHtml = stripCommentsAndInertHtml(html);
   if (htmlHasBoardBlock(liveHtml)) return null;
@@ -1305,6 +1305,7 @@ export function evaluateReportVideoSuggestion(
   const wrapPrefixes = new Set<string>();
   const stagePrefixes = new Set<string>();
   let hasVideoOrMotion = false;
+  let hasInteractiveDataFields = false;
 
   for (const t of visibleTags) {
     if (t.isClosing) continue;
@@ -1315,6 +1316,9 @@ export function evaluateReportVideoSuggestion(
     const attrs = parseHtmlOpenTagAttrs(t.raw);
     for (const attr of attrs) {
       const val = (attr.value ?? '').trim();
+      if (attr.name === 'data-field' && val) {
+        hasInteractiveDataFields = true;
+      }
       if (attr.name === 'data-pharos-impulse') {
         hasVideoOrMotion = true;
         break;
@@ -1355,6 +1359,15 @@ export function evaluateReportVideoSuggestion(
   if (hasVideoOrMotion) return null;
 
   const wordCount = countVisibleHtmlWords(visibleBody);
+  // Keep compact interactive fill-in checklists (< 700 words with data-field controls) calm,
+  // while still prompting Impulse walkthroughs on long narrative/gate checklists.
+  if (
+    meta?.kind === 'checklist' &&
+    hasInteractiveDataFields &&
+    wordCount < LONG_REPORT_VIDEO_WORD_THRESHOLD
+  ) {
+    return null;
+  }
   const sectionCount = extractReportSectionTitles(visibleBody).length;
 
   const meetsWordThreshold = wordCount >= LONG_REPORT_VIDEO_WORD_THRESHOLD;

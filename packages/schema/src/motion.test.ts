@@ -463,8 +463,33 @@ describe('Declarative Motion Brief kit (data-pharos-motion)', () => {
     expect(wordSuggest?.skill).toBe('impulse-pharos-video');
     expect(wordSuggest?.wordCount).toBeGreaterThanOrEqual(700);
 
-    // Checklists and map boards (by kind or embedded board script) -> null even when long
-    expect(evaluateReportVideoSuggestion(longTwoSection, { kind: 'checklist' })).toBeNull();
+    // Compact interactive fill-in checklists (< 700 words with data-field controls) stay excluded,
+    // while long narrative/gate checklists (no data-field inputs or >= 700 words) recommend Impulse!
+    const interactiveFillChecklist = wrapDoc(
+      [1, 2, 3, 4]
+        .map(
+          (i) =>
+            `<section class="sec" data-section="Gate ${i}"><label><input type="checkbox" data-field="gate_${i}" /> ${words(125)}</label></section>`,
+        )
+        .join(''),
+    );
+    expect(evaluateReportVideoSuggestion(interactiveFillChecklist, { kind: 'checklist' })).toBeNull();
+    expect(
+      evaluateReportVideoSuggestion(multiSectionLong, { kind: 'checklist' })?.recommended,
+    ).toBe(true);
+    expect(
+      evaluateReportVideoSuggestion(longTwoSection, { kind: 'checklist' })?.recommended,
+    ).toBe(true);
+    expect(
+      evaluateReportVideoSuggestion(
+        wrapDoc(
+          `<section class="sec" data-section="Gate"><input type="checkbox" data-field="g1" /><p>${words(720)}</p></section>`,
+        ),
+        { kind: 'checklist' },
+      )?.recommended,
+    ).toBe(true);
+
+    // Map boards (by kind or embedded board script) -> null even when long
     expect(evaluateReportVideoSuggestion(longTwoSection, { kind: 'board' })).toBeNull();
     expect(
       evaluateReportVideoSuggestion(

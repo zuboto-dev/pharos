@@ -1701,7 +1701,23 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
-    const priorStagedHtmlSkillMd = currentSkillMd.replace(
+    const priorChecklistRuleSkillMd = currentSkillMd
+      .replace(
+        'excluding map boards and short interactive fill-in checklists), proactively load the `impulse-pharos-video` skill (see §8 Tier C)',
+        'excluding checklists and map boards), proactively load the `impulse-pharos-video` skill (see §8 Tier C)',
+      )
+      .replace(
+        '; excluding map boards and short interactive fill-in checklists), **or** whenever the owner asks for a video walkthrough',
+        '; excluding checklists and map boards), **or** whenever the owner asks for a video walkthrough',
+      )
+      .replace(
+        '; excluding map boards and short interactive fill-in checklists), embed a narrated `impulse-pharos-video` walkthrough near the top',
+        '; excluding checklists and boards), embed a narrated `impulse-pharos-video` walkthrough near the top',
+      );
+    expect(createHash('sha256').update(priorChecklistRuleSkillMd, 'utf8').digest('hex')).toBe(
+      'b4b4b8eb27f9e44213947aa78be8f16d5ff436e0f34620baa8bd61f07b40c611',
+    );
+    const priorStagedHtmlSkillMd = priorChecklistRuleSkillMd.replace(
       '   - Register and upload `narration.mp3` (plus a crisp 16:9 poster frame and any `media-spotlight` images) via `attach_file` + `HTTP PUT` directly to each returned `uploadUrl` (no shell token required on authenticated HTTP hosts). When **embedding into an existing multi-section report**, write your clean report template locally (e.g. `report.template.html`), run `pharos impulse embed --dir <out> --into report.template.html --out report.html --poster-file-id <posterId> --audio-file-id <audioId> --asset-file-id hero_ui=<imgId>` (merges `css`, `sectionHtml`, and `script` deterministically, validates locally, and prints only compact `{ outPath, byteLength, sha256 }` so you never pull the ~250 KB player bundle into chat), then on HTTP MCP servers publish via **staged HTML upload** instead of inline `html` or falling back to a rendered MP4: (a) call `publish_document` with `{ projectId, id?, prepareHtmlUpload: { byteLength, sha256 } }`, (b) run `curl --fail-with-body -sS -X PUT -H "Content-Type: text/html; charset=utf-8" --data-binary @report.html "<htmlUploadUrl>"`, and (c) finalize with `publish_document` passing full report metadata and `htmlUploadId` instead of `html` (over stdio MCP, pass inline `html` directly or use `<figure data-pharos-motion="walkthrough">`). (Pass `--title "..."` only when generating a standalone video-only brief.) Pharos automatically auto-links embedded narration/assets into `sourceFileIds`, authenticates `/api/files/<id>/content` inside sandboxed reports, skins the player in its fixed `42px` icon-first Swiss rail + floating Settings & Speed dropdown, tracks `data-pharos-impulse-hash` in revision diffs, and shows the poster thumbnail + `Video` badge in Library.',
       '   - Register and upload `narration.mp3` (plus a crisp 16:9 poster frame and any `media-spotlight` images) via `attach_file` + `HTTP PUT` directly to each returned `uploadUrl` (no shell token required on authenticated HTTP hosts). When **embedding into an existing multi-section report**, run `pharos impulse embed --dir <out> --poster-file-id <posterId> --audio-file-id <audioId> --asset-file-id hero_ui=<imgId>` **without `--title`** (returns fragment JSON `{ css, sectionHtml, script }`), merge `css` into your report\'s `<style>`, place `sectionHtml` right below `.kpis`, and append `script` before `</body>` so all existing report sections stay intact (only pass `--title "..."` when generating a standalone video-only brief). Pharos automatically auto-links embedded narration/assets into `sourceFileIds`, authenticates `/api/files/<id>/content` inside sandboxed reports, skins the player in its fixed `42px` icon-first Swiss rail + floating Settings & Speed dropdown, and shows the poster thumbnail + `Video` badge in Library.',
     );
@@ -1807,7 +1823,14 @@ describe('runSetupCommand', () => {
       join(skillDir, 'references', 'VISUAL-REPORT-STYLE-GUIDE.md'),
       'utf8',
     ).replace(/\r\n/g, '\n');
-    const priorStagedHtmlStyleGuide = currentStyleGuide.replace(
+    const priorChecklistRuleStyleGuide = currentStyleGuide.replace(
+      '(excluding `board` kinds and short interactive `data-field` checklists under 700 words), check whether `impulse-pharos-video` is installed',
+      '(excluding `checklist` and `board` kinds), check whether `impulse-pharos-video` is installed',
+    );
+    expect(createHash('sha256').update(priorChecklistRuleStyleGuide, 'utf8').digest('hex')).toBe(
+      'a979dedc63910cba38d6c288a4e61ae6013d4fa0f53ae3787aaa808183f9bfa9',
+    );
+    const priorStagedHtmlStyleGuide = priorChecklistRuleStyleGuide.replace(
       '- Upload `narration.mp3` (and a crisp 16:9 poster plus any `media-spotlight` images) via `attach_file` + `HTTP PUT` directly to each returned `uploadUrl` (signed on authenticated hosts — no shell token required). When **embedding inside an existing multi-section report**, write your report HTML template to disk (optionally placing `<!-- pharos:impulse-styles -->`, `<!-- pharos:impulse walkthrough -->`, and `<!-- pharos:impulse-scripts -->` markers, or letting Pharos insert cleanly below `.kpis`), run `pharos impulse embed --dir ./dist/video --into ./report.template.html --out ./report.html --audio-file-id <audioId> --poster-file-id <posterId> --asset-file-id hero_ui=<imgId>` (prints only compact `{ outPath, byteLength, sha256, impulseHash, valid: true }` without dumping ~250 KB of JS into context), and on HTTP MCP servers publish via **staged HTML upload**: call `publish_document` with `{ projectId, id?, prepareHtmlUpload: { byteLength, sha256 } }`, stream `./report.html` via `HTTP PUT` (`Content-Type: text/html; charset=utf-8`) to `htmlUploadUrl`, and finalize with `publish_document` using `htmlUploadId` instead of inline `html` (over stdio MCP, pass inline `html` directly). Pass `--title "..."` only when generating a standalone video-only report.\n- Pharos auto-links `DATA.audioSrc`, `DATA.assets`, and `data-pharos-poster` into `sourceFileIds`, signs all same-project media URLs inside the opaque report sandbox, tracks `data-pharos-impulse-hash` in structural revision diffs, passes `lintVisualReportHtml` with `0` warnings, and renders the poster + `Video` badge in Library.',
       '- Upload `narration.mp3` (and a crisp 16:9 poster plus any `media-spotlight` images) via `attach_file` + `HTTP PUT` directly to each returned `uploadUrl` (signed on authenticated hosts — no shell token required). When **embedding inside an existing multi-section report**, run `pharos impulse embed --dir ./dist/video --audio-file-id <audioId> --poster-file-id <posterId> --asset-file-id hero_ui=<imgId>` **without `--title`** (returns fragment JSON `{ css, sectionHtml, script }`), merge `css` into `<style>`, place `sectionHtml` right below `.kpis`, and place `script` before `</body>` while keeping all existing report sections intact. Pass `--title "..."` only when generating a standalone video-only report.\n- Pharos auto-links `DATA.audioSrc`, `DATA.assets`, and `data-pharos-poster` into `sourceFileIds`, signs all same-project media URLs inside the opaque report sandbox, passes `lintVisualReportHtml` with `0` warnings, and renders the poster + `Video` badge in Library.',
     );
@@ -1848,7 +1871,14 @@ describe('runSetupCommand', () => {
       join(skillDir, 'references', 'WRITING-CRAFT.md'),
       'utf8',
     ).replace(/\r\n/g, '\n');
-    const priorWritingCraft = currentWritingCraft
+    const priorChecklistRuleWritingCraft = currentWritingCraft.replace(
+      '(excluding map boards and short interactive fill-in checklists), proactively load the `impulse-pharos-video` skill',
+      '(excluding checklists and map boards), proactively load the `impulse-pharos-video` skill',
+    );
+    expect(createHash('sha256').update(priorChecklistRuleWritingCraft, 'utf8').digest('hex')).toBe(
+      '795f2ee92facabe4b6e2a6bd2aa394703103ac77d7e159c57dbc418e7213fa2f',
+    );
+    const priorWritingCraft = priorChecklistRuleWritingCraft
       .replace(
         '\n6. **Narrated Impulse walkthrough on long briefs (`>= 700` words, or `>= 4` sections and `>= 450` words):** When a report grows long enough that skimming takes more than 2 minutes (excluding checklists and map boards), proactively load the `impulse-pharos-video` skill and embed a 45–90s narrated Impulse explainer video right beneath the KPI strip so the owner can grasp the whole argument in one minute before diving into sections (fall back to `<figure data-pharos-motion="walkthrough">` if Impulse is unavailable).',
         '',

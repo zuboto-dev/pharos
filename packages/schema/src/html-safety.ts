@@ -1286,7 +1286,7 @@ function countVisibleHtmlWords(html: string): number {
  */
 export function evaluateReportVideoSuggestion(
   html: string,
-  meta?: { kind?: string },
+  meta?: { kind?: string; stagedHtmlUploadSupported?: boolean },
 ): ReportVideoSuggestion | null {
   if (meta?.kind === 'checklist' || meta?.kind === 'board') return null;
 
@@ -1366,14 +1366,17 @@ export function evaluateReportVideoSuggestion(
   const scopeLabel =
     sectionCount > 0 ? `${wordCount} words across ${sectionCount} sections` : `${wordCount} words`;
 
+  const guidance = meta?.stagedHtmlUploadSupported
+    ? 'If the impulse-pharos-video skill is installed or `pharos impulse status` resolves a local installation (source != "npx"), generate a concise narrated Impulse walkthrough grounded in this report\'s verified findings, register narration.mp3 and a 16:9 poster via attach_file and HTTP PUT their bytes directly to each returned uploadUrl (signed on authenticated hosts), merge the player locally into your report file with `pharos impulse embed --dir <out> --into report.template.html --out report.html --audio-file-id <audioId> --poster-file-id <posterId>` (prints compact { outPath, byteLength, sha256 } without dumping the 250 KB bundle into chat), then publish the assembled file via staged HTML upload: call publish_document with { projectId, id, prepareHtmlUpload: { byteLength, sha256 } }, HTTP PUT report.html to the returned htmlUploadUrl, and finalize with publish_document using htmlUploadId instead of inline html. If no local Impulse installation is available, embed a declarative <figure data-pharos-motion="walkthrough"> kinetic brief instead.'
+    : 'If the impulse-pharos-video skill is installed or `pharos impulse status` resolves a local installation (source != "npx"), generate a concise narrated Impulse walkthrough grounded in this report\'s verified findings, attach narration.mp3 and a 16:9 poster via attach_file, merge the player locally with `pharos impulse embed --dir <out> --into report.template.html --out report.html --audio-file-id <audioId> --poster-file-id <posterId>`, and re-call publish_document with the same id (or embed a declarative <figure data-pharos-motion="walkthrough"> kinetic brief when publishing inline over stdio or when no local Impulse installation is available).';
+
   return {
     recommended: true,
     skill: 'impulse-pharos-video',
     wordCount,
     sectionCount,
     reason: `This report is long enough (${scopeLabel}) that a 45–90s narrated walkthrough video will help the owner grasp the conclusions immediately.`,
-    guidance:
-      'If the impulse-pharos-video skill is installed or `pharos impulse status` resolves a local installation (source != "npx"), generate a concise narrated Impulse walkthrough grounded in this report\'s verified findings, register narration.mp3 and a 16:9 poster via attach_file and HTTP PUT their bytes directly to the returned uploadUrl (signed on authenticated hosts), run `pharos impulse embed --dir <out> --audio-file-id <audioId> --poster-file-id <posterId>` (without --title to get fragment css/sectionHtml/script), merge it near the top of your existing report, and re-call publish_document with the same id. If no local Impulse installation is available, embed a declarative <figure data-pharos-motion="walkthrough"> kinetic brief instead.',
+    guidance,
   };
 }
 

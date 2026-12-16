@@ -234,6 +234,23 @@ function extractPublishIdentity(rawArgs: unknown): PublishCallIdentity {
   };
 }
 
+function isPrepareHtmlUploadCall(rawArgs: unknown): boolean {
+  let obj: Record<string, unknown> | null = null;
+  if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    obj = rawArgs as Record<string, unknown>;
+  } else if (typeof rawArgs === 'string' && rawArgs.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return /"prepareHtmlUpload"\s*:/i.test(rawArgs);
+    }
+  }
+  return Boolean(obj && obj['prepareHtmlUpload'] !== undefined && obj['prepareHtmlUpload'] !== null);
+}
+
 /**
  * Tracks `publish_document` calls within a single session, linking calls that share
  * either an `id` or a normalized `title` (so an initial publish without `id` followed
@@ -516,7 +533,7 @@ function scanClaudeCodeDir(
             metrics.mcpToolCalls[tool] = (metrics.mcpToolCalls[tool] ?? 0) + 1;
             if (tool === 'list_inbox') sessionInbox = true;
             if (tool === 'project_snapshot') sessionSnapshot = true;
-            if (tool === 'publish_document') {
+            if (tool === 'publish_document' && !isPrepareHtmlUploadCall(b['input'])) {
               publishTracker.recordCall(extractPublishIdentity(b['input']));
               if (typeof b['id'] === 'string' && b['id']) {
                 publishToolUseIds.add(b['id']);
@@ -635,7 +652,7 @@ function scanAntigravityDir(
           metrics.mcpToolCalls[tool] = (metrics.mcpToolCalls[tool] ?? 0) + 1;
           if (tool === 'list_inbox') sessionInbox = true;
           if (tool === 'project_snapshot') sessionSnapshot = true;
-          if (tool === 'publish_document') {
+          if (tool === 'publish_document' && !isPrepareHtmlUploadCall(rawArgs)) {
             publishTracker.recordCall(extractPublishIdentity(rawArgs));
             pendingPublishResponses += 1;
           }

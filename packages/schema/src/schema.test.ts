@@ -12,6 +12,7 @@ import {
   PROJECT_ICON_NAMES,
   ProjectIconSchema,
   PublishDocumentInputSchema,
+  PublishDocumentMcpInputSchema,
   REPORT_CSP_HEADER,
   REPORT_CSP_META,
   RenameSectionInputSchema,
@@ -2046,5 +2047,103 @@ describe('@pharos/schema', () => {
     expect(joined).not.toMatch(/\[data-pharos-(?:block-)?change[^\n]*border-left:/);
     expect(joined).not.toMatch(/\[data-pharos-(?:block-)?change[^\n]*padding(?:-left)?:/);
     expect(PHAROS_FRAME_STYLE_LIGHT_ONLY).not.toContain('transparent');
+  });
+
+  it('validates all three mutually exclusive PublishDocumentMcpInputSchema modes cleanly', () => {
+    const validSha = 'a'.repeat(64);
+    // Mode 1: inline HTML
+    expect(
+      PublishDocumentMcpInputSchema.safeParse({
+        projectId: 'prj_demo',
+        topic: 'Briefs',
+        title: 'Inline Report',
+        summary: 'Short summary',
+        takeaway: 'Main takeaway',
+        html: '<main class="page pharos-editorial"><h1>Inline Report</h1></main>',
+      }).success,
+    ).toBe(true);
+
+    // Mode 2: prepareHtmlUpload
+    expect(
+      PublishDocumentMcpInputSchema.safeParse({
+        projectId: 'prj_demo',
+        id: 'doc_existing',
+        prepareHtmlUpload: { byteLength: 267_184, sha256: validSha },
+      }).success,
+    ).toBe(true);
+
+    // Mode 3: finalize via htmlUploadId
+    expect(
+      PublishDocumentMcpInputSchema.safeParse({
+        projectId: 'prj_demo',
+        id: 'doc_existing',
+        topic: 'Briefs',
+        title: 'Staged Report',
+        summary: 'Short summary',
+        takeaway: 'Main takeaway',
+        htmlUploadId: 'ru_abc123456789',
+      }).success,
+    ).toBe(true);
+
+    // Reject missing mode, mixed modes, publish metadata on prepare, bad sha256, and oversized byteLength
+    expect(
+      PublishDocumentMcpInputSchema.safeParse({
+        projectId: 'prj_demo',
+        topic: 'Briefs',
+        title: 'No HTML',
+        summary: 'Summary',
+        takeaway: 'Takeaway',
+      }).success,
+    ).toBe(false);
+    expect(
+      PublishDocumentMcpInputSchema.safeParse({
+        projectId: 'prj_demo',
+        topic: 'Briefs',
+        title: 'Mixed',
+        summary: 'Summary',
+        takeaway: 'Takeaway',
+        html: '<main><h1>Hi</h1></main>',
+        htmlUploadId: 'ru_abc123456789',
+      }).success,
+    ).toBe(false);
+    expect(
+      PublishDocumentMcpInputSchema.safeParse({
+        projectId: 'prj_demo',
+        title: 'Unexpected on prepare',
+        prepareHtmlUpload: { byteLength: 1024, sha256: validSha },
+      }).success,
+    ).toBe(false);
+    expect(
+      PublishDocumentMcpInputSchema.safeParse({
+        projectId: 'prj_demo',
+        prepareHtmlUpload: { byteLength: 1024, sha256: 'not-a-sha256' },
+      }).success,
+    ).toBe(false);
+    expect(
+      PublishDocumentMcpInputSchema.safeParse({
+        projectId: 'prj_demo',
+        prepareHtmlUpload: { byteLength: 1_500_001, sha256: validSha },
+      }).success,
+    ).toBe(false);
+    expect(
+      PublishDocumentMcpInputSchema.safeParse({
+        projectId: 'prj_demo',
+        htmlUploadId: 'ru_abc123456789',
+      }).success,
+    ).toBe(false);
+    // Reject `agent` during prepareHtmlUpload, trim whitespace IDs, and accept exact 1,500,000 byte limit
+    expect(
+      PublishDocumentMcpInputSchema.safeParse({
+        projectId: 'prj_demo',
+        agent: 'codex',
+        prepareHtmlUpload: { byteLength: 1024, sha256: validSha },
+      }).success,
+    ).toBe(false);
+    const trimmedPrepare = PublishDocumentMcpInputSchema.parse({
+      projectId: 'prj_demo',
+      id: '  doc_trimmed  ',
+      prepareHtmlUpload: { byteLength: 1_500_000, sha256: validSha },
+    });
+    expect(trimmedPrepare.id).toBe('doc_trimmed');
   });
 });

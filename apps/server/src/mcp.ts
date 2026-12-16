@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
   AskDecisionInputSchema,
@@ -6,14 +7,22 @@ import {
   ListProjectsInputSchema,
   ProjectSnapshotInputSchema,
   PublishDocumentInputSchema,
+  PublishDocumentMcpInputSchema,
   UpsertProgressInputSchema,
   buildReportLintHints,
   evaluateReportVideoSuggestion,
   validateReportCharts,
   validateReportDiagrams,
+  validateReportMotions,
   validateVisualReportHtml,
+  type PublishDocumentInput,
 } from '@pharos/schema';
-import { PharosStoreError, type PharosStorePort } from './store-interface.js';
+import type { ReportUploadStore } from './report-uploads.js';
+import {
+  PharosStoreError,
+  type DocumentTargetPrecondition,
+  type PharosStorePort,
+} from './store-interface.js';
 
 export type MutationNotifier = (
   reason: string,
@@ -25,6 +34,12 @@ export interface MintedFileUploadUrl {
   uploadExpiresAt?: string;
   uploadAuthMode?: 'signed_url' | 'none' | 'unavailable';
   uploadError?: string;
+}
+
+export interface ReportUploadMcpBridge {
+  store: ReportUploadStore;
+  /** Builds the absolute (or path-relative) signed PUT URL for a prepared report upload. */
+  buildUploadUrl: (uploadId: string, token: string) => string;
 }
 
 export interface CreatePharosMcpServerOptions {
@@ -40,6 +55,12 @@ export interface CreatePharosMcpServerOptions {
    * short-lived single-use PUT-only HMAC-signed) upload URL for metadata-only `attach_file` calls.
    */
   mintFileUploadUrl?: (file: { id: string; projectId: string }) => MintedFileUploadUrl;
+  /**
+   * Optional staged HTML upload store supplied by HTTP MCP servers so large visual reports
+   * (e.g. merged Impulse players up to 1.5 MB) can upload bytes via signed HTTP PUT and
+   * finalize publication atomically via authenticated MCP.
+   */
+  reportUploads?: ReportUploadMcpBridge;
 }
 
 /**
@@ -69,6 +90,144 @@ function errResult(err: unknown) {
     isError: true as const,
     content: [{ type: 'text' as const, text: message }],
   };
+}
+
+class ReportHtmlValidationError extends PharosStoreError {
+  constructor(message: string) {
+    super(message, 400);
+    this.name = 'ReportHtmlValidationError';
+  }
+}
+
+function validateMaterializedReportHtml(html: string): void {
+  const validation = validateVisualReportHtml(html);
+  if (!validation.ok) {
+    throw new ReportHtmlValidationError(
+      `Invalid HTML visual report: ${validation.errors.join(' ')}`,
+    );
+  }
+  const diagramValidation = validateReportDiagrams(html);
+  if (!diagramValidation.ok) {
+    throw new ReportHtmlValidationError(
+      `Invalid declarative diagram in visual report: ${diagramValidation.errors.join(' ')}`,
+    );
+  }
+  const chartValidation = validateReportCharts(html);
+  if (!chartValidation.ok) {
+    throw new ReportHtmlValidationError(
+      `Invalid declarative chart in visual report: ${chartValidation.errors.join(' ')}`,
+    );
+  }
+  const motionValidation = validateReportMotions(html);
+  if (!motionValidation.ok) {
+    throw new ReportHtmlValidationError(
+      `Invalid declarative motion brief in visual report: ${motionValidation.errors.join(' ')}`,
+    );
+  }
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((v) => stableJson(v)).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`;
+}
+
+function computeFinalizeRequestFingerprint(
+  canonicalProjectId: string,
+  args: {
+    folder?: string;
+    topic?: string;
+    title?: string;
+    kind?: string;
+    summary?: string;
+    takeaway?: string;
+    certainty?: string;
+    sourceFileIds?: readonly string[];
+    relatedItemIds?: readonly string[];
+    pinned?: boolean;
+    fieldValues?: Record<string, unknown>;
+    agent?: string;
+    requestId?: string;
+  },
+): string {
+  // Omit optional caller `id` here because `claimForPublish` binds and validates the immutable
+  // document ID per uploadId, so retries with or without the reserved `id` match identically.
+  return createHash('sha256')
+    .update(
+      stableJson({
+        projectId: canonicalProjectId,
+        folder: args.topic ?? args.folder ?? null,
+        title: args.title ?? null,
+        kind: args.kind ?? null,
+        summary: args.summary ?? null,
+        takeaway: args.takeaway ?? null,
+        certainty: args.certainty ?? null,
+        sourceFileIds: args.sourceFileIds ?? null,
+        relatedItemIds: args.relatedItemIds ?? null,
+        pinned: args.pinned ?? null,
+        fieldValues: args.fieldValues ?? null,
+        agent: args.agent ?? null,
+        requestId: args.requestId ?? null,
+      }),
+    )
+    .digest('hex');
+}
+
+async function runValidatedPublishDocument(
+  store: PharosStorePort,
+  input: PublishDocumentInput,
+  onMutation?: MutationNotifier,
+  opts?: { precondition?: DocumentTargetPrecondition; stagedHtmlUploadSupported?: boolean },
+): Promise<Record<string, unknown>> {
+  const parsed = PublishDocumentInputSchema.parse(input);
+  validateMaterializedReportHtml(parsed.html);
+  const res = opts?.precondition
+    ? await store.publishDocumentWithPrecondition!(parsed, opts.precondition)
+    : await store.publishDocument(parsed);
+  // Isolate post-commit broadcast failures so a committed publication never reports failure.
+  try {
+    onMutation?.('mcp:publish_document', {
+      projectId: res.document.projectId,
+      entityId: res.document.id,
+    });
+  } catch {
+    // Post-commit SSE notification is best-effort
+  }
+  const { html: _html, ...docMeta } = res.document;
+  let videoSuggestion: ReturnType<typeof evaluateReportVideoSuggestion> = null;
+  try {
+    videoSuggestion = evaluateReportVideoSuggestion(parsed.html, {
+      kind: res.document.kind,
+      stagedHtmlUploadSupported: Boolean(opts?.stagedHtmlUploadSupported),
+    });
+  } catch {
+    videoSuggestion = null;
+  }
+  const rawPayload: Record<string, unknown> = {
+    document: { ...docMeta, reportUrl: `/reports/${docMeta.id}` },
+    qualityWarnings: res.qualityWarnings,
+    ...(res.qualityWarnings.length > 0
+      ? {
+          revisionNeeded: true,
+          fixHints: buildReportLintHints(res.qualityWarnings, {
+            sourceFileIds: res.document.sourceFileIds,
+          }),
+          revisionGuidance:
+            'Apply each concrete hint in fixHints to clear qualityWarnings (use html.dark, readable data-section titles, short data-explain with data-tip, and the Swiss Base Kit classes) and re-call publish_document with the same id — stop after at most 2 revision rounds and report any remaining notes to the owner.',
+        }
+      : {}),
+    ...(videoSuggestion ? { videoSuggestion } : {}),
+    ...(res.fulfilledRequestId ? { fulfilledRequestId: res.fulfilledRequestId } : {}),
+    linkedItemIds: res.linkedItemIds,
+    ...(res.autoLinkedItemIds ? { autoLinkedItemIds: res.autoLinkedItemIds } : {}),
+    ...(res.autoLinkedFileIds ? { autoLinkedFileIds: res.autoLinkedFileIds } : {}),
+    ...(res.suggestedItems ? { suggestedItems: res.suggestedItems } : {}),
+  };
+  // Strip owner read-state keys upfront so both direct responses and cached idempotency receipts stay clean.
+  return JSON.parse(JSON.stringify(rawPayload, withoutOwnerReadState)) as Record<string, unknown>;
 }
 
 export const PHAROS_MCP_INSTRUCTIONS =
@@ -200,71 +359,192 @@ export function createPharosMcpServer(
     },
   );
 
+  const stagedUploadsEnabled = Boolean(
+    options?.reportUploads &&
+      typeof store.inspectPublishTarget === 'function' &&
+      typeof store.publishDocumentWithPrecondition === 'function',
+  );
+  const publishTransferNote = stagedUploadsEnabled
+    ? 'Supports two transfer modes: (a) inline `html` for compact reports; (b) staged HTML upload for large reports or merged Impulse walkthroughs (> ~60 KB, up to 1.5 MB) without emitting large JS through MCP or needing PHAROS_AUTH_TOKEN in bash — first assemble report.html locally (e.g. `pharos impulse embed --dir <out> --into template.html --out report.html --audio-file-id <audioId> --poster-file-id <posterId>`), call publish_document with `{ projectId, id?, prepareHtmlUpload: { byteLength, sha256 } }`, HTTP PUT report.html (`Content-Type: text/html; charset=utf-8`) to the returned signed `htmlUploadUrl`, then call publish_document with full metadata and `htmlUploadId` instead of `html`. '
+    : 'Pass inline self-contained `html` (staged HTTP uploads are only available on HTTP MCP servers whose storage adapter supports atomic preconditions). ';
+  const publishImpulseHint = stagedUploadsEnabled
+    ? 'embed a 45–90s narrated Impulse explainer video near the top using `pharos impulse embed --into` + staged HTML upload (or fall back to <figure data-pharos-motion="walkthrough"> if no local Impulse installation is available)'
+    : 'embed a 45–90s narrated Impulse explainer video near the top (or fall back to <figure data-pharos-motion="walkthrough"> if publishing inline over stdio or no local Impulse installation is available)';
+
   // 5. publish_document
   server.registerTool(
     'publish_document',
     {
       title: 'Publish Visual Report',
       description:
-        'Proactively publish owner-facing research, audits, plans, scorecards, and milestone recaps here rather than leaving deliverables only in chat or local Markdown. Publishes a self-contained interactive HTML/CSS/SVG editorial visual report under a project topic (or folder; validated for CSP safety; rejects raw Markdown). First-pass 0-warning checklist: (1) write a reader-first executive brief (conclusions, impact, risks, and trade-offs — never a "What I did" / "Files changed" activity log; apply installed writing skills and WRITING-CRAFT.md, and keep file/commit lists in task outcomes or <details>); (2) wrap in <main class="page pharos-editorial"> and put .kpis or first visual within <=90 words; (3) for long reports (>= 700 words, or >= 4 sections and >= 450 words; excluding checklists and map boards), proactively load the impulse-pharos-video skill when installed (or verify `pharos impulse status` resolves a local source != \"npx\") and embed a 45–90s narrated Impulse explainer video near the top (or fall back to <figure data-pharos-motion="walkthrough"> if no local Impulse installation is available); (4) cite attached sourceFileIds with <button data-file-id="..."> (group 2+ refs inside <div class="refs">); (5) use html.dark tokens only (never [data-theme="dark"] or fixed white diagram fills); (6) use readable claim-based data-section titles and short data-explain (<60 chars) with details in data-tip; (7) never print raw internal Pharos IDs in visible prose/takeaway or repeat KPI ratios in <h1>. Build on Pharos\'s Swiss Base Kit (.lead, .kpis/.kpi with .val/.lab/.delta, section.sec, .sec-grid, aside.side, .refs/.refs-label, open table with .num, .st/.dot, details, button[data-file-id]); avoid card soup, thick left-stripe boxes, eyebrows above <h1>, spaced capitals, rounded boxes above 4 px, more than 2 accent colours, pill walls, rainbow chart palettes, and step-circle cards. If the response includes revisionNeeded: true, apply every item in fixHints/qualityWarnings and re-call publish_document with the same id (at most 2 revision rounds, then report any remaining notes to the owner). If the response includes videoSuggestion.recommended: true and impulse-pharos-video is available, generate and embed the narrated Impulse walkthrough and re-call publish_document with the same id. Pass requestId to fulfill an open request, or fieldValues to prefill/update data-field inputs; re-publishing with the same id preserves saved field values and comments. To draw a board on the project map, publish with kind "board" (topic "Boards") and put the board in the HTML as <script type="application/pharos-board+json">{"title":"…","nodes":[{"id":"a","ref":"task:<id>"},{"id":"g","label":"Goal","kind":"goal"}],"edges":[{"from":"a","to":"g","label":"…"}]}</script>; ref is task:, decision:, report: or file: plus an id in this project; x/y are optional (laid out by itself); at most 60 nodes; Pharos shows the live state of each ref. Draw only what no map view already shows.',
-      inputSchema: PublishDocumentInputSchema,
+        `Proactively publish owner-facing research, audits, plans, scorecards, and milestone recaps here rather than leaving deliverables only in chat or local Markdown. Publishes a self-contained interactive HTML/CSS/SVG editorial visual report under a project topic (or folder; validated for CSP safety; rejects raw Markdown). ${publishTransferNote}First-pass 0-warning checklist: (1) write a reader-first executive brief (conclusions, impact, risks, and trade-offs — never a "What I did" / "Files changed" activity log; apply installed writing skills and WRITING-CRAFT.md, and keep file/commit lists in task outcomes or <details>); (2) wrap in <main class="page pharos-editorial"> and put .kpis or first visual within <=90 words; (3) for long reports (>= 700 words, or >= 4 sections and >= 450 words; excluding checklists and map boards), proactively load the impulse-pharos-video skill when installed (or verify \`pharos impulse status\` resolves a local source != "npx") and ${publishImpulseHint}; (4) cite attached sourceFileIds with <button data-file-id="..."> (group 2+ refs inside <div class="refs">); (5) use html.dark tokens only (never [data-theme="dark"] or fixed white diagram fills); (6) use readable claim-based data-section titles and short data-explain (<60 chars) with details in data-tip; (7) never print raw internal Pharos IDs in visible prose/takeaway or repeat KPI ratios in <h1>. Build on Pharos's Swiss Base Kit (.lead, .kpis/.kpi with .val/.lab/.delta, section.sec, .sec-grid, aside.side, .refs/.refs-label, open table with .num, .st/.dot, details, button[data-file-id]); avoid card soup, thick left-stripe boxes, eyebrows above <h1>, spaced capitals, rounded boxes above 4 px, more than 2 accent colours, pill walls, rainbow chart palettes, and step-circle cards. If the response includes revisionNeeded: true, apply every item in fixHints/qualityWarnings and re-call publish_document with the same id (at most 2 revision rounds, then report any remaining notes to the owner). If the response includes videoSuggestion.recommended: true and impulse-pharos-video is available, generate and embed the narrated Impulse walkthrough and re-publish with the same id. Pass requestId to fulfill an open request, or fieldValues to prefill/update data-field inputs; re-publishing with the same id preserves saved field values and comments. To draw a board on the project map, publish with kind "board" (topic "Boards") and put the board in the HTML as <script type="application/pharos-board+json">{"title":"…","nodes":[{"id":"a","ref":"task:<id>"},{"id":"g","label":"Goal","kind":"goal"}],"edges":[{"from":"a","to":"g","label":"…"}]}</script>; ref is task:, decision:, report: or file: plus an id in this project; x/y are optional (laid out by itself); at most 60 nodes; Pharos shows the live state of each ref. Draw only what no map view already shows.`,
+      inputSchema: PublishDocumentMcpInputSchema,
       annotations: { idempotentHint: true },
     },
     async (args) => {
       try {
-        const validation = validateVisualReportHtml(args.html);
-        if (!validation.ok) {
-          throw new PharosStoreError(
-            `Invalid HTML visual report: ${validation.errors.join(' ')}`,
-            400,
-          );
+        const normalizedDocId = args.id?.trim() || undefined;
+
+        // Mode 2: Prepare staged HTML upload (writes nothing to SQLite)
+        if (args.prepareHtmlUpload !== undefined) {
+          if (!options?.reportUploads) {
+            throw new PharosStoreError(
+              'Staged HTML uploads (prepareHtmlUpload) require an HTTP MCP server; pass inline html over stdio MCP.',
+              400,
+            );
+          }
+          if (
+            typeof store.inspectPublishTarget !== 'function' ||
+            typeof store.publishDocumentWithPrecondition !== 'function'
+          ) {
+            throw new PharosStoreError(
+              'Staged HTML uploads are not supported by this storage adapter; pass inline html instead.',
+              501,
+            );
+          }
+          const target = await store.inspectPublishTarget(args.projectId, normalizedDocId);
+          if (target.exists && (!target.fingerprint || !target.fingerprint.trim())) {
+            throw new PharosStoreError(
+              'Storage adapter failed to return an edit fingerprint for existing document.',
+              500,
+            );
+          }
+          const precondition: DocumentTargetPrecondition = target.exists
+            ? { mode: 'update', expectedFingerprint: target.fingerprint! }
+            : { mode: 'create' };
+          const prepared = await options.reportUploads.store.prepare({
+            projectId: target.projectId,
+            ...(normalizedDocId ? { documentId: normalizedDocId } : {}),
+            byteLength: args.prepareHtmlUpload.byteLength,
+            sha256: args.prepareHtmlUpload.sha256,
+            precondition,
+          });
+          return okJson({
+            status: 'awaiting_upload',
+            htmlUploadId: prepared.uploadId,
+            documentId: prepared.documentId,
+            htmlUploadUrl: options.reportUploads.buildUploadUrl(prepared.uploadId, prepared.token),
+            uploadExpiresAt: prepared.uploadExpiresAt,
+            byteLength: prepared.byteLength,
+            sha256: prepared.sha256,
+            maxBytes: prepared.maxBytes,
+            contentType: 'text/html; charset=utf-8',
+            published: false,
+          });
         }
-        const diagramValidation = validateReportDiagrams(args.html);
-        if (!diagramValidation.ok) {
-          throw new PharosStoreError(
-            `Invalid declarative diagram in visual report: ${diagramValidation.errors.join(' ')}`,
-            400,
-          );
-        }
-        const chartValidation = validateReportCharts(args.html);
-        if (!chartValidation.ok) {
-          throw new PharosStoreError(
-            `Invalid declarative chart in visual report: ${chartValidation.errors.join(' ')}`,
-            400,
-          );
-        }
-        const res = await store.publishDocument(args);
-        onMutation?.('mcp:publish_document', {
-          projectId: res.document.projectId,
-          entityId: res.document.id,
-        });
-        const { html: _html, ...docMeta } = res.document;
-        let videoSuggestion: ReturnType<typeof evaluateReportVideoSuggestion> = null;
-        try {
-          videoSuggestion = evaluateReportVideoSuggestion(args.html, { kind: res.document.kind });
-        } catch {
-          videoSuggestion = null;
-        }
-        return okJson({
-          document: { ...docMeta, reportUrl: `/reports/${docMeta.id}` },
-          qualityWarnings: res.qualityWarnings,
-          ...(res.qualityWarnings.length > 0
-            ? {
-                revisionNeeded: true,
-                fixHints: buildReportLintHints(res.qualityWarnings, {
-                  sourceFileIds: res.document.sourceFileIds,
-                }),
-                revisionGuidance:
-                  'Apply each concrete hint in fixHints to clear qualityWarnings (use html.dark, readable data-section titles, short data-explain with data-tip, and the Swiss Base Kit classes) and re-call publish_document with the same id — stop after at most 2 revision rounds and report any remaining notes to the owner.',
+
+        // Mode 3: Finalize staged HTML upload via authenticated MCP
+        if (args.htmlUploadId !== undefined) {
+          if (!options?.reportUploads) {
+            throw new PharosStoreError(
+              'Staged HTML uploads (htmlUploadId) require an HTTP MCP server; pass inline html over stdio MCP.',
+              400,
+            );
+          }
+          if (
+            typeof store.inspectPublishTarget !== 'function' ||
+            typeof store.publishDocumentWithPrecondition !== 'function'
+          ) {
+            throw new PharosStoreError(
+              'Staged HTML uploads are not supported by this storage adapter; pass inline html instead.',
+              501,
+            );
+          }
+          const target = await store.inspectPublishTarget(args.projectId);
+          const requestFingerprint = computeFinalizeRequestFingerprint(target.projectId, args);
+          const claimed = await options.reportUploads.store.claimForPublish({
+            uploadId: args.htmlUploadId,
+            projectId: target.projectId,
+            ...(normalizedDocId ? { documentId: normalizedDocId } : {}),
+            requestFingerprint,
+          });
+          if (claimed.kind === 'receipt') {
+            return okJson(claimed.response);
+          }
+
+          const materializedInput: PublishDocumentInput = {
+            id: claimed.documentId,
+            projectId: claimed.projectId,
+            ...(args.folder !== undefined ? { folder: args.folder } : {}),
+            ...(args.topic !== undefined ? { topic: args.topic } : {}),
+            title: args.title!,
+            ...(args.kind !== undefined ? { kind: args.kind } : {}),
+            summary: args.summary!,
+            takeaway: args.takeaway!,
+            ...(args.certainty !== undefined ? { certainty: args.certainty } : {}),
+            html: claimed.html,
+            ...(args.sourceFileIds !== undefined ? { sourceFileIds: args.sourceFileIds } : {}),
+            ...(args.relatedItemIds !== undefined ? { relatedItemIds: args.relatedItemIds } : {}),
+            ...(args.pinned !== undefined ? { pinned: args.pinned } : {}),
+            ...(args.fieldValues !== undefined ? { fieldValues: args.fieldValues } : {}),
+            ...(args.agent !== undefined ? { agent: args.agent } : {}),
+            ...(args.requestId !== undefined ? { requestId: args.requestId } : {}),
+          };
+
+          let payload: Record<string, unknown>;
+          try {
+            payload = await runValidatedPublishDocument(store, materializedInput, onMutation, {
+              precondition: claimed.precondition,
+              stagedHtmlUploadSupported: stagedUploadsEnabled,
+            });
+          } catch (err) {
+            const isHtmlInvalid =
+              err instanceof ReportHtmlValidationError ||
+              (err instanceof PharosStoreError &&
+                err.statusCode === 400 &&
+                /^Invalid (?:HTML visual report|declarative )/i.test(err.message));
+            const isConflict = err instanceof PharosStoreError && err.statusCode === 409;
+            try {
+              if (isHtmlInvalid || isConflict) {
+                await options.reportUploads.store.discard(claimed.uploadId);
+              } else {
+                await options.reportUploads.store.releaseAfterRecoverableFailure(claimed.uploadId);
               }
-            : {}),
-          ...(videoSuggestion ? { videoSuggestion } : {}),
-          ...(res.fulfilledRequestId ? { fulfilledRequestId: res.fulfilledRequestId } : {}),
-          linkedItemIds: res.linkedItemIds,
-          ...(res.autoLinkedItemIds ? { autoLinkedItemIds: res.autoLinkedItemIds } : {}),
-          ...(res.autoLinkedFileIds ? { autoLinkedFileIds: res.autoLinkedFileIds } : {}),
-          ...(res.suggestedItems ? { suggestedItems: res.suggestedItems } : {}),
+            } catch {
+              // Preserve the original pre-commit error
+            }
+            throw err;
+          }
+
+          // Post-commit receipt recording must never invert a committed publish into an error.
+          try {
+            await options.reportUploads.store.finishPublish(claimed.uploadId, {
+              requestFingerprint,
+              response: payload,
+            });
+          } catch {
+            try {
+              await options.reportUploads.store.discard(claimed.uploadId);
+            } catch {
+              // Bounded publishingExpSec will still reclaim the record if discard fails
+            }
+          }
+          return okJson(payload);
+        }
+
+        // Mode 1: Existing inline HTML publication
+        const inlineInput: PublishDocumentInput = {
+          ...(normalizedDocId !== undefined ? { id: normalizedDocId } : {}),
+          projectId: args.projectId,
+          ...(args.folder !== undefined ? { folder: args.folder } : {}),
+          ...(args.topic !== undefined ? { topic: args.topic } : {}),
+          title: args.title!,
+          ...(args.kind !== undefined ? { kind: args.kind } : {}),
+          summary: args.summary!,
+          takeaway: args.takeaway!,
+          ...(args.certainty !== undefined ? { certainty: args.certainty } : {}),
+          html: args.html!,
+          ...(args.sourceFileIds !== undefined ? { sourceFileIds: args.sourceFileIds } : {}),
+          ...(args.relatedItemIds !== undefined ? { relatedItemIds: args.relatedItemIds } : {}),
+          ...(args.pinned !== undefined ? { pinned: args.pinned } : {}),
+          ...(args.fieldValues !== undefined ? { fieldValues: args.fieldValues } : {}),
+          ...(args.agent !== undefined ? { agent: args.agent } : {}),
+          ...(args.requestId !== undefined ? { requestId: args.requestId } : {}),
+        };
+        const payload = await runValidatedPublishDocument(store, inlineInput, onMutation, {
+          stagedHtmlUploadSupported: stagedUploadsEnabled,
         });
+        return okJson(payload);
       } catch (err) {
         return errResult(err);
       }

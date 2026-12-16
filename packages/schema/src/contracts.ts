@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { UpsertDeploymentEnvironmentInputSchema } from './deployments.js';
+import { MAX_REPORT_HTML_BYTES } from './html-safety.js';
 import {
   AccentColorSchema,
   CertaintySchema,
@@ -517,6 +518,169 @@ export const PublishDocumentInputSchema = z
     message: 'Provide topic (or folder) for the report.',
   });
 export type PublishDocumentInput = z.infer<typeof PublishDocumentInputSchema>;
+
+export const PrepareHtmlUploadInputSchema = z.object({
+  byteLength: z
+    .number()
+    .int()
+    .positive()
+    .max(MAX_REPORT_HTML_BYTES)
+    .describe(
+      'Exact UTF-8 byte length of the local HTML file to upload (1 to 1,500,000 bytes)',
+    ),
+  sha256: z
+    .string()
+    .trim()
+    .regex(/^[a-fA-F0-9]{64}$/, 'sha256 must be a 64-character hex SHA-256 digest')
+    .describe('Lowercase or uppercase 64-character hex SHA-256 digest of the local HTML file'),
+});
+export type PrepareHtmlUploadInput = z.infer<typeof PrepareHtmlUploadInputSchema>;
+
+/**
+ * MCP-facing schema for `publish_document` supporting three mutually exclusive modes:
+ * 1. Inline publish (`html` + metadata) — default for compact reports
+ * 2. Prepare staged HTML upload (`projectId`, optional `id`, `prepareHtmlUpload: { byteLength, sha256 }`)
+ * 3. Finalize staged HTML upload (`htmlUploadId` + metadata, omitting `html`)
+ *
+ * Keeps `PublishDocumentInputSchema` strict so storage adapters always receive materialized HTML.
+ */
+export const PublishDocumentMcpInputSchema = z
+  .object({
+    id: z.string().trim().min(1).optional(),
+    projectId: z.string().min(1),
+    folder: z.string().trim().min(1).optional(),
+    topic: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe('Topic label in the project Library (preferred alias for folder)'),
+    title: z.string().trim().min(1).optional(),
+    kind: DocumentKindSchema.optional(),
+    summary: z.string().trim().min(1).optional(),
+    takeaway: z.string().trim().min(1).optional(),
+    certainty: CertaintySchema.optional(),
+    html: z
+      .string()
+      .min(1)
+      .optional()
+      .describe('Inline self-contained HTML report (omit when using prepareHtmlUpload or htmlUploadId)'),
+    prepareHtmlUpload: PrepareHtmlUploadInputSchema.optional().describe(
+      'Mode 2 (large HTML reports / Impulse embeds): request a 5-minute single-use signed HTTP PUT URL for a local HTML file without passing HTML through MCP',
+    ),
+    htmlUploadId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .optional()
+      .describe(
+        'Mode 3 (finalize staged HTML upload): publish the HTML bytes previously uploaded via the signed htmlUploadUrl returned by prepareHtmlUpload',
+      ),
+    sourceFileIds: z.array(z.string().min(1)).optional(),
+    relatedItemIds: z
+      .array(z.string().min(1))
+      .optional()
+      .describe(
+        'Optional task/item IDs in the same project to link to this report atomically (Pharos also auto-links HTML data-item-id citations, requestId source tasks, and an agent’s single active claimed task)',
+      ),
+    pinned: z.boolean().optional(),
+    fieldValues: DocumentFieldValuesInputSchema.optional().describe(
+      'Optional map of fill-in field values keyed by data-field name to prefill or update',
+    ),
+    agent: z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .optional()
+      .describe('Optional agent name stamped as updatedBy on fieldValues (defaults to "agent")'),
+    requestId: z
+      .string()
+      .min(1)
+      .optional()
+      .describe('Optional open report request ID to mark fulfilled upon publishing'),
+  })
+  .superRefine((val, ctx) => {
+    const hasInline = val.html !== undefined;
+    const hasPrepare = val.prepareHtmlUpload !== undefined;
+    const hasFinalize = val.htmlUploadId !== undefined;
+    const modeCount = Number(hasInline) + Number(hasPrepare) + Number(hasFinalize);
+
+    if (modeCount === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provide exactly one of html (inline), prepareHtmlUpload (stage), or htmlUploadId (finalize).',
+        path: ['html'],
+      });
+      return;
+    }
+    if (modeCount > 1) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'html, prepareHtmlUpload, and htmlUploadId are mutually exclusive.',
+      });
+      return;
+    }
+
+    if (hasPrepare) {
+      const unexpectedFields = (
+        [
+          'folder',
+          'topic',
+          'title',
+          'kind',
+          'summary',
+          'takeaway',
+          'certainty',
+          'sourceFileIds',
+          'relatedItemIds',
+          'pinned',
+          'fieldValues',
+          'agent',
+          'requestId',
+        ] as const
+      ).filter((key) => val[key] !== undefined);
+      if (unexpectedFields.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Do not send publish metadata (${unexpectedFields.join(', ')}) during prepareHtmlUpload; send those fields on the finalize call with htmlUploadId.`,
+          path: [unexpectedFields[0]!],
+        });
+      }
+      return;
+    }
+
+    if (!val.topic && !val.folder) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provide topic (or folder) for the report.',
+        path: ['topic'],
+      });
+    }
+    if (!val.title) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provide title for the report.',
+        path: ['title'],
+      });
+    }
+    if (!val.summary) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provide summary for the report.',
+        path: ['summary'],
+      });
+    }
+    if (!val.takeaway) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provide takeaway for the report.',
+        path: ['takeaway'],
+      });
+    }
+  });
+export type PublishDocumentMcpInput = z.infer<typeof PublishDocumentMcpInputSchema>;
 
 export const AttachFileInputSchema = z.object({
   id: z.string().min(1).optional(),

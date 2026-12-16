@@ -344,7 +344,14 @@ function createInMemoryStore(options?: {
 
 describe('PharosStorePort SQLite-free server engine seam', () => {
   it('keeps server-api, http, mcp, events, and store-interface decoupled from db.ts and node:sqlite at source and runtime', () => {
-    const engineFiles = ['server-api.ts', 'http.ts', 'mcp.ts', 'events.ts', 'store-interface.ts'];
+    const engineFiles = [
+      'server-api.ts',
+      'http.ts',
+      'mcp.ts',
+      'events.ts',
+      'store-interface.ts',
+      'report-uploads.ts',
+    ];
     for (const file of engineFiles) {
       const source = readFileSync(resolve(__dirname, file), 'utf-8');
       expect(source).not.toMatch(/from\s+['"]node:sqlite['"]/);
@@ -515,6 +522,21 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
           /Invalid HTML visual report/i,
         );
         expect(publishCalls).toBe(0);
+
+        // publish_document omits staged-upload guidance and rejects prepareHtmlUpload on adapters lacking atomic preconditions
+        const pubTool = tools.find((t) => t.name === 'publish_document');
+        expect(pubTool?.description).not.toContain('prepareHtmlUpload');
+        const prepUnsupported = await client.callTool({
+          name: 'publish_document',
+          arguments: {
+            projectId: 'prj_mem_1',
+            prepareHtmlUpload: { byteLength: 512, sha256: 'a'.repeat(64) },
+          },
+        });
+        expect(prepUnsupported.isError).toBe(true);
+        expect((prepUnsupported.content as Array<{ text: string }>)[0]!.text).toMatch(
+          /require an HTTP MCP server|not supported by this storage adapter/i,
+        );
 
         // Async mutation via upsert_progress persists in the custom store
         const upsertRes = await client.callTool({

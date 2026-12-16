@@ -23,7 +23,16 @@ import {
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { stripJsCommentsPreservingStrings } from '@pharos/schema';
+import {
+  findRawTextClose,
+  MAX_REPORT_HTML_BYTES,
+  parseOpenTag,
+  stripJsCommentsPreservingStrings,
+  validateReportCharts,
+  validateReportDiagrams,
+  validateReportMotions,
+  validateVisualReportHtml,
+} from '@pharos/schema';
 
 export type ImpulseInstallSource = 'flag' | 'env' | 'sibling' | 'node_modules' | 'path' | 'npx';
 
@@ -96,6 +105,10 @@ export interface BuildImpulseEmbedOptions {
   posterMobileFileId?: string;
   audioFileId?: string;
   assetFileIds?: Record<string, string>;
+  /** Optional stable slot identifier emitted as `data-pharos-impulse-slot` for revision matching. */
+  slot?: string;
+  /** When true, omits `data-section` so heading-only (`<h2>`) templates retain all existing sections. */
+  preserveHeadingOnlyNavigation?: boolean;
 }
 
 export interface DetectedImpulseThumbnails {
@@ -109,11 +122,34 @@ export interface WrapImpulseReportOptions extends BuildImpulseEmbedOptions {
   honestyNote?: string;
 }
 
+export interface MergeImpulseIntoReportOptions extends BuildImpulseEmbedOptions {
+  /** Logical slot name for deterministic re-runs and multi-player templates (default: "walkthrough"). */
+  slot?: string;
+  /** True when the caller explicitly provided `--slot` (enforces matching marker if template uses slots). */
+  explicitSlot?: boolean;
+}
+
+export interface MergedImpulseReportResult {
+  html: string;
+  byteLength: number;
+  sha256: string;
+  slot: string;
+  mountId: string | null;
+  impulseHash: string;
+}
+
 const IMPULSE_PACKAGE_NAME = 'impulse-video';
 const IMPULSE_SKILL_NAME = 'impulse-pharos-video';
 const IMPULSE_SKILL_REL = join('skills', IMPULSE_SKILL_NAME);
 const IMPULSE_MANAGED_MARKER = '.pharos-impulse-managed';
 const SAFE_FILE_ID_RE = /^[A-Za-z0-9_-]{2,80}$/;
+const SAFE_SLOT_RE = /^[A-Za-z0-9_-]{1,40}$/;
+const SAFE_MOUNT_ID_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,255}$/;
+const MERGE_VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
+  'param', 'source', 'track', 'wbr',
+]);
+const MERGE_INERT_TAGS = new Set(['template', 'pre', 'code', 'textarea']);
 
 function resolvePharosRepoRoot(override?: string): string {
   if (override) return resolve(override);
@@ -1730,12 +1766,13 @@ function normalizeImpulseEmbedCss(css: string): string {
 /**
  * Builds a version-agnostic Swiss Base Kit section fragment from an Impulse `pharos_embed.json`
  * bundle (`{ css, markup, script }`). Preserves all Impulse styles and behavior across versions
- * and annotates `data-pharos-impulse="1"` + optional `data-pharos-poster` for Library thumbnails.
+ * and annotates `data-pharos-impulse="1"`, `data-pharos-impulse-hash`, and optional `data-pharos-poster`
+ * for Library thumbnails and structural revision diffs.
  */
 export function buildImpulseEmbedFragment(
   embed: ImpulseEmbedBundle,
   options: BuildImpulseEmbedOptions = {},
-): { css: string; sectionHtml: string; script: string } {
+): { css: string; sectionHtml: string; script: string; impulseHash: string; mountId?: string } {
   if (
     !embed ||
     typeof embed.css !== 'string' ||
@@ -1763,14 +1800,809 @@ export function buildImpulseEmbedFragment(
 
   const safeCss = normalizeImpulseEmbedCss(embed.css);
   const safeScript = patchedScript.replace(/<\/script/gi, '<\\/script');
-  const sectionHtml = [
-    `<section class="sec" data-section="${escapeHtml(sectionTitle)}" data-pharos-impulse="1"${posterAttr}${posterMobileAttr}>`,
-    `  <h2><span class="sec-num">${sectionNumber}</span>${escapeHtml(sectionTitle)}</h2>`,
-    embed.markup,
-    `</section>`,
-  ].join('\n');
+  const impulseHash = createHash('sha256')
+    .update(safeCss)
+    .update('\0')
+    .update(embed.markup)
+    .update('\0')
+    .update(safeScript)
+    .update('\0')
+    .update(posterAttr)
+    .update('\0')
+    .update(posterMobileAttr)
+    .digest('hex')
+    .slice(0, 16);
+  const mountId = resolveImpulseMountId(embed);
+  const slotAttr =
+    options.slot && SAFE_SLOT_RE.test(options.slot.trim())
+      ? ` data-pharos-impulse-slot="${escapeHtml(options.slot.trim())}"`
+      : '';
+  const impulseHostAttrs = `data-pharos-impulse="1" data-pharos-impulse-hash="${impulseHash}"${slotAttr}${posterAttr}${posterMobileAttr}`;
+  const sectionHtml = options.preserveHeadingOnlyNavigation
+    ? [
+        `<section class="sec">`,
+        `  <h2>${escapeHtml(sectionTitle)}</h2>`,
+        `  <div class="pharos-impulse-host" ${impulseHostAttrs}>`,
+        embed.markup,
+        `  </div>`,
+        `</section>`,
+      ].join('\n')
+    : [
+        `<section class="sec" data-section="${escapeHtml(sectionTitle)}" ${impulseHostAttrs}>`,
+        `  <h2><span class="sec-num">${sectionNumber}</span>${escapeHtml(sectionTitle)}</h2>`,
+        embed.markup,
+        `</section>`,
+      ].join('\n');
 
-  return { css: safeCss, sectionHtml, script: safeScript };
+  return {
+    css: safeCss,
+    sectionHtml,
+    script: safeScript,
+    impulseHash,
+    ...(mountId ? { mountId } : {}),
+  };
+}
+
+function resolveImpulseMountId(embed: ImpulseEmbedBundle): string | null {
+  if (typeof embed.mountId === 'string') {
+    const trimmed = embed.mountId.trim();
+    if (trimmed) {
+      if (!SAFE_MOUNT_ID_RE.test(trimmed)) {
+        throw new Error(
+          `Invalid Impulse mountId "${trimmed}": expected 1–256 ASCII identifier characters (letters, digits, hyphens, underscores).`,
+        );
+      }
+      return trimmed;
+    }
+  }
+  const ids = collectLiveHtmlElementIds(embed.markup);
+  for (const item of ids) {
+    if (item.id.toLowerCase().endsWith('_wrap') && item.id.length > 5) {
+      return item.id.slice(0, -5);
+    }
+  }
+  return null;
+}
+
+function hasExactClassToken(classAttr: string | undefined, token: string): boolean {
+  if (!classAttr) return false;
+  const target = token.toLowerCase();
+  return classAttr
+    .split(/\s+/)
+    .some((part) => part.trim().toLowerCase() === target);
+}
+
+function isTagNameCharCode(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 ||
+    code === 95 ||
+    code === 58
+  );
+}
+
+interface TextRange {
+  start: number;
+  end: number;
+}
+
+interface ManagedCssBlockMatch extends TextRange {
+  slot: string;
+}
+
+interface ManagedHtmlBlockMatch extends TextRange {
+  kind: 'section' | 'script';
+  slot: string;
+}
+
+interface PlaceholderMarkerMatch extends TextRange {
+  kind: 'styles' | 'section' | 'scripts';
+  slot: string | null;
+  insideStyle: boolean;
+}
+
+interface TemplateScanResult {
+  managedCss: ManagedCssBlockMatch[];
+  managedSections: ManagedHtmlBlockMatch[];
+  managedScripts: ManagedHtmlBlockMatch[];
+  placeholders: PlaceholderMarkerMatch[];
+  liveIds: Array<{ id: string; start: number; end: number }>;
+  dataSectionOffsets: number[];
+  h2Offsets: number[];
+  headCloseStart: number;
+  bodyOpenEnd: number;
+  bodyCloseStart: number;
+  mainOpenEnd: number;
+  kpisCloseEnd: number;
+  leadCloseEnd: number;
+  h1CloseEnd: number;
+}
+
+function collectLiveHtmlElementIds(html: string): Array<{ id: string; start: number; end: number }> {
+  const ids: Array<{ id: string; start: number; end: number }> = [];
+  const len = html.length;
+  let i = 0;
+  let inertTag: string | null = null;
+  let inertDepth = 0;
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) break;
+    if (html.startsWith('<!--', lt)) {
+      const end = html.indexOf('-->', lt + 4);
+      i = end === -1 ? len : end + 3;
+      continue;
+    }
+    if (lt + 1 < len && html.charCodeAt(lt + 1) === 47 /* '/' */) {
+      let k = lt + 2;
+      while (k < len && isTagNameCharCode(html.charCodeAt(k))) k++;
+      const closeName = html.slice(lt + 2, k).toLowerCase();
+      const gt = html.indexOf('>', k);
+      i = gt === -1 ? len : gt + 1;
+      if (inertDepth > 0 && closeName === inertTag) {
+        inertDepth--;
+        if (inertDepth === 0) inertTag = null;
+      }
+      continue;
+    }
+    if (lt + 1 < len) {
+      const nextCh = html.charCodeAt(lt + 1);
+      if (nextCh === 33 || nextCh === 63) {
+        const gt = html.indexOf('>', lt + 2);
+        i = gt === -1 ? len : gt + 1;
+        continue;
+      }
+    }
+    const open = parseOpenTag(html, lt);
+    if (!open) {
+      i = lt + 1;
+      continue;
+    }
+    i = open.endIndex;
+    const isVoid = open.selfClosing || MERGE_VOID_TAGS.has(open.tagName);
+    if (open.tagName === 'script' || open.tagName === 'style') {
+      if (!open.selfClosing) {
+        i = findRawTextClose(html, i, open.tagName).closeEnd;
+      }
+      continue;
+    }
+    if (inertDepth > 0) {
+      if (!isVoid && open.tagName === inertTag) inertDepth++;
+      continue;
+    }
+    if (MERGE_INERT_TAGS.has(open.tagName)) {
+      if (!isVoid) {
+        inertTag = open.tagName;
+        inertDepth = 1;
+      }
+      continue;
+    }
+    const idVal = open.attrs.get('id')?.trim();
+    if (idVal) {
+      ids.push({ id: idVal, start: lt, end: open.endIndex });
+    }
+  }
+  return ids;
+}
+
+/**
+ * Context-aware HTML/CSS/JS scanner for `pharos impulse embed --into`.
+ * Recognizes managed CSS regions only inside `<style>`, rejects script placeholders inside
+ * `<script>`, ignores inert `<template>`/`<pre>`/`<code>`/`<textarea>` and script string literals,
+ * validates strict start/end pairing, and collects layout anchors & real HTML IDs.
+ */
+function scanReportTemplateHtml(html: string): TemplateScanResult {
+  const managedCss: ManagedCssBlockMatch[] = [];
+  const managedSections: ManagedHtmlBlockMatch[] = [];
+  const managedScripts: ManagedHtmlBlockMatch[] = [];
+  const placeholders: PlaceholderMarkerMatch[] = [];
+  const liveIds: Array<{ id: string; start: number; end: number }> = [];
+  const dataSectionOffsets: number[] = [];
+  const h2Offsets: number[] = [];
+
+  let headCloseStart = -1;
+  let bodyOpenEnd = -1;
+  let bodyCloseStart = -1;
+  let mainOpenEnd = -1;
+  let kpisCloseEnd = -1;
+  let leadCloseEnd = -1;
+  let h1CloseEnd = -1;
+
+  const openSectionStarts = new Map<string, number>();
+  const openScriptStarts = new Map<string, number>();
+
+  let headDepth = 0;
+  let navDepth = 0;
+  let inertTag: string | null = null;
+  let inertDepth = 0;
+  let trackingKpis: { tagName: string; depth: number } | null = null;
+  let trackingLeadDepth = 0;
+  let trackingH1Depth = 0;
+
+  const scanStyleBody = (body: string, bodyOffset: number) => {
+    const cssTokenRe =
+      /\/\*\s*pharos:impulse-styles:(start|end):([A-Za-z0-9_-]+)\s*\*\/|<!--\s*pharos:impulse-styles(?:\s+([A-Za-z0-9_-]+))?\s*-->/gi;
+    const openCssStarts = new Map<string, number>();
+    let m: RegExpExecArray | null;
+    while ((m = cssTokenRe.exec(body)) !== null) {
+      const absStart = bodyOffset + m.index;
+      const absEnd = absStart + m[0].length;
+      if (m[1]) {
+        const edge = m[1].toLowerCase();
+        const slotName = m[2]!;
+        if (edge === 'start') {
+          if (openCssStarts.has(slotName)) {
+            throw new Error(
+              `Malformed Impulse template: nested or duplicate managed style start marker for slot "${slotName}".`,
+            );
+          }
+          openCssStarts.set(slotName, absStart);
+        } else {
+          const startedAt = openCssStarts.get(slotName);
+          if (startedAt === undefined) {
+            throw new Error(
+              `Malformed Impulse template: unmatched managed style end marker for slot "${slotName}".`,
+            );
+          }
+          openCssStarts.delete(slotName);
+          managedCss.push({ slot: slotName, start: startedAt, end: absEnd });
+        }
+      } else {
+        placeholders.push({
+          kind: 'styles',
+          slot: m[3] ?? null,
+          insideStyle: true,
+          start: absStart,
+          end: absEnd,
+        });
+      }
+    }
+    if (openCssStarts.size > 0) {
+      const firstUnclosed = [...openCssStarts.keys()][0]!;
+      throw new Error(
+        `Malformed Impulse template: unclosed managed style start marker for slot "${firstUnclosed}".`,
+      );
+    }
+  };
+
+  const len = html.length;
+  let i = 0;
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) break;
+
+    if (html.startsWith('<!--', lt)) {
+      const endIdx = html.indexOf('-->', lt + 4);
+      const commentEnd = endIdx === -1 ? len : endIdx + 3;
+      if (inertDepth === 0) {
+        const commentRaw = html.slice(lt, commentEnd);
+        const managedMatch =
+          /^<!--\s*pharos:(impulse|impulse-scripts):(start|end):([A-Za-z0-9_-]+)\s*-->$/i.exec(
+            commentRaw,
+          );
+        if (managedMatch) {
+          const kind = managedMatch[1]!.toLowerCase() === 'impulse' ? 'section' : 'script';
+          const edge = managedMatch[2]!.toLowerCase();
+          const slotName = managedMatch[3]!;
+          const map = kind === 'section' ? openSectionStarts : openScriptStarts;
+          const outList = kind === 'section' ? managedSections : managedScripts;
+          if (edge === 'start') {
+            if (map.has(slotName)) {
+              throw new Error(
+                `Malformed Impulse template: nested or duplicate managed ${kind} start marker for slot "${slotName}".`,
+              );
+            }
+            map.set(slotName, lt);
+          } else {
+            const startedAt = map.get(slotName);
+            if (startedAt === undefined) {
+              throw new Error(
+                `Malformed Impulse template: unmatched managed ${kind} end marker for slot "${slotName}".`,
+              );
+            }
+            map.delete(slotName);
+            outList.push({ kind, slot: slotName, start: startedAt, end: commentEnd });
+          }
+        } else {
+          const placeholderMatch =
+            /^<!--\s*pharos:(impulse-styles|impulse-scripts|impulse)(?:\s+([A-Za-z0-9_-]+))?\s*-->$/i.exec(
+              commentRaw,
+            );
+          if (placeholderMatch) {
+            const rawKind = placeholderMatch[1]!.toLowerCase();
+            const kind: PlaceholderMarkerMatch['kind'] =
+              rawKind === 'impulse-styles'
+                ? 'styles'
+                : rawKind === 'impulse-scripts'
+                  ? 'scripts'
+                  : 'section';
+            placeholders.push({
+              kind,
+              slot: placeholderMatch[2] ?? null,
+              insideStyle: false,
+              start: lt,
+              end: commentEnd,
+            });
+          }
+        }
+      }
+      i = commentEnd;
+      continue;
+    }
+
+    // Closing tag
+    if (lt + 1 < len && html.charCodeAt(lt + 1) === 47 /* '/' */) {
+      let k = lt + 2;
+      while (k < len && isTagNameCharCode(html.charCodeAt(k))) k++;
+      const closeName = html.slice(lt + 2, k).toLowerCase();
+      const gt = html.indexOf('>', k);
+      const closeEnd = gt === -1 ? len : gt + 1;
+      i = closeEnd;
+
+      if (inertDepth > 0) {
+        if (closeName === inertTag) {
+          inertDepth--;
+          if (inertDepth === 0) inertTag = null;
+        }
+        continue;
+      }
+      if (closeName === 'head') {
+        if (headDepth > 0) headDepth--;
+        if (headCloseStart === -1) headCloseStart = lt;
+        continue;
+      }
+      if (closeName === 'body') {
+        bodyCloseStart = lt;
+        continue;
+      }
+      if (closeName === 'nav' && navDepth > 0) {
+        navDepth--;
+        continue;
+      }
+      if (trackingKpis && closeName === trackingKpis.tagName) {
+        trackingKpis.depth--;
+        if (trackingKpis.depth <= 0) {
+          kpisCloseEnd = closeEnd;
+          trackingKpis = null;
+        }
+      }
+      if (trackingLeadDepth > 0 && closeName === 'p') {
+        trackingLeadDepth--;
+        if (trackingLeadDepth === 0 && leadCloseEnd === -1) leadCloseEnd = closeEnd;
+      }
+      if (trackingH1Depth > 0 && closeName === 'h1') {
+        trackingH1Depth--;
+        if (trackingH1Depth === 0 && h1CloseEnd === -1) h1CloseEnd = closeEnd;
+      }
+      continue;
+    }
+
+    // Declaration / PI
+    if (lt + 1 < len) {
+      const nextCh = html.charCodeAt(lt + 1);
+      if (nextCh === 33 || nextCh === 63) {
+        const gt = html.indexOf('>', lt + 2);
+        i = gt === -1 ? len : gt + 1;
+        continue;
+      }
+    }
+
+    const open = parseOpenTag(html, lt);
+    if (!open) {
+      i = lt + 1;
+      continue;
+    }
+    i = open.endIndex;
+    const isVoid = open.selfClosing || MERGE_VOID_TAGS.has(open.tagName);
+
+    if (open.tagName === 'style') {
+      if (!open.selfClosing) {
+        const closed = findRawTextClose(html, i, 'style');
+        if (inertDepth === 0) {
+          scanStyleBody(html.slice(i, closed.contentEnd), i);
+        }
+        i = closed.closeEnd;
+      }
+      continue;
+    }
+
+    if (open.tagName === 'script') {
+      if (!open.selfClosing) {
+        const closed = findRawTextClose(html, i, 'script');
+        if (inertDepth === 0) {
+          const scriptBody = html.slice(i, closed.contentEnd);
+          // Reject explicit HTML script-placeholder comment placed inside an existing <script> tag
+          if (/^\s*<!--\s*pharos:impulse-scripts(?:\s+[A-Za-z0-9_-]+)?\s*-->\s*$/im.test(scriptBody)) {
+            throw new Error(
+              'Invalid Impulse script marker placement: place <!-- pharos:impulse-scripts --> outside <script> tags (for example right before </body>), not inside an existing <script> element.',
+            );
+          }
+        }
+        i = closed.closeEnd;
+      }
+      continue;
+    }
+
+    if (inertDepth > 0) {
+      if (!isVoid && open.tagName === inertTag) inertDepth++;
+      continue;
+    }
+
+    if (MERGE_INERT_TAGS.has(open.tagName)) {
+      if (!isVoid) {
+        inertTag = open.tagName;
+        inertDepth = 1;
+      }
+      continue;
+    }
+
+    const idVal = open.attrs.get('id')?.trim();
+    if (idVal) {
+      liveIds.push({ id: idVal, start: lt, end: open.endIndex });
+    }
+
+    if (open.tagName === 'head') {
+      if (!isVoid) headDepth++;
+      continue;
+    }
+    if (headDepth > 0) continue;
+
+    if (open.tagName === 'nav') {
+      if (!isVoid) navDepth++;
+      continue;
+    }
+    if (navDepth > 0) continue;
+
+    if (open.tagName === 'body' && bodyOpenEnd === -1) {
+      bodyOpenEnd = open.endIndex;
+    }
+    if (open.tagName === 'main' && mainOpenEnd === -1) {
+      mainOpenEnd = open.endIndex;
+    }
+
+    if (open.attrs.has('data-section') && (open.attrs.get('data-section') ?? '').trim()) {
+      dataSectionOffsets.push(lt);
+    }
+    if (open.tagName === 'h2' && !isVoid) {
+      h2Offsets.push(lt);
+    }
+
+    if (trackingKpis && !isVoid && open.tagName === trackingKpis.tagName) {
+      trackingKpis.depth++;
+    } else if (
+      !trackingKpis &&
+      kpisCloseEnd === -1 &&
+      !isVoid &&
+      hasExactClassToken(open.attrs.get('class'), 'kpis')
+    ) {
+      trackingKpis = { tagName: open.tagName, depth: 1 };
+    }
+
+    if (trackingLeadDepth > 0 && open.tagName === 'p' && !isVoid) {
+      trackingLeadDepth++;
+    } else if (
+      trackingLeadDepth === 0 &&
+      leadCloseEnd === -1 &&
+      open.tagName === 'p' &&
+      !isVoid &&
+      hasExactClassToken(open.attrs.get('class'), 'lead')
+    ) {
+      trackingLeadDepth = 1;
+    }
+
+    if (trackingH1Depth > 0 && open.tagName === 'h1' && !isVoid) {
+      trackingH1Depth++;
+    } else if (trackingH1Depth === 0 && h1CloseEnd === -1 && open.tagName === 'h1' && !isVoid) {
+      trackingH1Depth = 1;
+    }
+  }
+
+  if (openSectionStarts.size > 0) {
+    const first = [...openSectionStarts.keys()][0]!;
+    throw new Error(
+      `Malformed Impulse template: unclosed managed section start marker for slot "${first}".`,
+    );
+  }
+  if (openScriptStarts.size > 0) {
+    const first = [...openScriptStarts.keys()][0]!;
+    throw new Error(
+      `Malformed Impulse template: unclosed managed script start marker for slot "${first}".`,
+    );
+  }
+
+  return {
+    managedCss,
+    managedSections,
+    managedScripts,
+    placeholders,
+    liveIds,
+    dataSectionOffsets,
+    h2Offsets,
+    headCloseStart,
+    bodyOpenEnd,
+    bodyCloseStart,
+    mainOpenEnd,
+    kpisCloseEnd,
+    leadCloseEnd,
+    h1CloseEnd,
+  };
+}
+
+function isOffsetInsideAnyRange(offset: number, ranges: readonly TextRange[]): boolean {
+  return ranges.some((r) => offset >= r.start && offset < r.end);
+}
+
+function applyNonOverlappingEdits(
+  source: string,
+  edits: ReadonlyArray<{ start: number; end: number; text: string }>,
+): string {
+  const sorted = [...edits].sort((a, b) => a.start - b.start || a.end - b.end);
+  for (let i = 1; i < sorted.length; i += 1) {
+    const prev = sorted[i - 1]!;
+    const cur = sorted[i]!;
+    if (cur.start < prev.end) {
+      throw new Error(
+        'Malformed Impulse template: overlapping managed regions or placeholder markers detected.',
+      );
+    }
+  }
+  let out = source;
+  for (let i = sorted.length - 1; i >= 0; i -= 1) {
+    const e = sorted[i]!;
+    // Slice concatenation guarantees `$` tokens in JS/CSS are never interpolated.
+    out = `${out.slice(0, e.start)}${e.text}${out.slice(e.end)}`;
+  }
+  return out;
+}
+
+/**
+ * Deterministically merges an Impulse `pharos_embed.json` bundle into an existing Swiss Base Kit
+ * report template on disk, supporting explicit slot markers (`<!-- pharos:impulse ... -->`,
+ * `<!-- pharos:impulse-styles -->`, `<!-- pharos:impulse-scripts -->`), idempotent re-runs,
+ * context-aware parsing, duplicate element-ID detection, heading-only navigation preservation,
+ * and full local HTML/CSP + exact raw-byte validation.
+ */
+export function mergeImpulseEmbedIntoReportHtml(
+  templateHtml: string,
+  embed: ImpulseEmbedBundle,
+  options: MergeImpulseIntoReportOptions = {},
+): MergedImpulseReportResult {
+  const slot = (options.slot ?? 'walkthrough').trim();
+  if (!SAFE_SLOT_RE.test(slot)) {
+    throw new Error(
+      `Invalid --slot "${slot}": expected 1–40 letters, digits, hyphens, or underscores.`,
+    );
+  }
+
+  const scan = scanReportTemplateHtml(templateHtml);
+  const slotLower = slot.toLowerCase();
+
+  const slotCssMatches = scan.managedCss.filter((m) => m.slot.toLowerCase() === slotLower);
+  const slotSectionMatches = scan.managedSections.filter((m) => m.slot.toLowerCase() === slotLower);
+  const slotScriptMatches = scan.managedScripts.filter((m) => m.slot.toLowerCase() === slotLower);
+
+  if (slotCssMatches.length > 1) {
+    throw new Error(
+      `Ambiguous Impulse merge target: found ${slotCssMatches.length} managed style regions for slot "${slot}".`,
+    );
+  }
+  if (slotSectionMatches.length > 1) {
+    throw new Error(
+      `Ambiguous Impulse merge target: found ${slotSectionMatches.length} managed section regions for slot "${slot}".`,
+    );
+  }
+  if (slotScriptMatches.length > 1) {
+    throw new Error(
+      `Ambiguous Impulse merge target: found ${slotScriptMatches.length} managed script regions for slot "${slot}".`,
+    );
+  }
+
+  const ownSectionRanges: TextRange[] = slotSectionMatches.map(({ start, end }) => ({ start, end }));
+
+  // Preserve heading-only navigation when template has <h2> headings and zero `data-section` outside this slot.
+  const hasExternalDataSection = scan.dataSectionOffsets.some(
+    (off) => !isOffsetInsideAnyRange(off, ownSectionRanges),
+  );
+  const hasExternalH2 = scan.h2Offsets.some(
+    (off) => !isOffsetInsideAnyRange(off, ownSectionRanges),
+  );
+  const preserveHeadingOnlyNavigation = !hasExternalDataSection && hasExternalH2;
+
+  const fragment = buildImpulseEmbedFragment(embed, {
+    ...options,
+    slot,
+    preserveHeadingOnlyNavigation,
+  });
+  const mountId = fragment.mountId ?? null;
+
+  // Check ALL generated player HTML `id` attributes against real HTML IDs outside this slot's managed section.
+  const bundleElementIds = collectLiveHtmlElementIds(embed.markup).map((e) => e.id);
+  const existingIdsOutsideSlot = new Set(
+    scan.liveIds
+      .filter((entry) => !isOffsetInsideAnyRange(entry.start, ownSectionRanges))
+      .map((entry) => entry.id.toLowerCase()),
+  );
+  for (const playerId of bundleElementIds) {
+    if (existingIdsOutsideSlot.has(playerId.toLowerCase())) {
+      const label = mountId ? `mount ID "${mountId}" (element id="${playerId}")` : `element id="${playerId}"`;
+      throw new Error(
+        `Duplicate Impulse player ${label} detected in template HTML. Rebuild the additional player with a unique mount ID before embedding multiple players in one report.`,
+      );
+    }
+  }
+
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+
+  // 1. Styles edit
+  const managedStyleBlock = `/* pharos:impulse-styles:start:${slot} */\n${fragment.css}\n/* pharos:impulse-styles:end:${slot} */`;
+  if (slotCssMatches.length === 1) {
+    const hit = slotCssMatches[0]!;
+    edits.push({ start: hit.start, end: hit.end, text: managedStyleBlock });
+  } else {
+    const stylePlaceholders = scan.placeholders.filter(
+      (p) =>
+        p.kind === 'styles' &&
+        (p.slot !== null
+          ? p.slot.toLowerCase() === slotLower
+          : slotLower === 'walkthrough'),
+    );
+    if (stylePlaceholders.length > 1) {
+      throw new Error(
+        `Ambiguous Impulse merge target: found ${stylePlaceholders.length} style markers for slot "${slot}".`,
+      );
+    }
+    if (stylePlaceholders.length === 1) {
+      const hit = stylePlaceholders[0]!;
+      edits.push({
+        start: hit.start,
+        end: hit.end,
+        text: hit.insideStyle ? managedStyleBlock : `<style>\n${managedStyleBlock}\n</style>`,
+      });
+    } else if (scan.headCloseStart >= 0) {
+      // Always insert a dedicated unrestricted <style> before </head> so we never inject into <style media="print">.
+      edits.push({
+        start: scan.headCloseStart,
+        end: scan.headCloseStart,
+        text: `  <style>\n${managedStyleBlock}\n  </style>\n`,
+      });
+    } else {
+      edits.push({
+        start: 0,
+        end: 0,
+        text: `<style>\n${managedStyleBlock}\n</style>\n`,
+      });
+    }
+  }
+
+  // 2. Section markup edit
+  const managedSectionBlock = `<!-- pharos:impulse:start:${slot} -->\n${fragment.sectionHtml}\n<!-- pharos:impulse:end:${slot} -->`;
+  if (slotSectionMatches.length === 1) {
+    const hit = slotSectionMatches[0]!;
+    edits.push({ start: hit.start, end: hit.end, text: managedSectionBlock });
+  } else {
+    const sectionPlaceholders = scan.placeholders.filter(
+      (p) =>
+        p.kind === 'section' &&
+        (p.slot !== null
+          ? p.slot.toLowerCase() === slotLower
+          : slotLower === 'walkthrough'),
+    );
+    if (sectionPlaceholders.length > 1) {
+      throw new Error(
+        `Ambiguous Impulse merge target: found ${sectionPlaceholders.length} section markers for slot "${slot}".`,
+      );
+    }
+    if (sectionPlaceholders.length === 1) {
+      const hit = sectionPlaceholders[0]!;
+      edits.push({ start: hit.start, end: hit.end, text: managedSectionBlock });
+    } else {
+      const hasAnySectionPlaceholder = scan.placeholders.some((p) => p.kind === 'section');
+      if (options.explicitSlot || hasAnySectionPlaceholder) {
+        throw new Error(
+          `Missing Impulse section marker "<!-- pharos:impulse ${slot} -->" in template HTML.`,
+        );
+      }
+      const insertAt =
+        scan.kpisCloseEnd >= 0
+          ? scan.kpisCloseEnd
+          : scan.leadCloseEnd >= 0
+            ? scan.leadCloseEnd
+            : scan.h1CloseEnd >= 0
+              ? scan.h1CloseEnd
+              : scan.mainOpenEnd >= 0
+                ? scan.mainOpenEnd
+                : scan.bodyOpenEnd >= 0
+                  ? scan.bodyOpenEnd
+                  : 0;
+      edits.push({
+        start: insertAt,
+        end: insertAt,
+        text: `\n${managedSectionBlock}\n`,
+      });
+    }
+  }
+
+  // 3. Script edit
+  const managedScriptBlock = `<!-- pharos:impulse-scripts:start:${slot} -->\n<script>\n${fragment.script}\n</script>\n<!-- pharos:impulse-scripts:end:${slot} -->`;
+  if (slotScriptMatches.length === 1) {
+    const hit = slotScriptMatches[0]!;
+    edits.push({ start: hit.start, end: hit.end, text: managedScriptBlock });
+  } else {
+    const scriptPlaceholders = scan.placeholders.filter(
+      (p) =>
+        p.kind === 'scripts' &&
+        (p.slot !== null
+          ? p.slot.toLowerCase() === slotLower
+          : slotLower === 'walkthrough'),
+    );
+    if (scriptPlaceholders.length > 1) {
+      throw new Error(
+        `Ambiguous Impulse merge target: found ${scriptPlaceholders.length} script markers for slot "${slot}".`,
+      );
+    }
+    if (scriptPlaceholders.length === 1) {
+      const hit = scriptPlaceholders[0]!;
+      edits.push({ start: hit.start, end: hit.end, text: managedScriptBlock });
+    } else if (scan.bodyCloseStart >= 0) {
+      edits.push({
+        start: scan.bodyCloseStart,
+        end: scan.bodyCloseStart,
+        text: `\n${managedScriptBlock}\n`,
+      });
+    } else {
+      edits.push({
+        start: templateHtml.length,
+        end: templateHtml.length,
+        text: `\n${managedScriptBlock}\n`,
+      });
+    }
+  }
+
+  const out = applyNonOverlappingEdits(templateHtml, edits);
+
+  // Enforce exact raw UTF-8 byte budget matching staged upload cap (not just trimmed bytes)
+  const bytes = Buffer.from(out, 'utf8');
+  if (bytes.length > MAX_REPORT_HTML_BYTES) {
+    throw new Error(
+      `Merged report HTML is ${bytes.length.toLocaleString('en-US')} bytes, exceeding the ${MAX_REPORT_HTML_BYTES.toLocaleString('en-US')}-byte limit.`,
+    );
+  }
+
+  // Local safety & declarative kit validation before writing output
+  const htmlValidation = validateVisualReportHtml(out);
+  if (!htmlValidation.ok) {
+    throw new Error(`Merged report failed HTML validation: ${htmlValidation.errors.join(' ')}`);
+  }
+  const diagramValidation = validateReportDiagrams(out);
+  if (!diagramValidation.ok) {
+    throw new Error(
+      `Merged report failed declarative diagram validation: ${diagramValidation.errors.join(' ')}`,
+    );
+  }
+  const chartValidation = validateReportCharts(out);
+  if (!chartValidation.ok) {
+    throw new Error(
+      `Merged report failed declarative chart validation: ${chartValidation.errors.join(' ')}`,
+    );
+  }
+  const motionValidation = validateReportMotions(out);
+  if (!motionValidation.ok) {
+    throw new Error(
+      `Merged report failed declarative motion validation: ${motionValidation.errors.join(' ')}`,
+    );
+  }
+
+  return {
+    html: out,
+    byteLength: bytes.length,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    slot,
+    mountId,
+    impulseHash: fragment.impulseHash,
+  };
 }
 
 /**
@@ -1933,15 +2765,17 @@ function formatImpulseHelp(install: ImpulseInstallation): string {
     '  --uninstall             Remove Pharos-managed Impulse skill links/copies',
     '',
     'Embed options:',
-    '  --dir <path>            Impulse output directory containing pharos_embed.json (or file path)',
-    '  --title <text>          Emit a full Swiss Base Kit report with this <h1> title (otherwise prints JSON fragment)',
-    '  --lead <text>           Optional 1-sentence lead under <h1> (with --title)',
-    '  --section <text>        Section title (default: "Video Walkthrough")',
+    '  --dir <path>                 Impulse output directory containing pharos_embed.json (or file path)',
+    '  --into <template.html>       Merge directly into an existing report HTML template (requires --out; prints compact JSON)',
+    '  --slot <name>                Slot name when using --into (default: "walkthrough"; supports deterministic re-runs)',
+    '  --title <text>               Emit a standalone Swiss Base Kit report with this <h1> title (cannot combine with --into)',
+    '  --lead <text>                Optional 1-sentence lead under <h1> (with --title)',
+    '  --section <text>             Section title (default: "Video Walkthrough")',
     '  --poster-file-id <id>        Attach 16:9 data-pharos-poster="/api/files/<id>/content" (cover & Library)',
     '  --poster-mobile-file-id <id> Attach 9:16 data-pharos-poster-mobile="/api/files/<id>/content" (mobile cover)',
     '  --audio-file-id <id>         Rewrite DATA.audioSrc to /api/files/<id>/content',
     '  --asset-file-id <k=id>       Rewrite DATA.assets[k] to /api/files/<id>/content (repeatable)',
-    '  --out <file.html>            Write output to a file instead of stdout',
+    '  --out <file.html>            Write output to a file instead of stdout (required with --into)',
   ].join('\n');
 }
 
@@ -2060,6 +2894,8 @@ export function runImpulseCli(
 
   if (sub === 'embed') {
     let dir: string | undefined;
+    let intoPath: string | undefined;
+    let slot: string | undefined;
     let title: string | undefined;
     let lead: string | undefined;
     let sectionTitle: string | undefined;
@@ -2078,6 +2914,8 @@ export function runImpulseCli(
         return next;
       };
       if (tok === '--dir' || tok.startsWith('--dir=')) dir = readVal('--dir');
+      else if (tok === '--into' || tok.startsWith('--into=')) intoPath = readVal('--into');
+      else if (tok === '--slot' || tok.startsWith('--slot=')) slot = readVal('--slot');
       else if (tok === '--title' || tok.startsWith('--title=')) title = readVal('--title');
       else if (tok === '--lead' || tok.startsWith('--lead=')) lead = readVal('--lead');
       else if (tok === '--section' || tok.startsWith('--section=')) sectionTitle = readVal('--section');
@@ -2104,8 +2942,20 @@ export function runImpulseCli(
     if (!dir) {
       throw new Error('Missing --dir <impulse-out-dir> for "pharos impulse embed".');
     }
-    const bundle = loadImpulseEmbedBundle(dir);
-    const detectedThumbnails = detectImpulseThumbnails(dir);
+    if (intoPath && (title !== undefined || lead !== undefined)) {
+      throw new Error('Cannot combine --into with --title or --lead; --into merges into an existing report template.');
+    }
+    if (intoPath && !outPath) {
+      throw new Error('Missing --out <report.html> for "pharos impulse embed --into" (keeps large merged HTML off stdout).');
+    }
+    if (slot !== undefined && !intoPath) {
+      throw new Error('--slot can only be used together with --into.');
+    }
+
+    const baseCwd = io.cwd ?? process.cwd();
+    const resolvedDir = resolve(baseCwd, dir);
+    const bundle = loadImpulseEmbedBundle(resolvedDir);
+    const detectedThumbnails = detectImpulseThumbnails(resolvedDir);
     const embedOpts: BuildImpulseEmbedOptions = {
       ...(sectionTitle !== undefined ? { sectionTitle } : {}),
       ...(posterFileId !== undefined ? { posterFileId } : {}),
@@ -2113,6 +2963,51 @@ export function runImpulseCli(
       ...(audioFileId !== undefined ? { audioFileId } : {}),
       ...(Object.keys(assetFileIds).length > 0 ? { assetFileIds } : {}),
     };
+
+    if (intoPath) {
+      const resolvedInto = resolve(baseCwd, intoPath);
+      if (!existsSync(resolvedInto)) {
+        throw new Error(`Template HTML file not found at ${resolvedInto}.`);
+      }
+      const templateHtml = readFileSync(resolvedInto, 'utf8');
+      const merged = mergeImpulseEmbedIntoReportHtml(templateHtml, bundle, {
+        ...embedOpts,
+        ...(slot !== undefined ? { slot, explicitSlot: true } : {}),
+      });
+      const resolvedOut = resolve(baseCwd, outPath!);
+      mkdirSync(dirname(resolvedOut), { recursive: true });
+      const tmpOut = `${resolvedOut}.${randomBytes(4).toString('hex')}.tmp`;
+      try {
+        writeFileSync(tmpOut, merged.html, 'utf8');
+        renameSync(tmpOut, resolvedOut);
+      } catch (err) {
+        try {
+          unlinkSync(tmpOut);
+        } catch {
+          // Ignore cleanup failure
+        }
+        throw err;
+      }
+      io.stdout(
+        JSON.stringify(
+          {
+            outPath: resolvedOut,
+            byteLength: merged.byteLength,
+            sha256: merged.sha256,
+            slot: merged.slot,
+            ...(merged.mountId ? { mountId: merged.mountId } : {}),
+            impulseHash: merged.impulseHash,
+            valid: true,
+            ...(detectedThumbnails.desktop16x9 || detectedThumbnails.mobile9x16
+              ? { detectedThumbnails }
+              : {}),
+          },
+          null,
+          2,
+        ),
+      );
+      return 0;
+    }
 
     const output = title
       ? wrapImpulseEmbedAsReport(bundle, {
@@ -2132,8 +3027,10 @@ export function runImpulseCli(
         );
 
     if (outPath) {
-      writeFileSync(resolve(outPath), output, 'utf8');
-      io.stdout(`Wrote Impulse embed output to ${resolve(outPath)}`);
+      const resolvedOut = resolve(baseCwd, outPath);
+      mkdirSync(dirname(resolvedOut), { recursive: true });
+      writeFileSync(resolvedOut, output, 'utf8');
+      io.stdout(`Wrote Impulse embed output to ${resolvedOut}`);
     } else {
       io.stdout(output);
     }

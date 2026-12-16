@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync,
   constants as fsConstants,
@@ -151,6 +151,7 @@ import {
   type AttachFileOptions,
   type DeleteFileResult,
   type DocumentRevisionHtmlResult,
+  type DocumentTargetPrecondition,
   type ForceReleaseClaimOptions,
   type ForceReleaseClaimResult,
   type GetDocumentRevisionDiffOptions,
@@ -158,6 +159,7 @@ import {
   type InboxNoteRow,
   type PharosStorePort,
   type ProjectSummaryRow,
+  type PublishTargetInspection,
   type ReadyTaskRow,
   type ResolvedCommentResult,
   type ReviewTaskRow,
@@ -349,6 +351,52 @@ function todayDateIso(): string {
 
 function makeId(prefix: string): string {
   return `${prefix}_${randomBytes(4).toString('hex')}`;
+}
+
+/**
+ * Computes a canonical edit-state fingerprint over a document's content and metadata
+ * (intentionally excluding owner read-state `last_viewed_at` / `last_viewed_revision`
+ * so simply opening a report never invalidates an in-flight staged upload).
+ */
+function computeDocumentStateFingerprint(row: {
+  id: string;
+  project_id: string;
+  folder: string;
+  title: string;
+  kind: string;
+  summary: string;
+  takeaway: string;
+  certainty: string;
+  pinned: number;
+  archived_at: string | null;
+  revision_number: number | null;
+  updated_at: string;
+  last_content_updated_at: string | null;
+  sources_json: string;
+  html: string;
+}): string {
+  const htmlSha = createHash('sha256').update(row.html, 'utf8').digest('hex');
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        row.id,
+        row.project_id,
+        row.folder,
+        row.title,
+        row.kind,
+        row.summary,
+        row.takeaway,
+        row.certainty,
+        row.pinned,
+        row.archived_at ?? null,
+        row.revision_number ?? 1,
+        row.updated_at,
+        row.last_content_updated_at ?? null,
+        row.sources_json,
+        htmlSha,
+      ]),
+    )
+    .digest('hex');
 }
 
 function safeJsonParse<T>(raw: unknown, fallback: T): T {
@@ -3134,7 +3182,90 @@ export class PharosStore implements PharosStorePort {
     });
   }
 
+  inspectPublishTarget(projectIdOrSlug: string, documentId?: string): PublishTargetInspection {
+    const project = this.resolveProject(projectIdOrSlug);
+    if (!documentId) {
+      return { projectId: project.id, exists: false, fingerprint: null };
+    }
+    const row = this.db
+      .prepare(
+        `SELECT id, project_id, folder, pinned, kind, certainty, sources_json,
+                title, summary, takeaway, html, archived_at, updated_at,
+                revision_number, last_content_updated_at
+         FROM documents WHERE id = ?`,
+      )
+      .get(documentId) as
+      | {
+          id: string;
+          project_id: string;
+          folder: string;
+          pinned: number;
+          kind: string;
+          certainty: string;
+          sources_json: string;
+          title: string;
+          summary: string;
+          takeaway: string;
+          html: string;
+          archived_at: string | null;
+          updated_at: string;
+          revision_number: number | null;
+          last_content_updated_at: string | null;
+        }
+      | undefined;
+    if (!row) {
+      return { projectId: project.id, exists: false, fingerprint: null };
+    }
+    if (row.project_id !== project.id) {
+      throw new PharosStoreError(`Document "${documentId}" belongs to a different project`, 409);
+    }
+    return {
+      projectId: project.id,
+      exists: true,
+      fingerprint: computeDocumentStateFingerprint(row),
+    };
+  }
+
   publishDocument(rawInput: PublishDocumentInput): {
+    document: PharosDocument;
+    qualityWarnings: string[];
+    fulfilledRequestId?: string;
+    linkedItemIds: string[];
+    autoLinkedItemIds?: string[];
+    autoLinkedFileIds?: string[];
+    suggestedItems?: Array<{ id: string; title: string; status: Item['status'] }>;
+  } {
+    return this.publishDocumentInternal(rawInput);
+  }
+
+  publishDocumentWithPrecondition(
+    rawInput: PublishDocumentInput,
+    precondition: DocumentTargetPrecondition,
+  ): {
+    document: PharosDocument;
+    qualityWarnings: string[];
+    fulfilledRequestId?: string;
+    linkedItemIds: string[];
+    autoLinkedItemIds?: string[];
+    autoLinkedFileIds?: string[];
+    suggestedItems?: Array<{ id: string; title: string; status: Item['status'] }>;
+  } {
+    if (
+      precondition.mode === 'update' &&
+      (!precondition.expectedFingerprint || !precondition.expectedFingerprint.trim())
+    ) {
+      throw new PharosStoreError(
+        'Update precondition requires a non-empty expectedFingerprint.',
+        400,
+      );
+    }
+    return this.publishDocumentInternal(rawInput, precondition);
+  }
+
+  private publishDocumentInternal(
+    rawInput: PublishDocumentInput,
+    precondition?: DocumentTargetPrecondition,
+  ): {
     document: PharosDocument;
     qualityWarnings: string[];
     fulfilledRequestId?: string;
@@ -3183,8 +3314,8 @@ export class PharosStore implements PharosStorePort {
       const existingAny = input.id
         ? (this.db
             .prepare(
-              `SELECT id, project_id, pinned, kind, certainty, sources_json,
-                      title, summary, takeaway, html, updated_at,
+              `SELECT id, project_id, folder, pinned, kind, certainty, sources_json,
+                      title, summary, takeaway, html, archived_at, updated_at,
                       revision_number, last_viewed_revision, last_content_updated_at
                FROM documents WHERE id = ?`,
             )
@@ -3192,6 +3323,7 @@ export class PharosStore implements PharosStorePort {
             | {
                 id: string;
                 project_id: string;
+                folder: string;
                 pinned: number;
                 kind: string;
                 certainty: string;
@@ -3200,6 +3332,7 @@ export class PharosStore implements PharosStorePort {
                 summary: string;
                 takeaway: string;
                 html: string;
+                archived_at: string | null;
                 updated_at: string;
                 revision_number: number | null;
                 last_viewed_revision: number | null;
@@ -3211,6 +3344,28 @@ export class PharosStore implements PharosStorePort {
         throw new PharosStoreError(`Document "${input.id}" belongs to a different project`, 409);
       }
       const existing = existingAny;
+      if (precondition) {
+        if (precondition.mode === 'create' && existing) {
+          throw new PharosStoreError(
+            `Document "${existing.id}" was already created before this staged HTML upload was finalized.`,
+            409,
+          );
+        }
+        if (precondition.mode === 'update') {
+          if (!existing) {
+            throw new PharosStoreError(
+              `Document "${input.id ?? ''}" was deleted before this staged HTML upload was finalized.`,
+              409,
+            );
+          }
+          if (computeDocumentStateFingerprint(existing) !== precondition.expectedFingerprint) {
+            throw new PharosStoreError(
+              `Document "${existing.id}" was modified while the staged HTML upload was in progress; re-prepare and publish against the latest version.`,
+              409,
+            );
+          }
+        }
+      }
 
       let reqRow:
         | { id: string; document_id: string | null; reference_files_json: string }

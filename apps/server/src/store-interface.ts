@@ -94,6 +94,26 @@ export interface StoredFileDescriptor {
   buffer?: Buffer;
 }
 
+export type DocumentTargetPrecondition =
+  | {
+      /** Fails 409 if the reserved document ID already exists. */
+      mode: 'create';
+    }
+  | {
+      /** Fails 409 if the target document is missing or its edit fingerprint changed since prepare time. */
+      mode: 'update';
+      expectedFingerprint: string;
+    };
+
+export interface PublishTargetInspection {
+  /** Canonical resolved project ID. */
+  projectId: string;
+  /** True if the requested document ID already exists in this project. */
+  exists: boolean;
+  /** Canonical edit-state fingerprint when `exists` is true, else `null`. */
+  fingerprint: string | null;
+}
+
 export interface AttachFileOptions {
   /**
    * Whether server-local `sourcePath` disk reads are permitted for this request.
@@ -500,6 +520,19 @@ export interface PharosStorePort {
 
   upsertProgress(rawInput: UpsertProgressInput): MaybePromise<UpsertProgressResult>;
   publishDocument(rawInput: PublishDocumentInput): MaybePromise<PublishDocumentResult>;
+  /**
+   * Optional paired staged-publication capability: inspect target existence & edit fingerprint at
+   * `prepareHtmlUpload` time and enforce the captured `DocumentTargetPrecondition` atomically inside
+   * `publishDocumentWithPrecondition`. Implement both together to enable staged HTML uploads.
+   */
+  inspectPublishTarget?(
+    projectIdOrSlug: string,
+    documentId?: string,
+  ): MaybePromise<PublishTargetInspection>;
+  publishDocumentWithPrecondition?(
+    rawInput: PublishDocumentInput,
+    precondition: DocumentTargetPrecondition,
+  ): MaybePromise<PublishDocumentResult>;
   attachFile(rawInput: AttachFileInput, opts?: AttachFileOptions): MaybePromise<AttachedFile>;
   askDecision(rawInput: AskDecisionInput): MaybePromise<Decision>;
 

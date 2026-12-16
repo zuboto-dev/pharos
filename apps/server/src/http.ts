@@ -59,6 +59,12 @@ import {
   type PharosStorePort,
   type StorageHealthSummary,
 } from './store-interface.js';
+import {
+  LocalReportUploadStore,
+  MAX_REPORT_UPLOAD_BYTES,
+  readReportUploadStream,
+  type ReportUploadStore,
+} from './report-uploads.js';
 import { SseHub } from './events.js';
 import {
   initializeClientName,
@@ -177,6 +183,8 @@ export interface PharosServerOptions {
     healthUrl: string,
     opts?: ProbeDeploymentHealthOptions,
   ) => Promise<Omit<DeploymentProbeOutcome, 'key'>>;
+  /** Optional custom ephemeral staging store for large report HTML uploads (defaults to LocalReportUploadStore). */
+  reportUploadStore?: ReportUploadStore;
 }
 
 export interface PharosHttpServerHandle {
@@ -1062,6 +1070,15 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     string,
     { fileId: string; projectId: string; expSec: number }
   >();
+  const ownsReportUploadStore = !options.reportUploadStore;
+  const reportUploadStore: ReportUploadStore =
+    options.reportUploadStore ??
+    new LocalReportUploadStore({
+      ...(store.paths?.homeDir
+        ? { stagingDir: join(store.paths.homeDir, 'tmp', 'report-uploads') }
+        : {}),
+      ...(normalizedAuthToken ? { signingSecret: normalizedAuthToken } : {}),
+    });
   const allowedHosts =
     options.allowedHosts !== undefined
       ? parseAllowedHosts(options.allowedHosts.join(','))
@@ -1453,12 +1470,99 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       }
     }
 
+    // ── Dedicated signed PUT route for staged large report HTML uploads ─────
+    const reportUploadRouteMatch = pathname.match(/^\/api\/report-uploads\/([^/]+)$/);
+    if (reportUploadRouteMatch && method === 'PUT') {
+      const utValues = url.searchParams.getAll('ut');
+      const rawUt = utValues.length === 1 ? utValues[0] : null;
+      if (!rawUt) {
+        sendUnauthorized(res, pathname, false);
+        return;
+      }
+      let uploadId: string;
+      try {
+        uploadId = decodeURIComponent(reportUploadRouteMatch[1]!);
+      } catch {
+        sendUnauthorized(res, pathname, false);
+        return;
+      }
+      const rawContentType = Array.isArray(req.headers['content-type'])
+        ? req.headers['content-type'][0]
+        : req.headers['content-type'];
+      const rawContentLengthHeader = Array.isArray(req.headers['content-length'])
+        ? req.headers['content-length'][0]
+        : req.headers['content-length'];
+      let parsedContentLength: number | undefined;
+      if (rawContentLengthHeader !== undefined && rawContentLengthHeader.trim() !== '') {
+        if (!/^\d+$/.test(rawContentLengthHeader.trim())) {
+          throw new PharosStoreError('Invalid Content-Length header.', 400);
+        }
+        parsedContentLength = Number(rawContentLengthHeader.trim());
+      }
+      let disconnectedEarly = req.destroyed || req.readableAborted;
+      const markDisconnected = () => {
+        if (!req.readableEnded) disconnectedEarly = true;
+      };
+      req.once('aborted', markDisconnected);
+      req.once('close', markDisconnected);
+
+      const lease = await reportUploadStore.verifyAndBeginUpload({
+        uploadId,
+        token: rawUt,
+        ...(rawContentType !== undefined ? { contentType: rawContentType } : {}),
+        ...(parsedContentLength !== undefined ? { contentLength: parsedContentLength } : {}),
+      });
+      req.removeListener('aborted', markDisconnected);
+      req.removeListener('close', markDisconnected);
+
+      if (disconnectedEarly) {
+        await reportUploadStore.abortUpload(lease);
+        throw new PharosStoreError('Upload stream closed before completion.', 400);
+      }
+
+      try {
+        const rawBytes = await readReportUploadStream(req, {
+          expectedByteLength: lease.byteLength,
+          maxBytes: MAX_REPORT_UPLOAD_BYTES,
+        });
+        const completed = await reportUploadStore.completeUpload(lease, rawBytes);
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(
+          JSON.stringify({
+            status: 'uploaded',
+            htmlUploadId: completed.uploadId,
+            byteLength: completed.byteLength,
+            sha256: completed.sha256,
+            published: false,
+          }),
+        );
+        return;
+      } catch (err) {
+        await reportUploadStore.abortUpload(lease);
+        throw err;
+      }
+    }
+
     if (!isHealth && !verifiedMediaGrantFileId && !verifiedUploadGrant) {
       const authorized = await isRequestAuthorized(req, authCtx);
       if (!authorized) {
         sendUnauthorized(res, pathname, isMcp);
         return;
       }
+    }
+
+    if (reportUploadRouteMatch) {
+      res.writeHead(405, {
+        Allow: 'PUT',
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify({ error: 'Method not allowed; use PUT /api/report-uploads/:uploadId?ut=...' }));
+      return;
     }
 
     // ── MCP Streamable HTTP endpoint (/mcp) ─────────────────────────────────
@@ -1542,6 +1646,18 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
                     uploadExpiresAt: minted.expiresAt,
                     uploadAuthMode: 'signed_url' as const,
                   };
+                },
+              }
+            : {}),
+          ...(typeof store.inspectPublishTarget === 'function' &&
+          typeof store.publishDocumentWithPrecondition === 'function'
+            ? {
+                reportUploads: {
+                  store: reportUploadStore,
+                  buildUploadUrl: (uploadId, token) => {
+                    const path = `/api/report-uploads/${encodeURIComponent(uploadId)}?ut=${encodeURIComponent(token)}`;
+                    return mcpOrigin ? `${mcpOrigin}${path}` : path;
+                  },
                 },
               }
             : {}),
@@ -2121,6 +2237,11 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const projectId = decodeURIComponent(projectIdMatch[1]!);
       const deleted = await store.deleteProject(projectId);
       revokeUploadGrantsForProject(deleted.deletedProjectId);
+      try {
+        await reportUploadStore.revokeForProject(deleted.deletedProjectId);
+      } catch {
+        // Authoritative project deletion already committed; best-effort staging cleanup
+      }
       sseHub.broadcast('project_deleted', {
         projectId: deleted.deletedProjectId,
         entityId: deleted.deletedProjectId,
@@ -2702,6 +2823,11 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       }
       if (isDoc) {
         const deleted = await store.deleteDocument(id);
+        try {
+          await reportUploadStore.revokeForDocument(deleted.deletedDocumentId);
+        } catch {
+          // Authoritative document deletion already committed; best-effort staging cleanup
+        }
         sseHub.broadcast('document_deleted', {
           projectId: deleted.projectId,
           entityId: deleted.deletedDocumentId,
@@ -2993,9 +3119,12 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         });
       });
     },
-    close() {
+    async close() {
       sseHub.close();
-      return new Promise((resolveClose, rejectClose) => {
+      if (ownsReportUploadStore) {
+        await reportUploadStore.close();
+      }
+      return new Promise<void>((resolveClose, rejectClose) => {
         server.close((err) => (err ? rejectClose(err) : resolveClose()));
       });
     },

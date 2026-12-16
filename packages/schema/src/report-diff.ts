@@ -213,11 +213,12 @@ interface SectionRange {
   start: number;
   end: number;
   isHeading: boolean;
+  impulseSlot?: string;
 }
 
 interface ParsedSectionSlices {
   introHtml: string;
-  sections: Array<{ index: number; title: string; html: string }>;
+  sections: Array<{ index: number; title: string; html: string; impulseSlot?: string }>;
 }
 
 /**
@@ -235,6 +236,7 @@ function splitReportIntoSections(html: string): ParsedSectionSlices {
   let i = 0;
   let navDepth = 0;
   let headDepth = 0;
+  let templateDepth = 0;
   let hiddenTag: string | null = null;
   let hiddenDepth = 0;
 
@@ -245,13 +247,13 @@ function splitReportIntoSections(html: string): ParsedSectionSlices {
   while (i < len) {
     const lt = body.indexOf('<', i);
     if (lt === -1) {
-      if (h2Depth > 0 && navDepth === 0 && headDepth === 0 && hiddenDepth === 0) {
+      if (h2Depth > 0 && navDepth === 0 && headDepth === 0 && templateDepth === 0 && hiddenDepth === 0) {
         h2Chunks.push(body.slice(i));
       }
       break;
     }
 
-    if (lt > i && h2Depth > 0 && navDepth === 0 && headDepth === 0 && hiddenDepth === 0) {
+    if (lt > i && h2Depth > 0 && navDepth === 0 && headDepth === 0 && templateDepth === 0 && hiddenDepth === 0) {
       h2Chunks.push(body.slice(i, lt));
     }
 
@@ -275,6 +277,12 @@ function splitReportIntoSections(html: string): ParsedSectionSlices {
         continue;
       }
       if (headDepth > 0) continue;
+
+      if (closeName === 'template' && templateDepth > 0) {
+        templateDepth--;
+        continue;
+      }
+      if (templateDepth > 0) continue;
 
       if (closeName === 'nav' && navDepth > 0) {
         navDepth--;
@@ -332,7 +340,7 @@ function splitReportIntoSections(html: string): ParsedSectionSlices {
 
     const openTag = parseOpenTag(body, lt);
     if (!openTag) {
-      if (h2Depth > 0 && navDepth === 0 && headDepth === 0 && hiddenDepth === 0) {
+      if (h2Depth > 0 && navDepth === 0 && headDepth === 0 && templateDepth === 0 && hiddenDepth === 0) {
         h2Chunks.push('<');
       }
       i = lt + 1;
@@ -354,6 +362,12 @@ function splitReportIntoSections(html: string): ParsedSectionSlices {
       continue;
     }
     if (headDepth > 0) continue;
+
+    if (openTag.tagName === 'template') {
+      if (!isVoid) templateDepth++;
+      continue;
+    }
+    if (templateDepth > 0) continue;
 
     if (openTag.tagName === 'nav') {
       if (!isVoid) navDepth++;
@@ -395,11 +409,13 @@ function splitReportIntoSections(html: string): ParsedSectionSlices {
       const title = cleanSectionTitle(openTag.attrs.get('data-section') ?? '');
       if (title) {
         const isHeading = HEADING_TAGS.has(openTag.tagName);
+        const impulseSlot = openTag.attrs.get('data-pharos-impulse-slot')?.trim() || undefined;
         const range: SectionRange = {
           title,
           start: lt,
           end: len,
           isHeading,
+          ...(impulseSlot ? { impulseSlot } : {}),
         };
         dataSections.push(range);
         if (!isHeading && !isVoid) {
@@ -471,6 +487,7 @@ function splitReportIntoSections(html: string): ParsedSectionSlices {
       index,
       title: sec.title,
       html: sliceExcluding(sec.start, sec.end, nestedChildren),
+      ...(sec.impulseSlot ? { impulseSlot: sec.impulseSlot } : {}),
     };
   });
 
@@ -484,6 +501,8 @@ interface ExtractedBlocks {
   figureDigests: Array<{ index: number; digest: string; label?: string }>;
   /** Standalone `<svg>` digests (outside `<figure>`) in document order. */
   svgDigests: Array<{ index: number; digest: string }>;
+  /** Impulse interactive walkthrough fingerprints (`data-pharos-impulse-hash` / poster attributes) in document order. */
+  impulseDigests: Array<{ digest: string; slot?: string }>;
   /** Overall normalized content digest of the slice so even attribute/deletion-only edits are detected. */
   contentDigest: string;
 }
@@ -496,11 +515,13 @@ function extractBlocksFromSlice(sliceHtml: string): ExtractedBlocks {
   const textSlots: Array<{ fingerprint: string; text: string } | null> = [];
   const figureDigests: Array<{ index: number; digest: string; label?: string }> = [];
   const svgDigests: Array<{ index: number; digest: string }> = [];
+  const impulseDigests: Array<{ digest: string; slot?: string }> = [];
   const digestParts: string[] = [];
 
   const len = sliceHtml.length;
   let i = 0;
   let navDepth = 0;
+  let templateDepth = 0;
   let hiddenTag: string | null = null;
   let hiddenDepth = 0;
 
@@ -570,13 +591,13 @@ function extractBlocksFromSlice(sliceHtml: string): ExtractedBlocks {
   while (i < len) {
     const lt = sliceHtml.indexOf('<', i);
     if (lt === -1) {
-      if (navDepth === 0 && hiddenDepth === 0 && figureDepth === 0 && svgDepth === 0) {
+      if (navDepth === 0 && templateDepth === 0 && hiddenDepth === 0 && figureDepth === 0 && svgDepth === 0) {
         appendTextChunk(sliceHtml.slice(i));
       }
       break;
     }
 
-    if (lt > i && navDepth === 0 && hiddenDepth === 0 && figureDepth === 0 && svgDepth === 0) {
+    if (lt > i && navDepth === 0 && templateDepth === 0 && hiddenDepth === 0 && figureDepth === 0 && svgDepth === 0) {
       appendTextChunk(sliceHtml.slice(i, lt));
     }
 
@@ -595,11 +616,16 @@ function extractBlocksFromSlice(sliceHtml: string): ExtractedBlocks {
       const closeEnd = gt === -1 ? len : gt + 1;
       i = closeEnd;
 
+      if (closeName === 'template' && templateDepth > 0) {
+        templateDepth--;
+        continue;
+      }
+      if (templateDepth > 0) continue;
+
       if (closeName === 'nav' && navDepth > 0) {
         navDepth--;
         continue;
       }
-      if (navDepth > 0) continue;
       if (navDepth > 0) continue;
 
       if (hiddenDepth > 0) {
@@ -685,7 +711,7 @@ function extractBlocksFromSlice(sliceHtml: string): ExtractedBlocks {
 
     const openTag = parseOpenTag(sliceHtml, lt);
     if (!openTag) {
-      if (navDepth === 0 && hiddenDepth === 0 && figureDepth === 0 && svgDepth === 0) {
+      if (navDepth === 0 && templateDepth === 0 && hiddenDepth === 0 && figureDepth === 0 && svgDepth === 0) {
         appendTextChunk('<');
       }
       i = lt + 1;
@@ -694,6 +720,12 @@ function extractBlocksFromSlice(sliceHtml: string): ExtractedBlocks {
 
     i = openTag.endIndex;
     const isVoid = openTag.selfClosing || VOID_TAGS.has(openTag.tagName);
+
+    if (openTag.tagName === 'template') {
+      if (!isVoid) templateDepth++;
+      continue;
+    }
+    if (templateDepth > 0) continue;
 
     // Inside `<figure>` keep scanning tags (including `<script type="application/json">`) until `</figure>`
     if (figureDepth > 0) {
@@ -733,6 +765,18 @@ function extractBlocksFromSlice(sliceHtml: string): ExtractedBlocks {
         hiddenDepth = 1;
       }
       continue;
+    }
+
+    // Track Impulse interactive walkthrough fingerprints so replacing a player or poster surfaces in structural diffs
+    const impulseHash = openTag.attrs.get('data-pharos-impulse-hash')?.trim() ?? '';
+    const impulseSlot = openTag.attrs.get('data-pharos-impulse-slot')?.trim() || undefined;
+    const isImpulseHost = openTag.attrs.has('data-pharos-impulse') || Boolean(impulseHash);
+    if (isImpulseHost) {
+      const poster = openTag.attrs.get('data-pharos-poster')?.trim() ?? '';
+      const posterMobile = openTag.attrs.get('data-pharos-poster-mobile')?.trim() ?? '';
+      const digest = `${impulseHash}|${poster}|${posterMobile}`;
+      impulseDigests.push({ digest, ...(impulseSlot ? { slot: impulseSlot } : {}) });
+      digestParts.push(` [impulse:${digest}] `);
     }
 
     // Track standalone media attributes in contentDigest so swapped images/videos mark the section modified
@@ -815,6 +859,7 @@ function extractBlocksFromSlice(sliceHtml: string): ExtractedBlocks {
     textBlocks,
     figureDigests,
     svgDigests,
+    impulseDigests,
     contentDigest: hashReportHtml(normalizedAll),
   };
 }
@@ -968,8 +1013,28 @@ function diffExtractedBlocks(prev: ExtractedBlocks, curr: ExtractedBlocks): Slic
   }
   removedBlockCount += Math.max(0, prev.svgDigests.length - matchedSvgCurr.size);
 
+  // Sequence-aware Impulse walkthrough comparison
+  const matchedImpulseCurr = lcsMatchedCurrIndices(
+    prev.impulseDigests.map((p) => p.digest),
+    curr.impulseDigests.map((p) => p.digest),
+  );
+  let changedImpulseCount = 0;
+  for (let idx = 0; idx < curr.impulseDigests.length; idx++) {
+    if (!matchedImpulseCurr.has(idx)) {
+      changedImpulseCount++;
+    }
+  }
+  const removedImpulseCount = Math.max(0, prev.impulseDigests.length - matchedImpulseCurr.size);
+  removedBlockCount += removedImpulseCount;
+  if (!preview && (changedImpulseCount > 0 || removedImpulseCount > 0)) {
+    preview = 'Interactive walkthrough updated';
+  }
+
   const changedBlockCount =
-    changedTextCount + changedFigureIndices.length + changedSvgIndices.length;
+    changedTextCount +
+    changedFigureIndices.length +
+    changedSvgIndices.length +
+    changedImpulseCount;
   const changed =
     changedBlockCount > 0 ||
     removedBlockCount > 0 ||
@@ -1041,17 +1106,38 @@ export function computeReportRevisionDiff(
   const currIntroBlocks = extractBlocksFromSlice(currParsed.introHtml);
   const introDiff = diffExtractedBlocks(prevIntroBlocks, currIntroBlocks);
 
+  const resolveSectionMatchKey = (
+    sec: { title: string; impulseSlot?: string },
+    blocks: ExtractedBlocks,
+    titleKey: string,
+    seenSlots: Set<string>,
+  ): string => {
+    const slot = sec.impulseSlot ?? blocks.impulseDigests.find((d) => d.slot)?.slot;
+    if (slot) {
+      const candidate = `impulse-slot:${slot.toLowerCase()}`;
+      if (!seenSlots.has(candidate)) {
+        seenSlots.add(candidate);
+        return candidate;
+      }
+    }
+    return titleKey;
+  };
+
   const prevSeen = new Map<string, number>();
+  const prevSeenSlots = new Set<string>();
   const prevSectionMap = new Map<string, { title: string; blocks: ExtractedBlocks }>();
   for (const sec of prevParsed.sections) {
-    const key = buildSectionKey(sec.title, prevSeen);
-    prevSectionMap.set(key, {
+    const titleKey = buildSectionKey(sec.title, prevSeen);
+    const blocks = extractBlocksFromSlice(sec.html);
+    const matchKey = resolveSectionMatchKey(sec, blocks, titleKey, prevSeenSlots);
+    prevSectionMap.set(matchKey, {
       title: sec.title,
-      blocks: extractBlocksFromSlice(sec.html),
+      blocks,
     });
   }
 
   const currSeen = new Map<string, number>();
+  const currSeenSlots = new Set<string>();
   const matchedPrevKeys = new Set<string>();
   const sections: ReportSectionDiff[] = [];
   let addedSections = 0;
@@ -1059,15 +1145,17 @@ export function computeReportRevisionDiff(
 
   for (const sec of currParsed.sections) {
     const key = buildSectionKey(sec.title, currSeen);
-    const prevSec = prevSectionMap.get(key);
     const currBlocks = extractBlocksFromSlice(sec.html);
+    const matchKey = resolveSectionMatchKey(sec, currBlocks, key, currSeenSlots);
+    const prevSec = prevSectionMap.get(matchKey);
 
     if (!prevSec) {
       addedSections++;
       const totalBlocks =
         currBlocks.textBlocks.length +
         currBlocks.figureDigests.length +
-        currBlocks.svgDigests.length;
+        currBlocks.svgDigests.length +
+        currBlocks.impulseDigests.length;
       const secTitleLower = sec.title.toLowerCase();
       const previewBlock =
         currBlocks.textBlocks.find((b) => b.text.toLowerCase() !== secTitleLower) ??
@@ -1076,7 +1164,9 @@ export function computeReportRevisionDiff(
         ? truncatePreview(previewBlock.text)
         : currBlocks.figureDigests.find((f) => f.label)?.label
           ? truncatePreview(currBlocks.figureDigests.find((f) => f.label)!.label!)
-          : undefined;
+          : currBlocks.impulseDigests.length > 0
+            ? 'Interactive walkthrough'
+            : undefined;
       sections.push({
         sectionIndex: sec.index,
         titleKey: key,
@@ -1092,7 +1182,7 @@ export function computeReportRevisionDiff(
       continue;
     }
 
-    matchedPrevKeys.add(key);
+    matchedPrevKeys.add(matchKey);
     const secDiff = diffExtractedBlocks(prevSec.blocks, currBlocks);
     if (secDiff.changed) {
       modifiedSections++;

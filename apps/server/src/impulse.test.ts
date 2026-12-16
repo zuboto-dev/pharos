@@ -17,6 +17,7 @@ import {
   buildImpulseEmbedFragment,
   inspectLinkedImpulseSkills,
   loadImpulseEmbedBundle,
+  mergeImpulseEmbedIntoReportHtml,
   resolveImpulseInstallation,
   runImpulseCli,
   syncImpulseSkill,
@@ -761,5 +762,305 @@ describe('Impulse version-following discovery, passthrough CLI, skill sync, and 
       await handle.close();
       store.close();
     }
+  });
+
+  it('merges Impulse embeds into existing report templates via --into with deterministic re-runs, compact JSON output, and collision checks', () => {
+    const dir = makeTempDir('pharos-impulse-into-');
+    const bundleV1 = {
+      mountId: 'imp',
+      css: '.imp-wrap { margin: 12px 0; }',
+      markup: '<div id="imp_wrap" class="imp-wrap"><div id="imp_stage">v1 stage</div></div>',
+      script:
+        '(function(){ const DATA = {"audioSrc":"./narration.mp3","price":"$100 $& $1"}; console.log(DATA.price); })();',
+    };
+    const bundleV2 = {
+      mountId: 'imp',
+      css: '.imp-wrap { margin: 16px 0; }',
+      markup: '<div id="imp_wrap" class="imp-wrap"><div id="imp_stage">v2 stage</div></div>',
+      script:
+        '(function(){ const DATA = {"audioSrc":"./narration.mp3","price":"$200 $&"}; console.log(DATA.price); })();',
+    };
+    writeFileSync(join(dir, 'pharos_embed.json'), JSON.stringify(bundleV1), 'utf8');
+
+    // 1. Explicit markers merge + `$` characters preserved verbatim
+    const templateWithMarkers = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Architecture Brief</title>
+  <style>
+    body { margin: 0; }
+    <!-- pharos:impulse-styles -->
+  </style>
+</head>
+<body>
+<main class="page pharos-editorial">
+  <h1>Architecture Brief</h1>
+  <p class="lead">Concise verdict.</p>
+  <div class="kpis"><div class="kpi"><span class="val">3</span><span class="lab">Steps</span></div></div>
+  <!-- pharos:impulse walkthrough -->
+  <section class="sec" data-section="Details"><h2>Details</h2><p>Body text.</p></section>
+</main>
+<!-- pharos:impulse-scripts -->
+</body>
+</html>`;
+    const templatePath = join(dir, 'report.template.html');
+    const outPath = join(dir, 'report.html');
+    writeFileSync(templatePath, templateWithMarkers, 'utf8');
+
+    const stdoutLines: string[] = [];
+    const stderrLines: string[] = [];
+    const code = runImpulseCli(
+      [
+        'embed',
+        '--dir',
+        dir,
+        '--into',
+        templatePath,
+        '--out',
+        outPath,
+        '--audio-file-id',
+        'file_narration_1',
+        '--poster-file-id',
+        'file_poster_1',
+      ],
+      {
+        cwd: dir,
+        stdout: (line) => stdoutLines.push(line),
+        stderr: (line) => stderrLines.push(line),
+      },
+    );
+    expect(code).toBe(0);
+    expect(stderrLines).toEqual([]);
+    const meta1 = JSON.parse(stdoutLines.join('\n')) as {
+      outPath: string;
+      byteLength: number;
+      sha256: string;
+      slot: string;
+      mountId: string;
+      impulseHash: string;
+      valid: boolean;
+    };
+    expect(meta1.valid).toBe(true);
+    expect(meta1.slot).toBe('walkthrough');
+    expect(meta1.mountId).toBe('imp');
+    expect(meta1.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(meta1.impulseHash).toMatch(/^[a-f0-9]{16}$/);
+    expect(stdoutLines.join('\n')).not.toContain('v1 stage');
+
+    const merged1 = readFileSync(outPath, 'utf8');
+    expect(Buffer.byteLength(merged1, 'utf8')).toBe(meta1.byteLength);
+    expect(merged1).toContain(`data-pharos-impulse-hash="${meta1.impulseHash}"`);
+    expect(merged1).toContain('/api/files/file_narration_1/content');
+    expect(merged1).toContain('"$100 $& $1"');
+    expect(readFileSync(templatePath, 'utf8')).toBe(templateWithMarkers);
+
+    // 2. Deterministic re-run on already-merged output replaces cleanly without duplicating styles/scripts
+    const merged2 = mergeImpulseEmbedIntoReportHtml(merged1, bundleV2, {
+      audioFileId: 'file_narration_2',
+      posterFileId: 'file_poster_2',
+    });
+    expect(merged2.impulseHash).not.toBe(meta1.impulseHash);
+    expect(merged2.html).toContain('v2 stage');
+    expect(merged2.html).not.toContain('v1 stage');
+    expect((merged2.html.match(/pharos:impulse:start:walkthrough/g) ?? []).length).toBe(1);
+    expect((merged2.html.match(/pharos:impulse-scripts:start:walkthrough/g) ?? []).length).toBe(1);
+
+    // 3. Default fallback (no explicit markers) inserts right below .kpis
+    const plainTemplate = `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>body{color:var(--ink)}</style></head><body><main class="page pharos-editorial"><h1>Plain</h1><p class="lead">Lead.</p><div class="kpis"><div class="kpi"><span class="val">1</span></div></div><section class="sec" data-section="Next"><h2>Next</h2><p>Keep.</p></section></main></body></html>`;
+    const fallbackMerged = mergeImpulseEmbedIntoReportHtml(plainTemplate, bundleV1, {
+      audioFileId: 'file_audio_fb',
+    });
+    expect(fallbackMerged.html.indexOf('class="kpis"')).toBeLessThan(
+      fallbackMerged.html.indexOf('data-pharos-impulse="1"'),
+    );
+    expect(fallbackMerged.html.indexOf('data-pharos-impulse="1"')).toBeLessThan(
+      fallbackMerged.html.indexOf('data-section="Next"'),
+    );
+
+    // 4. Reject duplicate mountId across different slots
+    const multiSlotTemplate = `<!doctype html><html><head></head><body><main class="page pharos-editorial"><h1>Multi</h1><!-- pharos:impulse one --><!-- pharos:impulse two --></main></body></html>`;
+    const firstSlot = mergeImpulseEmbedIntoReportHtml(multiSlotTemplate, bundleV1, {
+      slot: 'one',
+      explicitSlot: true,
+    });
+    expect(() =>
+      mergeImpulseEmbedIntoReportHtml(firstSlot.html, bundleV2, {
+        slot: 'two',
+        explicitSlot: true,
+      }),
+    ).toThrow(/Duplicate Impulse player mount ID "imp"/);
+
+    // Different mountId succeeds in second slot
+    const distinctBundle = {
+      mountId: 'imp2',
+      css: '.imp2-wrap { margin: 8px 0; }',
+      markup: '<div id="imp2_wrap"><div id="imp2_stage">second</div></div>',
+      script: '(function(){ const DATA = {"audioSrc":"./a2.mp3"}; })();',
+    };
+    const bothSlots = mergeImpulseEmbedIntoReportHtml(firstSlot.html, distinctBundle, {
+      slot: 'two',
+      explicitSlot: true,
+    });
+    expect(bothSlots.html).toContain('id="imp_wrap"');
+    expect(bothSlots.html).toContain('id="imp2_wrap"');
+
+    // 5. Reject forbidden HTML inside template during local merge validation
+    const unsafeTemplate = `<main><h1>Bad</h1><iframe src="https://evil.example"></iframe></main>`;
+    expect(() => mergeImpulseEmbedIntoReportHtml(unsafeTemplate, bundleV1)).toThrow(
+      /failed HTML validation/i,
+    );
+
+    // 6. CLI rejects --into without --out or combined with --title
+    expect(() =>
+      runImpulseCli(['embed', '--dir', dir, '--into', templatePath], {
+        cwd: dir,
+        stdout: () => {},
+        stderr: () => {},
+      }),
+    ).toThrow(/Missing --out/);
+    expect(() =>
+      runImpulseCli(['embed', '--dir', dir, '--into', templatePath, '--out', outPath, '--title', 'X'], {
+        cwd: dir,
+        stdout: () => {},
+        stderr: () => {},
+      }),
+    ).toThrow(/Cannot combine --into with --title/);
+  });
+
+  it('handles context-aware merging safely for script strings, print styles, <section class="kpis">, long mount IDs, heading-only reports, and exact raw-byte limits', async () => {
+    const { computeReportRevisionDiff, extractReportSectionTitles } = await import('@pharos/schema');
+    const bundleA = {
+      mountId: 'imp',
+      css: '.imp-wrap { margin: 12px 0; }',
+      markup: '<div id="imp_wrap"><div id="imp_stage">stage-a</div></div>',
+      script: '(function(){ const DATA = {"audioSrc":"./a.mp3"}; })();',
+    };
+    const bundleB = {
+      mountId: 'imp',
+      css: '.imp-wrap { margin: 20px 0; }',
+      markup: '<div id="imp_wrap"><div id="imp_stage">stage-b</div></div>',
+      script: '(function(){ const DATA = {"audioSrc":"./b.mp3"}; })();',
+    };
+
+    // 1. Fake managed start marker inside a <script> string must NOT eat intervening HTML on re-merge
+    const templateWithScriptDoc = `<!doctype html><html><head><title>Doc</title></head><body>
+<script>const docExample = "<!-- pharos:impulse:start:walkthrough -->";</script>
+<main class="page pharos-editorial">
+  <h1>Keep Everything</h1>
+  <p class="lead">Important intro that must survive re-merge.</p>
+  <section class="sec" data-section="Critical Findings"><h2>Critical Findings</h2><p>Keep me intact.</p></section>
+  <!-- pharos:impulse walkthrough -->
+</main>
+<!-- pharos:impulse-scripts -->
+</body></html>`;
+    const pass1 = mergeImpulseEmbedIntoReportHtml(templateWithScriptDoc, bundleA);
+    const pass2 = mergeImpulseEmbedIntoReportHtml(pass1.html, bundleB);
+    expect(pass2.html).toContain('Important intro that must survive re-merge.');
+    expect(pass2.html).toContain('Keep me intact.');
+    expect(pass2.html).toContain('stage-b');
+    expect(pass2.html).not.toContain('stage-a');
+
+    // 2. Unmatched managed start/end markers are rejected
+    expect(() =>
+      mergeImpulseEmbedIntoReportHtml(
+        '<main><!-- pharos:impulse:start:walkthrough --><p>Unclosed</p></main>',
+        bundleA,
+      ),
+    ).toThrow(/unclosed managed section/i);
+    expect(() =>
+      mergeImpulseEmbedIntoReportHtml(
+        '<main><!-- pharos:impulse:end:walkthrough --><p>Orphan</p></main>',
+        bundleA,
+      ),
+    ).toThrow(/unmatched managed section/i);
+
+    // 3. Explicit script placeholder inside an existing <script> is rejected cleanly
+    expect(() =>
+      mergeImpulseEmbedIntoReportHtml(
+        '<html><body><main><h1>X</h1><!-- pharos:impulse walkthrough --></main><script>\n<!-- pharos:impulse-scripts -->\n</script></body></html>',
+        bundleA,
+      ),
+    ).toThrow(/outside <script> tags/i);
+
+    // 4. <section class="kpis"> and <style media="print"> are handled cleanly
+    const printAndSectionKpis = `<!doctype html><html><head><style media="print">body{color:#000}</style></head><body>
+<main class="page pharos-editorial">
+  <h1>Quarterly Report</h1>
+  <section class="kpis"><div class="kpi"><span class="val">99%</span></div></section>
+  <section class="sec" data-section="Body"><h2>Body</h2><p>After KPIs.</p></section>
+</main></body></html>`;
+    const mergedPrint = mergeImpulseEmbedIntoReportHtml(printAndSectionKpis, bundleA);
+    // Player CSS must live in its own non-print <style>, not inside <style media="print">
+    expect(mergedPrint.html).toContain('<style media="print">body{color:#000}</style>');
+    expect(mergedPrint.html.indexOf('class="kpis"')).toBeLessThan(
+      mergedPrint.html.indexOf('data-pharos-impulse="1"'),
+    );
+    expect(mergedPrint.html.indexOf('data-pharos-impulse="1"')).toBeLessThan(
+      mergedPrint.html.indexOf('data-section="Body"'),
+    );
+
+    // 5. Long mount IDs (> 41 chars) are preserved and still trigger duplicate-ID detection
+    const longMountId = 'imp_very_long_batch_generated_walkthrough_identifier_over_forty_one_chars';
+    const longBundle = {
+      mountId: longMountId,
+      css: '.long-wrap { margin: 8px 0; }',
+      markup: `<div id="${longMountId}_wrap"><div id="${longMountId}_stage">long</div></div>`,
+      script: '(function(){ const DATA = {"audioSrc":"./l.mp3"}; })();',
+    };
+    const twoSlotTpl =
+      '<html><body><main><h1>Long ID</h1><!-- pharos:impulse s1 --><!-- pharos:impulse s2 --></main></body></html>';
+    const slotOne = mergeImpulseEmbedIntoReportHtml(twoSlotTpl, longBundle, {
+      slot: 's1',
+      explicitSlot: true,
+    });
+    expect(slotOne.mountId).toBe(longMountId);
+    expect(() =>
+      mergeImpulseEmbedIntoReportHtml(slotOne.html, longBundle, {
+        slot: 's2',
+        explicitSlot: true,
+      }),
+    ).toThrow(/Duplicate Impulse player/i);
+
+    // 6. Heading-only report (<h2> without data-section) keeps ALL existing headings in outline & diff
+    const headingOnlyV1 = `<!doctype html><html><body><main class="page pharos-editorial">
+  <h1>Heading Report</h1>
+  <p class="lead">Uses h2 sections without data-section.</p>
+  <h2>Market Context</h2>
+  <p>Existing section one.</p>
+  <h2>Pricing Model</h2>
+  <p>Existing section two.</p>
+</main></body></html>`;
+    const headingMergedV1 = mergeImpulseEmbedIntoReportHtml(headingOnlyV1, bundleA);
+    expect(headingMergedV1.html).not.toContain('data-section=');
+    expect(extractReportSectionTitles(headingMergedV1.html)).toEqual([
+      'Video Walkthrough',
+      'Market Context',
+      'Pricing Model',
+    ]);
+    const diffAdd = computeReportRevisionDiff(headingOnlyV1, headingMergedV1.html, {
+      fromRevision: 1,
+      toRevision: 2,
+    });
+    expect(diffAdd.removedSections).toEqual([]);
+    expect(diffAdd.addedSections).toBe(1);
+    expect(diffAdd.sections[0]!.title).toBe('Video Walkthrough');
+
+    // Updating the walkthrough in a heading-only report still flags Video Walkthrough as modified
+    const headingMergedV2 = mergeImpulseEmbedIntoReportHtml(headingMergedV1.html, bundleB);
+    const diffUpd = computeReportRevisionDiff(headingMergedV1.html, headingMergedV2.html, {
+      fromRevision: 2,
+      toRevision: 3,
+    });
+    expect(diffUpd.modifiedSections).toBe(1);
+    expect(diffUpd.sections[0]!.title).toBe('Video Walkthrough');
+    expect(diffUpd.sections[0]!.preview).toBe('Interactive walkthrough updated');
+
+    // 7. Exact raw UTF-8 byte boundary (1,500,000) is enforced even with surrounding whitespace
+    const padSize = 1_500_000 - 120;
+    const hugeTemplate = `${' '.repeat(500)}<main><h1>Big</h1><p>${'a'.repeat(padSize)}</p></main>`;
+    expect(() => mergeImpulseEmbedIntoReportHtml(hugeTemplate, bundleA)).toThrow(
+      /exceeding the 1,500,000-byte limit/i,
+    );
   });
 });

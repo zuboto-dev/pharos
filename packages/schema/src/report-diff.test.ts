@@ -367,4 +367,81 @@ describe('computeReportRevisionDiff', () => {
     expect(withPharosFrameStyle(edOnce)).toBe(edOnce);
     expect(edOnce).toContain('html.dark{--ph-chg-rail:#6b9bff');
   });
+
+  it('surfaces Impulse walkthrough updates via data-pharos-impulse-hash and poster changes in structural diffs', () => {
+    const v1 = `<main class="page pharos-editorial">
+      <h1>Launch Plan</h1>
+      <section class="sec" data-section="Video Walkthrough" data-pharos-impulse="1" data-pharos-impulse-hash="aaaa1111bbbb2222" data-pharos-poster="/api/files/file_p1/content">
+        <h2>Video Walkthrough</h2>
+        <div id="imp_wrap"></div>
+      </section>
+      <section class="sec" data-section="Summary">
+        <h2>Summary</h2>
+        <p>Unchanged prose paragraph.</p>
+      </section>
+      <script>const VERSION = 1;</script>
+    </main>`;
+
+    // Identical hash & poster with only script body rewritten produces no spurious section diff
+    const v1SameHash = v1.replace('const VERSION = 1;', 'const VERSION = 1; // comment');
+    const noDiff = computeReportRevisionDiff(v1, v1SameHash, { fromRevision: 1, toRevision: 2 });
+    expect(noDiff.hasChanges).toBe(false);
+
+    // Replacing the Impulse bundle updates data-pharos-impulse-hash and marks the section modified
+    const v2 = v1
+      .replace('aaaa1111bbbb2222', 'cccc3333dddd4444')
+      .replace('const VERSION = 1;', 'const VERSION = 2;');
+    const diff = computeReportRevisionDiff(v1, v2, { fromRevision: 1, toRevision: 2 });
+    expect(diff.hasChanges).toBe(true);
+    expect(diff.modifiedSections).toBe(1);
+    expect(diff.sections).toHaveLength(1);
+    expect(diff.sections[0]!.title).toBe('Video Walkthrough');
+    expect(diff.sections[0]!.kind).toBe('modified');
+    expect(diff.sections[0]!.changedBlockCount).toBe(1);
+    expect(diff.sections[0]!.preview).toBe('Interactive walkthrough updated');
+
+    // Swapping only the desktop poster also flags the walkthrough section as modified
+    const v2Poster = v1.replace('/api/files/file_p1/content', '/api/files/file_p2/content');
+    const posterDiff = computeReportRevisionDiff(v1, v2Poster, { fromRevision: 1, toRevision: 2 });
+    expect(posterDiff.hasChanges).toBe(true);
+    expect(posterDiff.sections[0]!.title).toBe('Video Walkthrough');
+    expect(posterDiff.sections[0]!.preview).toBe('Interactive walkthrough updated');
+
+    // Adding a brand-new Impulse walkthrough section reports a clean preview
+    const noVideo = `<main class="page pharos-editorial"><h1>Launch Plan</h1><section class="sec" data-section="Summary"><h2>Summary</h2><p>Unchanged prose paragraph.</p></section></main>`;
+    const addedDiff = computeReportRevisionDiff(noVideo, v1, { fromRevision: 1, toRevision: 2 });
+    expect(addedDiff.addedSections).toBe(1);
+    expect(addedDiff.sections[0]!.title).toBe('Video Walkthrough');
+    expect(addedDiff.sections[0]!.changedBlockCount).toBeGreaterThanOrEqual(1);
+
+    // Mobile-poster-only swap is detected as modified
+    const v1Mob = v1.replace(
+      'data-pharos-poster="/api/files/file_p1/content"',
+      'data-pharos-poster="/api/files/file_p1/content" data-pharos-poster-mobile="/api/files/file_m1/content"',
+    );
+    const v2Mob = v1Mob.replace('/api/files/file_m1/content', '/api/files/file_m2/content');
+    const mobDiff = computeReportRevisionDiff(v1Mob, v2Mob, { fromRevision: 1, toRevision: 2 });
+    expect(mobDiff.hasChanges).toBe(true);
+    expect(mobDiff.sections[0]!.preview).toBe('Interactive walkthrough updated');
+
+    // Inert <template> Impulse hosts never produce false diffs
+    const withTemplateV1 = `${noVideo}<template><section data-section="Ghost" data-pharos-impulse="1" data-pharos-impulse-hash="1111"></section></template>`;
+    const withTemplateV2 = `${noVideo}<template><section data-section="Ghost" data-pharos-impulse="1" data-pharos-impulse-hash="2222"></section></template>`;
+    expect(
+      computeReportRevisionDiff(withTemplateV1, withTemplateV2, { fromRevision: 1, toRevision: 2 }).hasChanges,
+    ).toBe(false);
+
+    // Multiple identically titled walkthroughs match by stable data-pharos-impulse-slot so removing the first does NOT misclassify the surviving second as modified
+    const twoSlots = `<main class="page pharos-editorial">
+      <section class="sec" data-section="Video Walkthrough" data-pharos-impulse="1" data-pharos-impulse-slot="intro" data-pharos-impulse-hash="aaaa1111"><h2>Video Walkthrough</h2></section>
+      <section class="sec" data-section="Video Walkthrough" data-pharos-impulse="1" data-pharos-impulse-slot="deep" data-pharos-impulse-hash="bbbb2222"><h2>Video Walkthrough</h2></section>
+    </main>`;
+    const onlySecondSlot = `<main class="page pharos-editorial">
+      <section class="sec" data-section="Video Walkthrough" data-pharos-impulse="1" data-pharos-impulse-slot="deep" data-pharos-impulse-hash="bbbb2222"><h2>Video Walkthrough</h2></section>
+    </main>`;
+    const slotDiff = computeReportRevisionDiff(twoSlots, onlySecondSlot, { fromRevision: 1, toRevision: 2 });
+    expect(slotDiff.removedSections).toEqual(['Video Walkthrough']);
+    expect(slotDiff.modifiedSections).toBe(0);
+    expect(slotDiff.sections).toHaveLength(0);
+  });
 });

@@ -178,6 +178,7 @@ declare module 'electron' {
       | 'quit';
     accelerator?: string;
     enabled?: boolean;
+    checked?: boolean;
     submenu?: MenuItemConstructorOptions[];
     click?: () => void;
   }

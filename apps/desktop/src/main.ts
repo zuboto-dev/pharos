@@ -9,6 +9,7 @@ import {
   screen,
   shell,
   type MenuItemConstructorOptions,
+  type MessageBoxOptions,
 } from 'electron';
 import { ensurePharosDirs, resolvePharosPaths } from '@pharos/server/paths';
 import {
@@ -17,10 +18,15 @@ import {
   buildDesktopMenuSpec,
   checkDesktopHealth,
   clampWindowStateToDisplays,
+  connectDesktopLocalAgents,
   createBeforeQuitHandler,
   createDesktopBackup,
+  formatDesktopAgentName,
+  inspectDesktopLocalAgents,
+  isAllowedAppNavigation,
   isSafeExternalUrl,
   loadWindowState,
+  readDesktopPackageVersion,
   resolveDesktopPreloadPath,
   resolveDesktopStaticDir,
   resolveOrStartDesktopServer,
@@ -30,16 +36,54 @@ import {
   type DesktopMenuItemSpec,
   type DesktopSession,
 } from './runtime.js';
+import {
+  createDesktopUpdateCoordinator,
+  DEFAULT_DESKTOP_PREFERENCES,
+  isApprovedReleaseUrl,
+  isUpdateCheckDisabled,
+  loadDesktopPreferences,
+  saveDesktopPreferences,
+  type DesktopPreferences,
+} from './updates.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 let mainWindow: BrowserWindow | null = null;
 let activeSession: DesktopSession | null = null;
+let desktopPrefs: DesktopPreferences = { ...DEFAULT_DESKTOP_PREFERENCES };
+let updateCoordinator: ReturnType<typeof createDesktopUpdateCoordinator> | null = null;
 let isQuitting = false;
+let isInstallingUpdate = false;
+let updateUiFlowInFlight: Promise<void> | null = null;
 let shutdownPromise: Promise<void> | null = null;
 
 function getWindowStatePath(): string {
   return join(app.getPath('userData'), 'window-state.json');
+}
+
+function getPreferencesPath(): string {
+  return join(app.getPath('userData'), 'desktop-preferences.json');
+}
+
+function showDialog(opts: MessageBoxOptions) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    return dialog.showMessageBox(mainWindow, opts);
+  }
+  return dialog.showMessageBox(opts);
+}
+
+function navigateMainWindow(session: DesktopSession, pathAndHash: string): void {
+  const targetUrl = `${session.url}${pathAndHash}`;
+  if (!isAllowedAppNavigation(targetUrl, session.origin)) return;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createMainWindow(session);
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    focusMainWindow();
+    void mainWindow.loadURL(targetUrl).catch((err) => {
+      console.warn('[pharos-desktop] failed to navigate main window:', err);
+    });
+  }
 }
 
 function focusMainWindow(): void {
@@ -58,11 +102,337 @@ function openExternalSafely(url: string): void {
   });
 }
 
+async function runUpdateCheck(options: { silent: boolean }): Promise<void> {
+  const coordinator = updateCoordinator;
+  if (!coordinator) return;
+  if (updateUiFlowInFlight) {
+    // Coalesce overlapping startup + manual checks; never stack duplicate dialogs.
+    return updateUiFlowInFlight;
+  }
+
+  updateUiFlowInFlight = (async () => {
+    const result = await coordinator.check();
+
+    if (result.status === 'disabled') {
+      if (!options.silent) {
+        await showDialog({
+          type: 'info',
+          title: 'Pharos Updates Disabled',
+          message: 'Update checks are disabled in this environment.',
+          detail: result.message,
+          buttons: ['OK'],
+        });
+      }
+      return;
+    }
+
+    if (result.status === 'up-to-date') {
+      if (!options.silent) {
+        await showDialog({
+          type: 'info',
+          title: 'Pharos is Up to Date',
+          message: `You are running the latest version (v${result.currentVersion}).`,
+          detail:
+            'Automatic startup checks remain opt-in (off by default) and can be toggled anytime from the app menu.',
+          buttons: ['OK'],
+        });
+      }
+      return;
+    }
+
+    if (result.status === 'error') {
+      if (!options.silent) {
+        const response = await showDialog({
+          type: 'warning',
+          title: 'Could Not Check for Updates',
+          message: 'Pharos could not verify the latest release.',
+          detail: result.message,
+          buttons: ['OK', 'Open GitHub Releases'],
+          defaultId: 0,
+          cancelId: 0,
+        });
+        if (response.response === 1 && isApprovedReleaseUrl(result.releasesUrl)) {
+          openExternalSafely(result.releasesUrl);
+        }
+      }
+      return;
+    }
+
+    const details = [
+      `Current version: v${result.currentVersion}`,
+      `Available version: v${result.latestVersion}`,
+      ...(result.publishedAt ? [`Published: ${result.publishedAt.slice(0, 10)}`] : []),
+      ...(result.notesSummary ? ['', result.notesSummary] : []),
+    ].join('\n');
+
+    if (result.canInstallInApp) {
+      const response = await showDialog({
+        type: 'info',
+        title: 'Pharos Update Available',
+        message: `${result.releaseName} is available.`,
+        detail: details,
+        buttons: ['Download & Install', 'Open Release Page', 'Later'],
+        defaultId: 0,
+        cancelId: 2,
+      });
+      if (response.response === 1) {
+        if (isApprovedReleaseUrl(result.releaseUrl)) {
+          openExternalSafely(result.releaseUrl);
+        }
+        return;
+      }
+      if (response.response !== 0) {
+        return;
+      }
+
+      const download = await coordinator.download(result.latestVersion, result.releaseUrl);
+      if (!download.ok) {
+        const errResponse = await showDialog({
+          type: 'warning',
+          title: 'Manual Download Needed',
+          message: 'Could not install update automatically.',
+          detail: download.message,
+          buttons: ['Open Release Page', 'OK'],
+          defaultId: 0,
+          cancelId: 1,
+        });
+        if (errResponse.response === 0 && isApprovedReleaseUrl(download.fallbackReleaseUrl)) {
+          openExternalSafely(download.fallbackReleaseUrl);
+        }
+        return;
+      }
+
+      const restartResponse = await showDialog({
+        type: 'info',
+        title: 'Update Ready to Install',
+        message: `Pharos v${download.version} has been downloaded.`,
+        detail: 'Pharos will close its local server cleanly and restart to apply the update.',
+        buttons: ['Restart & Install', 'Later'],
+        defaultId: 0,
+        cancelId: 1,
+      });
+      if (restartResponse.response === 0) {
+        // Keep the window and embedded server alive until electron-updater actually initiates
+        // app.quit() -> before-quit, so async updater errors recover cleanly without a dead app.
+        isInstallingUpdate = true;
+        const recoverFromInstallError = (message: string, fallbackUrl: string) => {
+          isInstallingUpdate = false;
+          if (!mainWindow || mainWindow.isDestroyed()) {
+            if (activeSession) createMainWindow(activeSession);
+          } else {
+            focusMainWindow();
+          }
+          void showDialog({
+            type: 'warning',
+            title: 'Manual Download Needed',
+            message: 'Could not restart to install the update.',
+            detail: message,
+            buttons: ['Open Release Page', 'OK'],
+            defaultId: 0,
+            cancelId: 1,
+          }).then((res) => {
+            if (res.response === 0 && isApprovedReleaseUrl(fallbackUrl)) {
+              openExternalSafely(fallbackUrl);
+            }
+          });
+        };
+
+        const launch = download.install((errMessage, fallbackUrl) => {
+          recoverFromInstallError(errMessage, fallbackUrl);
+        });
+        if (!launch.started) {
+          recoverFromInstallError(
+            launch.errorMessage ?? 'Update installer could not start.',
+            download.fallbackReleaseUrl,
+          );
+        }
+      }
+      return;
+    }
+
+    const response = await showDialog({
+      type: 'info',
+      title: 'Pharos Update Available',
+      message: `${result.releaseName} is available on GitHub Releases.`,
+      detail: details,
+      buttons: ['Open Release Page', 'Later'],
+      defaultId: 0,
+      cancelId: 1,
+    });
+    if (response.response === 0 && isApprovedReleaseUrl(result.releaseUrl)) {
+      openExternalSafely(result.releaseUrl);
+    }
+  })().finally(() => {
+    updateUiFlowInFlight = null;
+  });
+
+  return updateUiFlowInFlight;
+}
+
+async function runAgentSetupAction(session: DesktopSession): Promise<void> {
+  try {
+    const status = await inspectDesktopLocalAgents(session);
+    if (!status.available) {
+      const response = await showDialog({
+        type: 'info',
+        title: 'Local Agent Setup Unavailable',
+        message: '1-click local agent setup is disabled on this server instance.',
+        detail: `You can still connect manually using the MCP endpoint:\n${session.mcpUrl}`,
+        buttons: ['Open Setup in App', 'Copy MCP Endpoint', 'OK'],
+        defaultId: 0,
+        cancelId: 2,
+      });
+      if (response.response === 0) {
+        navigateMainWindow(session, '/settings#connect');
+      } else if (response.response === 1) {
+        clipboard.writeText(session.mcpUrl);
+      }
+      return;
+    }
+
+    if (status.unconfigured.length > 0) {
+      const readyNames = status.unconfigured.map(formatDesktopAgentName).join(', ');
+      const configuredNames = status.configured.map(formatDesktopAgentName).join(', ');
+      const detailLines = [
+        `Ready to connect: ${readyNames}`,
+        ...(configuredNames ? [`Already configured: ${configuredNames}`] : []),
+        `MCP Endpoint: ${session.mcpUrl}`,
+        '',
+        'Pharos will configure MCP access, reporting rules, and the bundled visual brief skill without touching your other settings.',
+      ];
+      const response = await showDialog({
+        type: 'question',
+        title: 'Set Up Local AI Agents',
+        message: `Connect ${status.unconfigured.length} detected AI client${status.unconfigured.length === 1 ? '' : 's'} to Pharos?`,
+        detail: detailLines.join('\n'),
+        buttons: ['Connect Detected Agents', 'Open Setup in App', 'Cancel'],
+        defaultId: 0,
+        cancelId: 2,
+      });
+      if (response.response === 1) {
+        navigateMainWindow(session, '/settings#connect');
+        return;
+      }
+      if (response.response !== 0) {
+        return;
+      }
+
+      const result = await connectDesktopLocalAgents(session, status.unconfigured);
+      const connectedNames = result.connected.map(formatDesktopAgentName).join(', ');
+      const doneResponse = await showDialog({
+        type: 'info',
+        title: 'Local AI Agents Connected',
+        message:
+          result.connected.length > 0
+            ? `Connected: ${connectedNames}`
+            : 'All detected local AI agents are already configured.',
+        detail: [
+          `MCP Endpoint: ${session.mcpUrl}`,
+          'Restart any open agent sessions so the new Pharos rules and visual brief skill load.',
+        ].join('\n'),
+        buttons: ['OK', 'Open Setup in App'],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (doneResponse.response === 1) {
+        navigateMainWindow(session, '/settings#connect');
+      } else if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.reload();
+      }
+      return;
+    }
+
+    if (status.configured.length > 0) {
+      const configuredNames = status.configured.map(formatDesktopAgentName).join(', ');
+      const hookWarnings = Object.entries(status.hooks)
+        .filter(([, h]) => h.status !== 'installed')
+        .map(([client, h]) => `- ${formatDesktopAgentName(client)} hook (${h.status}): ${h.detail}`);
+      const response = await showDialog({
+        type: hookWarnings.length > 0 ? 'warning' : 'info',
+        title: 'Local AI Agents Ready',
+        message:
+          hookWarnings.length > 0
+            ? 'Detected local AI agents are registered, with hook warnings.'
+            : 'All detected local AI agents are already registered.',
+        detail: [
+          `Registered clients: ${configuredNames}`,
+          `Active MCP Endpoint: ${session.mcpUrl}`,
+          ...(hookWarnings.length > 0 ? ['', 'Hook health notes:', ...hookWarnings] : []),
+          '',
+          'Existing MCP configs are preserved untouched. Use Settings if you want to inspect the active endpoint or install the Claude Desktop .mcpb extension.',
+        ].join('\n'),
+        buttons: ['OK', 'Open Setup in App', 'Copy MCP Endpoint'],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (response.response === 1) {
+        navigateMainWindow(session, '/settings#connect');
+      } else if (response.response === 2) {
+        clipboard.writeText(session.mcpUrl);
+      }
+      return;
+    }
+
+    const response = await showDialog({
+      type: 'info',
+      title: 'Set Up Local AI Agents',
+      message: 'No local AI coding clients were auto-detected yet.',
+      detail: [
+        'Pharos auto-detects Antigravity, Claude Code, Codex, and Cursor once installed.',
+        `For Claude Desktop or custom MCP clients, connect to:\n${session.mcpUrl}`,
+      ].join('\n'),
+      buttons: ['Open Setup in App', 'Copy MCP Endpoint', 'OK'],
+      defaultId: 0,
+      cancelId: 2,
+    });
+    if (response.response === 0) {
+      navigateMainWindow(session, '/settings#connect');
+    } else if (response.response === 1) {
+      clipboard.writeText(session.mcpUrl);
+    }
+  } catch (err) {
+    dialog.showErrorBox(
+      'Local Agent Setup Failed',
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
 async function runMenuAction(action: DesktopMenuActionId): Promise<void> {
   const session = activeSession;
   if (!session) return;
 
   switch (action) {
+    case 'setup-agents': {
+      await runAgentSetupAction(session);
+      return;
+    }
+
+    case 'check-updates': {
+      await runUpdateCheck({ silent: false });
+      return;
+    }
+
+    case 'toggle-auto-updates': {
+      const nextPrefs: DesktopPreferences = {
+        ...desktopPrefs,
+        checkUpdatesOnStartup: !desktopPrefs.checkUpdatesOnStartup,
+      };
+      const saved = saveDesktopPreferences(getPreferencesPath(), nextPrefs);
+      if (saved) {
+        desktopPrefs = nextPrefs;
+      } else {
+        // Restore actual persisted state so a failed opt-out never misleads the user.
+        desktopPrefs = loadDesktopPreferences(getPreferencesPath());
+        dialog.showErrorBox(
+          'Could Not Save Update Preference',
+          `Pharos could not write ${getPreferencesPath()}. The previous setting (${desktopPrefs.checkUpdatesOnStartup ? 'enabled' : 'disabled'}) remains active.`,
+        );
+      }
+      Menu.setApplicationMenu(buildNativeMenu(session));
+      return;
+    }
+
     case 'copy-mcp-url': {
       clipboard.writeText(session.mcpUrl);
       const opts = {
@@ -170,6 +540,7 @@ function buildNativeMenu(session: DesktopSession): Menu {
     mcpUrl: session.mcpUrl,
     appUrl: session.url,
     homeDir: session.homeDir,
+    checkUpdatesOnStartup: desktopPrefs.checkUpdatesOnStartup,
   });
 
   const mapItem = (item: DesktopMenuItemSpec): MenuItemConstructorOptions => {
@@ -179,6 +550,8 @@ function buildNativeMenu(session: DesktopSession): Menu {
     const base: MenuItemConstructorOptions = {
       ...(item.id !== undefined ? { id: item.id } : {}),
       ...(item.label !== undefined ? { label: item.label } : {}),
+      ...(item.type !== undefined ? { type: item.type } : {}),
+      ...(item.checked !== undefined ? { checked: item.checked } : {}),
       ...(item.role !== undefined ? { role: item.role } : {}),
       ...(item.accelerator !== undefined ? { accelerator: item.accelerator } : {}),
     };
@@ -379,13 +752,21 @@ async function bootstrapDesktopApp(): Promise<void> {
 
   app.on(
     'before-quit',
-    createBeforeQuitHandler(shutdownCleanly, () => {
-      app.exit(0);
-    }),
+    createBeforeQuitHandler(
+      shutdownCleanly,
+      () => {
+        app.exit(0);
+      },
+      () => {
+        // Let Electron finish app.quit() -> will-quit cleanly so Squirrel.Mac / NSIS installs the update.
+        app.quit();
+      },
+      () => isInstallingUpdate,
+    ),
   );
 
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') {
+    if (process.platform !== 'darwin' && !isInstallingUpdate) {
       app.quit();
     }
   });
@@ -409,11 +790,26 @@ async function bootstrapDesktopApp(): Promise<void> {
   await app.whenReady();
 
   try {
+    desktopPrefs = loadDesktopPreferences(getPreferencesPath());
+    const appVersion =
+      app.isPackaged && app.getVersion().trim() ? app.getVersion().trim() : readDesktopPackageVersion();
+    updateCoordinator = createDesktopUpdateCoordinator({
+      currentVersion: appVersion,
+      isPackaged: app.isPackaged,
+    });
+
     const staticDir = resolveDesktopStaticDir({ moduleDir: __dirname });
     const session = await resolveOrStartDesktopServer({ staticDir });
     activeSession = session;
     Menu.setApplicationMenu(buildNativeMenu(session));
     createMainWindow(session);
+
+    // Strictly opt-in: never contact GitHub on startup unless the owner enabled automatic checks.
+    if (desktopPrefs.checkUpdatesOnStartup && !isUpdateCheckDisabled()) {
+      void runUpdateCheck({ silent: true }).catch((err) => {
+        console.warn('[pharos-desktop] background update check failed:', err);
+      });
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[pharos-desktop] startup error: ${message}`);

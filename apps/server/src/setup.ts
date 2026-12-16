@@ -418,7 +418,7 @@ function hasRegularSkillEntrypoint(dir: string): boolean {
   }
 }
 
-export function resolveBundledSkillDir(override?: string): string {
+export function resolveBundledSkillDir(override?: string, resourcesPathOverride?: string): string {
   if (override) {
     const resolved = resolve(override);
     if (!hasRegularSkillEntrypoint(resolved)) {
@@ -427,11 +427,24 @@ export function resolveBundledSkillDir(override?: string): string {
     return resolved;
   }
   const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
+  const resourcesPath =
+    resourcesPathOverride ??
+    (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const candidates: string[] = [];
+  // Prefer real unpacked filesystem directories inside packaged Electron apps so
+  // openSync/statSync/readFileSync never depend on virtual app.asar handles.
+  if (resourcesPath) {
+    candidates.push(
+      resolve(resourcesPath, 'app.asar.unpacked', 'skills', 'pharos-reporter'),
+      resolve(resourcesPath, 'skills', 'pharos-reporter'),
+    );
+  }
+  candidates.push(
     resolve(here, '../../../skills/pharos-reporter'),
+    resolve(here, '../../../../skills/pharos-reporter'),
     resolve(here, '../../skills/pharos-reporter'),
     resolve(here, '../skills/pharos-reporter'),
-  ];
+  );
   for (const dir of candidates) {
     if (hasRegularSkillEntrypoint(dir)) return dir;
   }

@@ -46,11 +46,13 @@ Set `PHAROS_DESKTOP_FORCE_EMBEDDED=1` to skip probing and always run an embedded
 
 The **Workspace** (macOS) / **Pharos** (Windows & Linux) menu provides quick local-first controls:
 
+- **Set Up Local AI Agents… (`Cmd/Ctrl+Shift+A`):** Detects installed local AI coding clients (Antigravity, Claude Code, Codex, Cursor) and connects them in 1 click without terminal commands — configuring the active loopback MCP endpoint, reporting rules, hooks, and the bundled `pharos-reporter` visual brief skill (unpacked from `skills/**` inside the app bundle).
 - **Copy MCP Endpoint (`Cmd/Ctrl+Shift+M`):** Copies `http://127.0.0.1:<port>/mcp` to your clipboard for CLI and IDE MCP clients.
 - **Create Backup Now (`Cmd/Ctrl+Shift+B`):** Creates a WAL-consistent SQLite snapshot via `VACUUM INTO` in `~/.pharos-v2/backups/`. In attached mode, Pharos Desktop requests the snapshot from the running server's `GET /api/backup` endpoint rather than opening a second database handle against another process's SQLite file.
 - **Open Pharos Data Folder:** Opens `~/.pharos-v2` (or your active `PHAROS_HOME`) in Finder / File Explorer / file manager.
 - **Open in Browser:** Opens the running local Pharos URL in your default web browser.
 - **Check Health:** Verifies `/api/health`, shows whether Desktop is running embedded or attached, and reports the active MCP URL, tool count (`7`), workspace path, and backup count.
+- **Check for Updates… & Check for Updates Automatically (opt-in):** Uses `electron-updater` against GitHub Releases (with a read-only HTTPS fallback when unpackaged) only when triggered by the user or explicitly opted in. Automatic startup checks are **off by default** (zero unsolicited network calls), auto-download and auto-install-on-quit stay disabled until you explicitly confirm, and `PHAROS_DISABLE_UPDATE_CHECK=1` disables update checks completely for air-gapped environments.
 - **Reload (`Cmd/Ctrl+R`):** Reloads the local Pharos view.
 
 ## 5. Security Architecture
@@ -90,17 +92,17 @@ npx --yes electron@45.7.0 apps/desktop/dist/stage
 
 ### Package Platform Installers (`.dmg` / `.exe` / `.AppImage`)
 
-Run from the repository root after `pnpm desktop:build` on the target OS (or in a release CI matrix). Passing `--projectDir apps/desktop` ensures both `--config electron-builder.yml` and `directories.app: dist/stage` resolve inside `apps/desktop/`:
+Run from `apps/desktop` after `pnpm desktop:build` on the target OS (or use `pnpm desktop:pack:mac` / `desktop:pack:win` / `desktop:pack:linux` from the repository root) so relative `build/entitlements.mac.plist` and `directories.app: dist/stage` paths always resolve cleanly inside `apps/desktop/`:
 
 ```bash
 # macOS (.dmg + .zip for arm64 and x64)
-npx --yes electron-builder@26 --projectDir apps/desktop --config electron-builder.yml --mac
+(cd apps/desktop && npx --yes electron-builder@26.0.12 --config electron-builder.yml --mac --publish never)
 
 # Windows (.exe NSIS installer for x64)
-npx --yes electron-builder@26 --projectDir apps/desktop --config electron-builder.yml --win
+(cd apps/desktop && npx --yes electron-builder@26.0.12 --config electron-builder.yml --win --publish never)
 
 # Linux (.AppImage for x64 and arm64)
-npx --yes electron-builder@26 --projectDir apps/desktop --config electron-builder.yml --linux
+(cd apps/desktop && npx --yes electron-builder@26.0.12 --config electron-builder.yml --linux --publish never)
 ```
 
 Packaged installers are written to `apps/desktop/dist/release/`.
@@ -109,9 +111,15 @@ Packaged installers are written to `apps/desktop/dist/release/`.
 
 Pushing a version tag matching `package.json` (for example `v0.3.0`) or manually running **Actions → Release Pharos Desktop** builds macOS (`arm64` + `x64`), Windows (`x64`), Linux (`x64` + `arm64`), and the Claude Desktop `.mcpb` archive in parallel, generates `SHA256SUMS.txt`, and publishes all assets to GitHub Releases.
 
-### Optional Code Signing & Notarization
+### Code Signing, Notarization & Unsigned Fork Fallback
 
-`apps/desktop/electron-builder.yml` uses `appId: com.zuboto.pharos`, bundles icons from `apps/desktop/build/` (`icon.icns`, `icon.ico`, `icon.png`), and produces unsigned builds out of the box (`CSC_IDENTITY_AUTO_DISCOVERY=false` when signing secrets are absent). For signed release builds, add repository secrets:
+`apps/desktop/electron-builder.yml` uses `appId: com.zuboto.pharos`, bundles icons from `apps/desktop/build/` (`icon.icns`, `icon.ico`, `icon.png`), configures minimal Hardened Runtime entitlements (`apps/desktop/build/entitlements.mac.plist` and `entitlements.mac.inherit.plist` — enabling only `com.apple.security.cs.allow-jit` and `com.apple.security.cs.allow-unsigned-executable-memory` without relaxing library validation or debugger protections), unpacks `skills/**` for in-app Agent Setup, and emits `electron-updater` manifests (`latest-mac.yml`, `latest.yml`, `latest-linux.yml`, `latest-linux-arm64.yml`).
 
-- **macOS:** `CSC_LINK` + `CSC_KEY_PASSWORD` (Developer ID Application certificate) and `APPLE_ID` + `APPLE_APP_SPECIFIC_PASSWORD` + `APPLE_TEAM_ID` for notarization (`hardenedRuntime: true` is already enabled).
-- **Windows:** `WIN_CSC_LINK` + `WIN_CSC_KEY_PASSWORD` (Authenticode certificate).
+Community forks and local builds produce unsigned installers cleanly out of the box (`CSC_IDENTITY_AUTO_DISCOVERY=false`, `notarize: false` when signing secrets are absent). For signed and notarized release builds in `.github/workflows/release-desktop.yml`, add repository secrets:
+
+- **macOS Developer ID Signing:** `CSC_LINK` (base64 `.p12`) + `CSC_KEY_PASSWORD`. Enables `-c.forceCodeSigning=true` and verifies every packaged `Pharos.app` with `codesign --verify --deep --strict`.
+- **macOS Apple Notarization (choose one):**
+  - **App Store Connect API Key (recommended for CI):** `APPLE_API_KEY` (`.p8` PEM or base64), `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`; or
+  - **Apple ID + App-Specific Password:** `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID`.
+  - When paired with `CSC_LINK`, enables `-c.mac.notarize=true` and verifies stapled tickets on every packaged `Pharos.app` bundle with `xcrun stapler validate`.
+- **Windows Authenticode Signing:** `WIN_CSC_LINK` + `WIN_CSC_KEY_PASSWORD` (and optional `WIN_PUBLISHER_NAME` matching the certificate CN for `electron-updater` signature verification). Enables `-c.forceCodeSigning=true` with SHA-256 signing and verifies the signed `.exe` via `Get-AuthenticodeSignature`.

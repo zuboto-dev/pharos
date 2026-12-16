@@ -207,6 +207,85 @@ describe('Settings page', () => {
     const sign = await screen.findByRole('img', { name: 'Could not reach the Pharos server' });
     expect(sign.textContent).toBe('');
   });
+
+  it('shows Desktop runtime badge and human-readable 1-click local agent setup in Settings', async () => {
+    const win = window as Window & { pharosDesktop?: unknown };
+    const prevDesktop = win.pharosDesktop;
+    win.pharosDesktop = Object.freeze({
+      isDesktop: true,
+      platform: 'darwin',
+      versions: Object.freeze({ electron: '45.7.0', node: '24.22.0', chrome: '156.0.0.0' }),
+    });
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/health')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              version: '0.3.0',
+              homeDir: '/home/me/.pharos-v2',
+              mcpEndpoint: '/mcp',
+              toolCount: 7,
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url.includes('/api/local-agents/connect') && init?.method === 'POST') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              available: true,
+              connected: ['claude'],
+              detected: ['antigravity', 'claude'],
+              configured: ['antigravity', 'claude'],
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url.includes('/api/local-agents')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              available: true,
+              detected: ['antigravity', 'claude'],
+              configured: ['antigravity'],
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      renderApp('/settings', { server: true });
+      await waitFor(() => expect(document.querySelector('[data-setting="desktop-app"]')).toBeTruthy());
+      expect(document.querySelector('[data-setting="desktop-app"]')!.textContent).toContain(
+        'Electron 45.7.0',
+      );
+      await waitFor(() =>
+        expect(document.querySelector('[data-settings-local-connect]')?.textContent).toContain(
+          'Ready to connect: Claude Code · already configured: Antigravity',
+        ),
+      );
+      fireEvent.click(document.querySelector('[data-connect-local-btn]') as HTMLButtonElement);
+      await waitFor(() =>
+        expect(document.querySelector('[data-settings-local-connect]')?.textContent).toContain(
+          'All detected local agents are already configured (Antigravity, Claude Code).',
+        ),
+      );
+    } finally {
+      if (prevDesktop === undefined) {
+        delete win.pharosDesktop;
+      } else {
+        win.pharosDesktop = prevDesktop;
+      }
+    }
+  });
 });
 
 describe('Guides page', () => {

@@ -202,18 +202,23 @@ jobs:
             artifact_path: |
               apps/desktop/dist/release/Pharos-*.dmg
               apps/desktop/dist/release/Pharos-*.zip
+              apps/desktop/dist/release/Pharos-*.blockmap
+              apps/desktop/dist/release/latest-mac.yml
           - id: windows
             label: Windows x64
             os: windows-latest
             eb_args: --win --x64 --publish never
             artifact_path: |
               apps/desktop/dist/release/Pharos-*.exe
+              apps/desktop/dist/release/Pharos-*.blockmap
+              apps/desktop/dist/release/latest.yml
           - id: linux
             label: Linux x64 + arm64
             os: ubuntu-latest
             eb_args: --linux AppImage --x64 --arm64 --publish never
             artifact_path: |
               apps/desktop/dist/release/Pharos-*.AppImage
+              apps/desktop/dist/release/latest-linux*.yml
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -247,23 +252,146 @@ jobs:
           APPLE_ID: ${{ matrix.id == 'macos' && secrets.APPLE_ID || '' }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ matrix.id == 'macos' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
           APPLE_TEAM_ID: ${{ matrix.id == 'macos' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_API_KEY: ${{ matrix.id == 'macos' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_KEY_ID: ${{ matrix.id == 'macos' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ matrix.id == 'macos' && secrets.APPLE_API_ISSUER || '' }}
           WIN_CSC_LINK: ${{ matrix.id == 'windows' && secrets.WIN_CSC_LINK || '' }}
           WIN_CSC_KEY_PASSWORD: ${{ matrix.id == 'windows' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
+          WIN_PUBLISHER_NAME: ${{ matrix.id == 'windows' && secrets.WIN_PUBLISHER_NAME || '' }}
         run: |
           set -euo pipefail
-          if [ "${TARGET_PLATFORM}" != "macos" ] || [ -z "${CSC_LINK:-}" ]; then
-            unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+          EXTRA_ARGS=()
+          MAC_SIGNED=false
+          MAC_NOTARIZED=false
+          WIN_SIGNED=false
+          TEMP_P8=""
+          cleanup() {
+            if [ -n "${TEMP_P8}" ] && [ -f "${TEMP_P8}" ]; then
+              rm -f "${TEMP_P8}"
+            fi
+          }
+          trap cleanup EXIT
+
+          # Target the active GitHub repository so community forks never emit update
+          # manifests pointing back at upstream releases.
+          if [ -n "${GITHUB_REPOSITORY:-}" ] && [[ "${GITHUB_REPOSITORY}" == */* ]]; then
+            REPO_OWNER="${GITHUB_REPOSITORY%%/*}"
+            REPO_NAME="${GITHUB_REPOSITORY#*/}"
+            EXTRA_ARGS+=("-c.publish.0.owner=${REPO_OWNER}" "-c.publish.0.repo=${REPO_NAME}")
           fi
-          if [ "${TARGET_PLATFORM}" != "windows" ] || [ -z "${WIN_CSC_LINK:-}" ]; then
-            unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD
+
+          if [ "${TARGET_PLATFORM}" = "macos" ] && [ -n "${CSC_LINK:-}" ]; then
+            MAC_SIGNED=true
+            EXTRA_ARGS+=(-c.forceCodeSigning=true)
+
+            HAS_APPLE_API=false
+            if [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+              HAS_APPLE_API=true
+            fi
+
+            HAS_APPLE_ID=false
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+              HAS_APPLE_ID=true
+            fi
+
+            # Select exactly ONE complete notarization auth method and unset the other
+            # so partial credentials never interfere with electron-builder's notarytool selection.
+            if [ "${HAS_APPLE_API}" = "true" ]; then
+              unset APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+              if [ ! -f "${APPLE_API_KEY}" ]; then
+                TEMP_P8="${RUNNER_TEMP}/apple-notary-key.p8"
+                (
+                  umask 077
+                  if printf '%s' "${APPLE_API_KEY}" | grep -q "BEGIN PRIVATE KEY"; then
+                    printf '%s\n' "${APPLE_API_KEY}" > "${TEMP_P8}"
+                  else
+                    printf '%s' "${APPLE_API_KEY}" | base64 --decode > "${TEMP_P8}"
+                  fi
+                )
+                export APPLE_API_KEY="${TEMP_P8}"
+              fi
+              MAC_NOTARIZED=true
+              EXTRA_ARGS+=(-c.mac.notarize=true)
+              echo "macOS Developer ID signing + Apple notarization (App Store Connect API Key) enabled."
+            elif [ "${HAS_APPLE_ID}" = "true" ]; then
+              unset APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER
+              MAC_NOTARIZED=true
+              EXTRA_ARGS+=(-c.mac.notarize=true)
+              echo "macOS Developer ID signing + Apple notarization (Apple ID) enabled."
+            else
+              unset APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER
+              echo "macOS Developer ID signing enabled (complete notarization secret set not configured)."
+            fi
+          else
+            unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER
           fi
+
+          if [ "${TARGET_PLATFORM}" = "windows" ] && [ -n "${WIN_CSC_LINK:-}" ]; then
+            WIN_SIGNED=true
+            EXTRA_ARGS+=(-c.forceCodeSigning=true)
+            if [ -n "${WIN_PUBLISHER_NAME:-}" ]; then
+              EXTRA_ARGS+=("-c.win.signtoolOptions.publisherName=${WIN_PUBLISHER_NAME}")
+            fi
+            echo "Windows Authenticode signing enabled."
+          else
+            unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD WIN_PUBLISHER_NAME
+          fi
+
           if [ -z "${CSC_LINK:-}" ] && [ -z "${WIN_CSC_LINK:-}" ]; then
             export CSC_IDENTITY_AUTO_DISCOVERY=false
+            echo "Code signing secrets not configured for ${TARGET_PLATFORM}; building unsigned open-source installers."
           fi
-          npx --yes electron-builder@26.0.12 \
-            --projectDir apps/desktop \
-            --config electron-builder.yml \
-            ${{ matrix.eb_args }}
+
+          # Run inside apps/desktop so relative entitlements paths (build/entitlements.mac.plist)
+          # resolve reliably regardless of electron-builder working-directory handling.
+          (
+            cd apps/desktop
+            npx --yes electron-builder@26.0.12 \
+              --config electron-builder.yml \
+              ${{ matrix.eb_args }} \
+              "${EXTRA_ARGS[@]}"
+          )
+
+          if [ "${TARGET_PLATFORM}" = "macos" ] && [ "${MAC_SIGNED}" = "true" ]; then
+            shopt -s nullglob
+            app_bundles=(apps/desktop/dist/release/mac*/Pharos.app)
+            if [ "${#app_bundles[@]}" -eq 0 ]; then
+              echo "::error::Expected at least one signed macOS Pharos.app bundle under apps/desktop/dist/release/mac*/"
+              exit 1
+            fi
+            for app_bundle in "${app_bundles[@]}"; do
+              echo "Verifying macOS code signature: ${app_bundle}"
+              codesign --verify --deep --strict --verbose=2 "${app_bundle}"
+              if [ "${MAC_NOTARIZED}" = "true" ]; then
+                echo "Verifying Apple notarization staple on .app bundle: ${app_bundle}"
+                xcrun stapler validate "${app_bundle}"
+              fi
+            done
+          fi
+
+          if [ "${TARGET_PLATFORM}" = "windows" ] && [ "${WIN_SIGNED}" = "true" ]; then
+            shopt -s nullglob
+            win_installers=(apps/desktop/dist/release/Pharos-*.exe)
+            if [ "${#win_installers[@]}" -eq 0 ]; then
+              echo "::error::Expected at least one signed Windows installer under apps/desktop/dist/release/"
+              exit 1
+            fi
+            for exe_file in "${win_installers[@]}"; do
+              echo "Verifying Windows Authenticode signature: ${exe_file}"
+              WIN_EXE_PATH="${exe_file}" powershell.exe -NoProfile -NonInteractive -Command '
+                $sig = Get-AuthenticodeSignature -FilePath $env:WIN_EXE_PATH
+                if ($sig.Status -ne "Valid") {
+                  Write-Error "Invalid Authenticode signature on $($env:WIN_EXE_PATH): $($sig.Status) ($($sig.StatusMessage))"
+                  exit 1
+                }
+                if ($env:WIN_PUBLISHER_NAME -and ($sig.SignerCertificate.Subject -notlike "*$($env:WIN_PUBLISHER_NAME)*")) {
+                  Write-Error "Signer subject ($($sig.SignerCertificate.Subject)) did not match WIN_PUBLISHER_NAME ($($env:WIN_PUBLISHER_NAME))"
+                  exit 1
+                }
+              '
+            done
+          fi
+
           ls -lh apps/desktop/dist/release/
 
       - name: Upload platform installers
@@ -303,6 +431,10 @@ jobs:
             "Pharos-${VERSION}-linux-x86_64.AppImage"
             "Pharos-${VERSION}-linux-arm64.AppImage"
             "pharos-${VERSION}.mcpb"
+            "latest-mac.yml"
+            "latest.yml"
+            "latest-linux.yml"
+            "latest-linux-arm64.yml"
           )
           for f in "${expected[@]}"; do
             if [ ! -f "$f" ]; then
@@ -311,7 +443,69 @@ jobs:
               exit 1
             fi
           done
-          LC_ALL=C sha256sum "${expected[@]}" > SHA256SUMS.txt
+
+          # Verify electron-updater feed manifests match VERSION, reference real assets, and have valid SHA-512 hashes.
+          VERSION="${VERSION}" node - <<'NODE'
+          const crypto = require("node:crypto");
+          const fs = require("node:fs");
+          const expectedVersion = process.env.VERSION;
+          const manifests = ["latest-mac.yml", "latest.yml", "latest-linux.yml", "latest-linux-arm64.yml"];
+          for (const manifest of manifests) {
+            const raw = fs.readFileSync(manifest, "utf8");
+            const verMatch = /^version:\s*["']?([^\s"']+)["']?\s*$/m.exec(raw);
+            if (!verMatch || verMatch[1] !== expectedVersion) {
+              console.error(`::error::${manifest} version mismatch: expected ${expectedVersion}, got ${verMatch?.[1] ?? "missing"}`);
+              process.exit(1);
+            }
+            const lines = raw.split(/\r?\n/);
+            const entries = [];
+            let current = null;
+            for (const line of lines) {
+              const urlMatch = /^\s*-\s*url:\s*["']?([^"'\r\n]+)["']?\s*$/.exec(line);
+              if (urlMatch) {
+                current = { url: urlMatch[1].trim(), sha512: null };
+                entries.push(current);
+                continue;
+              }
+              if (current) {
+                const shaMatch = /^\s+sha512:\s*["']?([^"'\r\n]+)["']?\s*$/.exec(line);
+                if (shaMatch) current.sha512 = shaMatch[1].trim();
+              }
+            }
+            if (entries.length === 0) {
+              console.error(`::error::${manifest} listed no downloadable files.`);
+              process.exit(1);
+            }
+            for (const entry of entries) {
+              if (!fs.existsSync(entry.url)) {
+                console.error(`::error::${manifest} references missing asset "${entry.url}".`);
+                process.exit(1);
+              }
+              if (!entry.sha512) {
+                console.error(`::error::${manifest} entry "${entry.url}" is missing sha512.`);
+                process.exit(1);
+              }
+              const actualSha512 = crypto.createHash("sha512").update(fs.readFileSync(entry.url)).digest("base64");
+              if (actualSha512 !== entry.sha512) {
+                console.error(`::error::${manifest} sha512 mismatch for "${entry.url}".`);
+                process.exit(1);
+              }
+            }
+            if (manifest === "latest-mac.yml") {
+              const urls = entries.map((e) => e.url);
+              if (!urls.some((u) => u.includes("arm64")) || !urls.some((u) => u.includes("x64"))) {
+                console.error(`::error::latest-mac.yml must cover both arm64 and x64 macOS artifacts (got: ${urls.join(", ")})`);
+                process.exit(1);
+              }
+            }
+            console.log(`Verified ${manifest}: v${expectedVersion} (${entries.length} asset(s), SHA-512 matched)`);
+          }
+          NODE
+
+          shopt -s nullglob
+          blockmaps=(Pharos-*.blockmap)
+          checksum_targets=("${expected[@]}" "${blockmaps[@]}")
+          LC_ALL=C sha256sum "${checksum_targets[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Generate release notes
@@ -323,7 +517,7 @@ jobs:
           cat <<EOF > release-notes.md
           ## Pharos ${TAG}
 
-          Standalone native installers for **Pharos Desktop** (bundled with the local SQLite viewer, REST API, live SSE stream, sandboxed report reader, and 7-tool Streamable HTTP MCP server — zero Node.js setup required) plus the one-click **Claude Desktop \`.mcpb\`** bundle.
+          Standalone native installers for **Pharos Desktop** (bundled with the local SQLite viewer, REST API, live SSE stream, sandboxed report reader, 7-tool Streamable HTTP MCP server, opt-in update checks, and 1-click in-app local AI agent setup — zero Node.js setup required) plus the one-click **Claude Desktop \`.mcpb\`** bundle.
 
           ### Downloads
 
@@ -335,15 +529,14 @@ jobs:
           | **Linux** | 64-bit (\`x86_64\`) | \`Pharos-${VERSION}-linux-x86_64.AppImage\` |
           | **Linux** | ARM64 (\`arm64\`) | \`Pharos-${VERSION}-linux-arm64.AppImage\` |
           | **Claude Desktop** | MCP Extension | \`pharos-${VERSION}.mcpb\` |
+          | **Update Feeds** | \`electron-updater\` | \`latest-mac.yml\`, \`latest.yml\`, \`latest-linux*.yml\` |
           | **Checksums** | SHA-256 | \`SHA256SUMS.txt\` |
 
-          ### First-launch note (unsigned open-source builds)
+          ### Signing, updates & 1-click agent setup
 
-          Open-source builds are unsigned unless code-signing secrets are configured on this repository:
-
-          - **macOS:** Drag **Pharos.app** to \`/Applications\`. On first launch, right-click **Pharos.app → Open** (or allow under **System Settings → Privacy & Security → Open Anyway**).
-          - **Windows:** If SmartScreen prompts, choose **More info → Run anyway**.
-          - **Linux:** Run \`chmod +x Pharos-${VERSION}-linux-*.AppImage\` and launch directly.
+          - **Code signing & notarization:** Release builds sign and notarize macOS installers (Hardened Runtime + minimal \`entitlements.mac.plist\`) and Authenticode-sign Windows installers automatically whenever repository signing secrets are configured, while falling back cleanly to unsigned installers on community forks. If you install an unsigned build: on macOS right-click **Pharos.app → Open** (or **System Settings → Privacy & Security → Open Anyway**); on Windows choose **More info → Run anyway**; on Linux run \`chmod +x Pharos-${VERSION}-linux-*.AppImage\`.
+          - **Opt-in updates:** Automatic startup checks are **off by default** (zero unsolicited network requests). Use **Check for Updates…** in the app menu anytime, or opt in via **Check for Updates Automatically**.
+          - **1-click in-app Agent Setup:** Open **Set Up Local AI Agents…** (\`Cmd/Ctrl+Shift+A\`) or **Settings → Connect an agent** to connect Antigravity, Claude Code, Codex, or Cursor without terminal commands.
 
           ### Shared local workspace
 

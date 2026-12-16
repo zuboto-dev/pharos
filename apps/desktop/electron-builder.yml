@@ -5,7 +5,7 @@
 #   2. pnpm desktop:stage   (stages apps/desktop/dist, apps/web/dist,
 #                            apps/server/dist, packages/schema/dist, and
 #                            dereferenced production node_modules into apps/desktop/dist/stage)
-#   3. npx --yes electron-builder@26.0.12 --projectDir apps/desktop --config electron-builder.yml
+#   3. (cd apps/desktop && npx --yes electron-builder@26.0.12 --config electron-builder.yml)
 #
 # Runtime support: Pharos requires Electron 35+ (Node 22.14+ built-in node:sqlite)
 # as a minimum floor and pins actively supported Electron 45.7.0 (Node 24.x,
@@ -18,6 +18,8 @@ copyright: Copyright (c) Pharos Contributors (Apache-2.0)
 # Actively supported Electron release (bundles Node 24.x with built-in node:sqlite)
 electronVersion: "45.7.0"
 asar: true
+asarUnpack:
+  - "skills/**"
 npmRebuild: false
 nodeGypRebuild: false
 
@@ -29,6 +31,7 @@ directories:
 files:
   - dist/**/*
   - web/**/*
+  - skills/**/*
   - node_modules/**/*
   - package.json
   - LICENSE
@@ -39,6 +42,11 @@ mac:
   category: public.app-category.productivity
   hardenedRuntime: true
   gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.inherit.plist
+  # Local and fork builds remain unsigned/unnotarized by default; CI enables
+  # -c.mac.notarize=true -c.forceCodeSigning=true whenever signing secrets are configured.
+  notarize: false
   artifactName: Pharos-${version}-mac-${arch}.${ext}
   target:
     - target: dmg
@@ -55,6 +63,10 @@ dmg:
   title: Pharos ${version}
 
 win:
+  signAndEditExecutable: true
+  signtoolOptions:
+    signingHashAlgorithms:
+      - sha256
   target:
     - target: nsis
       arch:
@@ -78,4 +90,11 @@ linux:
         - arm64
   artifactName: Pharos-${version}-linux-${arch}.${ext}
 
-publish: null
+# Generates app-update.yml (embedded in packaged Resources/) and latest-*.yml manifests
+# for opt-in electron-updater checks; CI passes --publish never and owns GitHub Release publishing.
+generateUpdatesFilesForAllChannels: true
+publish:
+  - provider: github
+    owner: zuboto-dev
+    repo: pharos
+    releaseType: release

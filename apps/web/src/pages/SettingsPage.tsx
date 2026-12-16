@@ -14,6 +14,7 @@ import {
   FolderOpen,
   HardDrive,
   LayoutGrid,
+  Monitor,
   Moon,
   Plug,
   RotateCcw,
@@ -40,6 +41,35 @@ import { formatClaimTime } from '../lib/theme';
 import { useServerHealth } from '../lib/serverInfo';
 import { useWorkspace } from '../state/workspace';
 
+const LOCAL_AGENT_LABELS: Readonly<Record<string, string>> = {
+  antigravity: 'Antigravity',
+  claude: 'Claude Code',
+  codex: 'Codex',
+  cursor: 'Cursor',
+};
+
+function formatLocalAgentName(slug: string): string {
+  return LOCAL_AGENT_LABELS[slug.toLowerCase()] ?? slug;
+}
+
+interface PharosDesktopRuntimeBadge {
+  readonly isDesktop?: boolean;
+  readonly platform?: string;
+  readonly versions?: {
+    readonly electron?: string | null;
+    readonly node?: string | null;
+    readonly chrome?: string | null;
+  };
+}
+
+function readDesktopBadge(): PharosDesktopRuntimeBadge | null {
+  if (typeof window === 'undefined') return null;
+  const candidate = (window as Window & { pharosDesktop?: unknown }).pharosDesktop;
+  if (!candidate || typeof candidate !== 'object') return null;
+  const badge = candidate as PharosDesktopRuntimeBadge;
+  return badge.isDesktop === true ? badge : null;
+}
+
 /** Look, where the workspace lives on this computer, and how to connect an agent. */
 export function SettingsPage() {
   const {
@@ -58,6 +88,7 @@ export function SettingsPage() {
   } = useWorkspace();
   const health = useServerHealth();
   const address = useMcpAddress();
+  const desktopBadge = readDesktopBadge();
   const h = health.state === 'ready' ? health.value : null;
   const [connectingLocal, setConnectingLocal] = useState(false);
   const alertPrefs = useAlertPrefs();
@@ -442,6 +473,23 @@ export function SettingsPage() {
                 }
               />
             )}
+            {desktopBadge && (
+              <MoreRow
+                icon={<Monitor className="h-4 w-4" aria-hidden="true" />}
+                label="Desktop app"
+                dataAttrs={{ 'data-setting': 'desktop-app' }}
+                value={
+                  <span className="tabular text-small">
+                    {[
+                      desktopBadge.versions?.electron
+                        ? `Electron ${desktopBadge.versions.electron}`
+                        : 'Desktop runtime',
+                      'Opt-in updates & 1-click Agent Setup in app menu',
+                    ].join(' · ')}
+                  </span>
+                }
+              />
+            )}
             {pathRow(<FolderOpen className="h-4 w-4" />, 'Folder', h.homeDir, 'home')}
             {pathRow(<Database className="h-4 w-4" />, 'Database', h.dbPath, 'db')}
             {pathRow(<HardDrive className="h-4 w-4" />, 'Files', h.filesDir, 'files')}
@@ -527,12 +575,12 @@ export function SettingsPage() {
                 </div>
                 <div className="text-small" style={{ color: 'var(--mute)' }}>
                   {unconfiguredLocal.length > 0
-                    ? `Ready to connect: ${unconfiguredLocal.join(', ')}${
+                    ? `Ready to connect: ${unconfiguredLocal.map(formatLocalAgentName).join(', ')}${
                         localAgents.configured.length > 0
-                          ? ` · already configured: ${localAgents.configured.join(', ')}`
+                          ? ` · already configured: ${localAgents.configured.map(formatLocalAgentName).join(', ')}`
                           : ''
                       }`
-                    : `All detected local agents are already configured (${localAgents.configured.join(', ')}).`}
+                    : `All detected local agents are already configured (${localAgents.configured.map(formatLocalAgentName).join(', ')}).`}
                 </div>
               </div>
               {unconfiguredLocal.length > 0 && (

@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer, get as httpGet, type RequestListener, type Server } from 'node:http';
@@ -23,12 +24,15 @@ import {
   buildDesktopMenuSpec,
   checkDesktopHealth,
   clampWindowStateToDisplays,
+  connectDesktopLocalAgents,
   createBeforeQuitHandler,
   createDesktopBackup,
   createDesktopBridgeInfo,
   decideWindowOpenAction,
   DEFAULT_WINDOW_BOUNDS,
   extractNavigationUrl,
+  formatDesktopAgentName,
+  inspectDesktopLocalAgents,
   isAllowedAppNavigation,
   isAllowedPermissionRequest,
   isSafeExternalUrl,
@@ -49,6 +53,21 @@ import {
   type GuardableEvent,
   type GuardableWebContents,
 } from './runtime.js';
+import {
+  buildCanonicalReleaseUrl,
+  checkForDesktopUpdates,
+  compareSemver,
+  createDesktopUpdateCoordinator,
+  DEFAULT_DESKTOP_PREFERENCES,
+  GITHUB_RELEASES_PAGE_URL,
+  isApprovedReleaseUrl,
+  isPrereleaseVersion,
+  isUpdateCheckDisabled,
+  loadDesktopPreferences,
+  sanitizeDesktopPreferences,
+  saveDesktopPreferences,
+  type ElectronAutoUpdaterLike,
+} from './updates.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const desktopDir = resolve(__dirname, '..');
@@ -120,6 +139,7 @@ function hasWorkspaceBuildOutputs(): boolean {
     join(repoRoot, 'apps', 'web', 'dist', 'index.html'),
     join(desktopDir, 'dist', 'main.js'),
     join(desktopDir, 'dist', 'runtime.js'),
+    join(desktopDir, 'dist', 'updates.js'),
     join(desktopDir, 'dist', 'preload.cjs'),
   ];
   return required.every((f) => existsSync(f));
@@ -511,9 +531,38 @@ describe('window state, display clamping, quit coordinator, menu spec, and sandb
     let prevented3 = false;
     handler({ preventDefault: () => (prevented3 = true) });
     expect(prevented3).toBe(false);
+
+    // Install-mode before-quit runs graceful shutdown once, then calls onInstallQuitFn (app.quit)
+    // instead of app.exit(0) so Squirrel.Mac / NSIS update handoff completes cleanly.
+    let installShutdownCalls = 0;
+    let normalExitCalls = 0;
+    let installQuitCalls = 0;
+    const installHandler = createBeforeQuitHandler(
+      async () => {
+        installShutdownCalls += 1;
+      },
+      () => {
+        normalExitCalls += 1;
+      },
+      () => {
+        installQuitCalls += 1;
+      },
+      () => true,
+    );
+    let preventedInstall = false;
+    installHandler({ preventDefault: () => (preventedInstall = true) });
+    expect(preventedInstall).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(installShutdownCalls).toBe(1);
+    expect(normalExitCalls).toBe(0);
+    expect(installQuitCalls).toBe(1);
+
+    let preventedAfterInstall = false;
+    installHandler({ preventDefault: () => (preventedAfterInstall = true) });
+    expect(preventedAfterInstall).toBe(false);
   });
 
-  it('builds native menu specs with Pharos quick actions and zero duplicate shortcuts', () => {
+  it('builds native menu specs with Agent Setup, opt-in updates, Pharos actions, and zero duplicate shortcuts', () => {
     for (const platform of ['darwin', 'linux', 'win32']) {
       const menu = buildDesktopMenuSpec({
         platform,
@@ -521,29 +570,44 @@ describe('window state, display clamping, quit coordinator, menu spec, and sandb
         appUrl: 'http://127.0.0.1:4310',
         homeDir: '/tmp/pharos-home',
       });
-      const accelerators = menu
-        .flatMap((s) => s.items)
+      const allItems = menu.flatMap((s) => s.items);
+      const accelerators = allItems
         .map((i) => i.accelerator)
         .filter((a): a is string => Boolean(a));
       expect(new Set(accelerators).size).toBe(accelerators.length);
 
-      const roles = menu
-        .flatMap((s) => s.items)
+      const roles = allItems
         .map((i) => i.role)
         .filter((r): r is NonNullable<typeof r> => Boolean(r));
       // View must not duplicate Workspace's CmdOrCtrl+R reload shortcut
       expect(roles).not.toContain('reload');
+
+      const actions = allItems.map((i) => i.action).filter(Boolean);
+      expect(actions).toContain('setup-agents');
+      expect(actions).toContain('check-updates');
+      expect(actions).toContain('toggle-auto-updates');
+
+      // Opt-in automatic update check MUST default to unchecked (false)
+      const autoToggle = allItems.find((i) => i.action === 'toggle-auto-updates');
+      expect(autoToggle?.type).toBe('checkbox');
+      expect(autoToggle?.checked).toBe(false);
     }
 
-    const macMenu = buildDesktopMenuSpec({
+    const macOptedIn = buildDesktopMenuSpec({
       platform: 'darwin',
       mcpUrl: 'http://127.0.0.1:4310/mcp',
       appUrl: 'http://127.0.0.1:4310',
       homeDir: '/tmp/pharos-home',
+      checkUpdatesOnStartup: true,
     });
-    expect(macMenu.map((s) => s.id)).toEqual(['app', 'workspace', 'edit', 'view', 'window']);
-    const macWorkspace = macMenu.find((s) => s.id === 'workspace')!;
+    expect(macOptedIn.map((s) => s.id)).toEqual(['app', 'workspace', 'edit', 'view', 'window']);
+    const macApp = macOptedIn.find((s) => s.id === 'app')!;
+    expect(macApp.items.find((i) => i.action === 'check-updates')?.label).toContain('Check for Updates');
+    expect(macApp.items.find((i) => i.action === 'toggle-auto-updates')?.checked).toBe(true);
+
+    const macWorkspace = macOptedIn.find((s) => s.id === 'workspace')!;
     expect(macWorkspace.items.map((i) => i.action).filter(Boolean)).toEqual([
+      'setup-agents',
       'copy-mcp-url',
       'create-backup',
       'open-data-folder',
@@ -848,6 +912,395 @@ describe('loopback server bootstrap, bounded shutdown, attach/embed lifecycle & 
   });
 });
 
+describe('opt-in updates, preferences, semver, electron-updater, and in-app agent setup', () => {
+  it('persists desktop preferences with checkUpdatesOnStartup defaulting to false and refusing symlinks', () => {
+    expect(DEFAULT_DESKTOP_PREFERENCES).toEqual({ checkUpdatesOnStartup: false });
+    expect(sanitizeDesktopPreferences(null)).toEqual({ checkUpdatesOnStartup: false });
+    expect(sanitizeDesktopPreferences({ checkUpdatesOnStartup: 'yes' })).toEqual({
+      checkUpdatesOnStartup: false,
+    });
+    expect(sanitizeDesktopPreferences({ checkUpdatesOnStartup: true })).toEqual({
+      checkUpdatesOnStartup: true,
+    });
+
+    const dir = makeTempDir('pharos-prefs-');
+    const prefsFile = join(dir, 'nested', 'desktop-preferences.json');
+    expect(loadDesktopPreferences(prefsFile)).toEqual({ checkUpdatesOnStartup: false });
+
+    expect(saveDesktopPreferences(prefsFile, { checkUpdatesOnStartup: true })).toBe(true);
+    expect(loadDesktopPreferences(prefsFile)).toEqual({ checkUpdatesOnStartup: true });
+
+    writeFileSync(prefsFile, '{corrupt', 'utf8');
+    expect(loadDesktopPreferences(prefsFile)).toEqual({ checkUpdatesOnStartup: false });
+
+    // Refuse reading or overwriting a symlinked preferences file and report failure explicitly
+    const targetFile = join(dir, 'outside.json');
+    writeFileSync(targetFile, JSON.stringify({ checkUpdatesOnStartup: true }), 'utf8');
+    const linkFile = join(dir, 'prefs-link.json');
+    symlinkSync(targetFile, linkFile);
+    expect(loadDesktopPreferences(linkFile)).toEqual({ checkUpdatesOnStartup: false });
+    expect(saveDesktopPreferences(linkFile, { checkUpdatesOnStartup: false })).toBe(false);
+    expect(JSON.parse(readFileSync(targetFile, 'utf8'))).toEqual({ checkUpdatesOnStartup: true });
+  });
+
+  it('compares strict SemVer 2.0.0 versions accurately (including BigInt prerelease & leading-zero rejection) and restricts release URLs', () => {
+    expect(compareSemver('0.4.0', '0.3.0')).toBe(1);
+    expect(compareSemver('v0.4.0', '0.4.0')).toBe(0);
+    expect(compareSemver('0.3.0', '0.4.0')).toBe(-1);
+    expect(compareSemver('0.4.0', '0.4.0-rc.1')).toBe(1);
+    expect(compareSemver('0.4.0-rc.10', '0.4.0-rc.2')).toBe(1);
+    expect(compareSemver('0.4.0-rc.1', '0.4.0-beta.9')).toBe(1);
+    expect(compareSemver('0.4.0+build.12', '0.4.0')).toBe(0);
+    expect(compareSemver('1.0.0-9007199254740993', '1.0.0-9007199254740992')).toBe(1);
+    expect(compareSemver('01.0.0', '1.0.0')).toBeNull();
+    expect(compareSemver('1.0.0-01', '1.0.0')).toBeNull();
+    expect(compareSemver('1.0.0+', '1.0.0')).toBeNull();
+    expect(compareSemver('not-semver', '0.4.0')).toBeNull();
+
+    expect(isPrereleaseVersion('0.4.0-rc.1')).toBe(true);
+    expect(isPrereleaseVersion('0.4.0')).toBe(false);
+
+    expect(isApprovedReleaseUrl('https://github.com/zuboto-dev/pharos/releases')).toBe(true);
+    expect(isApprovedReleaseUrl('https://github.com/zuboto-dev/pharos/releases/tag/v0.4.0')).toBe(
+      true,
+    );
+    expect(isApprovedReleaseUrl('http://github.com/zuboto-dev/pharos/releases')).toBe(false);
+    expect(isApprovedReleaseUrl('https://evil.example/zuboto-dev/pharos/releases')).toBe(false);
+    expect(isApprovedReleaseUrl('https://github.com/other-org/pharos/releases')).toBe(false);
+    expect(isApprovedReleaseUrl('https://user:pass@github.com/zuboto-dev/pharos/releases')).toBe(
+      false,
+    );
+    expect(isApprovedReleaseUrl('https://github.com:8443/zuboto-dev/pharos/releases')).toBe(false);
+    expect(buildCanonicalReleaseUrl('v0.4.0')).toBe(
+      'https://github.com/zuboto-dev/pharos/releases/tag/v0.4.0',
+    );
+    expect(buildCanonicalReleaseUrl('bogus')).toBe(GITHUB_RELEASES_PAGE_URL);
+  });
+
+  it('honors PHAROS_DISABLE_UPDATE_CHECK without issuing any network or updater call', async () => {
+    expect(isUpdateCheckDisabled({ PHAROS_DISABLE_UPDATE_CHECK: '1' })).toBe(true);
+    expect(isUpdateCheckDisabled({ PHAROS_DISABLE_UPDATE_CHECK: 'true' })).toBe(true);
+    expect(isUpdateCheckDisabled({})).toBe(false);
+
+    let fetchCalled = false;
+    let loaderCalled = false;
+    const { result } = await checkForDesktopUpdates({
+      currentVersion: '0.3.0',
+      isPackaged: true,
+      env: { PHAROS_DISABLE_UPDATE_CHECK: '1' },
+      fetchImpl: async () => {
+        fetchCalled = true;
+        throw new Error('should not fetch');
+      },
+      loadElectronUpdater: async () => {
+        loaderCalled = true;
+        return null;
+      },
+    });
+    expect(result.status).toBe('disabled');
+    expect(fetchCalled).toBe(false);
+    expect(loaderCalled).toBe(false);
+  });
+
+  it('uses electron-updater with autoDownload=false, honors isUpdateAvailable & unsigned macOS gating, handles async install errors, and coalesces checks', async () => {
+    const fakeResources = makeTempDir('pharos-updater-res-');
+    writeFileSync(join(fakeResources, 'app-update.yml'), 'provider: github\nowner: zuboto-dev\nrepo: pharos\n');
+
+    let checkCalls = 0;
+    let downloadCalls = 0;
+    let quitAndInstallArgs: unknown[] | null = null;
+    let shouldFailDownload = false;
+    let updaterEligible = true;
+    let installSupport = true;
+    const errorListeners: Array<(err: Error) => void> = [];
+
+    const mockUpdater: ElectronAutoUpdaterLike = {
+      autoDownload: true,
+      autoInstallOnAppQuit: true,
+      allowPrerelease: true,
+      allowDowngrade: true,
+      async checkForUpdates() {
+        checkCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          isUpdateAvailable: updaterEligible,
+          updateInfo: {
+            version: '0.4.0',
+            releaseName: 'Pharos v0.4.0',
+            releaseDate: '2026-12-16T00:00:00.000Z',
+            releaseNotes: '<p>Signed installers &amp; <b>1-click Agent Setup</b></p>',
+          },
+        };
+      },
+      async downloadUpdate() {
+        downloadCalls += 1;
+        if (shouldFailDownload) {
+          throw new Error('Code signature validation failed');
+        }
+        return ['/tmp/Pharos-0.4.0.zip'];
+      },
+      quitAndInstall(isSilent, isForceRunAfter) {
+        quitAndInstallArgs = [isSilent, isForceRunAfter];
+      },
+      on(_event, listener) {
+        errorListeners.push(listener);
+      },
+      off(_event, listener) {
+        const idx = errorListeners.indexOf(listener);
+        if (idx !== -1) errorListeners.splice(idx, 1);
+      },
+    };
+
+    const coordinator = createDesktopUpdateCoordinator({
+      currentVersion: '0.3.0',
+      isPackaged: true,
+      resourcesPath: fakeResources,
+      env: {},
+      loadElectronUpdater: async () => mockUpdater,
+      isInAppInstallSupported: () => installSupport,
+    });
+
+    // Concurrent clicks coalesce into a single electron-updater check
+    const [r1, r2] = await Promise.all([coordinator.check(), coordinator.check()]);
+    expect(checkCalls).toBe(1);
+    expect(r1).toEqual(r2);
+    expect(mockUpdater.autoDownload).toBe(false);
+    expect(mockUpdater.autoInstallOnAppQuit).toBe(false);
+    expect(mockUpdater.allowPrerelease).toBe(false);
+    expect(mockUpdater.allowDowngrade).toBe(false);
+
+    expect(r1).toMatchObject({
+      status: 'update-available',
+      currentVersion: '0.3.0',
+      latestVersion: '0.4.0',
+      releaseName: 'Pharos v0.4.0',
+      releaseUrl: 'https://github.com/zuboto-dev/pharos/releases/tag/v0.4.0',
+      canInstallInApp: true,
+      source: 'electron-updater',
+    });
+    if (r1.status === 'update-available') {
+      expect(r1.notesSummary).not.toContain('<p>');
+      expect(r1.notesSummary).toContain('Signed installers');
+    }
+
+    // Explicit user download + install + async error listener handoff
+    const dl = await coordinator.download('0.4.0', 'https://github.com/zuboto-dev/pharos/releases/tag/v0.4.0');
+    expect(downloadCalls).toBe(1);
+    expect(dl.ok).toBe(true);
+    if (dl.ok) {
+      let asyncErr: { msg: string; url: string } | null = null;
+      const launch = dl.install((msg, url) => {
+        asyncErr = { msg, url };
+      });
+      expect(launch.started).toBe(true);
+      expect(quitAndInstallArgs).toEqual([false, true]);
+      // Simulate async Squirrel/NSIS install error event emitted after quitAndInstall()
+      errorListeners[0]?.(new Error('Squirrel code-signature rejected'));
+      expect(asyncErr).toEqual({
+        msg: 'Could not install the update automatically (Squirrel code-signature rejected). Download the installer from GitHub Releases instead.',
+        url: 'https://github.com/zuboto-dev/pharos/releases/tag/v0.4.0',
+      });
+      expect(errorListeners).toHaveLength(0);
+    }
+
+    // Unsigned / signature validation failure during download falls back cleanly to approved release page
+    shouldFailDownload = true;
+    const dlFail = await coordinator.download('0.4.0', 'https://evil.example/hijack');
+    expect(dlFail.ok).toBe(false);
+    if (!dlFail.ok) {
+      expect(dlFail.message).toContain('Code signature validation failed');
+      expect(dlFail.fallbackReleaseUrl).toBe(
+        'https://github.com/zuboto-dev/pharos/releases/tag/v0.4.0',
+      );
+    }
+
+    // Honors electron-updater isUpdateAvailable=false (e.g. unsupported OS or staged rollout)
+    updaterEligible = false;
+    const ineligible = await coordinator.check();
+    expect(ineligible).toEqual({
+      status: 'up-to-date',
+      currentVersion: '0.3.0',
+      latestVersion: '0.3.0',
+      source: 'electron-updater',
+    });
+
+    // Unsigned macOS bundle cleanly downgrades to browser release-page link (canInstallInApp=false)
+    updaterEligible = true;
+    installSupport = false;
+    const unsignedMac = await coordinator.check();
+    expect(unsignedMac).toMatchObject({
+      status: 'update-available',
+      latestVersion: '0.4.0',
+      canInstallInApp: false,
+      source: 'electron-updater',
+    });
+  });
+
+  it('falls back to read-only GitHub Releases API when unpackaged and sanitizes untrusted html_url values', async () => {
+    const fetchMock: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: 'v0.4.0',
+          name: 'Pharos v0.4.0',
+          html_url: 'https://evil.example/phishing',
+          body: 'Signed Desktop builds and 1-click Agent Setup.',
+          published_at: '2026-12-16T08:00:00Z',
+          draft: false,
+          prerelease: false,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    const { result } = await checkForDesktopUpdates({
+      currentVersion: '0.3.0',
+      isPackaged: false,
+      env: {},
+      fetchImpl: fetchMock,
+    });
+    expect(result).toEqual({
+      status: 'update-available',
+      currentVersion: '0.3.0',
+      latestVersion: '0.4.0',
+      releaseName: 'Pharos v0.4.0',
+      releaseUrl: 'https://github.com/zuboto-dev/pharos/releases/tag/v0.4.0',
+      publishedAt: '2026-12-16T08:00:00Z',
+      notesSummary: 'Signed Desktop builds and 1-click Agent Setup.',
+      canInstallInApp: false,
+      source: 'github-api',
+    });
+
+    // Rate-limit response produces a helpful error with safe GitHub Releases URL
+    const rateLimited = await checkForDesktopUpdates({
+      currentVersion: '0.3.0',
+      isPackaged: false,
+      env: {},
+      fetchImpl: async () => new Response('rate limited', { status: 403 }),
+    });
+    expect(rateLimited.result).toEqual({
+      status: 'error',
+      currentVersion: '0.3.0',
+      message: 'GitHub API rate limit reached. Open the Releases page in your browser to check.',
+      releasesUrl: GITHUB_RELEASES_PAGE_URL,
+    });
+
+    // 404 reports an indeterminate unavailable error rather than claiming up-to-date
+    const notFound = await checkForDesktopUpdates({
+      currentVersion: '0.3.0',
+      isPackaged: false,
+      env: {},
+      fetchImpl: async () => new Response('not found', { status: 404 }),
+    });
+    expect(notFound.result.status).toBe('error');
+
+    // Already on latest version returns up-to-date
+    const upToDate = await checkForDesktopUpdates({
+      currentVersion: '0.4.0',
+      isPackaged: false,
+      env: {},
+      fetchImpl: fetchMock,
+    });
+    expect(upToDate.result).toEqual({
+      status: 'up-to-date',
+      currentVersion: '0.4.0',
+      latestVersion: '0.4.0',
+      source: 'github-api',
+    });
+  });
+
+  it('formats local agent names and inspects/connects agents over the loopback Pharos session', async () => {
+    expect(formatDesktopAgentName('antigravity')).toBe('Antigravity');
+    expect(formatDesktopAgentName('claude')).toBe('Claude Code');
+    expect(formatDesktopAgentName('codex')).toBe('Codex');
+    expect(formatDesktopAgentName('cursor')).toBe('Cursor');
+    expect(formatDesktopAgentName('custom-cli')).toBe('custom-cli');
+
+    const capturedRequests: Array<{ url: string; method: string; origin?: string; body?: string }> =
+      [];
+    const mockSession: DesktopSession = {
+      mode: 'embedded',
+      ownsServer: true,
+      url: 'http://127.0.0.1:4310',
+      origin: 'http://127.0.0.1:4310',
+      mcpUrl: 'http://127.0.0.1:4310/mcp',
+      port: 4310,
+      host: '127.0.0.1',
+      homeDir: '/tmp/pharos-home',
+      version: '0.3.0',
+      close: async () => {},
+    };
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      capturedRequests.push({
+        url,
+        method,
+        ...(headers.get('origin') ? { origin: headers.get('origin')! } : {}),
+        ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+      });
+      if (url.endsWith('/api/local-agents') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            available: true,
+            detected: ['antigravity', 'claude', 'codex'],
+            configured: ['antigravity'],
+            hooks: { claude: { status: 'unregistered', detail: 'Not installed' } },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/local-agents/connect') && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            available: true,
+            connected: ['claude', 'codex'],
+            detected: ['antigravity', 'claude', 'codex'],
+            configured: ['antigravity', 'claude', 'codex'],
+            hooks: { claude: { status: 'installed', detail: 'Active' } },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const inspected = await inspectDesktopLocalAgents(mockSession, { fetchImpl: mockFetch });
+    expect(inspected).toEqual({
+      available: true,
+      detected: ['antigravity', 'claude', 'codex'],
+      configured: ['antigravity'],
+      unconfigured: ['claude', 'codex'],
+      hooks: { claude: { status: 'unregistered', detail: 'Not installed' } },
+    });
+
+    const connected = await connectDesktopLocalAgents(mockSession, inspected.unconfigured, {
+      fetchImpl: mockFetch,
+    });
+    expect(connected.ok).toBe(true);
+    expect(connected.connected).toEqual(['claude', 'codex']);
+    expect(connected.unconfigured).toEqual([]);
+    expect(capturedRequests[1]).toEqual({
+      url: 'http://127.0.0.1:4310/api/local-agents/connect',
+      method: 'POST',
+      origin: 'http://127.0.0.1:4310',
+      body: JSON.stringify({ agents: ['claude', 'codex'] }),
+    });
+
+    // Rejects malformed 200 payload missing ok: true / connected array
+    await expect(
+      connectDesktopLocalAgents(mockSession, ['claude'], {
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ available: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      }),
+    ).rejects.toThrow(/did not confirm local agent setup success/i);
+  });
+});
+
 describe('packaging config, privacy invariants, and staging verification', () => {
   it('validates apps/desktop/package.json, electron-builder.yml, and staged package metadata contract', async () => {
     const pkg = JSON.parse(readFileSync(join(desktopDir, 'package.json'), 'utf8')) as {
@@ -864,6 +1317,7 @@ describe('packaging config, privacy invariants, and staging verification', () =>
 
     const mod = (await import(pathToFileURL(stageScriptPath).href)) as {
       validateElectronBuilderConfig: (yaml: string) => { appId: string; electronVersion: string };
+      validateMacEntitlementsPlist: (xml: string, label?: string) => void;
       assertSafeStageDir: (stageDir: string, rootDir?: string) => void;
       parseStageArgs: (argv: string[]) => { checkOnly: boolean; stageDir?: string; help: boolean };
       buildStagedPackageJson: (
@@ -882,9 +1336,34 @@ describe('packaging config, privacy invariants, and staging verification', () =>
     expect(meta.appId).toBe('com.zuboto.pharos');
     // Must pin an actively supported Electron release line (>= 43, well above 35 node:sqlite floor)
     expect(Number(meta.electronVersion.split('.')[0])).toBeGreaterThanOrEqual(43);
-    expect(builderYaml).toContain('--projectDir apps/desktop --config electron-builder.yml');
+    expect(builderYaml).toContain('cd apps/desktop && npx --yes electron-builder@26.0.12 --config electron-builder.yml');
 
-    // Reject EOL or unsupported Electron versions and wrong appId
+    // Validate minimal macOS Hardened Runtime entitlements plists and reject unsafe relaxations
+    const mainPlist = readFileSync(join(desktopDir, 'build', 'entitlements.mac.plist'), 'utf8');
+    const inheritPlist = readFileSync(
+      join(desktopDir, 'build', 'entitlements.mac.inherit.plist'),
+      'utf8',
+    );
+    expect(() => mod.validateMacEntitlementsPlist(mainPlist)).not.toThrow();
+    expect(() => mod.validateMacEntitlementsPlist(inheritPlist)).not.toThrow();
+    expect(() =>
+      mod.validateMacEntitlementsPlist(
+        mainPlist.replace(
+          '</dict>',
+          '<key>com.apple.security.get-task-allow</key><true/></dict>',
+        ),
+      ),
+    ).toThrow(/get-task-allow/);
+    expect(() =>
+      mod.validateMacEntitlementsPlist(
+        mainPlist.replace(
+          '</dict>',
+          '<key>com.apple.security.cs.disable-library-validation</key><true/></dict>',
+        ),
+      ),
+    ).toThrow(/disable-library-validation/);
+
+    // Reject EOL or unsupported Electron versions, wrong appId, missing entitlements/asarUnpack/publish
     expect(() =>
       mod.validateElectronBuilderConfig(
         builderYaml.replace(/^electronVersion:.*$/m, 'electronVersion: "35.7.5"'),
@@ -895,6 +1374,15 @@ describe('packaging config, privacy invariants, and staging verification', () =>
         builderYaml.replace(/^appId:.*$/m, 'appId: com.example.wrong'),
       ),
     ).toThrow(/com\.zuboto\.pharos/);
+    expect(() =>
+      mod.validateElectronBuilderConfig(builderYaml.replace(/^\s*entitlements:.*$/m, '')),
+    ).toThrow(/entitlements\.mac\.plist/);
+    expect(() =>
+      mod.validateElectronBuilderConfig(builderYaml.replace(/skills\/\*\*/g, 'other/**')),
+    ).toThrow(/asarUnpack/);
+    expect(() =>
+      mod.validateElectronBuilderConfig(builderYaml.replace(/provider:\s*github/, 'provider: generic')),
+    ).toThrow(/GitHub publish metadata/);
 
     // Verify staged package.json always populates concrete dependencies and rejects workspace:*
     const stagedPkg = mod.buildStagedPackageJson('0.3.0', {
@@ -926,7 +1414,13 @@ describe('packaging config, privacy invariants, and staging verification', () =>
   it('embeds only approved public domains and loopback addresses across apps/desktop and docs/DESKTOP-APP.md', () => {
     const privateLanIp =
       /\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/;
-    const allowedHosts = new Set(['pharos.zuboto.com', 'github.com', '127.0.0.1', 'localhost']);
+    const allowedHosts = new Set([
+      'pharos.zuboto.com',
+      'github.com',
+      'api.github.com',
+      '127.0.0.1',
+      'localhost',
+    ]);
 
     const filesToScan = [
       join(desktopDir, 'package.json'),
@@ -934,6 +1428,7 @@ describe('packaging config, privacy invariants, and staging verification', () =>
       join(desktopDir, 'src', 'main.ts'),
       join(desktopDir, 'src', 'preload.ts'),
       join(desktopDir, 'src', 'runtime.ts'),
+      join(desktopDir, 'src', 'updates.ts'),
       join(desktopDir, 'src', 'electron-types.d.ts'),
       join(desktopDir, 'scripts', 'finalize-preload.mjs'),
       join(desktopDir, 'scripts', 'stage-desktop.mjs'),
@@ -949,6 +1444,14 @@ describe('packaging config, privacy invariants, and staging verification', () =>
           true,
         );
       }
+    }
+
+    for (const plistFile of [
+      join(desktopDir, 'build', 'entitlements.mac.plist'),
+      join(desktopDir, 'build', 'entitlements.mac.inherit.plist'),
+    ]) {
+      const content = readFileSync(plistFile, 'utf8');
+      expect(content, `Private LAN IP found in ${plistFile}`).not.toMatch(privateLanIp);
     }
   });
 
@@ -973,15 +1476,20 @@ describe('packaging config, privacy invariants, and staging verification', () =>
         },
       );
       expect(stageStdout).toContain('0 symlinks');
-      expect(stageStdout).toContain('--projectDir apps/desktop');
+      expect(stageStdout).toContain('cd apps/desktop && npx --yes electron-builder@26.0.12 --config electron-builder.yml');
 
       expect(existsSync(join(stageDir, 'package.json'))).toBe(true);
       expect(existsSync(join(stageDir, 'LICENSE'))).toBe(true);
       expect(existsSync(join(stageDir, 'dist', 'main.js'))).toBe(true);
       expect(existsSync(join(stageDir, 'dist', 'runtime.js'))).toBe(true);
+      expect(existsSync(join(stageDir, 'dist', 'updates.js'))).toBe(true);
       expect(existsSync(join(stageDir, 'dist', 'preload.cjs'))).toBe(true);
       expect(existsSync(join(stageDir, 'web', 'index.html'))).toBe(true);
       expect(existsSync(join(stageDir, 'web', 'THIRD-PARTY-LICENSES.txt'))).toBe(true);
+      expect(existsSync(join(stageDir, 'skills', 'pharos-reporter', 'SKILL.md'))).toBe(true);
+      expect(
+        existsSync(join(stageDir, 'skills', 'pharos-reporter', 'references', 'WRITING-CRAFT.md')),
+      ).toBe(true);
       expect(readFileSync(join(stageDir, 'web', 'THIRD-PARTY-LICENSES.txt'), 'utf8')).toContain(
         'react@',
       );
@@ -990,6 +1498,9 @@ describe('packaging config, privacy invariants, and staging verification', () =>
       ).toBe(true);
       expect(
         existsSync(join(stageDir, 'node_modules', '@pharos', 'schema', 'dist', 'index.js')),
+      ).toBe(true);
+      expect(
+        existsSync(join(stageDir, 'node_modules', 'electron-updater', 'package.json')),
       ).toBe(true);
 
       const stagedPkg = JSON.parse(readFileSync(join(stageDir, 'package.json'), 'utf8')) as {
@@ -1005,6 +1516,7 @@ describe('packaging config, privacy invariants, and staging verification', () =>
       expect(stagedPkg.dependencies['@pharos/server']).toBeTruthy();
       expect(stagedPkg.dependencies['@pharos/schema']).toBeTruthy();
       expect(stagedPkg.dependencies['@modelcontextprotocol/sdk']).toBeTruthy();
+      expect(stagedPkg.dependencies['electron-updater']).toBeTruthy();
       expect(stagedPkg.dependencies['zod']).toBeTruthy();
       for (const [dep, ver] of Object.entries(stagedPkg.dependencies)) {
         expect(ver, `Staged dep ${dep} must not use workspace:*`).not.toMatch(/^workspace:/);
@@ -1019,15 +1531,25 @@ describe('packaging config, privacy invariants, and staging verification', () =>
 
       assertNoSymlinks(stageDir);
 
-      // Smoke-test importing the staged runtime.js completely outside workspace node_modules
+      // Smoke-test importing the staged runtime.js, updates.js, and bundled skills outside workspace node_modules
       const isolatedHome = join(workDir, 'isolated-home');
       const stagedRuntimeUrl = pathToFileURL(join(stageDir, 'dist', 'runtime.js')).href;
+      const stagedUpdatesUrl = pathToFileURL(join(stageDir, 'dist', 'updates.js')).href;
+      const stagedSetupUrl = pathToFileURL(
+        join(stageDir, 'node_modules', '@pharos', 'server', 'dist', 'setup.js'),
+      ).href;
       const smokeOut = execFileSync(
         process.execPath,
         [
           '--input-type=module',
           '-e',
-          `import { resolveOrStartDesktopServer, checkDesktopHealth } from ${JSON.stringify(stagedRuntimeUrl)};
+          `import { realpathSync } from 'node:fs';
+           import { join } from 'node:path';
+           import { resolveOrStartDesktopServer, checkDesktopHealth, inspectDesktopLocalAgents } from ${JSON.stringify(stagedRuntimeUrl)};
+           import { compareSemver, isApprovedReleaseUrl } from ${JSON.stringify(stagedUpdatesUrl)};
+           import { resolveBundledSkillDir } from ${JSON.stringify(stagedSetupUrl)};
+           const skillDir = resolveBundledSkillDir();
+           const expectedSkillDir = realpathSync(join(${JSON.stringify(stageDir)}, 'skills', 'pharos-reporter'));
            const session = await resolveOrStartDesktopServer({
              preferredPort: 0,
              homeDir: ${JSON.stringify(isolatedHome)},
@@ -1036,8 +1558,16 @@ describe('packaging config, privacy invariants, and staging verification', () =>
            });
            try {
              const health = await checkDesktopHealth(session);
+             const agents = await inspectDesktopLocalAgents(session);
              const html = await (await fetch(session.url)).text();
-             console.log(JSON.stringify({ ok: health.healthy, tools: health.toolCount, hasRoot: html.includes('<div id="root">') }));
+             console.log(JSON.stringify({
+               ok: health.healthy,
+               tools: health.toolCount,
+               hasRoot: html.includes('<div id="root">'),
+               localAgentsAvailable: agents.available,
+               skillResolvedInStage: realpathSync(skillDir) === expectedSkillDir,
+               semverOk: compareSemver('0.4.0', '0.3.0') === 1 && isApprovedReleaseUrl('https://github.com/zuboto-dev/pharos/releases/tag/v0.4.0'),
+             }));
            } finally {
              await session.close();
            }`,
@@ -1047,7 +1577,14 @@ describe('packaging config, privacy invariants, and staging verification', () =>
           encoding: 'utf8',
         },
       );
-      expect(JSON.parse(smokeOut.trim())).toEqual({ ok: true, tools: 7, hasRoot: true });
+      expect(JSON.parse(smokeOut.trim())).toEqual({
+        ok: true,
+        tools: 7,
+        hasRoot: true,
+        localAgentsAvailable: true,
+        skillResolvedInStage: true,
+        semverOk: true,
+      });
     },
     30_000,
   );

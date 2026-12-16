@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!--
+    Minimal Hardened Runtime entitlements for Pharos Desktop (Electron 45 + Node 24 built-in node:sqlite).
+    Pharos bundles zero third-party native C++ addons (npmRebuild: false), so
+    com.apple.security.cs.disable-library-validation, allow-dyld-environment-variables,
+    and get-task-allow are intentionally omitted.
+  -->
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+</dict>
+</plist>

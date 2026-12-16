@@ -24,7 +24,8 @@
     "stage:check": "node scripts/stage-desktop.mjs --check-only"
   },
   "dependencies": {
-    "@pharos/server": "workspace:*"
+    "@pharos/server": "workspace:*",
+    "electron-updater": "6.8.11"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

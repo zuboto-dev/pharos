@@ -2924,4 +2924,21 @@ describe('runSetupCommand', () => {
       }
     }
   });
+
+  it('prefers unpacked Electron resourcesPath skills/pharos-reporter before monorepo fallback', () => {
+    const fakeResources = makeTempDir('pharos-electron-resources-');
+    const unpackedSkillDir = join(fakeResources, 'app.asar.unpacked', 'skills', 'pharos-reporter');
+    mkdirSync(unpackedSkillDir, { recursive: true });
+    writeFileSync(join(unpackedSkillDir, 'SKILL.md'), '# Unpacked Desktop Skill\n');
+
+    expect(resolveBundledSkillDir(undefined, fakeResources)).toBe(unpackedSkillDir);
+
+    // Also supports direct <resourcesPath>/skills/pharos-reporter when extraResources is used
+    const fakeResourcesDirect = makeTempDir('pharos-electron-resources-direct-');
+    const directSkillDir = join(fakeResourcesDirect, 'skills', 'pharos-reporter');
+    mkdirSync(directSkillDir, { recursive: true });
+    writeFileSync(join(directSkillDir, 'SKILL.md'), '# Direct Resources Skill\n');
+
+    expect(resolveBundledSkillDir(undefined, fakeResourcesDirect)).toBe(directSkillDir);
+  });
 });

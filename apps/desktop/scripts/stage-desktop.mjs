@@ -21,7 +21,7 @@ export const REPO_ROOT = resolve(DESKTOP_DIR, '../..');
 
 export const MIN_PINNED_ELECTRON_MAJOR = 43;
 
-const REQUIRED_DESKTOP_DIST_FILES = ['main.js', 'runtime.js', 'preload.cjs'];
+const REQUIRED_DESKTOP_DIST_FILES = ['main.js', 'runtime.js', 'updates.js', 'preload.cjs'];
 
 const REQUIRED_SERVER_DIST_FILES = [
   'agent-connection.js',
@@ -30,13 +30,16 @@ const REQUIRED_SERVER_DIST_FILES = [
   'events.js',
   'friction-ledger.js',
   'http.js',
+  'impulse.js',
   'index.js',
   'mcp.js',
   'paths.js',
+  'report-uploads.js',
   'search.js',
   'seed-example-reports.js',
   'seed.js',
   'server-api.js',
+  'setup.js',
   'store-interface.js',
 ];
 
@@ -70,8 +73,11 @@ function requiredArtifactPaths(rootDir = REPO_ROOT) {
   return [
     join(root, 'package.json'),
     join(root, 'LICENSE'),
+    join(root, 'skills', 'pharos-reporter', 'SKILL.md'),
     join(desktopDir, 'package.json'),
     join(desktopDir, 'electron-builder.yml'),
+    join(desktopDir, 'build', 'entitlements.mac.plist'),
+    join(desktopDir, 'build', 'entitlements.mac.inherit.plist'),
     join(schemaDir, 'package.json'),
     join(schemaDir, 'dist', 'index.js'),
     join(serverDir, 'package.json'),
@@ -87,6 +93,19 @@ function requiredArtifactPaths(rootDir = REPO_ROOT) {
  */
 export function hasBuiltWorkspaceArtifacts(rootDir = REPO_ROOT) {
   return requiredArtifactPaths(rootDir).every((file) => existsSync(file));
+}
+
+function extractYamlSection(yamlText, sectionName) {
+  const lines = yamlText.split(/\r?\n/);
+  const startIdx = lines.findIndex((line) => new RegExp(`^${sectionName}:\\s*$`).test(line));
+  if (startIdx === -1) return '';
+  const body = [];
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^[A-Za-z0-9_-]+:/.test(line)) break;
+    body.push(line);
+  }
+  return body.join('\n');
 }
 
 /**
@@ -127,26 +146,91 @@ export function validateElectronBuilderConfig(yamlText) {
     );
   }
 
-  if (!/target:\s*dmg\b/.test(yamlText) || !/\barm64\b/.test(yamlText) || !/\bx64\b/.test(yamlText)) {
+  const dirsSection = extractYamlSection(yamlText, 'directories');
+  const macSection = extractYamlSection(yamlText, 'mac');
+  const winSection = extractYamlSection(yamlText, 'win');
+  const linuxSection = extractYamlSection(yamlText, 'linux');
+  const asarUnpackSection = extractYamlSection(yamlText, 'asarUnpack');
+  const publishSection = extractYamlSection(yamlText, 'publish');
+
+  if (!/target:\s*dmg\b/.test(macSection) || !/\barm64\b/.test(macSection) || !/\bx64\b/.test(macSection)) {
     throw new Error('electron-builder.yml must configure macOS dmg target for arm64 and x64.');
   }
-  if (!/target:\s*nsis\b/.test(yamlText)) {
+  if (!/target:\s*nsis\b/.test(winSection)) {
     throw new Error('electron-builder.yml must configure Windows nsis (.exe) target.');
   }
-  if (!/target:\s*AppImage\b/.test(yamlText)) {
+  if (!/target:\s*AppImage\b/.test(linuxSection)) {
     throw new Error('electron-builder.yml must configure Linux AppImage target.');
   }
-  if (!/^\s*app:\s*dist\/stage\s*$/m.test(yamlText)) {
+  if (!/^\s+app:\s*dist\/stage\s*$/m.test(dirsSection)) {
     throw new Error('electron-builder.yml must point directories.app to dist/stage.');
   }
   if (!/^npmRebuild:\s*false\s*$/m.test(yamlText)) {
     throw new Error('electron-builder.yml must set npmRebuild: false (uses built-in node:sqlite).');
+  }
+  if (!/^\s+hardenedRuntime:\s*true\s*$/m.test(macSection)) {
+    throw new Error('electron-builder.yml must enable mac.hardenedRuntime: true.');
+  }
+  if (!/^\s+entitlements:\s*build\/entitlements\.mac\.plist\s*$/m.test(macSection)) {
+    throw new Error(
+      'electron-builder.yml must set mac.entitlements to build/entitlements.mac.plist.',
+    );
+  }
+  if (!/^\s+entitlementsInherit:\s*build\/entitlements\.mac\.inherit\.plist\s*$/m.test(macSection)) {
+    throw new Error(
+      'electron-builder.yml must set mac.entitlementsInherit to build/entitlements.mac.inherit.plist.',
+    );
+  }
+  if (!/^\s+-\s*["']?skills\/\*\*["']?\s*$/m.test(asarUnpackSection)) {
+    throw new Error(
+      'electron-builder.yml must unpack skills/** via asarUnpack for in-app Agent Setup.',
+    );
+  }
+  if (
+    !/^\s+-\s*provider:\s*github\s*$/m.test(publishSection) ||
+    !/^\s+owner:\s*zuboto-dev\s*$/m.test(publishSection) ||
+    !/^\s+repo:\s*pharos\s*$/m.test(publishSection)
+  ) {
+    throw new Error(
+      'electron-builder.yml must configure GitHub publish metadata (owner: zuboto-dev, repo: pharos) for opt-in updates.',
+    );
   }
 
   return {
     appId: appIdMatch[1],
     electronVersion: `${electronVerMatch[1]}.${electronVerMatch[2]}.${electronVerMatch[3]}`,
   };
+}
+
+/**
+ * Validates macOS Hardened Runtime entitlements plist files so only minimal required
+ * V8/Chromium JIT entitlements are enabled and unsafe relaxations stay forbidden.
+ */
+export function validateMacEntitlementsPlist(plistXml, label = 'entitlements.mac.plist') {
+  if (typeof plistXml !== 'string' || !plistXml.includes('<plist version="1.0">')) {
+    throw new Error(`${label} must be a valid Apple XML plist 1.0 document.`);
+  }
+  const requiredKeys = [
+    'com.apple.security.cs.allow-jit',
+    'com.apple.security.cs.allow-unsigned-executable-memory',
+  ];
+  for (const key of requiredKeys) {
+    const pattern = new RegExp(`<key>${key.replace(/\./g, '\\.')}</key>\\s*<true\\s*/>`);
+    if (!pattern.test(plistXml)) {
+      throw new Error(`${label} must enable ${key}.`);
+    }
+  }
+  const forbiddenKeys = [
+    'com.apple.security.get-task-allow',
+    'com.apple.security.cs.allow-dyld-environment-variables',
+    'com.apple.security.cs.disable-library-validation',
+  ];
+  for (const key of forbiddenKeys) {
+    const pattern = new RegExp(`<key>${key.replace(/\./g, '\\.')}</key>\\s*<true\\s*/>`);
+    if (pattern.test(plistXml)) {
+      throw new Error(`${label} must not enable ${key}.`);
+    }
+  }
 }
 
 /**
@@ -190,6 +274,15 @@ export function verifyBuiltArtifacts(rootDir = REPO_ROOT) {
 
   const builderYaml = readFileSync(join(desktopDir, 'electron-builder.yml'), 'utf8');
   const builderMeta = validateElectronBuilderConfig(builderYaml);
+
+  validateMacEntitlementsPlist(
+    readFileSync(join(desktopDir, 'build', 'entitlements.mac.plist'), 'utf8'),
+    'apps/desktop/build/entitlements.mac.plist',
+  );
+  validateMacEntitlementsPlist(
+    readFileSync(join(desktopDir, 'build', 'entitlements.mac.inherit.plist'), 'utf8'),
+    'apps/desktop/build/entitlements.mac.inherit.plist',
+  );
 
   return {
     version: desktopPkg.version,
@@ -466,6 +559,7 @@ export function stageDesktopApp(options = {}) {
   rmSync(stageDir, { recursive: true, force: true });
   mkdirSync(join(stageDir, 'dist'), { recursive: true });
   mkdirSync(join(stageDir, 'web'), { recursive: true });
+  mkdirSync(join(stageDir, 'skills', 'pharos-reporter'), { recursive: true });
 
   for (const file of REQUIRED_DESKTOP_DIST_FILES) {
     cpSync(join(desktopDir, 'dist', file), join(stageDir, 'dist', file));
@@ -477,7 +571,22 @@ export function stageDesktopApp(options = {}) {
     filter: (src) => !src.endsWith('.DS_Store'),
   });
 
+  cpSync(
+    join(rootDir, 'skills', 'pharos-reporter'),
+    join(stageDir, 'skills', 'pharos-reporter'),
+    {
+      recursive: true,
+      dereference: true,
+      filter: (src) => !src.endsWith('.DS_Store'),
+    },
+  );
+
   const stagedDependencies = stageProdDependencies(desktopDir, join(stageDir, 'node_modules'));
+  if (!stagedDependencies['electron-updater']) {
+    throw new Error(
+      'Expected production dependency "electron-updater" to be staged in apps/desktop.',
+    );
+  }
   const stagedPkg = buildStagedPackageJson(verification.version, stagedDependencies);
 
   writeFileSync(join(stageDir, 'package.json'), `${JSON.stringify(stagedPkg, null, 2)}\n`, 'utf8');
@@ -560,7 +669,7 @@ if (isDirectExecution()) {
         `[desktop] staged Electron app bundle: ${result.stageDir} (${result.stagedFileCount} files, ${depCount} runtime packages, 0 symlinks)`,
       );
       console.log(
-        '[desktop] package with: npx --yes electron-builder@26.0.12 --projectDir apps/desktop --config electron-builder.yml',
+        '[desktop] package with: (cd apps/desktop && npx --yes electron-builder@26.0.12 --config electron-builder.yml)',
       );
     }
   } catch (err) {

@@ -149,18 +149,40 @@ export interface DesktopHealthReport {
   readonly detail: string;
 }
 
+export interface DesktopLocalAgentHookHealth {
+  readonly status: string;
+  readonly detail: string;
+}
+
+export interface DesktopLocalAgentStatus {
+  readonly available: boolean;
+  readonly detected: readonly string[];
+  readonly configured: readonly string[];
+  readonly unconfigured: readonly string[];
+  readonly hooks: Readonly<Record<string, DesktopLocalAgentHookHealth>>;
+}
+
+export interface DesktopLocalAgentConnectResult extends DesktopLocalAgentStatus {
+  readonly ok: boolean;
+  readonly connected: readonly string[];
+}
+
 export type DesktopMenuActionId =
+  | 'setup-agents'
   | 'copy-mcp-url'
   | 'create-backup'
   | 'open-data-folder'
   | 'open-in-browser'
   | 'check-health'
+  | 'check-updates'
+  | 'toggle-auto-updates'
   | 'reload';
 
 export interface DesktopMenuItemSpec {
   readonly id?: string;
   readonly label?: string;
-  readonly type?: 'normal' | 'separator';
+  readonly type?: 'normal' | 'separator' | 'checkbox';
+  readonly checked?: boolean;
   readonly role?:
     | 'undo'
     | 'redo'
@@ -450,6 +472,8 @@ export function wireWebContentsSecurityGuards(
 export function createBeforeQuitHandler(
   shutdownFn: () => Promise<void>,
   quitFn: () => void,
+  onInstallQuitFn?: () => void,
+  isInstallingUpdate?: () => boolean,
 ): (event: Pick<GuardableEvent, 'preventDefault'>) => void {
   let completed = false;
   let inFlight: Promise<void> | null = null;
@@ -460,7 +484,11 @@ export function createBeforeQuitHandler(
     if (!inFlight) {
       inFlight = shutdownFn().finally(() => {
         completed = true;
-        quitFn();
+        if (isInstallingUpdate?.() && onInstallQuitFn) {
+          onInstallQuitFn();
+        } else {
+          quitFn();
+        }
       });
     }
   };
@@ -988,6 +1016,158 @@ export async function checkDesktopHealth(
   };
 }
 
+// ── In-app local AI agent detection & 1-click setup ──────────────────────────
+
+const AGENT_DISPLAY_NAMES: Readonly<Record<string, string>> = Object.freeze({
+  antigravity: 'Antigravity',
+  claude: 'Claude Code',
+  codex: 'Codex',
+  cursor: 'Cursor',
+});
+
+export function formatDesktopAgentName(client: string): string {
+  const key = client.trim().toLowerCase();
+  return AGENT_DISPLAY_NAMES[key] ?? client.trim();
+}
+
+function parseStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function parseHooksRecord(raw: unknown): Record<string, DesktopLocalAgentHookHealth> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, DesktopLocalAgentHookHealth> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const rec = v as { status?: unknown; detail?: unknown };
+    if (typeof rec.status === 'string' && typeof rec.detail === 'string') {
+      out[k] = { status: rec.status, detail: rec.detail };
+    }
+  }
+  return out;
+}
+
+function normalizeLocalAgentStatus(raw: unknown): DesktopLocalAgentStatus {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Local Pharos server returned an unexpected agent setup response.');
+  }
+  const obj = raw as {
+    available?: unknown;
+    detected?: unknown;
+    configured?: unknown;
+    hooks?: unknown;
+  };
+  const available = obj.available === true;
+  const detected = parseStringList(obj.detected);
+  const configured = parseStringList(obj.configured);
+  const configuredSet = new Set(configured);
+  const unconfigured = detected.filter((c) => !configuredSet.has(c));
+  return {
+    available,
+    detected,
+    configured,
+    unconfigured,
+    hooks: parseHooksRecord(obj.hooks),
+  };
+}
+
+/**
+ * Inspects local AI coding clients (Antigravity, Claude Code, Codex, Cursor) via
+ * the active loopback Pharos server (`GET /api/local-agents`).
+ */
+export async function inspectDesktopLocalAgents(
+  session: DesktopSession,
+  options?: { timeoutMs?: number; fetchImpl?: typeof fetch },
+): Promise<DesktopLocalAgentStatus> {
+  const fetchFn = options?.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = options?.timeoutMs ?? 5000;
+  const endpoint = `${session.url.replace(/\/+$/, '')}/api/local-agents`;
+  const res = await fetchFn(endpoint, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) {
+    throw new Error(`Could not inspect local AI agents (HTTP ${res.status}).`);
+  }
+  let json: unknown;
+  try {
+    json = await res.json();
+  } catch {
+    throw new Error('Local Pharos server returned non-JSON for /api/local-agents.');
+  }
+  return normalizeLocalAgentStatus(json);
+}
+
+/**
+ * Wires detected local AI agents in 1 click without terminal commands via the active
+ * loopback Pharos server (`POST /api/local-agents/connect`), reusing `runSetupCommand`
+ * with bundled skills, rules, hooks, and the active loopback MCP endpoint.
+ */
+export async function connectDesktopLocalAgents(
+  session: DesktopSession,
+  agents?: readonly string[],
+  options?: { timeoutMs?: number; fetchImpl?: typeof fetch },
+): Promise<DesktopLocalAgentConnectResult> {
+  const fetchFn = options?.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = options?.timeoutMs ?? 15_000;
+  const endpoint = `${session.url.replace(/\/+$/, '')}/api/local-agents/connect`;
+  const payload = agents && agents.length > 0 ? { agents: [...agents] } : {};
+  const res = await fetchFn(endpoint, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      Origin: session.origin,
+    },
+    body: JSON.stringify(payload),
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  let json: unknown = null;
+  try {
+    json = await res.json();
+  } catch {
+    json = null;
+  }
+
+  if (!res.ok) {
+    const errMsg =
+      json && typeof json === 'object' && typeof (json as { error?: unknown }).error === 'string'
+        ? (json as { error: string }).error
+        : `Local agent setup failed (HTTP ${res.status}).`;
+    throw new Error(errMsg);
+  }
+
+  if (!json || typeof json !== 'object' || Array.isArray(json)) {
+    throw new Error('Local Pharos server returned an unexpected agent connect response.');
+  }
+  const obj = json as { ok?: unknown; connected?: unknown };
+  if (obj.ok !== true || !Array.isArray(obj.connected)) {
+    throw new Error('Local Pharos server did not confirm local agent setup success.');
+  }
+
+  const status = normalizeLocalAgentStatus(json);
+  const connected = parseStringList(obj.connected);
+  return {
+    ...status,
+    ok: true,
+    connected,
+  };
+}
+
 // ── Window state persistence, display clamping & hardened BrowserWindow options ─
 
 function isFiniteInt(val: unknown): val is number {
@@ -1165,8 +1345,10 @@ export function buildDesktopMenuSpec(options: {
   mcpUrl: string;
   appUrl: string;
   homeDir: string;
+  checkUpdatesOnStartup?: boolean;
 }): DesktopMenuSectionSpec[] {
   const isMac = options.platform === 'darwin';
+  const autoUpdatesEnabled = options.checkUpdatesOnStartup === true;
   const sections: DesktopMenuSectionSpec[] = [];
 
   if (isMac) {
@@ -1175,6 +1357,19 @@ export function buildDesktopMenuSpec(options: {
       label: 'Pharos',
       items: [
         { role: 'about' },
+        { type: 'separator' },
+        {
+          id: 'check-updates',
+          label: 'Check for Updates…',
+          action: 'check-updates',
+        },
+        {
+          id: 'toggle-auto-updates',
+          label: 'Check for Updates Automatically',
+          type: 'checkbox',
+          checked: autoUpdatesEnabled,
+          action: 'toggle-auto-updates',
+        },
         { type: 'separator' },
         { role: 'services' },
         { type: 'separator' },
@@ -1188,6 +1383,12 @@ export function buildDesktopMenuSpec(options: {
   }
 
   const workspaceItems: DesktopMenuItemSpec[] = [
+    {
+      id: 'setup-agents',
+      label: 'Set Up Local AI Agents…',
+      accelerator: 'CmdOrCtrl+Shift+A',
+      action: 'setup-agents',
+    },
     {
       id: 'copy-mcp-url',
       label: `Copy MCP Endpoint (${options.mcpUrl})`,
@@ -1216,6 +1417,22 @@ export function buildDesktopMenuSpec(options: {
       label: 'Check Health',
       action: 'check-health',
     },
+    ...(!isMac
+      ? ([
+          {
+            id: 'check-updates',
+            label: 'Check for Updates…',
+            action: 'check-updates',
+          },
+          {
+            id: 'toggle-auto-updates',
+            label: 'Check for Updates Automatically',
+            type: 'checkbox',
+            checked: autoUpdatesEnabled,
+            action: 'toggle-auto-updates',
+          },
+        ] as DesktopMenuItemSpec[])
+      : []),
     {
       id: 'reload',
       label: 'Reload',

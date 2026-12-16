@@ -307,9 +307,16 @@ describe('calendar projection and RFC 5545 serializer', () => {
 
     expect(ics.endsWith('\r\n')).toBe(true);
     const lines = ics.split('\r\n').slice(0, -1);
-    const encoder = new TextEncoder();
+    const utf8ByteLength = (str: string) => {
+      let bytes = 0;
+      for (const ch of str) {
+        const cp = ch.codePointAt(0) ?? 0;
+        bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+      }
+      return bytes;
+    };
     for (const line of lines) {
-      expect(encoder.encode(line).length).toBeLessThanOrEqual(75);
+      expect(utf8ByteLength(line)).toBeLessThanOrEqual(75);
     }
 
     // Unfold RFC 5545 continuation lines to verify logical content

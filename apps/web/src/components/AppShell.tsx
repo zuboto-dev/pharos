@@ -19,6 +19,7 @@ import type { WorkspaceData } from '@pharos/schema';
 import { NavLink, Outlet, useLocation, useSearchParams } from 'react-router';
 import { rememberOpened, sectionKey } from '../lib/finder';
 import { useRouteFrictionSignals } from '../lib/frictionSignals';
+import { toastStackPositionClasses, useAlertPrefs } from '../lib/liveAlerts';
 import { currentSectionTitle } from '../lib/pickOnScreen';
 import { DECISION_TONE, waitingCounts, waitingTooltip } from '../lib/counts';
 import { useNarrowScreen, useSidebarPinned } from '../lib/sidebar';
@@ -93,6 +94,7 @@ export function AppShell() {
   const [pinned, setPinned] = useSidebarPinned();
   const narrow = useNarrowScreen();
   const showFull = pinned && !narrow;
+  const alertPrefs = useAlertPrefs();
   const [peekOpen, setPeekOpen] = useState(false);
   const openTimer = useRef<number | undefined>(undefined);
   const closeTimer = useRef<number | undefined>(undefined);
@@ -617,9 +619,10 @@ export function AppShell() {
         role="status"
         aria-live="polite"
         data-toast-stack
-        className={`pointer-events-none fixed bottom-5 z-50 flex flex-col items-start gap-2 ${
-          showFull ? 'left-65' : 'left-17'
-        }`}
+        className={`pointer-events-none fixed z-50 flex flex-col gap-2 ${toastStackPositionClasses(
+          alertPrefs.position,
+          showFull,
+        )}`}
       >
         {toasts.map((toast) => (
           <div

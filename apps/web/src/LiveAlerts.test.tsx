@@ -10,12 +10,16 @@ import {
 import { AppShell } from './components/AppShell';
 import {
   ALERT_PREFS_KEY,
+  alertStackPositionClasses,
   detectWorkspaceAlerts,
+  getAlertPrefs,
   recordOwnerReopenedDecision,
   resetAlertPrefsCache,
   sanitizeAlertText,
+  setAlertPosition,
   setBrowserNotificationsEnabled,
   setScreenAlertsEnabled,
+  toastStackPositionClasses,
 } from './lib/liveAlerts';
 import { SettingsPage } from './pages/SettingsPage';
 import { WorkspaceProvider, useWorkspace } from './state/workspace';
@@ -651,5 +655,76 @@ describe('LiveAlertStack & Settings notification controls', () => {
     expect(notices).toEqual([
       { title: 'New report · Alpha Launch', body: 'Background Update' },
     ]);
+  });
+
+  it('persists notification position, moves LiveAlertStack & toast corner cleanly, and previews without firing native Notification', () => {
+    const notices: string[] = [];
+    class FakeNotification {
+      static permission: NotificationPermission = 'granted';
+      static requestPermission = vi.fn(async () => 'granted' as NotificationPermission);
+      constructor(title: string) {
+        notices.push(title);
+      }
+    }
+    vi.stubGlobal('Notification', FakeNotification);
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'hidden',
+    });
+
+    // Invalid stored position safely falls back to bottom-left
+    window.localStorage.setItem(
+      ALERT_PREFS_KEY,
+      JSON.stringify({ screenEnabled: true, browserEnabled: true, position: 'middle-center' }),
+    );
+    resetAlertPrefsCache();
+    expect(getAlertPrefs().position).toBe('bottom-left');
+    expect(alertStackPositionClasses('top-left', true)).toContain('top-16 left-65');
+    expect(alertStackPositionClasses('bottom-right', false)).toContain('bottom-16 right-5');
+    expect(toastStackPositionClasses('top-right', false)).toContain('bottom-5 right-5');
+
+    const snap = baseWorkspace();
+    render(
+      <WorkspaceProvider initialData={snap} initialConnectionMode="server">
+        <MemoryRouter initialEntries={['/settings']}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path="/settings" element={<SettingsPage />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </WorkspaceProvider>,
+    );
+
+    const stack = document.querySelector('[data-live-alert-stack]')!;
+    expect(stack.getAttribute('data-live-alert-position')).toBe('bottom-left');
+
+    const select = screen.getByLabelText('Notification position') as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: 'top-right' } });
+
+    expect(stack.getAttribute('data-live-alert-position')).toBe('top-right');
+    expect(stack.className).toContain('top-16');
+    expect(stack.className).toContain('right-5');
+    expect(document.querySelector('[data-toast-stack]')?.className).toContain('right-5');
+    // Preview card renders immediately in the new corner without triggering a native OS alert,
+    // and clicking it simply dismisses without navigating away
+    const previewCard = document.querySelector('[data-live-alert]')!;
+    expect(previewCard.textContent).toContain('Top-right');
+    expect(notices).toHaveLength(0);
+    fireEvent.click(previewCard.querySelector('[data-live-alert-open]')!);
+    expect(document.querySelector('[data-live-alert]')).toBeNull();
+
+    // Cross-tab freshness: if another tab turns off browser alerts in localStorage, changing
+    // position merges against fresh storage and never resurrects browserEnabled: true
+    window.localStorage.setItem(
+      ALERT_PREFS_KEY,
+      JSON.stringify({ screenEnabled: true, browserEnabled: false, position: 'top-right' }),
+    );
+    setAlertPosition('bottom-right');
+    expect(getAlertPrefs()).toEqual({
+      screenEnabled: true,
+      browserEnabled: false,
+      position: 'bottom-right',
+    });
   });
 });

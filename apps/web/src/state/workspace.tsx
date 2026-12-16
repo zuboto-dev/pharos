@@ -205,8 +205,11 @@ interface WorkspaceContextValue {
   toasts: ToastMessage[];
   pushToast: (text: string, tone?: 'ok' | 'info') => void;
   liveAlerts: readonly LiveAlert[];
+  previewAlert: LiveAlert | null;
   dismissLiveAlert: (id: string) => void;
+  dismissPreviewAlert: () => void;
   clearLiveAlerts: () => void;
+  previewLiveAlert: (positionLabel: string) => void;
 }
 
 const LEGACY_STORAGE_KEYS = ['pharos-v2-m1-workspace-v1'];
@@ -336,6 +339,7 @@ export function WorkspaceProvider({
   samplesHiddenRef.current = samplesHidden;
 
   const [liveAlerts, setLiveAlerts] = useState<LiveAlert[]>([]);
+  const [previewAlert, setPreviewAlert] = useState<LiveAlert | null>(null);
   const prevLiveDataRef = useRef<WorkspaceData | null>(null);
   const seenAlertKeysRef = useRef<Set<string>>(new Set());
   const pendingReopenDecisionIdsRef = useRef<Set<string>>(new Set());
@@ -355,8 +359,33 @@ export function WorkspaceProvider({
     setLiveAlerts((prev) => prev.filter((a) => a.id !== id));
   }, []);
 
+  const dismissPreviewAlert = useCallback(() => {
+    setPreviewAlert(null);
+  }, []);
+
   const clearLiveAlerts = useCallback(() => {
     setLiveAlerts([]);
+    setPreviewAlert(null);
+  }, []);
+
+  const previewSeqRef = useRef(0);
+  const previewLiveAlert = useCallback((positionLabel: string) => {
+    if (!getAlertPrefs().screenEnabled) return;
+    previewSeqRef.current += 1;
+    const id = `preview-${Date.now()}-${previewSeqRef.current}`;
+    // Kept separate from real liveAlerts so previewing a corner never evicts real alerts,
+    // and dismiss-only (empty href) so clicking never redirects back to Settings.
+    setPreviewAlert({
+      id,
+      dedupeKey: id,
+      kind: 'report',
+      eyebrow: 'Preview',
+      title: 'Notifications will appear here',
+      detail: positionLabel,
+      href: '',
+      createdAt: Date.now(),
+      durationMs: 4_000,
+    });
   }, []);
 
   useEffect(() => {
@@ -1546,8 +1575,11 @@ export function WorkspaceProvider({
       toasts,
       pushToast,
       liveAlerts,
+      previewAlert,
       dismissLiveAlert,
+      dismissPreviewAlert,
       clearLiveAlerts,
+      previewLiveAlert,
     }),
     [
       shownData,
@@ -1598,8 +1630,11 @@ export function WorkspaceProvider({
       toasts,
       pushToast,
       liveAlerts,
+      previewAlert,
       dismissLiveAlert,
+      dismissPreviewAlert,
       clearLiveAlerts,
+      previewLiveAlert,
     ],
   );
 

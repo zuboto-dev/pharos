@@ -19,9 +19,52 @@ export interface LiveAlert {
   durationMs: number;
 }
 
+export const ALERT_POSITIONS = [
+  'bottom-left',
+  'bottom-right',
+  'top-left',
+  'top-right',
+] as const;
+export type AlertPosition = (typeof ALERT_POSITIONS)[number];
+
+export const ALERT_POSITION_LABELS: Record<AlertPosition, string> = {
+  'bottom-left': 'Bottom-left',
+  'bottom-right': 'Bottom-right',
+  'top-left': 'Top-left',
+  'top-right': 'Top-right',
+};
+
+export function isAlertPosition(value: unknown): value is AlertPosition {
+  return typeof value === 'string' && (ALERT_POSITIONS as readonly string[]).includes(value);
+}
+
+export function alertStackPositionClasses(position: AlertPosition, sidebarPinned: boolean): string {
+  const leftEdge = sidebarPinned ? 'left-65' : 'left-17';
+  switch (position) {
+    case 'bottom-right':
+      return 'bottom-16 right-5 items-end';
+    case 'top-left':
+      return `top-16 ${leftEdge} items-start`;
+    case 'top-right':
+      return 'top-16 right-5 items-end';
+    case 'bottom-left':
+    default:
+      return `bottom-16 ${leftEdge} items-start`;
+  }
+}
+
+export function toastStackPositionClasses(position: AlertPosition, sidebarPinned: boolean): string {
+  const leftEdge = sidebarPinned ? 'left-65' : 'left-17';
+  if (position === 'bottom-right' || position === 'top-right') {
+    return 'bottom-5 right-5 items-end';
+  }
+  return `bottom-5 ${leftEdge} items-start`;
+}
+
 export interface AlertPrefs {
   screenEnabled: boolean;
   browserEnabled: boolean;
+  position: AlertPosition;
 }
 
 export const ALERT_PREFS_KEY = 'pharos-v2-alert-prefs';
@@ -31,6 +74,7 @@ export const MAX_VISIBLE_LIVE_ALERTS = 3;
 const DEFAULT_ALERT_PREFS: AlertPrefs = {
   screenEnabled: true,
   browserEnabled: false,
+  position: 'bottom-left',
 };
 
 const DECISION_DURATION_MS = 12_000;
@@ -457,6 +501,9 @@ function readPrefsFromStorage(): AlertPrefs {
         typeof parsed.browserEnabled === 'boolean'
           ? parsed.browserEnabled
           : DEFAULT_ALERT_PREFS.browserEnabled,
+      position: isAlertPosition(parsed.position)
+        ? parsed.position
+        : DEFAULT_ALERT_PREFS.position,
     };
   } catch {
     return DEFAULT_ALERT_PREFS;
@@ -509,16 +556,33 @@ function writePrefs(next: AlertPrefs): void {
   emitPrefsChange();
 }
 
+function readFreshPrefs(): AlertPrefs {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage.getItem(ALERT_PREFS_KEY) !== null) {
+      return readPrefsFromStorage();
+    }
+  } catch {
+    // Fall back to in-memory cache when storage is restricted
+  }
+  return getPrefsSnapshot();
+}
+
 export function setScreenAlertsEnabled(screenEnabled: boolean): void {
-  const cur = getPrefsSnapshot();
-  if (cur.screenEnabled === screenEnabled) return;
+  const cur = readFreshPrefs();
+  if (cur.screenEnabled === screenEnabled && cachedPrefs?.screenEnabled === screenEnabled) return;
   writePrefs({ ...cur, screenEnabled });
 }
 
 export function setBrowserNotificationsEnabled(browserEnabled: boolean): void {
-  const cur = getPrefsSnapshot();
-  if (cur.browserEnabled === browserEnabled) return;
+  const cur = readFreshPrefs();
+  if (cur.browserEnabled === browserEnabled && cachedPrefs?.browserEnabled === browserEnabled) return;
   writePrefs({ ...cur, browserEnabled });
+}
+
+export function setAlertPosition(position: AlertPosition): void {
+  const cur = readFreshPrefs();
+  if (cur.position === position && cachedPrefs?.position === position) return;
+  writePrefs({ ...cur, position });
 }
 
 export function resetAlertPrefsCache(): void {

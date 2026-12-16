@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router';
 import {
+  alertStackPositionClasses,
   showBrowserNotification,
   useAlertPrefs,
   type LiveAlert,
@@ -123,7 +124,8 @@ function LiveAlertCard({
  * alerts never cover drawer action buttons at any viewport width.
  */
 export function LiveAlertStack({ sidebarPinned = false }: { sidebarPinned?: boolean }) {
-  const { liveAlerts, dismissLiveAlert, clearLiveAlerts } = useWorkspace();
+  const { liveAlerts, previewAlert, dismissLiveAlert, dismissPreviewAlert, clearLiveAlerts } =
+    useWorkspace();
   const prefs = useAlertPrefs();
   const navigate = useNavigate();
   const location = useLocation();
@@ -149,26 +151,38 @@ export function LiveAlertStack({ sidebarPinned = false }: { sidebarPinned?: bool
     }
   }, [dismissLiveAlert, liveAlerts, navigate, prefs.browserEnabled]);
 
-  // If on-screen alerts are muted, clear queued cards so old alerts never resurface later
+  // If on-screen alerts are muted, clear queued cards and any active preview
   useEffect(() => {
-    if (!prefs.screenEnabled && liveAlerts.length > 0) {
+    if (!prefs.screenEnabled && (liveAlerts.length > 0 || previewAlert !== null)) {
       clearLiveAlerts();
     }
-  }, [clearLiveAlerts, liveAlerts.length, prefs.screenEnabled]);
+  }, [clearLiveAlerts, liveAlerts.length, prefs.screenEnabled, previewAlert]);
 
-  // Dismiss any alert once the owner navigates directly to its destination
+  // Dismiss any alert once the owner navigates directly to its destination, and clear previews on route change
   useEffect(() => {
     if (prevRouteRef.current === currentRouteWithHash) return;
     prevRouteRef.current = currentRouteWithHash;
+    if (previewAlert) dismissPreviewAlert();
     for (const alert of liveAlerts) {
       const alertPathOnly = alert.href.split('#')[0];
       if (alert.href === currentRouteWithHash || alertPathOnly === currentRoute) {
         dismissLiveAlert(alert.id);
       }
     }
-  }, [currentRoute, currentRouteWithHash, dismissLiveAlert, liveAlerts]);
+  }, [
+    currentRoute,
+    currentRouteWithHash,
+    dismissLiveAlert,
+    dismissPreviewAlert,
+    liveAlerts,
+    previewAlert,
+  ]);
 
-  const visibleAlerts = prefs.screenEnabled ? liveAlerts : [];
+  const visibleAlerts = prefs.screenEnabled
+    ? previewAlert
+      ? [...liveAlerts, previewAlert]
+      : liveAlerts
+    : [];
 
   // Keep the polite live region permanently mounted (empty when idle) so screen readers
   // always announce the very first incoming alert reliably.
@@ -179,21 +193,33 @@ export function LiveAlertStack({ sidebarPinned = false }: { sidebarPinned?: bool
       aria-live="polite"
       aria-atomic="false"
       data-live-alert-stack={visibleAlerts.length > 0 ? 'open' : 'empty'}
-      className={`pointer-events-none fixed bottom-16 z-30 flex w-72 flex-col items-start gap-2 sm:w-80 ${
-        sidebarPinned ? 'left-65' : 'left-17'
-      }`}
+      data-live-alert-position={prefs.position}
+      className={`pointer-events-none fixed z-30 flex w-72 flex-col gap-2 sm:w-80 ${alertStackPositionClasses(
+        prefs.position,
+        sidebarPinned,
+      )}`}
+      style={{
+        maxWidth: sidebarPinned ? 'calc(100vw - 17.5rem)' : 'calc(100vw - 5.5rem)',
+      }}
     >
-      {visibleAlerts.map((alert) => (
-        <LiveAlertCard
-          key={alert.id}
-          alert={alert}
-          onOpen={(a) => {
-            dismissLiveAlert(a.id);
-            navigate(a.href);
-          }}
-          onDismiss={dismissLiveAlert}
-        />
-      ))}
+      {visibleAlerts.map((alert) => {
+        const isPreview = previewAlert !== null && alert.id === previewAlert.id;
+        return (
+          <LiveAlertCard
+            key={alert.id}
+            alert={alert}
+            onOpen={(a) => {
+              if (isPreview || !a.href) {
+                dismissPreviewAlert();
+                return;
+              }
+              dismissLiveAlert(a.id);
+              navigate(a.href);
+            }}
+            onDismiss={isPreview ? dismissPreviewAlert : dismissLiveAlert}
+          />
+        );
+      })}
     </section>
   );
 }

@@ -13,6 +13,7 @@ import {
   EyeOff,
   FolderOpen,
   HardDrive,
+  LayoutGrid,
   Moon,
   Plug,
   RotateCcw,
@@ -24,11 +25,15 @@ import { ConnectAgent, useMcpAddress } from '../components/FirstRunPanel';
 import { CONNECTION_WORD, ConnectionDot } from '../components/Marks';
 import { CopyValueButton, LoadSign, MorePage, MoreRow, MoreSection } from '../components/MorePage';
 import {
+  ALERT_POSITIONS,
+  ALERT_POSITION_LABELS,
   browserNotificationSupport,
   requestBrowserNotificationPermission,
+  setAlertPosition,
   setBrowserNotificationsEnabled,
   setScreenAlertsEnabled,
   useAlertPrefs,
+  type AlertPosition,
 } from '../lib/liveAlerts';
 import { PHAROS_PLUGINS, setPluginEnabled, usePluginPrefs } from '../lib/plugins';
 import { formatClaimTime } from '../lib/theme';
@@ -49,6 +54,7 @@ export function SettingsPage() {
     connectLocalAgents,
     resetDemo,
     pushToast,
+    previewLiveAlert,
   } = useWorkspace();
   const health = useServerHealth();
   const address = useMcpAddress();
@@ -224,6 +230,42 @@ export function SettingsPage() {
                 <BellOff className="h-3.5 w-3.5" aria-hidden="true" />
               )}
             </button>
+          }
+        />
+        <MoreRow
+          icon={<LayoutGrid className="h-4 w-4" aria-hidden="true" />}
+          label="Alert position"
+          value={
+            alertPrefs.screenEnabled
+              ? ALERT_POSITION_LABELS[alertPrefs.position]
+              : `${ALERT_POSITION_LABELS[alertPrefs.position]} · On-screen alerts muted`
+          }
+          dataAttrs={{ 'data-setting': 'alert-position' }}
+          actions={
+            <select
+              aria-label="Notification position"
+              data-alert-position-select=""
+              value={alertPrefs.position}
+              onChange={(e) => {
+                const next = e.target.value as AlertPosition;
+                setAlertPosition(next);
+                if (alertPrefs.screenEnabled) {
+                  previewLiveAlert(ALERT_POSITION_LABELS[next]);
+                }
+              }}
+              className="h-ctl-sm cursor-pointer rounded-ctl border px-2 text-small font-semibold transition hover:border-[var(--ink)]"
+              style={{
+                borderColor: 'var(--line-control)',
+                background: 'var(--bg)',
+                color: 'var(--ink)',
+              }}
+            >
+              {ALERT_POSITIONS.map((pos) => (
+                <option key={pos} value={pos}>
+                  {ALERT_POSITION_LABELS[pos]}
+                </option>
+              ))}
+            </select>
           }
         />
         {browserPermission !== 'unsupported' && (

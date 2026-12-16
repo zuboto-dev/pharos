@@ -18,6 +18,8 @@ import type {
   PharosDocument,
   Project,
   ReportRequest,
+  ReviewConfirmation,
+  ReviewPolicy,
   Stage,
 } from './entities.js';
 
@@ -45,6 +47,95 @@ export function getClaimAgeInfo(
   if (Number.isNaN(parsed)) return null;
   const ageMs = Math.max(0, nowMs - parsed);
   return { ageMs, stale: ageMs >= thresholdMs };
+}
+
+export interface ReviewGateStatus {
+  /** True when the task has one or more listed reviewers and therefore requires confirmation before done. */
+  required: boolean;
+  /** Effective policy ("any" by default when omitted on the item). */
+  policy: ReviewPolicy;
+  /** Deduplicated listed reviewers preserving canonical casing. */
+  reviewers: string[];
+  /** Valid confirmations matching currently listed reviewers. */
+  confirmations: ReviewConfirmation[];
+  /** Canonical reviewer names who have confirmed. */
+  confirmedReviewers: string[];
+  /** Canonical reviewer names who have not yet confirmed. */
+  pendingReviewers: string[];
+  /** True when done is permitted under the effective policy. */
+  satisfied: boolean;
+}
+
+/**
+ * Evaluates whether a task satisfies its reviewer confirmation gate (`any` = >=1 listed reviewer,
+ * `all` = every listed reviewer). Shared between server enforcement, `list_inbox`, and web UI.
+ */
+export function evaluateItemReviewGate(item: {
+  reviewers?: readonly string[];
+  reviewPolicy?: ReviewPolicy;
+  reviewConfirmations?: readonly ReviewConfirmation[];
+}): ReviewGateStatus {
+  const policy: ReviewPolicy = item.reviewPolicy ?? 'any';
+  const reviewers: string[] = [];
+  const canonicalByLower = new Map<string, string>();
+  for (const raw of item.reviewers ?? []) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (canonicalByLower.has(key)) continue;
+    canonicalByLower.set(key, trimmed);
+    reviewers.push(trimmed);
+  }
+
+  if (reviewers.length === 0) {
+    return {
+      required: false,
+      policy,
+      reviewers: [],
+      confirmations: [],
+      confirmedReviewers: [],
+      pendingReviewers: [],
+      satisfied: true,
+    };
+  }
+
+  const byReviewer = new Map<string, ReviewConfirmation>();
+  for (const raw of item.reviewConfirmations ?? []) {
+    const key = raw.reviewer.trim().toLowerCase();
+    const canonical = canonicalByLower.get(key);
+    if (!canonical) continue;
+    byReviewer.set(key, {
+      reviewer: canonical,
+      confirmedAt: raw.confirmedAt,
+      ...(raw.note ? { note: raw.note } : {}),
+    });
+  }
+
+  const confirmations: ReviewConfirmation[] = [];
+  const confirmedReviewers: string[] = [];
+  const pendingReviewers: string[] = [];
+  for (const reviewer of reviewers) {
+    const conf = byReviewer.get(reviewer.toLowerCase());
+    if (conf) {
+      confirmations.push(conf);
+      confirmedReviewers.push(reviewer);
+    } else {
+      pendingReviewers.push(reviewer);
+    }
+  }
+
+  const satisfied =
+    policy === 'all' ? pendingReviewers.length === 0 : confirmedReviewers.length > 0;
+
+  return {
+    required: true,
+    policy,
+    reviewers,
+    confirmations,
+    confirmedReviewers,
+    pendingReviewers,
+    satisfied,
+  };
 }
 
 export interface ProjectProgressSummary {

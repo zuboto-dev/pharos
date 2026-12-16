@@ -18,9 +18,10 @@ import type {
   ItemComment,
   PharosDocument,
   Project,
+  ReviewItemInput,
   WorkspaceData,
 } from '@pharos/schema';
-import { DocumentSchema, WorkspaceDataSchema } from '@pharos/schema';
+import { DocumentSchema, WorkspaceDataSchema, evaluateItemReviewGate } from '@pharos/schema';
 import { INITIAL_WORKSPACE, REFERENCE_TODAY } from '../data/fixtures';
 import {
   MAX_VISIBLE_LIVE_ALERTS,
@@ -183,6 +184,8 @@ interface WorkspaceContextValue {
   resolveComment: (commentId: string) => void;
   /** Edits an owner-authored comment (body and optional recipient) across tasks, reports, or decisions. */
   updateComment: (commentId: string, body: string, to?: string) => Promise<boolean>;
+  /** Confirms/revokes the owner's review or switches reviewPolicy ("any" | "all") on a task. */
+  reviewItem: (itemId: string, input: ReviewItemInput) => Promise<boolean>;
 
   // Global drawers & modals
   previewFileId: string | null;
@@ -1587,6 +1590,187 @@ export function WorkspaceProvider({
     [pushToast, refreshFromServer, track],
   );
 
+  const reviewItem = useCallback(
+    async (itemId: string, input: ReviewItemInput): Promise<boolean> => {
+      if (input.action === 'revoke' && input.markDone) {
+        pushToast('Cannot withdraw review confirmation and mark done together', 'info');
+        return false;
+      }
+      if (input.note !== undefined && input.action !== 'confirm') {
+        pushToast('Review note can only be provided when confirming a review', 'info');
+        return false;
+      }
+
+      const now = new Date().toISOString();
+
+      const computeNextItem = (it: Item): { next?: Item; error?: string } => {
+        const reviewers = it.reviewers ?? [];
+        if (input.reviewPolicy !== undefined && reviewers.length === 0) {
+          return { error: `Cannot set review policy on "${it.title}" because it has no listed reviewers.` };
+        }
+        let confirmations = [...(it.reviewConfirmations ?? [])];
+        const ownerEntry = reviewers.find((r) => r.trim().toLowerCase() === 'owner');
+
+        if (input.action === 'confirm') {
+          if (!ownerEntry) {
+            return { error: `Only listed reviewers can confirm review for "${it.title}".` };
+          }
+          if (
+            it.assignee?.trim().toLowerCase() === 'owner' ||
+            it.claimedBy?.trim().toLowerCase() === 'owner'
+          ) {
+            return { error: 'Assignee or active worker cannot confirm their own review.' };
+          }
+          confirmations = [
+            ...confirmations.filter((c) => c.reviewer.trim().toLowerCase() !== 'owner'),
+            {
+              reviewer: ownerEntry,
+              confirmedAt: now,
+              ...(input.note ? { note: input.note } : {}),
+            },
+          ];
+        } else if (input.action === 'revoke') {
+          if (!ownerEntry) {
+            return { error: `Only listed reviewers can withdraw confirmation for "${it.title}".` };
+          }
+          if (it.status === 'done') {
+            return { error: 'Cannot withdraw review confirmation on a done task; reopen it first.' };
+          }
+          if (!confirmations.some((c) => c.reviewer.trim().toLowerCase() === 'owner')) {
+            return { error: 'No recorded owner review confirmation to withdraw.' };
+          }
+          confirmations = confirmations.filter((c) => c.reviewer.trim().toLowerCase() !== 'owner');
+        }
+
+        const nextPolicy = input.reviewPolicy ?? it.reviewPolicy;
+        const gate = evaluateItemReviewGate({
+          reviewers,
+          reviewPolicy: nextPolicy,
+          reviewConfirmations: confirmations,
+        });
+
+        if (it.status === 'done' && input.reviewPolicy === 'all' && !gate.satisfied) {
+          return {
+            error: `Cannot require all reviewers on already-done task "${it.title}" while ${gate.pendingReviewers.join(', ')} have not confirmed.`,
+          };
+        }
+        if (input.markDone && !gate.satisfied) {
+          return {
+            error: `Cannot mark task "${it.title}" done yet: still waiting on ${gate.pendingReviewers.join(', ')}.`,
+          };
+        }
+
+        const markDone = Boolean(input.markDone && it.status !== 'done');
+        return {
+          next: {
+            ...it,
+            ...(reviewers.length > 0 && nextPolicy ? { reviewPolicy: nextPolicy } : {}),
+            ...(gate.confirmations.length > 0
+              ? { reviewConfirmations: gate.confirmations }
+              : { reviewConfirmations: undefined }),
+            ...(markDone
+              ? {
+                  status: 'done' as const,
+                  claimedBy: undefined,
+                  claimedAt: undefined,
+                  doneAt: it.doneAt ?? now,
+                }
+              : {}),
+            updatedAt: now,
+          },
+        };
+      };
+
+      const toastSuccess = () => {
+        if (input.action === 'confirm') {
+          pushToast(input.markDone ? 'Review confirmed · marked done' : 'Review confirmed', 'ok');
+        } else if (input.action === 'revoke') {
+          pushToast('Review confirmation withdrawn', 'info');
+        } else if (input.markDone) {
+          pushToast('Task marked done', 'ok');
+        } else if (input.reviewPolicy) {
+          pushToast(
+            input.reviewPolicy === 'all'
+              ? 'Review rule set to all reviewers'
+              : 'Review rule set to any one reviewer',
+            'info',
+          );
+        }
+      };
+
+      if (modeRef.current === 'server') {
+        try {
+          const res = await fetch(`/api/items/${encodeURIComponent(itemId)}/review`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(input),
+          });
+          if (!res.ok) {
+            let msg = 'Could not update review status';
+            try {
+              const err = (await res.json()) as { error?: string };
+              if (err?.error) msg = err.error;
+            } catch {
+              // ignore non-JSON error body
+            }
+            pushToast(msg, 'info');
+            return false;
+          }
+          const payload = (await res.json()) as { item?: Item };
+          if (payload?.item) {
+            const nextItem = payload.item;
+            setData((prev) => ({
+              ...prev,
+              items: prev.items.map((it) => (it.id === itemId ? nextItem : it)),
+            }));
+          } else {
+            setData((prev) => ({
+              ...prev,
+              items: prev.items.map((it) => {
+                if (it.id !== itemId) return it;
+                const computed = computeNextItem(it);
+                return computed.next ?? it;
+              }),
+            }));
+          }
+          toastSuccess();
+          void refreshFromServer();
+          return true;
+        } catch {
+          pushToast('Could not update review status', 'info');
+          return false;
+        }
+      }
+
+      let errorMsg: string | null = null;
+      let applied = false;
+      setData((prev) => {
+        const target = prev.items.find((it) => it.id === itemId);
+        if (!target) {
+          errorMsg = 'Task not found';
+          return prev;
+        }
+        const computed = computeNextItem(target);
+        if (computed.error || !computed.next) {
+          errorMsg = computed.error ?? 'Could not update review status';
+          return prev;
+        }
+        applied = true;
+        return {
+          ...prev,
+          items: prev.items.map((it) => (it.id === itemId ? computed.next! : it)),
+        };
+      });
+      if (!applied) {
+        if (errorMsg) pushToast(errorMsg, 'info');
+        return false;
+      }
+      toastSuccess();
+      return true;
+    },
+    [pushToast, refreshFromServer],
+  );
+
   const shownData = useMemo(
     () => (samplesHidden ? withoutSamples(data) : data),
     [data, samplesHidden],
@@ -1644,6 +1828,7 @@ export function WorkspaceProvider({
       addThreadComment,
       resolveComment,
       updateComment,
+      reviewItem,
       previewFileId,
       openFilePreview: (fileId) => setPreviewFileId(fileId),
       closeFilePreview: () => setPreviewFileId(null),
@@ -1702,6 +1887,7 @@ export function WorkspaceProvider({
       addThreadComment,
       resolveComment,
       updateComment,
+      reviewItem,
       previewFileId,
       pending,
       isPending,

@@ -134,6 +134,16 @@ export type ItemStatus = z.infer<typeof ItemStatusSchema>;
 export const ItemPrioritySchema = z.enum(['high', 'normal', 'low']);
 export type ItemPriority = z.infer<typeof ItemPrioritySchema>;
 
+export const ReviewPolicySchema = z.enum(['any', 'all']);
+export type ReviewPolicy = z.infer<typeof ReviewPolicySchema>;
+
+export const ReviewConfirmationSchema = z.object({
+  reviewer: z.string().min(1),
+  confirmedAt: z.string().min(1),
+  note: z.string().min(1).optional(),
+});
+export type ReviewConfirmation = z.infer<typeof ReviewConfirmationSchema>;
+
 export const ItemCommentSchema = z.object({
   id: z.string().min(1),
   itemId: z.string().min(1),
@@ -168,6 +178,10 @@ export const ItemSchema = z.object({
   assignee: z.string().min(1).optional(),
   /** Who checks it when it is done; one or more names. Missing means nobody set. */
   reviewers: z.array(z.string().min(1)).optional(),
+  /** Reviewer confirmation rule before status="done": "any" (default, >=1) or "all" (every reviewer). */
+  reviewPolicy: ReviewPolicySchema.optional(),
+  /** Recorded reviewer confirmations against current reviewers. */
+  reviewConfirmations: z.array(ReviewConfirmationSchema).optional(),
   /** Missing means normal. */
   priority: ItemPrioritySchema.optional(),
   /** "owner" or the agent's name; set when the task is created. */

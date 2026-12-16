@@ -1,6 +1,11 @@
 import { useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, ImageOff } from 'lucide-react';
-import type { Item, ItemPriority } from '@pharos/schema';
+import { ArrowDown, ArrowUp, Check, ImageOff } from 'lucide-react';
+import {
+  evaluateItemReviewGate,
+  type Item,
+  type ItemPriority,
+  type ReviewConfirmation,
+} from '@pharos/schema';
 import { formatCommentAuthor, formatRelativeTime } from '../lib/theme';
 import { personKind, savePicture, shrinkPicture, usePicture } from '../lib/people';
 import { PersonMark } from './PersonMark';
@@ -82,18 +87,45 @@ function whenRow(key: string, label: string, iso?: string): FieldRow | null {
 }
 
 /** One name: their picture or icon, then the name. Plain, no chip around it. */
-function NameChip({ name, role }: { name: string; role: string }) {
+function NameChip({
+  name,
+  role,
+  confirmation,
+}: {
+  name: string;
+  role: string;
+  confirmation?: ReviewConfirmation;
+}) {
   const shown = personName(name);
+  const confirmedLabel = confirmation
+    ? `Confirmed ${formatFullDateTime(confirmation.confirmedAt)}${confirmation.note ? ` — ${confirmation.note}` : ''}`
+    : undefined;
+  const tip = confirmedLabel ? `${shown} · ${confirmedLabel}` : shown;
   return (
     <span
       data-person-chip={name}
       {...(role === 'reviewers' ? { 'data-reviewer-chip': name } : {})}
-      title={shown}
+      {...(confirmation ? { 'data-reviewer-confirmed': 'true', tabIndex: 0, 'aria-label': tip } : {})}
+      title={tip}
       className="inline-flex max-w-full items-center gap-1.5 pr-2 text-body leading-5 font-normal"
       style={{ color: 'var(--ink)' }}
     >
       {personKind(name) === 'owner' ? <OwnPicturePicker /> : <PersonMark name={name} decorative />}
       <span className="truncate">{shown}</span>
+      {confirmation && confirmedLabel && (
+        <span
+          role="img"
+          aria-label={confirmedLabel}
+          className="inline-flex shrink-0 items-center"
+        >
+          <Check
+            className="h-3.5 w-3.5 shrink-0"
+            style={{ color: 'var(--ok)' }}
+            aria-hidden="true"
+            strokeWidth={2.5}
+          />
+        </span>
+      )}
     </span>
   );
 }
@@ -163,6 +195,10 @@ function OwnPicturePicker() {
  */
 export function TaskFieldsBlock({ item }: { item: Item }) {
   const reviewers = item.reviewers ?? [];
+  const reviewGate = evaluateItemReviewGate(item);
+  const confirmationByReviewer = new Map(
+    reviewGate.confirmations.map((c) => [c.reviewer.trim().toLowerCase(), c]),
+  );
   const rows = [
     item.assignee
       ? {
@@ -227,7 +263,18 @@ export function TaskFieldsBlock({ item }: { item: Item }) {
             title={row.empty ? `${row.label}: not set` : (row.title ?? row.value)}
           >
             {row.names ? (
-              row.names.map((name) => <NameChip key={name} name={name} role={row.key} />)
+              row.names.map((name) => (
+                <NameChip
+                  key={name}
+                  name={name}
+                  role={row.key}
+                  confirmation={
+                    row.key === 'reviewers'
+                      ? confirmationByReviewer.get(name.trim().toLowerCase())
+                      : undefined
+                  }
+                />
+              ))
             ) : row.key === 'priority' ? (
               <span className="inline-flex items-center gap-1">
                 <PriorityMark priority={item.priority} />

@@ -119,6 +119,7 @@ export {
   type ReorderSidebarResult,
   type ResolvedCommentResult,
   type UpdatedCommentResult,
+  type ReviewItemResult,
   type ReviewTaskRow,
   type SetArchivedResult,
   type StorageHealthSummary,

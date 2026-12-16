@@ -1,7 +1,24 @@
-import { useEffect, useMemo, useRef, type ReactNode } from 'react';
-import { ArrowRight, CheckCircle2, CircleHelp, Map as MapIcon, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  CircleHelp,
+  Clock,
+  Map as MapIcon,
+  RotateCcw,
+  UserCheck,
+  Users,
+  X,
+} from 'lucide-react';
 import { Link } from 'react-router';
-import { computeConnections, getClaimAgeInfo, type Decision, type Item } from '@pharos/schema';
+import {
+  computeConnections,
+  evaluateItemReviewGate,
+  getClaimAgeInfo,
+  type Decision,
+  type Item,
+} from '@pharos/schema';
 import { formatClaimTime, formatRelativeTime, formatShortDate } from '../lib/theme';
 import { DECISION_TONE } from '../lib/counts';
 import { useDecisionParam } from '../lib/decisionDetails';
@@ -13,7 +30,7 @@ import { CopyReferenceButton } from './CopyReferenceButton';
 import { FileTypeIcon, useOpenFile } from './FilePreviewDrawer';
 import { ForceReleaseControl, useNowTick } from './ForceReleaseControl';
 import { OwnerMenu } from './OwnerMenu';
-import { TaskFieldsBlock } from './TaskFields';
+import { TaskFieldsBlock, formatFullDateTime, personName } from './TaskFields';
 import { PersonMark } from './PersonMark';
 
 export { STATUS_WORD, kindMeta, statusTone };
@@ -67,6 +84,199 @@ function SectionLabel({ children }: { children: ReactNode }) {
     <h4 className="ph-heading mb-1.5 flex items-center gap-1.5">
       {children}
     </h4>
+  );
+}
+
+/**
+ * Reviewer confirmation status and owner controls (confirm/withdraw + any-one vs all-reviewers rule).
+ * Only shown on tasks that list reviewers. Every button leads with an icon and has a title.
+ */
+function TaskReviewGateBlock({ item }: { item: Item }) {
+  const { reviewItem } = useWorkspace();
+  const [busy, setBusy] = useState(false);
+  const gate = evaluateItemReviewGate(item);
+  if (!gate.required) return null;
+
+  const isDone = item.status === 'done';
+  const ownerIsReviewer = gate.reviewers.some((r) => r.toLowerCase() === 'owner');
+  const ownerIsWorker =
+    item.assignee?.trim().toLowerCase() === 'owner' ||
+    item.claimedBy?.trim().toLowerCase() === 'owner';
+  const canOwnerReview = ownerIsReviewer && !ownerIsWorker && !isDone;
+  const ownerConfirmed = gate.confirmedReviewers.some((r) => r.toLowerCase() === 'owner');
+  const confirmWouldSatisfy =
+    gate.policy === 'any' ||
+    (gate.pendingReviewers.length === 1 && gate.pendingReviewers[0]?.toLowerCase() === 'owner');
+
+  const confirmedCount = gate.confirmedReviewers.length;
+  const totalCount = gate.reviewers.length;
+  const policyLabel = gate.policy === 'all' ? 'All reviewers' : 'Any 1 reviewer';
+  const nextPolicy = gate.policy === 'all' ? 'any' : 'all';
+
+  const runReview = async (input: Parameters<typeof reviewItem>[1]) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await reviewItem(item.id, input);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const summaryText = gate.satisfied
+    ? confirmedCount > 0
+      ? `Confirmed (${confirmedCount}/${totalCount})`
+      : 'Confirmed'
+    : `${confirmedCount}/${totalCount} confirmed · waiting on ${gate.pendingReviewers.map(personName).join(', ')}`;
+
+  const showMarkDoneStandalone = !isDone && gate.satisfied && (!canOwnerReview || ownerConfirmed);
+
+  return (
+    <div
+      data-task-review-gate=""
+      data-review-policy={gate.policy}
+      data-review-satisfied={gate.satisfied ? 'true' : 'false'}
+      className="space-y-2 border-b pb-3"
+      style={{ borderColor: 'var(--line)' }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span
+          className="inline-flex min-w-0 items-center gap-1.5 text-small font-semibold"
+          style={{ color: gate.satisfied ? 'var(--ok)' : 'var(--mute)' }}
+        >
+          {gate.satisfied ? (
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          ) : (
+            <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          )}
+          <span className="break-words">{summaryText}</span>
+        </span>
+        {!isDone ? (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void runReview({ reviewPolicy: nextPolicy })}
+            title={
+              gate.policy === 'all'
+                ? 'All reviewers must confirm before done — click to switch to any 1 reviewer'
+                : 'Any 1 reviewer must confirm before done — click to require all reviewers'
+            }
+            aria-label={`Review rule: ${policyLabel}`}
+            data-review-policy-toggle={gate.policy}
+            className="inline-flex h-ctl-sm shrink-0 cursor-pointer items-center gap-1 rounded-ctl border px-2 text-small font-normal transition hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-wait disabled:opacity-60"
+            style={{ borderColor: 'var(--line)', color: 'var(--mute)', background: 'var(--card)' }}
+          >
+            {gate.policy === 'all' ? (
+              <Users className="h-3 w-3 shrink-0" aria-hidden="true" />
+            ) : (
+              <UserCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
+            )}
+            <span>{policyLabel}</span>
+          </button>
+        ) : (
+          <span className="text-small" style={{ color: 'var(--mute)' }}>
+            {policyLabel}
+          </span>
+        )}
+      </div>
+
+      {(canOwnerReview || showMarkDoneStandalone) && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {canOwnerReview && !ownerConfirmed && (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void runReview({ action: 'confirm' })}
+                title="Confirm your review for this task"
+                aria-label="Confirm review"
+                data-review-confirm=""
+                className="inline-flex h-ctl-sm cursor-pointer items-center gap-1 rounded-ctl border px-2.5 text-small font-semibold transition hover:border-[var(--ok)] disabled:cursor-wait disabled:opacity-60"
+                style={{
+                  borderColor: 'var(--line-strong)',
+                  background: 'var(--card)',
+                  color: 'var(--ink)',
+                }}
+              >
+                <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--ok)' }} aria-hidden="true" />
+                <span>Confirm review</span>
+              </button>
+              {confirmWouldSatisfy && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void runReview({ action: 'confirm', markDone: true })}
+                  title="Confirm your review and mark this task done"
+                  aria-label="Confirm review and mark done"
+                  data-review-confirm-done=""
+                  className="inline-flex h-ctl-sm cursor-pointer items-center gap-1 rounded-ctl border px-2.5 text-small font-semibold transition hover:opacity-90 disabled:cursor-wait disabled:opacity-60"
+                  style={{
+                    borderColor: 'var(--ok)',
+                    background: 'var(--ok)',
+                    color: 'var(--card)',
+                  }}
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Confirm &amp; done</span>
+                </button>
+              )}
+            </>
+          )}
+          {showMarkDoneStandalone && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void runReview({ markDone: true })}
+              title="Mark this reviewed task done"
+              aria-label="Mark task done"
+              data-review-mark-done=""
+              className="inline-flex h-ctl-sm cursor-pointer items-center gap-1 rounded-ctl border px-2.5 text-small font-semibold transition hover:opacity-90 disabled:cursor-wait disabled:opacity-60"
+              style={{
+                borderColor: 'var(--ok)',
+                background: 'var(--ok)',
+                color: 'var(--card)',
+              }}
+            >
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Mark done</span>
+            </button>
+          )}
+          {canOwnerReview && ownerConfirmed && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void runReview({ action: 'revoke' })}
+              title="Withdraw your review confirmation"
+              aria-label="Withdraw review confirmation"
+              data-review-revoke=""
+              className="inline-flex h-ctl-sm cursor-pointer items-center gap-1 rounded-ctl border px-2.5 text-small font-normal transition hover:border-[var(--danger)] hover:text-[var(--danger)] disabled:cursor-wait disabled:opacity-60"
+              style={{ borderColor: 'var(--line)', color: 'var(--mute)', background: 'var(--card)' }}
+            >
+              <RotateCcw className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>Withdraw confirmation</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {gate.confirmations.length > 0 && (
+        <ul
+          data-review-confirmations=""
+          className="space-y-1 text-small leading-snug"
+          style={{ color: 'var(--mute)' }}
+        >
+          {gate.confirmations.map((c) => (
+            <li key={c.reviewer} className="break-words">
+              <strong style={{ color: 'var(--ink)' }}>{personName(c.reviewer)}</strong> confirmed{' '}
+              <span title={formatFullDateTime(c.confirmedAt)}>
+                {formatRelativeTime(c.confirmedAt)}
+              </span>
+              {c.note ? ` — ${c.note}` : ''}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 
@@ -173,6 +383,8 @@ export function TaskDetails({
         <p className="text-body leading-relaxed">{item.summary}</p>
 
         <TaskFieldsBlock item={item} />
+
+        <TaskReviewGateBlock item={item} />
 
         {item.doneWhen && (
           <div>

@@ -52,7 +52,7 @@ describe('Multi-agent review inbox, stale-claim release, and zero-side-file stat
             stageId: 'stg_c1',
             title: 'Completed task with open review note',
             kind: 'action',
-            status: 'done',
+            status: 'in_progress',
             assignee: 'claude',
             reviewers: ['codex', 'owner'],
             summary: 'Already marked done',
@@ -63,7 +63,7 @@ describe('Multi-agent review inbox, stale-claim release, and zero-side-file stat
             stageId: 'stg_c1',
             title: 'Historical completed task (no open notes)',
             kind: 'action',
-            status: 'done',
+            status: 'in_progress',
             assignee: 'claude',
             reviewers: ['codex', 'owner'],
             summary: 'Finished last week',
@@ -100,6 +100,31 @@ describe('Multi-agent review inbox, stale-claim release, and zero-side-file stat
             author: 'claude',
             to: 'codex',
             body: 'Please verify edge cases on commit abc123',
+          },
+        ],
+      });
+
+      // Confirm & complete the two completed fixtures via independent peer reviewer
+      store.upsertProgress({
+        project: { id: 'prj_coord' },
+        items: [
+          {
+            id: 'itm_done_with_note',
+            stageId: 'stg_c1',
+            title: 'Completed task with open review note',
+            kind: 'action',
+            status: 'done',
+            summary: 'Already marked done',
+            confirmReview: { reviewer: 'codex' },
+          },
+          {
+            id: 'itm_done_clean',
+            stageId: 'stg_c1',
+            title: 'Historical completed task (no open notes)',
+            kind: 'action',
+            status: 'done',
+            summary: 'Finished last week',
+            confirmReview: { reviewer: 'codex' },
           },
         ],
       });
@@ -614,6 +639,456 @@ describe('Multi-agent review inbox, stale-claim release, and zero-side-file stat
       expect(migrated.getWorkspace().stages[0]?.version).toBe('v0.1');
     } finally {
       migrated.close();
+    }
+  });
+
+  it('enforces reviewer confirmation before status="done" for both "any" (default) and "all" policies across MCP & HTTP', async () => {
+    const store = new PharosStore(makeTempHome('pharos-review-gate-'));
+    const server = createPharosHttpServer({ store });
+    try {
+      const { url } = await server.listen(0, '127.0.0.1');
+
+      // Seed a project with two action tasks (one "any" default, one "all") and one unreviewed milestone
+      store.upsertProgress({
+        project: { id: 'prj_gate', name: 'Review Gate Lab', summary: 'Task lifecycle enforcement' },
+        stages: [{ id: 'stg_g1', title: 'Build', order: 0, status: 'active', summary: 'Active' }],
+        items: [
+          {
+            id: 'itm_any',
+            stageId: 'stg_g1',
+            title: 'Any-one reviewer task',
+            kind: 'action',
+            status: 'in_progress',
+            assignee: 'gemini',
+            claim: { agent: 'gemini' },
+            reviewers: ['Claude', 'owner'],
+            summary: 'Needs at least one reviewer confirmation',
+            doneWhen: 'Tests pass and 1 reviewer confirms',
+          },
+          {
+            id: 'itm_all',
+            stageId: 'stg_g1',
+            title: 'All-reviewers task',
+            kind: 'action',
+            status: 'in_progress',
+            assignee: 'gemini',
+            claim: { agent: 'gemini' },
+            reviewers: ['Claude', 'owner'],
+            reviewPolicy: 'all',
+            summary: 'Needs every reviewer to confirm',
+            doneWhen: 'Both Claude and owner confirm',
+          },
+          {
+            id: 'itm_ms',
+            stageId: 'stg_g1',
+            title: 'Unreviewed milestone',
+            kind: 'milestone',
+            status: 'done',
+            summary: 'Non-action without reviewers can complete freely',
+          },
+        ],
+      });
+
+      // Creating a brand-new action task directly as done is rejected
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_gate' },
+          items: [
+            {
+              id: 'itm_direct_done',
+              title: 'Skipped review',
+              kind: 'action',
+              status: 'done',
+              reviewers: ['Claude'],
+              summary: 'Attempted direct done',
+              doneWhen: 'Verified',
+            },
+          ],
+        }),
+      ).toThrow(/requires at least one listed reviewer to confirm/i);
+
+      // Marking itm_any done before any confirmation is blocked (409)
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_gate' },
+          items: [
+            {
+              id: 'itm_any',
+              title: 'Any-one reviewer task',
+              kind: 'action',
+              status: 'done',
+              summary: 'Trying to close without review',
+            },
+          ],
+        }),
+      ).toThrow(/requires at least one listed reviewer to confirm/i);
+
+      // Anti-self-approval: assignee/claimant cannot confirm, unlisted reviewer cannot confirm
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_gate' },
+          items: [
+            {
+              id: 'itm_any',
+              title: 'Any-one reviewer task',
+              kind: 'action',
+              status: 'in_progress',
+              summary: 'Self-approve attempt',
+              confirmReview: { reviewer: 'gemini' },
+            },
+          ],
+        }),
+      ).toThrow(/not listed in reviewers/i);
+
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_gate' },
+          items: [
+            {
+              id: 'itm_any',
+              title: 'Any-one reviewer task',
+              kind: 'action',
+              status: 'in_progress',
+              summary: 'Unlisted reviewer attempt',
+              confirmReview: { reviewer: 'Codex' },
+            },
+          ],
+        }),
+      ).toThrow(/not listed in reviewers/i);
+
+      // Under default "any" policy: 1 confirmation from Claude satisfies gate and clears needsReview
+      store.upsertProgress({
+        project: { id: 'prj_gate' },
+        items: [
+          {
+            id: 'itm_any',
+            title: 'Any-one reviewer task',
+            kind: 'action',
+            status: 'in_progress',
+            summary: 'Needs at least one reviewer confirmation',
+            confirmReview: { reviewer: 'claude', note: 'Verified diff and tests.' },
+          },
+        ],
+      });
+      const anyAfterConfirm = store.getProjectSnapshot('prj_gate').items.find((i) => i.id === 'itm_any')!;
+      expect(anyAfterConfirm.reviewConfirmations).toHaveLength(1);
+      expect(anyAfterConfirm.reviewConfirmations?.[0]?.reviewer).toBe('Claude');
+      expect(anyAfterConfirm.reviewConfirmations?.[0]?.note).toBe('Verified diff and tests.');
+      // Already satisfied -> no longer clogs owner's or Claude's needsReview queue
+      expect(store.listInbox({ forAgent: 'owner' }).needsReview?.some((r) => r.id === 'itm_any')).toBe(
+        false,
+      );
+
+      // Now marking itm_any done succeeds (and clears gemini's active claim)
+      store.upsertProgress({
+        project: { id: 'prj_gate' },
+        items: [
+          {
+            id: 'itm_any',
+            title: 'Any-one reviewer task',
+            kind: 'action',
+            status: 'done',
+            summary: 'Completed after Claude confirmation',
+          },
+        ],
+      });
+      const anyDone = store.getProjectSnapshot('prj_gate').items.find((i) => i.id === 'itm_any')!;
+      expect(anyDone.status).toBe('done');
+      expect(anyDone.claimedBy).toBeUndefined();
+
+      // Reopening itm_any clears prior confirmations -> cannot re-mark done until freshly confirmed
+      store.upsertProgress({
+        project: { id: 'prj_gate' },
+        items: [
+          {
+            id: 'itm_any',
+            title: 'Any-one reviewer task',
+            kind: 'action',
+            status: 'in_progress',
+            summary: 'Reopened for follow-up fix',
+          },
+        ],
+      });
+      const anyReopened = store.getProjectSnapshot('prj_gate').items.find((i) => i.id === 'itm_any')!;
+      expect(anyReopened.reviewConfirmations).toBeUndefined();
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_gate' },
+          items: [
+            {
+              id: 'itm_any',
+              title: 'Any-one reviewer task',
+              kind: 'action',
+              status: 'done',
+              summary: 'Attempting done without fresh review',
+            },
+          ],
+        }),
+      ).toThrow(/requires at least one listed reviewer to confirm/i);
+
+      // Under "all" policy: Claude confirming alone leaves owner pending -> done still rejected (409)
+      store.upsertProgress({
+        project: { id: 'prj_gate' },
+        items: [
+          {
+            id: 'itm_all',
+            title: 'All-reviewers task',
+            kind: 'action',
+            status: 'in_progress',
+            summary: 'Needs every reviewer to confirm',
+            confirmReview: { reviewer: 'Claude', note: 'Code looks solid.' },
+          },
+        ],
+      });
+      // Claude's own needsReview drops itm_all, while owner's needsReview still surfaces it!
+      expect(store.listInbox({ forAgent: 'claude' }).needsReview?.some((r) => r.id === 'itm_all')).toBe(
+        false,
+      );
+      const ownerReviewRow = store
+        .listInbox({ forAgent: 'owner' })
+        .needsReview?.find((r) => r.id === 'itm_all');
+      expect(ownerReviewRow).toBeTruthy();
+      expect(ownerReviewRow?.reviewPolicy).toBe('all');
+      expect(ownerReviewRow?.reviewSatisfied).toBe(false);
+
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_gate' },
+          items: [
+            {
+              id: 'itm_all',
+              title: 'All-reviewers task',
+              kind: 'action',
+              status: 'done',
+              summary: 'Only 1 of 2 confirmed',
+            },
+          ],
+        }),
+      ).toThrow(/requires all listed reviewers to confirm.*pending: owner/i);
+
+      // Owner confirms + marks done in one call via HTTP POST /api/items/:id/review
+      const res = await fetch(`${url}/api/items/itm_all/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'confirm', note: 'Approved for release.', markDone: true }),
+      });
+      expect(res.status).toBe(200);
+      const payload = (await res.json()) as {
+        item: { status: string; reviewConfirmations?: Array<{ reviewer: string }> };
+        reviewGate: { satisfied: boolean; policy: string };
+      };
+      expect(payload.item.status).toBe('done');
+      expect(payload.reviewGate.satisfied).toBe(true);
+      expect(payload.reviewGate.policy).toBe('all');
+      expect(payload.item.reviewConfirmations?.map((c) => c.reviewer)).toEqual(['Claude', 'owner']);
+
+      // Revoking confirmation on an already-done task is blocked (409)
+      const revokeDoneRes = await fetch(`${url}/api/items/itm_all/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'revoke' }),
+      });
+      expect(revokeDoneRes.status).toBe(409);
+
+      // Owner can switch policy on non-done task via HTTP POST /api/items/:id/review
+      const switchRes = await fetch(`${url}/api/items/itm_any/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reviewPolicy: 'all' }),
+      });
+      expect(switchRes.status).toBe(200);
+      expect(store.getProjectSnapshot('prj_gate').items.find((i) => i.id === 'itm_any')?.reviewPolicy).toBe(
+        'all',
+      );
+
+      // P1 #1: MCP cannot forge owner review confirmation or revocation
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_gate' },
+          items: [
+            {
+              id: 'itm_any',
+              title: 'Any-one reviewer task',
+              kind: 'action',
+              status: 'in_progress',
+              summary: 'Trying to confirm as owner over MCP',
+              confirmReview: { reviewer: 'owner' },
+            },
+          ],
+        }),
+      ).toThrow(/only be recorded by the owner/i);
+
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_gate' },
+          items: [
+            {
+              id: 'itm_any',
+              title: 'Any-one reviewer task',
+              kind: 'action',
+              status: 'in_progress',
+              summary: 'Trying to revoke owner over MCP',
+              revokeReview: { reviewer: 'owner' },
+            },
+          ],
+        }),
+      ).toThrow(/only be withdrawn by the owner/i);
+
+      // P1 #2: Agents cannot weaken "all" -> "any", cannot drop pending reviewers on "all", cannot clear assignee & self-confirm
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_gate' },
+          items: [
+            {
+              id: 'itm_any',
+              title: 'Any-one reviewer task',
+              kind: 'action',
+              status: 'in_progress',
+              summary: 'Trying to relax policy',
+              reviewPolicy: 'any',
+            },
+          ],
+        }),
+      ).toThrow(/Cannot relax reviewPolicy from "all" to "any"/i);
+
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_gate' },
+          items: [
+            {
+              id: 'itm_any',
+              title: 'Any-one reviewer task',
+              kind: 'action',
+              status: 'in_progress',
+              summary: 'Trying to drop pending owner reviewer',
+              reviewers: ['Claude'],
+            },
+          ],
+        }),
+      ).toThrow(/Cannot remove unconfirmed reviewer/i);
+
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_gate' },
+          items: [
+            {
+              id: 'itm_any',
+              title: 'Any-one reviewer task',
+              kind: 'action',
+              status: 'in_progress',
+              assignee: null,
+              reviewers: ['gemini'],
+              summary: 'Trying to swap assignee into reviewers and confirm',
+              confirmReview: { reviewer: 'gemini' },
+            },
+          ],
+        }),
+      ).toThrow(/Cannot modify reviewers and confirm review in the same update/i);
+
+      // P1 #3: Converting a completed milestone into a completed action task with reviewers is blocked
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_gate' },
+          items: [
+            {
+              id: 'itm_ms',
+              title: 'Converted milestone',
+              kind: 'action',
+              status: 'done',
+              reviewers: ['Claude'],
+              doneWhen: 'Verified',
+              summary: 'Attempted milestone -> done action bypass',
+            },
+          ],
+        }),
+      ).toThrow(/requires at least one listed reviewer to confirm/i);
+
+      // Replacing reviewers on a newly confirmed done task cannot leave it unconfirmed & done
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_gate' },
+          items: [
+            {
+              id: 'itm_all',
+              title: 'All-reviewers task',
+              kind: 'action',
+              status: 'done',
+              reviewers: ['Codex'],
+              summary: 'Replaced reviewers on done task',
+            },
+          ],
+        }),
+      ).toThrow(/requires all listed reviewers to confirm/i);
+
+      // P2 #4: Once all peers confirm an "all" task and only owner remains, unfiltered peer needsReview excludes it while forAgent="owner" still surfaces it
+      store.upsertProgress({
+        project: { id: 'prj_gate' },
+        items: [
+          {
+            id: 'itm_any',
+            title: 'Any-one reviewer task',
+            kind: 'action',
+            status: 'in_progress',
+            summary: 'Claude confirms peer review',
+            confirmReview: { reviewer: 'Claude', note: 'Peer side good.' },
+          },
+        ],
+      });
+      expect(store.listInbox().needsReview?.some((r) => r.id === 'itm_any')).toBe(false);
+      expect(store.listInbox({ forAgent: 'owner' }).needsReview?.some((r) => r.id === 'itm_any')).toBe(
+        true,
+      );
+
+      // P2 #7: Contradictory revoke + markDone -> 400; revoking non-existent confirmation -> 409; unlisted revoke -> 400
+      const badComboRes = await fetch(`${url}/api/items/itm_any/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'revoke', markDone: true }),
+      });
+      expect(badComboRes.status).toBe(400);
+
+      const noConfRevokeRes = await fetch(`${url}/api/items/itm_any/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'revoke' }),
+      });
+      expect(noConfRevokeRes.status).toBe(409);
+
+      expect(() =>
+        store.upsertProgress({
+          project: { id: 'prj_gate' },
+          items: [
+            {
+              id: 'itm_any',
+              title: 'Any-one reviewer task',
+              kind: 'action',
+              status: 'in_progress',
+              summary: 'Revoke unknown reviewer',
+              revokeReview: { reviewer: 'UnknownAgent' },
+            },
+          ],
+        }),
+      ).toThrow(/not listed in reviewers/i);
+
+      // P2 #6: Owner confirms separately, then marks done via standalone { markDone: true } preserving confirmations
+      const ownerConfirmRes = await fetch(`${url}/api/items/itm_any/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'confirm', note: 'Owner verified.' }),
+      });
+      expect(ownerConfirmRes.status).toBe(200);
+      const standaloneDoneRes = await fetch(`${url}/api/items/itm_any/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ markDone: true }),
+      });
+      expect(standaloneDoneRes.status).toBe(200);
+      const finalAny = store.getProjectSnapshot('prj_gate').items.find((i) => i.id === 'itm_any')!;
+      expect(finalAny.status).toBe('done');
+      expect(finalAny.reviewConfirmations?.map((c) => c.reviewer)).toEqual(['Claude', 'owner']);
+    } finally {
+      await server.close();
+      store.close();
     }
   });
 });

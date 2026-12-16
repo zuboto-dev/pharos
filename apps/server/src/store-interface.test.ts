@@ -869,13 +869,22 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
       });
       const mcpDepText = await mcpDepRes.text();
       expect(mcpDepText).toMatch(/deployments are not supported/i);
+
+      // 3b. POST /api/items/:id/review returns 501 when reviewItem is omitted
+      const reviewRes = await fetch(`${url}/api/items/itm_mem_1/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'confirm' }),
+      });
+      expect(reviewRes.status).toBe(501);
     } finally {
       await handle.close();
       await store.close();
     }
 
-    // 4. Async custom forceReleaseItemClaim hook receives all validated options over HTTP
+    // 4. Async custom forceReleaseItemClaim & reviewItem hooks receive validated options over HTTP
     const seenReleaseCalls: Array<{ itemId: string; opts: unknown }> = [];
+    const seenReviewCalls: Array<{ itemId: string; input: unknown }> = [];
     const custom = createInMemoryStore();
     const storeWithRelease: PharosStorePort = {
       ...custom.store,
@@ -888,6 +897,41 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
           previousClaimedBy: opts?.expectedClaimedBy ?? 'gemini',
           previousClaimedAt: opts?.expectedClaimedAt ?? null,
           status: opts?.reopenIfInProgress === false ? 'in_progress' : 'open',
+        };
+      },
+      async reviewItem(itemId, input) {
+        seenReviewCalls.push({ itemId, input });
+        return {
+          item: {
+            id: itemId,
+            projectId: 'prj_mem_1',
+            title: 'Reviewed Task',
+            kind: 'action',
+            status: input.markDone ? 'done' : 'in_progress',
+            summary: 'S',
+            outcomes: [],
+            dependsOnItemIds: [],
+            relatedDocumentIds: [],
+            evidenceFileIds: [],
+            reviewers: ['Claude', 'owner'],
+            reviewPolicy: input.reviewPolicy ?? 'all',
+            reviewConfirmations: [
+              { reviewer: 'owner', confirmedAt: '2026-12-16T10:00:00.000Z', note: input.note },
+            ],
+            updatedAt: '2026-12-16T10:00:00.000Z',
+          },
+          projectId: 'prj_mem_1',
+          reviewGate: {
+            required: true,
+            policy: input.reviewPolicy ?? 'all',
+            reviewers: ['Claude', 'owner'],
+            confirmations: [
+              { reviewer: 'owner', confirmedAt: '2026-12-16T10:00:00.000Z', note: input.note },
+            ],
+            confirmedReviewers: ['owner'],
+            pendingReviewers: ['Claude'],
+            satisfied: false,
+          },
         };
       },
     };
@@ -920,6 +964,19 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
             expectedClaimedBy: 'gemini',
             expectedClaimedAt: '2026-12-15T12:00:00.000Z',
           },
+        },
+      ]);
+
+      const revRes = await fetch(`${url}/api/items/itm_async_1/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'confirm', note: 'LGTM', reviewPolicy: 'all' }),
+      });
+      expect(revRes.status).toBe(200);
+      expect(seenReviewCalls).toEqual([
+        {
+          itemId: 'itm_async_1',
+          input: { action: 'confirm', note: 'LGTM', reviewPolicy: 'all' },
         },
       ]);
     } finally {

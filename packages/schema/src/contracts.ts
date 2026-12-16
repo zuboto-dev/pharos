@@ -18,6 +18,7 @@ import {
   ProjectIconSchema,
   ProjectStatusSchema,
   RequestKindSchema,
+  ReviewPolicySchema,
   StageStatusSchema,
 } from './entities.js';
 
@@ -197,6 +198,38 @@ export type RenameTitleInput = z.infer<typeof RenameTitleInputSchema>;
 /** The owner archives or brings back a report or a task (HTTP only; no agent tool). */
 export const SetArchivedInputSchema = z.object({ archived: z.boolean() });
 export type SetArchivedInput = z.infer<typeof SetArchivedInputSchema>;
+
+/** The owner confirms/revokes their review, switches reviewPolicy ("any" | "all"), or marks a satisfied task done (HTTP only; no agent tool). */
+export const ReviewItemInputSchema = z
+  .object({
+    action: z.enum(['confirm', 'revoke']).optional(),
+    note: z.string().trim().min(1).max(1000).optional(),
+    reviewPolicy: ReviewPolicySchema.optional(),
+    markDone: z.boolean().optional(),
+  })
+  .superRefine((v, ctx) => {
+    if (v.action === undefined && v.reviewPolicy === undefined && v.markDone !== true) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Provide action ("confirm" | "revoke"), reviewPolicy ("any" | "all"), or markDone: true.',
+      });
+    }
+    if (v.action === 'revoke' && v.markDone === true) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['markDone'],
+        message: 'Cannot combine action="revoke" with markDone=true.',
+      });
+    }
+    if (v.note !== undefined && v.action !== 'confirm') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['note'],
+        message: 'Review note can only be provided with action="confirm".',
+      });
+    }
+  });
+export type ReviewItemInput = z.infer<typeof ReviewItemInputSchema>;
 
 /** The owner renames a topic within one project: its reports and sources move with it. */
 export const RenameTopicInputSchema = z
@@ -408,6 +441,24 @@ export const UpsertItemInputSchema = z.object({
     .describe(
       'Older form of reviewers: one name saved as a one-name list (subject to independent peer reviewer rules on action tasks; on non-action kinds, null clears)',
     ),
+  reviewPolicy: ReviewPolicySchema.optional().describe(
+    'Reviewer confirmation rule required before status="done": "any" (default, at least one listed reviewer confirms) or "all" (every listed reviewer confirms)',
+  ),
+  confirmReview: z
+    .object({
+      reviewer: z.string().trim().min(1).max(120),
+      note: z.string().trim().min(1).max(1000).optional(),
+    })
+    .optional()
+    .describe(
+      'Record reviewer confirmation on an existing task (reviewer must be listed in reviewers and cannot match assignee or active claimant)',
+    ),
+  revokeReview: z
+    .object({
+      reviewer: z.string().trim().min(1).max(120),
+    })
+    .optional()
+    .describe('Withdraw a previously recorded reviewer confirmation on a non-done task'),
   priority: ItemPrioritySchema.optional().describe('high, normal or low; a new task is normal'),
   createdBy: z
     .string()

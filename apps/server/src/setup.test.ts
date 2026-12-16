@@ -1701,7 +1701,19 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
-    const priorChecklistRuleSkillMd = currentSkillMd
+    const priorReviewGateSkillMd = currentSkillMd
+      .replace(
+        '3. Claim a task before editing via `upsert_progress` (`claim: { agent: "<your-name>" }`). When work is ready, hand it off for review (comment addressed to a listed reviewer); tasks with listed `reviewers` can only move to `status: "done"` once reviewer confirmation satisfies `reviewPolicy` (`"any"` by default = ≥1 listed reviewer confirms; `"all"` = every listed reviewer confirms). Independent reviewers confirm via `confirmReview: { reviewer, note? }` (never self-approving as assignee or claimant), and the owner confirms via the Task Details panel in Pharos.',
+        '3. Claim a task before editing via `upsert_progress` (`claim: { agent: "<your-name>" }`) and release it (or mark `done`) when finished.',
+      )
+      .replace(
+        'when creating a new `action` task, optionally set `reviewPolicy: "any" | "all"` (defaults to `"any"`), have listed reviewer(s) confirm via `confirmReview: { reviewer, note? }` before transitioning to `done`, and populate `outcomes: [...]` when marking items `done`.',
+        'when creating a new `action` task, and populate `outcomes: [...]` when marking items `done`.',
+      );
+    expect(createHash('sha256').update(priorReviewGateSkillMd, 'utf8').digest('hex')).toBe(
+      'f46a04e91d3e3789dafad60cf9e9ebdfb198817e602b64ddd711b576a0f6fe34',
+    );
+    const priorChecklistRuleSkillMd = priorReviewGateSkillMd
       .replace(
         'excluding map boards and short interactive fill-in checklists), proactively load the `impulse-pharos-video` skill (see §8 Tier C)',
         'excluding checklists and map boards), proactively load the `impulse-pharos-video` skill (see §8 Tier C)',

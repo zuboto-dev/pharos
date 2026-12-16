@@ -42,6 +42,7 @@ import {
   RenameSectionInputSchema,
   RenameTitleInputSchema,
   RenameTopicInputSchema,
+  ReviewItemInputSchema,
   SEARCH_RESULT_KINDS,
   SearchWorkspaceInputSchema,
   SetArchivedInputSchema,
@@ -59,6 +60,7 @@ import {
   computeProjectProgress,
   computeReportRevisionDiff,
   computeSubprojectRollup,
+  evaluateItemReviewGate,
   extractBoardBlockFromHtml,
   extractReportReferences,
   extractReportSectionTitles,
@@ -115,6 +117,9 @@ import {
   type ReorderSidebarInput,
   type ReportRequest,
   type ResolveCommentInput,
+  type ReviewConfirmation,
+  type ReviewItemInput,
+  type ReviewPolicy,
   type UpdateCommentInput,
   type SearchResultKind,
   type SearchWorkspaceInput,
@@ -165,6 +170,7 @@ import {
   type ReadyTaskRow,
   type ResolvedCommentResult,
   type UpdatedCommentResult,
+  type ReviewItemResult,
   type ReviewTaskRow,
   type StoredFileContent,
   type StoredFileDescriptor,
@@ -431,6 +437,30 @@ function parseReviewers(json: string | null, legacy: string | null): string[] {
   return legacy ? [legacy] : [];
 }
 
+function parseReviewPolicy(raw: string | null | undefined): ReviewPolicy | undefined {
+  return raw === 'all' || raw === 'any' ? raw : undefined;
+}
+
+function parseReviewConfirmations(
+  json: string | null | undefined,
+  reviewers: readonly string[],
+): ReviewConfirmation[] {
+  if (!json || reviewers.length === 0) return [];
+  const rawList = safeJsonParse<unknown>(json, null);
+  if (!Array.isArray(rawList)) return [];
+  const parsed: ReviewConfirmation[] = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const reviewer = typeof rec.reviewer === 'string' ? rec.reviewer.trim() : '';
+    const confirmedAt = typeof rec.confirmedAt === 'string' ? rec.confirmedAt.trim() : '';
+    const note = typeof rec.note === 'string' && rec.note.trim() ? rec.note.trim() : undefined;
+    if (!reviewer || !confirmedAt) continue;
+    parsed.push({ reviewer, confirmedAt, ...(note ? { note } : {}) });
+  }
+  return evaluateItemReviewGate({ reviewers, reviewConfirmations: parsed }).confirmations;
+}
+
 interface RawProjectRow {
   id: string;
   name: string;
@@ -483,6 +513,8 @@ interface RawItemRow {
   assignee: string | null;
   reviewer: string | null;
   reviewers_json: string | null;
+  review_policy?: string | null;
+  review_confirmations_json?: string | null;
   priority: string | null;
   created_by: string | null;
   created_at: string | null;
@@ -691,6 +723,8 @@ export class PharosStore implements PharosStorePort {
         assignee TEXT,
         reviewer TEXT,
         reviewers_json TEXT,
+        review_policy TEXT,
+        review_confirmations_json TEXT,
         priority TEXT,
         created_by TEXT,
         created_at TEXT,
@@ -855,6 +889,8 @@ export class PharosStore implements PharosStorePort {
     }
     // One reviewer became a list: copy any older single reviewer into the list once
     ensureColumn('items', 'reviewers_json', 'TEXT');
+    ensureColumn('items', 'review_policy', 'TEXT');
+    ensureColumn('items', 'review_confirmations_json', 'TEXT');
     this.db.exec(
       `UPDATE items SET reviewers_json = json_array(reviewer)
        WHERE reviewers_json IS NULL AND reviewer IS NOT NULL AND reviewer <> ''`,
@@ -1128,7 +1164,16 @@ export class PharosStore implements PharosStorePort {
       ...(row.assignee ? { assignee: row.assignee } : {}),
       ...(() => {
         const reviewers = parseReviewers(row.reviewers_json, row.reviewer);
-        return reviewers.length > 0 ? { reviewers } : {};
+        const reviewPolicy = parseReviewPolicy(row.review_policy);
+        const reviewConfirmations = parseReviewConfirmations(
+          row.review_confirmations_json,
+          reviewers,
+        );
+        return {
+          ...(reviewers.length > 0 ? { reviewers } : {}),
+          ...(reviewers.length > 0 && reviewPolicy ? { reviewPolicy } : {}),
+          ...(reviewConfirmations.length > 0 ? { reviewConfirmations } : {}),
+        };
       })(),
       ...(row.priority === 'high' || row.priority === 'normal' || row.priority === 'low'
         ? { priority: row.priority }
@@ -1598,8 +1643,8 @@ export class PharosStore implements PharosStorePort {
       }
 
       const insItem = this.db.prepare(`
-        INSERT INTO items (id, project_id, stage_id, title, kind, status, due_date, summary, done_when, outcomes_json, depends_on_json, related_docs_json, evidence_json, claimed_by, claimed_at, assignee, reviewer, reviewers_json, priority, created_by, created_at, started_at, done_at, archived_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO items (id, project_id, stage_id, title, kind, status, due_date, summary, done_when, outcomes_json, depends_on_json, related_docs_json, evidence_json, claimed_by, claimed_at, assignee, reviewer, reviewers_json, review_policy, review_confirmations_json, priority, created_by, created_at, started_at, done_at, archived_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const insComment = this.db.prepare(`
         INSERT INTO item_comments (id, item_id, author, recipient, body, requires_ack, resolved_at, resolved_by, created_at, updated_at)
@@ -1625,6 +1670,10 @@ export class PharosStore implements PharosStorePort {
           i.assignee ?? null,
           i.reviewers?.[0] ?? null,
           i.reviewers && i.reviewers.length > 0 ? JSON.stringify(i.reviewers) : null,
+          i.reviewers && i.reviewers.length > 0 ? (i.reviewPolicy ?? null) : null,
+          i.reviewConfirmations && i.reviewConfirmations.length > 0
+            ? JSON.stringify(i.reviewConfirmations)
+            : null,
           i.priority ?? null,
           i.createdBy ?? null,
           i.createdAt ?? null,
@@ -2102,8 +2151,22 @@ export class PharosStore implements PharosStorePort {
         return eligiblePeerReviewers.has(recipient) && author !== recipient;
       }).length;
 
-      const awaitingReview =
-        item.status === 'in_progress' || item.status === 'blocked' || openReviewNoteCount > 0;
+      const gate = evaluateItemReviewGate(item);
+      const targetAlreadyConfirmed = targetAgent
+        ? gate.confirmedReviewers.some((r) => r.toLowerCase() === targetAgent)
+        : false;
+      const pendingPeerReviewers = gate.pendingReviewers.filter((r) =>
+        eligiblePeerReviewers.has(r.toLowerCase()),
+      );
+      const needsActionReview =
+        (item.status === 'in_progress' || item.status === 'blocked') &&
+        !gate.satisfied &&
+        (targetAgent
+          ? !targetAlreadyConfirmed
+          : gate.policy === 'all'
+            ? pendingPeerReviewers.length > 0
+            : eligiblePeerReviewers.size > 0);
+      const awaitingReview = openReviewNoteCount > 0 || needsActionReview;
       if (!includeResolved && !awaitingReview) continue;
 
       needsReview.push({
@@ -2119,6 +2182,9 @@ export class PharosStore implements PharosStorePort {
         ...(item.claimedBy ? { claimedBy: item.claimedBy } : {}),
         ...(item.claimedAt ? { claimedAt: item.claimedAt } : {}),
         reviewers: [...reviewers],
+        reviewPolicy: gate.policy,
+        ...(gate.confirmations.length > 0 ? { reviewConfirmations: gate.confirmations } : {}),
+        reviewSatisfied: gate.satisfied,
         updatedAt: item.updatedAt,
         openReviewNoteCount,
       });
@@ -2807,6 +2873,8 @@ export class PharosStore implements PharosStorePort {
             assignee = ?,
             reviewer = ?,
             reviewers_json = ?,
+            review_policy = ?,
+            review_confirmations_json = ?,
             priority = ?,
             created_by = ?,
             created_at = ?,
@@ -2821,9 +2889,33 @@ export class PharosStore implements PharosStorePort {
               400,
             );
           }
+          if (item.confirmReview && item.revokeReview) {
+            throw new PharosStoreError(
+              `Cannot both confirmReview and revokeReview for item "${item.id ?? item.title}" in one call`,
+              400,
+            );
+          }
+          if (item.claim && item.confirmReview) {
+            throw new PharosStoreError(
+              `Cannot claim item "${item.id ?? item.title}" and confirm its review in the same call`,
+              400,
+            );
+          }
 
           const itemId = item.id ?? makeId('itm');
           const prevItem = item.id ? (findItem.get(item.id) as RawItemRow | undefined) : undefined;
+          if (item.confirmReview && !prevItem) {
+            throw new PharosStoreError(
+              `Cannot confirm review while creating task "${item.title}"; review and confirm after the task exists.`,
+              400,
+            );
+          }
+          if (item.revokeReview && !prevItem) {
+            throw new PharosStoreError(
+              `Cannot revoke review on unknown task "${item.title}".`,
+              400,
+            );
+          }
           const stageId = item.stageId !== undefined ? item.stageId : (prevItem?.stage_id ?? null);
           const dueDate = item.dueDate !== undefined ? item.dueDate : (prevItem?.due_date ?? null);
           const doneWhen =
@@ -2885,6 +2977,20 @@ export class PharosStore implements PharosStorePort {
               409,
             );
           }
+          if (item.release) {
+            if (!prevItem || !prevItem.claimed_by) {
+              throw new PharosStoreError(
+                `Cannot release item "${itemId}": it is not currently claimed`,
+                409,
+              );
+            }
+            if (prevItem.claimed_by !== item.release.agent) {
+              throw new PharosStoreError(
+                `Cannot release item "${itemId}": held by ${prevItem.claimed_by} since ${prevItem.claimed_at ?? 'unknown time'}`,
+                409,
+              );
+            }
+          }
           const reviewerTouchedOrNew =
             !prevItem ||
             sentReviewers !== undefined ||
@@ -2913,6 +3019,190 @@ export class PharosStore implements PharosStorePort {
                 400,
               );
             }
+          }
+
+          const finalStatus = item.claim ? 'in_progress' : item.status;
+          const prevReviewers = prevItem
+            ? parseReviewers(prevItem.reviewers_json, prevItem.reviewer)
+            : [];
+          const prevReviewPolicy = parseReviewPolicy(prevItem?.review_policy);
+          const prevConfirmations = prevItem
+            ? parseReviewConfirmations(prevItem.review_confirmations_json, prevReviewers)
+            : [];
+          const wasAlreadyDone = prevItem?.status === 'done';
+          const prevReviewerLowerSet = new Set(prevReviewers.map((r) => r.trim().toLowerCase()));
+          const nextReviewerLowerSet = new Set(reviewers.map((r) => r.trim().toLowerCase()));
+          const sameReviewerSet =
+            prevReviewerLowerSet.size === nextReviewerLowerSet.size &&
+            [...prevReviewerLowerSet].every((r) => nextReviewerLowerSet.has(r));
+
+          if (item.confirmReview && !sameReviewerSet) {
+            throw new PharosStoreError(
+              `Cannot modify reviewers and confirm review in the same update for task "${item.title}".`,
+              400,
+            );
+          }
+          if (prevReviewPolicy === 'all' && item.reviewPolicy === 'any') {
+            throw new PharosStoreError(
+              `Cannot relax reviewPolicy from "all" to "any" via agent upsert_progress on task "${item.title}"; only the owner can relax a review policy in the Pharos UI.`,
+              409,
+            );
+          }
+          if (finalStatus === 'done' && !wasAlreadyDone && prevItem && !sameReviewerSet) {
+            throw new PharosStoreError(
+              `Cannot modify reviewers while marking task "${item.title}" done.`,
+              409,
+            );
+          }
+          if (prevReviewPolicy === 'all' && !sameReviewerSet) {
+            const nextReviewerSet = new Set(reviewers.map((r) => r.trim().toLowerCase()));
+            const confirmedSet = new Set(
+              prevConfirmations.map((c) => c.reviewer.trim().toLowerCase()),
+            );
+            const removedPending = prevReviewers.filter((r) => {
+              const lower = r.trim().toLowerCase();
+              return !nextReviewerSet.has(lower) && !confirmedSet.has(lower);
+            });
+            if (removedPending.length > 0) {
+              throw new PharosStoreError(
+                `Cannot remove unconfirmed reviewer(s) (${removedPending.join(', ')}) from an "all"-reviewers task "${item.title}" via agent upsert_progress.`,
+                409,
+              );
+            }
+          }
+
+          const finalReviewPolicy: ReviewPolicy | undefined =
+            reviewers.length > 0
+              ? (item.reviewPolicy ?? prevReviewPolicy)
+              : undefined;
+          // Reopening a completed task clears prior approvals so reworked output receives fresh confirmation
+          const reopenedFromDone = wasAlreadyDone && finalStatus !== 'done';
+          let reviewConfirmations = reopenedFromDone
+            ? []
+            : parseReviewConfirmations(prevItem?.review_confirmations_json, reviewers);
+
+          if (item.confirmReview) {
+            const reviewerInput = item.confirmReview.reviewer.trim();
+            const reviewerLower = reviewerInput.toLowerCase();
+            if (reviewerLower === 'owner') {
+              throw new PharosStoreError(
+                `Owner review confirmation on task "${item.title}" can only be recorded by the owner in the Pharos UI (POST /api/items/:id/review).`,
+                400,
+              );
+            }
+            const canonicalReviewer = reviewers.find(
+              (r) => r.trim().toLowerCase() === reviewerLower,
+            );
+            if (!canonicalReviewer) {
+              throw new PharosStoreError(
+                `Reviewer "${reviewerInput}" is not listed in reviewers for task "${item.title}".`,
+                400,
+              );
+            }
+            if (
+              (finalAssignee && finalAssignee.trim().toLowerCase() === reviewerLower) ||
+              (prevItem?.assignee && prevItem.assignee.trim().toLowerCase() === reviewerLower)
+            ) {
+              throw new PharosStoreError(
+                `Assignee "${finalAssignee ?? prevItem?.assignee}" cannot confirm their own review on task "${item.title}".`,
+                400,
+              );
+            }
+            if (
+              (finalClaimedBy && finalClaimedBy.trim().toLowerCase() === reviewerLower) ||
+              (prevItem?.claimed_by && prevItem.claimed_by.trim().toLowerCase() === reviewerLower)
+            ) {
+              throw new PharosStoreError(
+                `Active claimant "${finalClaimedBy ?? prevItem?.claimed_by}" cannot confirm their own review on task "${item.title}".`,
+                400,
+              );
+            }
+            if (item.release && item.release.agent.trim().toLowerCase() === reviewerLower) {
+              throw new PharosStoreError(
+                `Releasing worker "${item.release.agent}" cannot confirm their own review on task "${item.title}".`,
+                400,
+              );
+            }
+            reviewConfirmations = [
+              ...reviewConfirmations.filter(
+                (c) => c.reviewer.trim().toLowerCase() !== reviewerLower,
+              ),
+              {
+                reviewer: canonicalReviewer,
+                confirmedAt: now,
+                ...(item.confirmReview.note ? { note: item.confirmReview.note } : {}),
+              },
+            ];
+          } else if (item.revokeReview) {
+            const reviewerInput = item.revokeReview.reviewer.trim();
+            const reviewerLower = reviewerInput.toLowerCase();
+            if (reviewerLower === 'owner') {
+              throw new PharosStoreError(
+                `Owner review confirmation on task "${item.title}" can only be withdrawn by the owner in the Pharos UI (POST /api/items/:id/review).`,
+                400,
+              );
+            }
+            if (!reviewers.some((r) => r.trim().toLowerCase() === reviewerLower)) {
+              throw new PharosStoreError(
+                `Reviewer "${reviewerInput}" is not listed in reviewers for task "${item.title}".`,
+                400,
+              );
+            }
+            if (finalStatus === 'done') {
+              throw new PharosStoreError(
+                `Cannot revoke review confirmation on done task "${item.title}"; reopen the task first.`,
+                409,
+              );
+            }
+            const hadConfirmation = reviewConfirmations.some(
+              (c) => c.reviewer.trim().toLowerCase() === reviewerLower,
+            );
+            if (!hadConfirmation) {
+              throw new PharosStoreError(
+                `Reviewer "${reviewerInput}" has no recorded review confirmation to revoke on task "${item.title}".`,
+                409,
+              );
+            }
+            reviewConfirmations = reviewConfirmations.filter(
+              (c) => c.reviewer.trim().toLowerCase() !== reviewerLower,
+            );
+          }
+
+          const reviewGate = evaluateItemReviewGate({
+            reviewers,
+            reviewPolicy: finalReviewPolicy,
+            reviewConfirmations,
+          });
+          // Only grandfather pre-existing unconfirmed legacy done tasks when review requirements are unchanged
+          const prevGateWasLegacyUnconfirmedDone =
+            wasAlreadyDone &&
+            prevReviewers.length > 0 &&
+            prevConfirmations.length === 0 &&
+            prevReviewPolicy === undefined;
+          const isLegacyDoneMetadataEdit =
+            prevGateWasLegacyUnconfirmedDone &&
+            sameReviewerSet &&
+            item.reviewPolicy === undefined &&
+            !item.revokeReview;
+          if (
+            finalStatus === 'done' &&
+            reviewGate.required &&
+            !reviewGate.satisfied &&
+            !isLegacyDoneMetadataEdit
+          ) {
+            const confirmedText =
+              reviewGate.confirmedReviewers.length > 0
+                ? reviewGate.confirmedReviewers.join(', ')
+                : 'none';
+            const pendingText = reviewGate.pendingReviewers.join(', ');
+            const requirement =
+              reviewGate.policy === 'all'
+                ? `requires all listed reviewers to confirm before marking done (confirmed: ${confirmedText}; pending: ${pendingText})`
+                : `requires at least one listed reviewer to confirm before marking done (reviewers: ${pendingText})`;
+            throw new PharosStoreError(
+              `Cannot mark task "${item.title}" done: ${requirement}. Record confirmation via confirmReview (or Confirm review in the Pharos UI for owner).`,
+              409,
+            );
           }
           const outcomesJson =
             item.outcomes !== undefined
@@ -3033,11 +3323,12 @@ export class PharosStore implements PharosStorePort {
               now,
             );
           }
-          const finalStatus = item.claim ? 'in_progress' : item.status;
           setTaskFieldsStmt.run(
             finalAssignee,
             reviewers[0] ?? null,
             reviewers.length > 0 ? JSON.stringify(reviewers) : null,
+            reviewers.length > 0 ? (finalReviewPolicy ?? null) : null,
+            reviewGate.confirmations.length > 0 ? JSON.stringify(reviewGate.confirmations) : null,
             item.priority ?? prevItem?.priority ?? (prevItem ? null : 'normal'),
             prevItem?.created_by ??
               item.createdBy ??
@@ -6023,6 +6314,141 @@ export class PharosStore implements PharosStorePort {
         status: nextStatus,
         released: true,
       };
+    });
+  }
+
+  /** Owner review confirmation, revocation, or reviewPolicy switch (HTTP-only, never MCP). */
+  reviewItem(itemId: string, rawInput: ReviewItemInput): ReviewItemResult {
+    const input = ReviewItemInputSchema.parse(rawInput);
+    const now = nowIso();
+    return this.withTransaction(() => {
+      const row = this.db.prepare('SELECT * FROM items WHERE id = ?').get(itemId) as
+        | unknown
+        | undefined as RawItemRow | undefined;
+      if (!row) throw new PharosStoreError(`Item not found: ${itemId}`, 404);
+
+      const reviewers = parseReviewers(row.reviewers_json, row.reviewer);
+      const prevPolicy = parseReviewPolicy(row.review_policy);
+      let confirmations = parseReviewConfirmations(row.review_confirmations_json, reviewers);
+
+      if (input.reviewPolicy !== undefined && reviewers.length === 0) {
+        throw new PharosStoreError(
+          `Cannot set review policy on task "${row.title}" because it has no listed reviewers.`,
+          400,
+        );
+      }
+
+      if (input.action === 'confirm') {
+        const ownerEntry = reviewers.find((r) => r.trim().toLowerCase() === 'owner');
+        if (!ownerEntry) {
+          throw new PharosStoreError(
+            `Only listed reviewers can confirm review; "owner" is not listed in reviewers for task "${row.title}".`,
+            400,
+          );
+        }
+        if (
+          row.assignee?.trim().toLowerCase() === 'owner' ||
+          row.claimed_by?.trim().toLowerCase() === 'owner'
+        ) {
+          throw new PharosStoreError(
+            `Assignee or active worker cannot confirm their own review on task "${row.title}".`,
+            400,
+          );
+        }
+        confirmations = [
+          ...confirmations.filter((c) => c.reviewer.trim().toLowerCase() !== 'owner'),
+          {
+            reviewer: ownerEntry,
+            confirmedAt: now,
+            ...(input.note ? { note: input.note } : {}),
+          },
+        ];
+      } else if (input.action === 'revoke') {
+        const ownerEntry = reviewers.find((r) => r.trim().toLowerCase() === 'owner');
+        if (!ownerEntry) {
+          throw new PharosStoreError(
+            `Only listed reviewers can withdraw review confirmation; "owner" is not listed in reviewers for task "${row.title}".`,
+            400,
+          );
+        }
+        if (row.status === 'done') {
+          throw new PharosStoreError(
+            `Cannot withdraw review confirmation on done task "${row.title}"; reopen the task first.`,
+            409,
+          );
+        }
+        const hadOwnerConf = confirmations.some((c) => c.reviewer.trim().toLowerCase() === 'owner');
+        if (!hadOwnerConf) {
+          throw new PharosStoreError(
+            `No recorded owner review confirmation to withdraw on task "${row.title}".`,
+            409,
+          );
+        }
+        confirmations = confirmations.filter((c) => c.reviewer.trim().toLowerCase() !== 'owner');
+      }
+
+      const nextPolicy = input.reviewPolicy ?? prevPolicy;
+      const gate = evaluateItemReviewGate({
+        reviewers,
+        reviewPolicy: nextPolicy,
+        reviewConfirmations: confirmations,
+      });
+
+      if (row.status === 'done' && input.reviewPolicy === 'all' && !gate.satisfied) {
+        throw new PharosStoreError(
+          `Cannot require all reviewers on already-done task "${row.title}" while ${gate.pendingReviewers.join(', ')} have not confirmed; reopen it first.`,
+          409,
+        );
+      }
+
+      if (input.markDone && !gate.satisfied) {
+        throw new PharosStoreError(
+          `Cannot mark task "${row.title}" done yet: still waiting on ${gate.pendingReviewers.join(', ')}.`,
+          409,
+        );
+      }
+
+      const nextStatus: Item['status'] =
+        input.markDone && row.status !== 'done' ? 'done' : (row.status as Item['status']);
+      const nextClaimedBy = nextStatus === 'done' ? null : row.claimed_by;
+      const nextClaimedAt = nextStatus === 'done' ? null : row.claimed_at;
+      const nextDoneAt = nextStatus === 'done' ? (row.done_at ?? now) : row.done_at;
+
+      this.db
+        .prepare(
+          `UPDATE items
+           SET review_policy = ?,
+               review_confirmations_json = ?,
+               status = ?,
+               claimed_by = ?,
+               claimed_at = ?,
+               done_at = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          reviewers.length > 0 ? (nextPolicy ?? null) : null,
+          gate.confirmations.length > 0 ? JSON.stringify(gate.confirmations) : null,
+          nextStatus,
+          nextClaimedBy,
+          nextClaimedAt,
+          nextDoneAt,
+          now,
+          row.id,
+        );
+      this.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(now, row.project_id);
+
+      const updatedRow = this.db
+        .prepare('SELECT * FROM items WHERE id = ?')
+        .get(row.id) as unknown as RawItemRow;
+      const commentRows = this.db
+        .prepare('SELECT * FROM item_comments WHERE item_id = ? ORDER BY created_at ASC')
+        .all(row.id) as unknown as RawItemCommentRow[];
+      const mapped = this.mapItem(
+        updatedRow,
+        commentRows.map((c) => this.mapItemComment(c)),
+      );
+      return { item: mapped, projectId: row.project_id, reviewGate: gate };
     });
   }
 

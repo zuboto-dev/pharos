@@ -386,6 +386,7 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
             kind: 'action',
             status: 'done',
             summary: 'Check SQLite columns',
+            confirmReview: { reviewer: 'Claude' },
           },
         ],
       });
@@ -1092,6 +1093,29 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
         .items.find((i) => i.id === 'itm_rel_1')!;
       expect(afterBadRelease.claimedBy).toBe('claude');
       expect(afterBadRelease.status).toBe('in_progress');
+
+      // Reviewer confirms both tasks before holder releases/completes them
+      store.upsertProgress({
+        project: { id: 'prj_rel', name: 'Release Test', summary: 'Claim lifecycle checks' },
+        items: [
+          {
+            id: 'itm_rel_1',
+            title: 'Task One',
+            kind: 'action',
+            status: 'in_progress',
+            summary: 'Updated progress note',
+            confirmReview: { reviewer: 'gemini' },
+          },
+          {
+            id: 'itm_rel_2',
+            title: 'Task Two',
+            kind: 'action',
+            status: 'in_progress',
+            summary: 'Second task',
+            confirmReview: { reviewer: 'gemini' },
+          },
+        ],
+      });
 
       // Holder releases and marks done -> claim cleared, status done
       store.upsertProgress({
@@ -2381,7 +2405,7 @@ describe('Task fields: who, priority and when', () => {
     const first = new PharosStore(home);
     const seed = createDemoSeed();
     first.seedIfEmpty(seed.workspace, seed.starterFiles);
-    const itemId = first.getWorkspace().items[0]!.id;
+    const itemId = first.getWorkspace().items.find((i) => i.status !== 'done')!.id;
     first.close();
     // Make the file look like it did before the list: one reviewer column, no list column
     const raw = new DatabaseSync(join(home, 'pharos.db'));
@@ -2440,6 +2464,7 @@ describe('Task fields: who, priority and when', () => {
       send({ status: 'open', claim: { agent: 'Claude' } });
       expect(task(store, 'itm_new_3').startedAt).toBe(started);
 
+      send({ status: 'in_progress', confirmReview: { reviewer: 'Gemini' } });
       send({ status: 'done', release: { agent: 'Claude' } });
       const done = task(store, 'itm_new_3').doneAt;
       expect(done).toBeTruthy();
@@ -2455,7 +2480,7 @@ describe('Task fields: who, priority and when', () => {
       expect(reopened.startedAt).toBe(started);
 
       // A claim reopens a done task as in progress and clears its done time too
-      send({ status: 'done' });
+      send({ status: 'done', confirmReview: { reviewer: 'Gemini' } });
       expect(task(store, 'itm_new_3').doneAt).toBeTruthy();
       send({ status: 'open', claim: { agent: 'Codex' } });
       expect(task(store, 'itm_new_3').doneAt).toBeUndefined();
@@ -3448,7 +3473,7 @@ describe('Source Map & Topics (itm_arch_sourcemap_api) and 1-level Subprojects (
               stageId: 'stg_ta_1',
               title: 'Draft filing',
               kind: 'action',
-              status: 'done',
+              status: 'in_progress',
               summary: 'Complete',
               doneWhen: 'Draft filing reviewed and approved',
               reviewers: ['Claude'],
@@ -3466,6 +3491,24 @@ describe('Source Map & Topics (itm_arch_sourcemap_api) and 1-level Subprojects (
         },
       });
       expect(child1Res.isError).toBeFalsy();
+      const child1ConfirmRes = await client.callTool({
+        name: 'upsert_progress',
+        arguments: {
+          project: { id: 'prj_track_a' },
+          items: [
+            {
+              id: 'itm_ta_1',
+              stageId: 'stg_ta_1',
+              title: 'Draft filing',
+              kind: 'action',
+              status: 'done',
+              summary: 'Complete',
+              confirmReview: { reviewer: 'Claude' },
+            },
+          ],
+        },
+      });
+      expect(child1ConfirmRes.isError).toBeFalsy();
 
       const child2Res = await client.callTool({
         name: 'upsert_progress',

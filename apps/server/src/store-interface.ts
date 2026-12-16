@@ -35,6 +35,10 @@ import type {
   ReorderSidebarInput,
   ReportRequest,
   ResolveCommentInput,
+  ReviewConfirmation,
+  ReviewGateStatus,
+  ReviewItemInput,
+  ReviewPolicy,
   UpdateCommentInput,
   SearchWorkspaceInput,
   SearchWorkspaceResponse,
@@ -238,8 +242,17 @@ export interface ReviewTaskRow {
   claimedBy?: string;
   claimedAt?: string;
   reviewers: string[];
+  reviewPolicy?: ReviewPolicy;
+  reviewConfirmations?: ReviewConfirmation[];
+  reviewSatisfied?: boolean;
   updatedAt: string;
   openReviewNoteCount: number;
+}
+
+export interface ReviewItemResult {
+  item: Item;
+  projectId: string;
+  reviewGate: ReviewGateStatus;
 }
 
 export interface InboxNoteRow {
@@ -618,6 +631,8 @@ export interface PharosStorePort {
     itemId: string,
     opts?: ForceReleaseClaimOptions,
   ): MaybePromise<ForceReleaseClaimResult>;
+  /** Optional owner task review confirmation / policy toggle (`POST /api/items/:id/review`; HTTP-only, never MCP). */
+  reviewItem?(itemId: string, rawInput: ReviewItemInput): MaybePromise<ReviewItemResult>;
   /** Optional owner file cleanup (`DELETE /api/files/:id?confirm=1`; HTTP-only, never MCP). */
   deleteFile?(fileId: string): MaybePromise<DeleteFileResult>;
   setArchived(

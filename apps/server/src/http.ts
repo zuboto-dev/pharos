@@ -31,6 +31,7 @@ import {
   areCommitShasEquivalent,
   PatchProjectDeploymentsInputSchema,
   ProbeProjectDeploymentsInputSchema,
+  ReviewItemInputSchema,
   withPharosFrameStyle,
   type CalendarEventKind,
   type DeploymentStageKey,
@@ -2935,6 +2936,33 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           entityId: result.id,
         });
       }
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // ── Owner task review confirmation & policy toggle (HTTP only, never MCP) ─
+    const reviewItemMatch = pathname.match(/^\/api\/items\/([^/]+)\/review$/);
+    if (reviewItemMatch && method === 'POST') {
+      if (!store.reviewItem) {
+        sendJson(res, 501, {
+          error: 'Task review confirmation is not supported by this storage adapter',
+        });
+        return;
+      }
+      assertEmptyOrJsonContentType(req);
+      let id: string;
+      try {
+        id = decodeURIComponent(reviewItemMatch[1]!);
+      } catch {
+        throw new PharosStoreError('Invalid percent-encoding in item ID', 400);
+      }
+      const body = await readJsonBody(req);
+      const parsed = ReviewItemInputSchema.parse(body);
+      const result = await store.reviewItem(id, parsed);
+      sseHub.broadcast('item_reviewed', {
+        projectId: result.projectId,
+        entityId: result.item.id,
+      });
       sendJson(res, 200, result);
       return;
     }

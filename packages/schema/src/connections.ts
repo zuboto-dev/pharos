@@ -1,3 +1,4 @@
+import { extractDeclarativeChartFileIds } from './charts/html.js';
 import type { AttachedFile, Decision, Item, PharosDocument, Stage } from './entities.js';
 import { extractDeclarativeMotionFileIds } from './motion/html.js';
 
@@ -644,6 +645,7 @@ export function extractReportReferences(html: string): ExtractedReportReferences
   }
 
   for (const fid of motionFileIds) addFile(fid);
+  for (const fid of extractDeclarativeChartFileIds(liveHtml)) addFile(fid);
 
   return { fileIds, itemIds };
 }

@@ -54,7 +54,11 @@ export class SseHub {
   }
 
   broadcast(reason: string, meta?: { projectId?: string; entityId?: string }): void {
-    this.lastDataVersion = this.store.getDataVersion();
+    // Non-SQLite sidecar events (e.g. agent_connected, mention_groups_updated) must not advance
+    // the SQLite PRAGMA data_version baseline or they could mask concurrent external DB commits.
+    if (reason !== 'agent_connected' && reason !== 'mention_groups_updated') {
+      this.lastDataVersion = this.store.getDataVersion();
+    }
     const payload: WorkspaceEventPayload = {
       seq: ++this.seq,
       reason,

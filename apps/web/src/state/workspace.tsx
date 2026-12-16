@@ -51,9 +51,15 @@ export const STREAM_RETRY_MS = 3000;
  * itself, but gives up for good when a retry gets an error page (a proxy answering 502 while
  * the server restarts); then this opens a new stream after STREAM_RETRY_MS. Returns a stop.
  */
+export interface LiveStreamUpdateDetail {
+  reason?: string;
+  projectId?: string;
+  entityId?: string;
+}
+
 export function openLiveStream(handlers: {
   onConnected: () => void;
-  onUpdate: () => void;
+  onUpdate: (detail?: LiveStreamUpdateDetail) => void;
   onDrop: () => void;
   url?: string;
   retryMs?: number;
@@ -67,7 +73,25 @@ export function openLiveStream(handlers: {
     const stream = new EventSource(url);
     es = stream;
     stream.addEventListener('connected', handlers.onConnected);
-    stream.addEventListener('workspace_updated', handlers.onUpdate);
+    stream.addEventListener('workspace_updated', (ev) => {
+      let detail: LiveStreamUpdateDetail | undefined;
+      const raw = (ev as MessageEvent | undefined)?.data;
+      if (typeof raw === 'string' && raw.trim()) {
+        try {
+          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          if (parsed && typeof parsed === 'object') {
+            detail = {
+              ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
+              ...(typeof parsed.projectId === 'string' ? { projectId: parsed.projectId } : {}),
+              ...(typeof parsed.entityId === 'string' ? { entityId: parsed.entityId } : {}),
+            };
+          }
+        } catch {
+          // Ignore malformed/empty event data and fall back to full refresh
+        }
+      }
+      handlers.onUpdate(detail);
+    });
     stream.onerror = () => {
       if (stopped || es !== stream) return;
       handlers.onDrop();
@@ -840,24 +864,47 @@ export function WorkspaceProvider({
     let closeStream: () => void = () => undefined;
     let active = true;
 
-    // Fire optional agent discovery in parallel without ever blocking workspace render or SSE
-    void fetch('/api/agent-connection', {
-      cache: 'no-store',
-      signal: controller.signal,
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((json: unknown) => {
-        if (!active || demoSandboxRef.current || !json || typeof json !== 'object') return;
-        const { lastConnectedAt: at, client } = json as {
-          lastConnectedAt?: unknown;
-          client?: unknown;
-        };
-        if (typeof at === 'string') {
-          setAgentClient(typeof client === 'string' ? client : null);
-          setAgentConnectedAt(at);
-        }
+    const refreshAgentConnection = (signal?: AbortSignal) => {
+      void fetch('/api/agent-connection', {
+        cache: 'no-store',
+        ...(signal ? { signal } : {}),
       })
-      .catch(() => undefined);
+        .then((res) => (res.ok ? res.json() : null))
+        .then((json: unknown) => {
+          if (!active || demoSandboxRef.current || !json || typeof json !== 'object') return;
+          const { lastConnectedAt: at, client } = json as {
+            lastConnectedAt?: unknown;
+            client?: unknown;
+          };
+          if (typeof at === 'string') {
+            setAgentClient(typeof client === 'string' ? client : null);
+            setAgentConnectedAt(at);
+          }
+        })
+        .catch(() => undefined);
+    };
+
+    // Single-flight + trailing coalescer so rapid SSE update bursts never storm `/api/workspace`.
+    let workspaceRefreshInFlight = false;
+    let workspaceRefreshTrailing = false;
+    const scheduleWorkspaceRefresh = () => {
+      if (!active) return;
+      if (workspaceRefreshInFlight) {
+        workspaceRefreshTrailing = true;
+        return;
+      }
+      workspaceRefreshInFlight = true;
+      void refreshFromServer().finally(() => {
+        workspaceRefreshInFlight = false;
+        if (workspaceRefreshTrailing && active) {
+          workspaceRefreshTrailing = false;
+          scheduleWorkspaceRefresh();
+        }
+      });
+    };
+
+    // Fire optional agent discovery in parallel without ever blocking workspace render or SSE
+    refreshAgentConnection(controller.signal);
 
     void fetch('/api/local-agents', {
       cache: 'no-store',
@@ -887,14 +934,24 @@ export function WorkspaceProvider({
           setSseConnected(true);
           // Changes made while the stream was down sent no event: read them now.
           if (dropped) {
-            void refreshFromServer();
+            scheduleWorkspaceRefresh();
             void refreshMentionGroups();
           }
           dropped = false;
         },
-        onUpdate: () => {
-          if (active) {
-            void refreshFromServer();
+        onUpdate: (detail) => {
+          if (!active) return;
+          const reason = detail?.reason;
+          if (reason === 'agent_connected') {
+            refreshAgentConnection();
+            return;
+          }
+          if (reason === 'mention_groups_updated') {
+            void refreshMentionGroups();
+            return;
+          }
+          scheduleWorkspaceRefresh();
+          if (reason === 'external_db_commit') {
             void refreshMentionGroups();
           }
         },

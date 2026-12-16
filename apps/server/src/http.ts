@@ -27,13 +27,12 @@ import {
   hashReportHtml,
   isValidIanaTimeZone,
   MCP_TOOL_NAMES,
-  normalizeVisualReportHtml,
   areCommitShasEquivalent,
   PatchProjectDeploymentsInputSchema,
+  prepareReportForDisplay,
   ProbeProjectDeploymentsInputSchema,
   ReviewItemInputSchema,
   UpdateMentionGroupsInputSchema,
-  withPharosFrameStyle,
   type CalendarEventKind,
   type DeploymentStageKey,
   type PharosDocument,
@@ -214,6 +213,79 @@ const STATIC_MIME: Record<string, string> = {
 const COMPRESSIBLE_STATIC_EXTS = new Set(['.html', '.js', '.css', '.svg', '.json']);
 const MIN_GZIP_BYTES = 1024;
 const gzipAsync = promisify(gzip);
+
+/** Vite-hashed immutable assets under `/assets/<name>-<hash>.<ext>`. */
+const HASHED_STATIC_ASSET_RE = /^assets\/.+-[A-Za-z0-9_-]{6,}\.[a-z0-9]+$/i;
+const MAX_STATIC_CACHE_ENTRIES = 32;
+const MAX_STATIC_CACHE_BYTES = 24 * 1024 * 1024;
+const MAX_SINGLE_CACHED_ASSET_BYTES = 8 * 1024 * 1024;
+
+interface StaticAssetCacheEntry {
+  mtimeMs: number;
+  size: number;
+  etag: string;
+  raw: Buffer;
+  gzip?: Buffer;
+}
+
+const staticAssetCache = new Map<string, StaticAssetCacheEntry>();
+let staticAssetCacheBytes = 0;
+
+function entryByteSize(entry: StaticAssetCacheEntry): number {
+  return entry.raw.byteLength + (entry.gzip?.byteLength ?? 0);
+}
+
+function evictStaticCacheEntry(key: string): void {
+  const existing = staticAssetCache.get(key);
+  if (!existing) return;
+  staticAssetCache.delete(key);
+  staticAssetCacheBytes = Math.max(0, staticAssetCacheBytes - entryByteSize(existing));
+}
+
+function setStaticCacheEntry(key: string, entry: StaticAssetCacheEntry): void {
+  evictStaticCacheEntry(key);
+  const incomingBytes = entryByteSize(entry);
+  if (incomingBytes > MAX_STATIC_CACHE_BYTES) return;
+  while (
+    staticAssetCache.size >= MAX_STATIC_CACHE_ENTRIES ||
+    staticAssetCacheBytes + incomingBytes > MAX_STATIC_CACHE_BYTES
+  ) {
+    const oldestKey = staticAssetCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    evictStaticCacheEntry(oldestKey);
+  }
+  staticAssetCache.set(key, entry);
+  staticAssetCacheBytes += incomingBytes;
+}
+
+function getOrLoadCachedStaticAsset(
+  candidate: string,
+  stat: { mtimeMs: number; size: number },
+): StaticAssetCacheEntry | null {
+  if (stat.size > MAX_SINGLE_CACHED_ASSET_BYTES) return null;
+  const hit = staticAssetCache.get(candidate);
+  if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) {
+    // Refresh LRU order
+    staticAssetCache.delete(candidate);
+    staticAssetCache.set(candidate, hit);
+    return hit;
+  }
+  const raw = readFileSync(candidate);
+  const etag = `"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`;
+  const entry: StaticAssetCacheEntry = { mtimeMs: stat.mtimeMs, size: stat.size, etag, raw };
+  setStaticCacheEntry(candidate, entry);
+  return entry;
+}
+
+function ifNoneMatchSatisfied(req: IncomingMessage, etag: string): boolean {
+  const raw = req.headers['if-none-match'];
+  const header = Array.isArray(raw) ? raw.join(',') : raw;
+  if (!header) return false;
+  return header
+    .split(',')
+    .map((part) => part.trim())
+    .some((token) => token === '*' || token === etag || token === `W/${etag}`);
+}
 
 /** RFC 9110 §12.5.3 negotiation for gzip (explicit gzip/x-gzip takes precedence over `*`). */
 function acceptsGzip(req: IncomingMessage | undefined): boolean {
@@ -513,23 +585,80 @@ async function tryServeStatic(
   const candidate = resolve(root, relReq);
   const rel = relative(root, candidate);
 
-  if (!rel.startsWith('..') && existsSync(candidate) && statSync(candidate).isFile()) {
+  if (!rel.startsWith('..') && existsSync(candidate)) {
+    const stat = statSync(candidate);
+    if (!stat.isFile()) return false;
     if (rel === 'index.html') {
       await serveHtmlIndex(candidate, meta, req, res);
       return true;
     }
     const ext = extname(candidate).toLowerCase();
+    const relPosix = rel.replaceAll('\\', '/');
+    const isHashedAsset = HASHED_STATIC_ASSET_RE.test(relPosix);
     const headers: Record<string, string> = {
       'Content-Type': STATIC_MIME[ext] ?? 'application/octet-stream',
       'X-Content-Type-Options': 'nosniff',
     };
-    if (rel === 'favicon.svg') {
+    if (isHashedAsset) {
+      headers['Cache-Control'] = 'public, max-age=31536000, immutable';
+    } else if (relPosix === 'favicon.svg') {
       headers['Cache-Control'] = 'no-cache';
     }
-    const content = readFileSync(candidate);
     if (COMPRESSIBLE_STATIC_EXTS.has(ext)) {
+      const cached = getOrLoadCachedStaticAsset(candidate, stat);
+      if (cached) {
+        headers.ETag = cached.etag;
+        if (ifNoneMatchSatisfied(req, cached.etag)) {
+          res.writeHead(304, {
+            ...headers,
+            ...(cached.raw.byteLength >= MIN_GZIP_BYTES ? { Vary: 'Accept-Encoding' } : {}),
+          });
+          res.end();
+          return true;
+        }
+        const isHead = req.method === 'HEAD';
+        if (cached.raw.byteLength >= MIN_GZIP_BYTES) {
+          headers.Vary = 'Accept-Encoding';
+          if (acceptsGzip(req)) {
+            if (!cached.gzip) {
+              const gz = await gzipAsync(cached.raw, { level: 6 });
+              if (res.writableEnded || res.destroyed) return true;
+              if (staticAssetCache.get(candidate) === cached && !cached.gzip) {
+                cached.gzip = gz;
+                staticAssetCacheBytes += gz.byteLength;
+                // Keep total cache strictly within MAX_STATIC_CACHE_BYTES (evicting other entries first,
+                // then this entry if its combined raw+gzip alone exceeds the cap).
+                for (const key of [...staticAssetCache.keys()]) {
+                  if (staticAssetCacheBytes <= MAX_STATIC_CACHE_BYTES) break;
+                  if (key === candidate) continue;
+                  evictStaticCacheEntry(key);
+                }
+                if (staticAssetCacheBytes > MAX_STATIC_CACHE_BYTES) {
+                  evictStaticCacheEntry(candidate);
+                }
+              }
+              headers['Content-Encoding'] = 'gzip';
+              headers['Content-Length'] = String(gz.byteLength);
+              res.writeHead(200, headers);
+              res.end(isHead ? undefined : gz);
+              return true;
+            }
+            headers['Content-Encoding'] = 'gzip';
+            headers['Content-Length'] = String(cached.gzip.byteLength);
+            res.writeHead(200, headers);
+            res.end(isHead ? undefined : cached.gzip);
+            return true;
+          }
+        }
+        headers['Content-Length'] = String(cached.raw.byteLength);
+        res.writeHead(200, headers);
+        res.end(isHead ? undefined : cached.raw);
+        return true;
+      }
+      const content = readFileSync(candidate);
       await sendBodyMaybeGzip(req, res, 200, headers, content);
     } else {
+      const content = readFileSync(candidate);
       const isHead = req.method === 'HEAD';
       const total = content.byteLength;
       headers['Accept-Ranges'] = 'bytes';
@@ -1682,6 +1811,34 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       return;
     }
 
+    // Shared framed HTML responder for both live `/reports/:docId` and historical `/reports/:docId/revisions/:revNum`
+    const sendFramedReportHtml = async (
+      docId: string,
+      docProjectId: string | undefined,
+      title: string,
+      html: string,
+    ): Promise<void> => {
+      const mediaOrigin = resolveReportMediaOrigin(req);
+      const reportCspHeader = buildReportCspHeader(options.reportFrameAncestors, mediaOrigin);
+      const displayHtml = prepareReportForDisplay(html, title, {
+        ...(mediaOrigin ? { mediaOrigin } : {}),
+      });
+      const framedHtml = await signReportMediaForDoc(displayHtml, docId, docProjectId);
+      await sendBodyMaybeGzip(
+        req,
+        res,
+        200,
+        {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': reportCspHeader,
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'Cache-Control': 'no-store',
+        },
+        framedHtml,
+      );
+    };
+
     // ── Sandboxed CSP Visual Report Revision Route (/reports/:docId/revisions/:revNum) ──
     const reportRevisionMatch = pathname.match(/^\/reports\/([^/]+)\/revisions\/([^/]+)$/);
     if (reportRevisionMatch && method === 'GET') {
@@ -1706,29 +1863,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         throw new PharosStoreError('Revision number must be a positive integer', 400);
       }
       const { title, html, projectId } = await store.getDocumentRevisionHtml(docId, revNum);
-      const mediaOrigin = resolveReportMediaOrigin(req);
-      const reportCspHeader = buildReportCspHeader(options.reportFrameAncestors, mediaOrigin);
-      const normalizedHtml = normalizeVisualReportHtml(html, title, {
-        ...(mediaOrigin ? { mediaOrigin } : {}),
-      });
-      const framedHtml = await signReportMediaForDoc(
-        withPharosFrameStyle(normalizedHtml),
-        docId,
-        projectId,
-      );
-      await sendBodyMaybeGzip(
-        req,
-        res,
-        200,
-        {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Content-Security-Policy': reportCspHeader,
-          'X-Content-Type-Options': 'nosniff',
-          'Referrer-Policy': 'no-referrer',
-          'Cache-Control': 'no-store',
-        },
-        framedHtml,
-      );
+      await sendFramedReportHtml(docId, projectId, title, html);
       return;
     }
 
@@ -1772,29 +1907,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         html = latest.html;
         docProjectId = latest.projectId;
       }
-      const mediaOrigin = resolveReportMediaOrigin(req);
-      const reportCspHeader = buildReportCspHeader(options.reportFrameAncestors, mediaOrigin);
-      const normalizedHtml = normalizeVisualReportHtml(html, title, {
-        ...(mediaOrigin ? { mediaOrigin } : {}),
-      });
-      const framedHtml = await signReportMediaForDoc(
-        withPharosFrameStyle(normalizedHtml),
-        docId,
-        docProjectId,
-      );
-      await sendBodyMaybeGzip(
-        req,
-        res,
-        200,
-        {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Content-Security-Policy': reportCspHeader,
-          'X-Content-Type-Options': 'nosniff',
-          'Referrer-Policy': 'no-referrer',
-          'Cache-Control': 'no-store',
-        },
-        framedHtml,
-      );
+      await sendFramedReportHtml(docId, docProjectId, title, html);
       return;
     }
 

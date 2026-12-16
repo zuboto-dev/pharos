@@ -5,6 +5,8 @@ import {
   PHAROS_CHART_STYLE,
   PHAROS_CHART_STYLE_MARKER,
   compileReportCharts,
+  extractChartTableData,
+  extractReportReferences,
   isValidIsoDate,
   layoutChart,
   lintVisualReportHtml,
@@ -1304,5 +1306,52 @@ describe('Report Chart Kit (6 declarative chart types)', () => {
     if (!badColSankey.ok) {
       expect(badColSankey.errors.some((e) => /specifies column 1.*require at least column 2/.test(e))).toBe(true);
     }
+  });
+
+  it('extracts canonical table data and auto-links chart source fileIds while ignoring inert code blocks', () => {
+    const wf = parseChartSpec('waterfall', {
+      title: 'Net Revenue Bridge',
+      start: { label: 'Q1 Base', value: 100 },
+      steps: [
+        { label: 'New Sales', value: 40, note: 'Enterprise ramp' },
+        { label: 'Churn', value: -15 },
+      ],
+      prefix: '$',
+      suffix: 'K',
+      sources: [
+        { fileId: 'file_q1_ledger', label: 'Q1 Revenue Ledger CSV' },
+        { label: 'Internal CRM export' },
+      ],
+    });
+    expect(wf.ok).toBe(true);
+    if (wf.ok) {
+      const table = extractChartTableData(wf.value);
+      expect(table.columns.map((c) => c.label)).toEqual(['Step', 'Kind', 'Change', 'Total', 'Note']);
+      expect(table.rows[0]).toEqual(['Q1 Base', 'Start', '—', '$100K', '']);
+      expect(table.rows[1]).toEqual(['New Sales', 'Delta', '+$40K', '$140K', 'Enterprise ramp']);
+      expect(table.rows[2]).toEqual(['Churn', 'Delta', '−$15K', '$125K', '']);
+      expect(table.rows[3]).toEqual(['Total', 'Total', '—', '$125K', '']);
+      expect(table.sources).toEqual([
+        { fileId: 'file_q1_ledger', label: 'Q1 Revenue Ledger CSV' },
+        { label: 'Internal CRM export' },
+      ]);
+    }
+
+    const html = `<main class="page pharos-editorial">
+      <h1>Bridge</h1>
+      <figure data-pharos-chart="dumbbell">
+        <script type="application/json">{
+          "firstLabel": "v0.3",
+          "secondLabel": "v0.4",
+          "suffix": "ms",
+          "items": [{ "label": "Boot", "first": 420, "second": 180 }],
+          "sources": [{ "fileId": "file_live_bench", "label": "Benchmarks" }]
+        }</script>
+      </figure>
+      <pre><figure data-pharos-chart="dumbbell">{"items":[{"label":"Doc","first":1,"second":2}],"sources":[{"fileId":"file_inert_doc","label":"Example"}]}</figure></pre>
+    </main>`;
+    const refs = extractReportReferences(html);
+    expect(refs.fileIds).toContain('file_live_bench');
+    expect(refs.fileIds).not.toContain('file_inert_doc');
   });
 });

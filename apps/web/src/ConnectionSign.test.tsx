@@ -111,9 +111,13 @@ describe('connection sign', () => {
     }
     vi.stubGlobal('EventSource', FakeStream);
     const calls: string[] = [];
+    const seenReasons: Array<string | undefined> = [];
     const stop = openLiveStream({
       onConnected: () => calls.push('connected'),
-      onUpdate: () => calls.push('update'),
+      onUpdate: (detail) => {
+        calls.push('update');
+        seenReasons.push(detail?.reason);
+      },
       onDrop: () => calls.push('drop'),
     });
     expect(made).toHaveLength(1);
@@ -133,7 +137,11 @@ describe('connection sign', () => {
     expect(made).toHaveLength(2);
     made[1]!.listeners.get('connected')!();
     made[1]!.listeners.get('workspace_updated')!();
-    expect(calls).toEqual(['connected', 'drop', 'drop', 'connected', 'update']);
+    (made[1]!.listeners.get('workspace_updated')! as unknown as (ev: { data: string }) => void)({
+      data: JSON.stringify({ seq: 2, reason: 'agent_connected' }),
+    });
+    expect(calls).toEqual(['connected', 'drop', 'drop', 'connected', 'update', 'update']);
+    expect(seenReasons).toEqual([undefined, 'agent_connected']);
 
     stop();
     expect(made[1]!.closed).toBe(true);

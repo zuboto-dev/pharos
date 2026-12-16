@@ -61,6 +61,8 @@ export const CHART_LIMITS = {
   unitChars: 24,
   /** Max wait/handoff label characters. */
   waitChars: 32,
+  /** Max source citations attached to a single chart. */
+  maxSources: 12,
   /** Max declarative charts in one HTML report. */
   maxChartsPerReport: 50,
 } as const;
@@ -84,6 +86,21 @@ const ChartUnitSchema = z.string().trim().min(1).max(CHART_LIMITS.unitChars);
 const ChartWaitSchema = z.string().trim().min(1).max(CHART_LIMITS.waitChars);
 const ChartDateSchema = z.string().trim().min(1).max(20);
 const ChartToneSchema = z.enum(CHART_TONES);
+
+export const ChartSourceRefSchema = z.strictObject({
+  /** Optional Pharos attached file ID (auto-linked into report sources and clickable in the Sources panel). */
+  fileId: z.string().trim().min(1).max(120).optional(),
+  label: ChartLabelSchema,
+  note: ChartNoteSchema.optional(),
+});
+export type ChartSourceRef = z.infer<typeof ChartSourceRefSchema>;
+
+const ChartSourcesSchema = z
+  .array(ChartSourceRefSchema)
+  .max(
+    CHART_LIMITS.maxSources,
+    `a chart supports at most ${CHART_LIMITS.maxSources} source citations`,
+  );
 const FiniteNumberSchema = z
   .number()
   .finite()
@@ -139,6 +156,7 @@ export const WaterfallChartSpecSchema = z.strictObject({
   unit: ChartUnitSchema.optional(),
   prefix: ChartUnitSchema.optional(),
   suffix: ChartUnitSchema.optional(),
+  sources: ChartSourcesSchema.optional(),
 });
 
 export type WaterfallChartSpec = z.infer<typeof WaterfallChartSpecSchema>;
@@ -184,6 +202,7 @@ export const SankeyChartSpecSchema = z.strictObject({
   unit: ChartUnitSchema.optional(),
   prefix: ChartUnitSchema.optional(),
   suffix: ChartUnitSchema.optional(),
+  sources: ChartSourcesSchema.optional(),
 });
 
 export type SankeyChartSpec = z.infer<typeof SankeyChartSpecSchema>;
@@ -227,6 +246,7 @@ export const QuadrantChartSpecSchema = z.strictObject({
       CHART_LIMITS.quadrantItems,
       `a quadrant chart has at most ${CHART_LIMITS.quadrantItems} items; keep the ones that matter`,
     ),
+  sources: ChartSourcesSchema.optional(),
 });
 
 export type QuadrantChartSpec = z.infer<typeof QuadrantChartSpecSchema>;
@@ -275,6 +295,7 @@ export const SwimlaneChartSpecSchema = z.strictObject({
     )
     .max(CHART_LIMITS.swimArrows)
     .optional(),
+  sources: ChartSourcesSchema.optional(),
 });
 
 export type SwimlaneChartSpec = z.infer<typeof SwimlaneChartSpecSchema>;
@@ -313,6 +334,7 @@ export const PlanBarsChartSpecSchema = z.strictObject({
       CHART_LIMITS.planItems,
       `a plan-bars chart has at most ${CHART_LIMITS.planItems} items; split the schedule or show stages`,
     ),
+  sources: ChartSourcesSchema.optional(),
 });
 
 export type PlanBarsChartSpec = z.infer<typeof PlanBarsChartSpecSchema>;
@@ -343,6 +365,7 @@ export const DumbbellChartSpecSchema = z.strictObject({
       CHART_LIMITS.dumbbellItems,
       `a dumbbell chart has at most ${CHART_LIMITS.dumbbellItems} rows; show the top shifts`,
     ),
+  sources: ChartSourcesSchema.optional(),
 });
 
 export type DumbbellChartSpec = z.infer<typeof DumbbellChartSpecSchema>;

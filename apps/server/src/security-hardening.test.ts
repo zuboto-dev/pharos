@@ -1283,4 +1283,96 @@ describe('Post-v0.4 Option A Wave 1 — Frame CSP, decision preservation, live r
       store.close();
     }
   });
+
+  it('Wave 2 — stores bridge-free HTML in SQLite/revisions while serving framed reports and caching immutable static assets', async () => {
+    const home = makeTempDir('pharos-wave2-');
+    const staticDir = makeTempDir('pharos-static-');
+    const assetsDir = join(staticDir, 'assets');
+    mkdirSync(assetsDir, { recursive: true });
+    writeFileSync(
+      join(staticDir, 'index.html'),
+      '<!doctype html><html><head><title>Pharos</title></head><body><div id="root"></div></body></html>',
+    );
+    const jsPayload = `console.log(${JSON.stringify('pharos-bundle-'.repeat(200))});`;
+    writeFileSync(join(assetsDir, 'index-AbCd1234.js'), jsPayload);
+
+    const store = new PharosStore(home);
+    try {
+      const { project } = store.upsertProgress({
+        project: { id: 'prj_w2', name: 'Wave 2', summary: 'Report pipeline & asset cache' },
+      });
+      const authored =
+        '<main class="page pharos-editorial"><h1>Lean Storage</h1><div class="kpis"><div class="kpi"><b>165 KB</b></div></div><p>Bridge stays out of SQLite.</p></main>';
+      const pub = store.publishDocument({
+        id: 'doc_w2_lean',
+        projectId: project.id,
+        topic: 'Architecture',
+        title: 'Lean Storage',
+        summary: 'Bridge stays out of SQLite.',
+        takeaway: 'Removing persisted bridge saves 165 KB per stored document revision.',
+        html: authored,
+      });
+
+      // Raw DB row & revision snapshot must NOT contain the ~165 KB bridge script
+      expect(pub.document.html).not.toContain('data-pharos-bridge="1"');
+      expect(pub.document.html).not.toContain('data-pharos-frame="1"');
+      const rawDb = new DatabaseSync(store.paths.dbPath, { readOnly: true });
+      try {
+        const docRow = rawDb
+          .prepare('SELECT html FROM documents WHERE id = ?')
+          .get('doc_w2_lean') as { html: string };
+        const revRow = rawDb
+          .prepare('SELECT html FROM document_revisions WHERE document_id = ? AND revision_number = 1')
+          .get('doc_w2_lean') as { html: string };
+        expect(docRow.html).not.toContain('data-pharos-bridge="1"');
+        expect(revRow.html).not.toContain('data-pharos-bridge="1"');
+      } finally {
+        rawDb.close();
+      }
+
+      // Republishing identical authored content stays on revision 1
+      const repub = store.publishDocument({
+        id: 'doc_w2_lean',
+        projectId: project.id,
+        topic: 'Architecture',
+        title: 'Lean Storage',
+        summary: 'Bridge stays out of SQLite.',
+        takeaway: 'Removing persisted bridge saves 165 KB per stored document revision.',
+        html: authored,
+      });
+      expect(repub.document.revisionNumber).toBe(1);
+
+      const srv = createPharosHttpServer({ store, staticDir });
+      const bound = await srv.listen(0, '127.0.0.1');
+      cleanups.push(() => srv.close());
+
+      // Served live and revision routes still inject bridge + frame style + CSP
+      const liveRes = await fetch(`${bound.url}/reports/doc_w2_lean`);
+      expect(liveRes.status).toBe(200);
+      const liveHtml = await liveRes.text();
+      expect(liveHtml).toContain('data-pharos-bridge="1"');
+      expect(liveHtml).toContain('data-pharos-frame="1"');
+
+      const revRes = await fetch(`${bound.url}/reports/doc_w2_lean/revisions/1`);
+      expect(revRes.status).toBe(200);
+      expect(await revRes.text()).toContain('data-pharos-bridge="1"');
+
+      // Vite-hashed asset receives immutable Cache-Control, ETag, gzip, and 304 Not Modified
+      const assetRes = await fetch(`${bound.url}/assets/index-AbCd1234.js`, {
+        headers: { 'Accept-Encoding': 'gzip' },
+      });
+      expect(assetRes.status).toBe(200);
+      expect(assetRes.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+      const etag = assetRes.headers.get('etag');
+      expect(etag).toBeTruthy();
+      expect(await assetRes.text()).toBe(jsPayload);
+
+      const notModRes = await fetch(`${bound.url}/assets/index-AbCd1234.js`, {
+        headers: { 'If-None-Match': etag! },
+      });
+      expect(notModRes.status).toBe(304);
+    } finally {
+      store.close();
+    }
+  });
 });

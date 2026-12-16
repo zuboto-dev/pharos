@@ -91,6 +91,45 @@ export function hasDeclarativeCharts(html: string): boolean {
   return scanDeclarativeFigureBlocks(html, CHART_ATTR, CHART_COMPILED_ATTR).length > 0;
 }
 
+/**
+ * Strips inert `<pre>`, `<code>`, `<textarea>`, and HTML comments before scanning chart blocks
+ * directly so standalone callers of `extractDeclarativeChartFileIds` match `extractReportReferences`.
+ */
+function stripInertChartContainers(html: string): string {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(pre|code|textarea)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+}
+
+/**
+ * Extracts deduplicated Pharos `fileId` references declared in `sources` across all valid
+ * `<figure data-pharos-chart="...">` blocks so chart evidence auto-links into `sourceFileIds`.
+ */
+export function extractDeclarativeChartFileIds(html: string): string[] {
+  const blocks = scanDeclarativeFigureBlocks(
+    stripInertChartContainers(html),
+    CHART_ATTR,
+    CHART_COMPILED_ATTR,
+  );
+  if (blocks.length === 0) return [];
+  const fileIds: string[] = [];
+  const seen = new Set<string>();
+  let ordinal = 0;
+  for (const block of blocks) {
+    ordinal += 1;
+    if (block.compiled || block.end === -1) continue;
+    const parsed = parseBlock(block, ordinal);
+    if (!parsed.ok) continue;
+    for (const src of parsed.typed.spec.sources ?? []) {
+      const fid = src.fileId?.trim();
+      if (!fid || seen.has(fid)) continue;
+      seen.add(fid);
+      fileIds.push(fid);
+    }
+  }
+  return fileIds;
+}
+
 const MAX_REPORT_CHART_ERRORS = 25;
 
 /**

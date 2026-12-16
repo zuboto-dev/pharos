@@ -6,6 +6,10 @@ import {
   REPORT_CSP_META,
   buildReportCspHeader,
   normalizeVisualReportHtml,
+  prepareReportForDisplay,
+  prepareStoredReportHtml,
+  stripPharosInjectedRuntime,
+  validateAndLintReport,
   validateVisualReportHtml,
   withPharosFrameStyle,
 } from './html-safety.js';
@@ -182,5 +186,29 @@ describe('Report CSP sandbox header (H4) and unbypassable offline CSP meta (M2)'
     const proseDoc =
       '<main><h1>Office location</h1><p>This location sits near downtown; avoid <code>window.location</code>.</p><script>// window.location in comment\nconst msg = "window.location.href = \'https://evil.example\'";\nlet location = "Seoul";\nlocation = "Busan";\nconst x = 1;</script></main>';
     expect(validateVisualReportHtml(proseDoc)).toEqual({ ok: true });
+  });
+
+  it('prepares bridge-free stored HTML while unified display preparation injects CSP, bridge, and frame styles', () => {
+    const raw =
+      '<main class="page pharos-editorial"><h1>Metric Brief</h1><div class="kpis"><div class="kpi"><b>99.9%</b></div></div><p>Clean summary.</p></main>';
+    const unified = validateAndLintReport(raw, { takeaway: 'Uptime stayed above 99.9% all month.' });
+    expect(unified.ok).toBe(true);
+
+    const stored = prepareStoredReportHtml(raw, 'Metric Brief');
+    expect(stored).toContain('<title>Metric Brief</title>');
+    expect(stored).not.toContain('data-pharos-bridge="1"');
+    expect(stored).not.toContain('data-pharos-frame="1"');
+    expect(stored).not.toContain('Content-Security-Policy');
+
+    const displayed = prepareReportForDisplay(stored, 'Metric Brief');
+    expect(displayed).toContain('data-pharos-bridge="1"');
+    expect(displayed).toContain('data-pharos-frame="1"');
+    expect(displayed).toContain('Content-Security-Policy');
+
+    // Re-stripping an already-framed copy recovers equivalent authored HTML without bridge/style bloat
+    const restripped = stripPharosInjectedRuntime(displayed);
+    expect(restripped).not.toContain('data-pharos-bridge="1"');
+    expect(restripped).not.toContain('data-pharos-frame="1"');
+    expect(restripped).toBe(stripPharosInjectedRuntime(stored));
   });
 });

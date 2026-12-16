@@ -28,10 +28,7 @@ import {
   MAX_REPORT_HTML_BYTES,
   parseOpenTag,
   stripJsCommentsPreservingStrings,
-  validateReportCharts,
-  validateReportDiagrams,
-  validateReportMotions,
-  validateVisualReportHtml,
+  validateAndLintReport,
 } from '@pharos/schema';
 
 export type ImpulseInstallSource = 'flag' | 'env' | 'sibling' | 'node_modules' | 'path' | 'npx';
@@ -2572,27 +2569,17 @@ export function mergeImpulseEmbedIntoReportHtml(
   }
 
   // Local safety & declarative kit validation before writing output
-  const htmlValidation = validateVisualReportHtml(out);
-  if (!htmlValidation.ok) {
-    throw new Error(`Merged report failed HTML validation: ${htmlValidation.errors.join(' ')}`);
-  }
-  const diagramValidation = validateReportDiagrams(out);
-  if (!diagramValidation.ok) {
-    throw new Error(
-      `Merged report failed declarative diagram validation: ${diagramValidation.errors.join(' ')}`,
-    );
-  }
-  const chartValidation = validateReportCharts(out);
-  if (!chartValidation.ok) {
-    throw new Error(
-      `Merged report failed declarative chart validation: ${chartValidation.errors.join(' ')}`,
-    );
-  }
-  const motionValidation = validateReportMotions(out);
-  if (!motionValidation.ok) {
-    throw new Error(
-      `Merged report failed declarative motion validation: ${motionValidation.errors.join(' ')}`,
-    );
+  const validation = validateAndLintReport(out);
+  if (!validation.ok) {
+    const stageLabel =
+      validation.stage === 'html'
+        ? 'HTML'
+        : validation.stage === 'diagram'
+          ? 'declarative diagram'
+          : validation.stage === 'chart'
+            ? 'declarative chart'
+            : 'declarative motion';
+    throw new Error(`Merged report failed ${stageLabel} validation: ${validation.errors.join(' ')}`);
   }
 
   return {

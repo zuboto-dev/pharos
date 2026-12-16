@@ -11,10 +11,8 @@ import {
   UpsertProgressInputSchema,
   buildReportLintHints,
   evaluateReportVideoSuggestion,
-  validateReportCharts,
-  validateReportDiagrams,
-  validateReportMotions,
-  validateVisualReportHtml,
+  formatReportValidationError,
+  validateAndLintReport,
   type PublishDocumentInput,
 } from '@pharos/schema';
 import type { ReportUploadStore } from './report-uploads.js';
@@ -100,29 +98,9 @@ class ReportHtmlValidationError extends PharosStoreError {
 }
 
 function validateMaterializedReportHtml(html: string): void {
-  const validation = validateVisualReportHtml(html);
+  const validation = validateAndLintReport(html);
   if (!validation.ok) {
-    throw new ReportHtmlValidationError(
-      `Invalid HTML visual report: ${validation.errors.join(' ')}`,
-    );
-  }
-  const diagramValidation = validateReportDiagrams(html);
-  if (!diagramValidation.ok) {
-    throw new ReportHtmlValidationError(
-      `Invalid declarative diagram in visual report: ${diagramValidation.errors.join(' ')}`,
-    );
-  }
-  const chartValidation = validateReportCharts(html);
-  if (!chartValidation.ok) {
-    throw new ReportHtmlValidationError(
-      `Invalid declarative chart in visual report: ${chartValidation.errors.join(' ')}`,
-    );
-  }
-  const motionValidation = validateReportMotions(html);
-  if (!motionValidation.ok) {
-    throw new ReportHtmlValidationError(
-      `Invalid declarative motion brief in visual report: ${motionValidation.errors.join(' ')}`,
-    );
+    throw new ReportHtmlValidationError(formatReportValidationError(validation));
   }
 }
 

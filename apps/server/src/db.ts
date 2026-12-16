@@ -56,6 +56,7 @@ import {
   UpdateProjectParentInputSchema,
   UpsertProgressInputSchema,
   WorkspaceDataSchema,
+  canonicalizeReportHtmlForCompare,
   computeProjectFolders,
   computeProjectProgress,
   computeReportRevisionDiff,
@@ -65,6 +66,7 @@ import {
   extractReportReferences,
   extractReportSectionTitles,
   formatRecipientTargets,
+  formatReportValidationError,
   normalizeProjectDeployments,
   findNextDeadline,
   hashReportHtml,
@@ -74,13 +76,11 @@ import {
   lintVisualReportHtml,
   normalizeVisualReportHtml,
   parseRecipientTargets,
+  prepareStoredReportHtml,
   recipientIncludes,
   resolveMentions,
+  validateAndLintReport,
   validateFileLocation,
-  validateReportCharts,
-  validateReportDiagrams,
-  validateReportMotions,
-  validateVisualReportHtml,
   type AnswerDecisionInput,
   type AskDecisionInput,
   type AttachFileInput,
@@ -546,13 +546,6 @@ interface RawItemCommentRow {
 }
 
 const MAX_DOCUMENT_REVISIONS = 10;
-
-function stripPharosInjectedHeadAndBridge(html: string): string {
-  return html
-    .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?Content-Security-Policy["']?[^>]*>/gi, '')
-    .replace(/<script\b[^>]*data-pharos-bridge="1"[^>]*>[\s\S]*?<\/script>/gi, '')
-    .trim();
-}
 
 interface RawDocumentRow {
   id: string;
@@ -1731,11 +1724,11 @@ export class PharosStore implements PharosStorePort {
         VALUES (?, ?, ?, ?, ?)
       `);
       for (const d of data.documents) {
-        const normalizedHtml = normalizeVisualReportHtml(d.html, d.title);
+        const storedHtml = prepareStoredReportHtml(d.html, d.title);
         const warnings =
           d.qualityWarnings.length > 0
             ? d.qualityWarnings
-            : lintVisualReportHtml(normalizedHtml, {
+            : lintVisualReportHtml(storedHtml, {
                 takeaway: d.takeaway,
                 sourceFileIds: d.sourceFileIds,
               }).warnings;
@@ -1750,7 +1743,7 @@ export class PharosStore implements PharosStorePort {
           d.summary,
           d.takeaway,
           d.certainty,
-          normalizedHtml,
+          storedHtml,
           JSON.stringify(d.sourceFileIds ?? []),
           JSON.stringify(warnings),
           JSON.stringify(d.comments ?? []),
@@ -1768,8 +1761,8 @@ export class PharosStore implements PharosStorePort {
           d.title,
           d.summary,
           d.takeaway,
-          normalizedHtml,
-          hashReportHtml(normalizedHtml),
+          storedHtml,
+          hashReportHtml(storedHtml),
           contentUpdatedAt,
         );
         if (d.fieldValues) {
@@ -3634,37 +3627,13 @@ export class PharosStore implements PharosStorePort {
     const input = PublishDocumentInputSchema.parse(rawInput);
     const project = this.resolveProject(input.projectId);
 
-    const validation = validateVisualReportHtml(input.html);
+    const validation = validateAndLintReport(input.html);
     if (!validation.ok) {
-      throw new PharosStoreError(`Invalid HTML visual report: ${validation.errors.join(' ')}`, 400);
+      throw new PharosStoreError(formatReportValidationError(validation), 400);
     }
 
-    const diagramValidation = validateReportDiagrams(input.html);
-    if (!diagramValidation.ok) {
-      throw new PharosStoreError(
-        `Invalid declarative diagram in visual report: ${diagramValidation.errors.join(' ')}`,
-        400,
-      );
-    }
-
-    const chartValidation = validateReportCharts(input.html);
-    if (!chartValidation.ok) {
-      throw new PharosStoreError(
-        `Invalid declarative chart in visual report: ${chartValidation.errors.join(' ')}`,
-        400,
-      );
-    }
-
-    const motionValidation = validateReportMotions(input.html);
-    if (!motionValidation.ok) {
-      throw new PharosStoreError(
-        `Invalid declarative motion brief in visual report: ${motionValidation.errors.join(' ')}`,
-        400,
-      );
-    }
-
-    const normalizedHtml = normalizeVisualReportHtml(input.html, input.title);
-    const htmlRefs = extractReportReferences(normalizedHtml);
+    const storedHtml = prepareStoredReportHtml(input.html, input.title);
+    const htmlRefs = validation.references;
     const now = nowIso();
 
     const published = this.withTransaction(() => {
@@ -3780,12 +3749,12 @@ export class PharosStore implements PharosStorePort {
       }
 
       const pinned = input.pinned !== undefined ? (input.pinned ? 1 : 0) : (existing?.pinned ?? 0);
-      const lint = lintVisualReportHtml(normalizedHtml, {
+      const lint = lintVisualReportHtml(storedHtml, {
         takeaway: input.takeaway,
         sourceFileIds,
       });
 
-      const nextHtmlHash = hashReportHtml(normalizedHtml);
+      const nextHtmlHash = hashReportHtml(storedHtml);
       let nextRevisionNumber = 1;
       let nextContentUpdatedAt = now;
       let shouldRecordRevision = true;
@@ -3814,9 +3783,9 @@ export class PharosStore implements PharosStorePort {
         const sameTitle = existing.title.trim() === input.title.trim();
         const sameTakeaway = existing.takeaway.trim() === input.takeaway.trim();
         const sameHtml =
-          existing.html === normalizedHtml ||
-          stripPharosInjectedHeadAndBridge(existing.html) ===
-            stripPharosInjectedHeadAndBridge(normalizedHtml);
+          existing.html === storedHtml ||
+          canonicalizeReportHtmlForCompare(existing.html) ===
+            canonicalizeReportHtmlForCompare(storedHtml);
         const contentChanged = !(sameTitle && sameTakeaway && sameHtml);
 
         if (contentChanged) {
@@ -3858,7 +3827,7 @@ export class PharosStore implements PharosStorePort {
           input.summary,
           input.takeaway,
           certainty,
-          normalizedHtml,
+          storedHtml,
           JSON.stringify(sourceFileIds),
           JSON.stringify(lint.warnings),
           pinned,
@@ -3887,7 +3856,7 @@ export class PharosStore implements PharosStorePort {
             input.title,
             input.summary,
             input.takeaway,
-            normalizedHtml,
+            storedHtml,
             nextHtmlHash,
             nextContentUpdatedAt,
           );
@@ -5791,7 +5760,15 @@ export class PharosStore implements PharosStorePort {
               'SELECT created_at FROM document_revisions WHERE document_id = ? AND revision_number = ?',
             )
             .get(docId, nextLastViewedRevision) as { created_at: string } | undefined;
-          nextLastViewedAt = ackRevRow?.created_at ?? now;
+          const candidate = ackRevRow?.created_at ?? now;
+          if (candidate >= row.updated_at) {
+            const updatedMs = Date.parse(row.updated_at);
+            nextLastViewedAt = Number.isFinite(updatedMs)
+              ? new Date(Math.max(0, updatedMs - 1)).toISOString()
+              : candidate;
+          } else {
+            nextLastViewedAt = candidate;
+          }
         }
       }
       if (previousLastViewedAt && nextLastViewedAt < previousLastViewedAt) {

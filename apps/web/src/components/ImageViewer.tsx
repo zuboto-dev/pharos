@@ -10,10 +10,14 @@ export interface ViewerImage {
 /** Largest picture address accepted from a report (about 8 MB of picture data). */
 export const MAX_VIEWER_SRC = 11_500_000;
 const ALLOWED_SRC = /^data:image\/(png|jpe?g|gif|webp|avif|bmp|svg\+xml)[;,]/i;
+const ALLOWED_FILE_SRC =
+  /^\/api\/files\/[A-Za-z0-9._-]{1,128}\/content(?:\?[A-Za-z0-9._~&=%+-]{1,1024})?$/;
 
-/** Only pictures carried inside the report itself: data: image addresses, nothing else. */
+/** Only pictures carried inside the report itself (data: images) or same-origin Pharos file content routes. */
 export function isViewerSrc(src: unknown): src is string {
-  return typeof src === 'string' && src.length <= MAX_VIEWER_SRC && ALLOWED_SRC.test(src);
+  if (typeof src !== 'string' || src.length > MAX_VIEWER_SRC) return false;
+  if (ALLOWED_SRC.test(src)) return true;
+  return !src.includes('..') && ALLOWED_FILE_SRC.test(src);
 }
 
 const PAD = 56;

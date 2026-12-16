@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { Check, CheckCheck, Send } from 'lucide-react';
+import { Check, CheckCheck, Pencil, Send, X } from 'lucide-react';
 import { AGENTS, agentLabel, agentName } from '../lib/askTargets';
 import { isForOwner } from '../lib/counts';
 import { formatClaimTime, formatCommentAuthor, formatRelativeTime } from '../lib/theme';
@@ -28,6 +28,7 @@ export interface ThreadEntry {
   /** 'pharos' when Pharos ticked it because the owner answered the decision it points to. */
   resolvedBy?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 /**
@@ -232,7 +233,8 @@ export function CommentThread({
   /** Small muted words after the heading (for example the report a decision shares its thread with). */
   aside?: ReactNode;
 }) {
-  const { addItemComment, addThreadComment, resolveComment, isPending, data } = useWorkspace();
+  const { addItemComment, addThreadComment, resolveComment, updateComment, isPending, data } =
+    useWorkspace();
   const targetProjectId =
     target.kind === 'item'
       ? data.items.find((i) => i.id === target.id)?.projectId
@@ -242,6 +244,10 @@ export function CommentThread({
   const [draft, setDraft] = useState(() => readDraft(target));
   const [to, setTo] = useState(ALL_AGENTS);
   const [sending, setSending] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editBody, setEditBody] = useState('');
+  const [editTo, setEditTo] = useState(ALL_AGENTS);
+  const [savingEdit, setSavingEdit] = useState(false);
   // Passive comments (without requiresAck) clear like blue dots when opened, while staying
   // full-contrast with a blue dot during this visit so the owner immediately spots what was new.
   const autoReadSentRef = useRef<Set<string>>(new Set());
@@ -251,6 +257,10 @@ export function CommentThread({
     setDraft(readDraft(target));
     setTo(ALL_AGENTS);
     setSending(false);
+    setEditingId(null);
+    setEditBody('');
+    setEditTo(ALL_AGENTS);
+    setSavingEdit(false);
     setJustReadIds(new Set());
     // Only a new thread resets the box
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -292,6 +302,35 @@ export function CommentThread({
     }
   };
 
+  const beginEdit = (entry: ThreadEntry) => {
+    setEditingId(entry.id);
+    setEditBody(entry.body);
+    setEditTo(entry.to?.trim() || ALL_AGENTS);
+  };
+
+  const cancelEdit = () => {
+    setEditingId(null);
+    setEditBody('');
+    setEditTo(ALL_AGENTS);
+  };
+
+  const saveEdit = async (entry: ThreadEntry) => {
+    const trimmed = editBody.trim();
+    if (!trimmed || savingEdit) return;
+    const prevTo = entry.to?.trim() || ALL_AGENTS;
+    if (trimmed === entry.body && editTo === prevTo) {
+      cancelEdit();
+      return;
+    }
+    setSavingEdit(true);
+    try {
+      const ok = await updateComment(entry.id, trimmed, editTo);
+      if (ok) cancelEdit();
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
   return (
     <section aria-label="Comments" data-comment-thread={target.kind}>
       <h3 className="ph-heading flex items-baseline gap-2">
@@ -317,6 +356,11 @@ export function CommentThread({
             const showBlueDot = justRead || (waitingOnOwner && !c.requiresAck);
             const resolving = isPending(`comment:${c.id}`);
             const answered = answeredDecisionFor(target, c, data.decisions);
+            const isOwnerComment = c.author.trim().toLowerCase() === 'owner';
+            const isEditing = editingId === c.id;
+            const timeTooltip = c.updatedAt
+              ? `${formatClaimTime(c.createdAt)} · Edited ${formatClaimTime(c.updatedAt)}`
+              : formatClaimTime(c.createdAt);
             return (
               <div
                 key={c.id}
@@ -362,11 +406,24 @@ export function CommentThread({
                   <span className="flex-1" />
                   <span
                     className="tabular"
-                    title={formatClaimTime(c.createdAt)}
+                    title={timeTooltip}
                     style={{ color: 'var(--faint)' }}
                   >
                     {formatRelativeTime(c.createdAt)}
+                    {c.updatedAt ? ' · edited' : ''}
                   </span>
+                  {isOwnerComment && !isEditing && (
+                    <button
+                      type="button"
+                      onClick={() => beginEdit(c)}
+                      data-comment-edit={c.id}
+                      title="Edit comment"
+                      aria-label="Edit comment"
+                      className="ph-icon-btn w-ctl-sm px-0"
+                    >
+                      <Pencil className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  )}
                   {needsExplicitAck && (
                     <button
                       type="button"
@@ -391,7 +448,65 @@ export function CommentThread({
                     </button>
                   )}
                 </div>
-                <CommentText body={c.body} projectId={targetProjectId} resolved={resolved} />
+                {isEditing ? (
+                  <div className="mt-1.5 space-y-1.5" data-comment-editor={c.id}>
+                    <textarea
+                      value={editBody}
+                      maxLength={4000}
+                      autoFocus
+                      onChange={(e) => setEditBody(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          cancelEdit();
+                        } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                          e.preventDefault();
+                          void saveEdit(c);
+                        }
+                      }}
+                      rows={2}
+                      aria-label="Edit comment"
+                      className="block min-h-[52px] w-full resize-y rounded-ctl border px-2.5 py-1.5 text-body outline-none focus:border-[var(--accent)]"
+                      style={{
+                        borderColor: 'var(--line-control)',
+                        background: 'var(--bg)',
+                        color: 'var(--ink)',
+                      }}
+                    />
+                    <div className="flex items-center justify-end gap-1.5">
+                      <RecipientButton value={editTo} onChange={setEditTo} />
+                      <button
+                        type="button"
+                        onClick={cancelEdit}
+                        disabled={savingEdit}
+                        title="Cancel edit (Esc)"
+                        aria-label="Cancel edit"
+                        data-comment-edit-cancel=""
+                        className="ph-icon-btn shrink-0"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void saveEdit(c)}
+                        disabled={savingEdit || !editBody.trim()}
+                        title="Save comment (Ctrl + Enter)"
+                        aria-label="Save comment"
+                        data-comment-edit-save=""
+                        className="ph-icon-btn shrink-0"
+                      >
+                        {savingEdit ? (
+                          <Spinner label="Saving" />
+                        ) : (
+                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <CommentText body={c.body} projectId={targetProjectId} resolved={resolved} />
+                )}
               </div>
             );
           })}

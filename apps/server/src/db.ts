@@ -47,6 +47,7 @@ import {
   SetArchivedInputSchema,
   ReorderSidebarInputSchema,
   ResolveCommentInputSchema,
+  UpdateCommentInputSchema,
   UpdateDocumentFieldsInputSchema,
   UpdateFileLocationInputSchema,
   UpdateProjectAppearanceInputSchema,
@@ -114,6 +115,7 @@ import {
   type ReorderSidebarInput,
   type ReportRequest,
   type ResolveCommentInput,
+  type UpdateCommentInput,
   type SearchResultKind,
   type SearchWorkspaceInput,
   type SearchWorkspaceResponse,
@@ -162,6 +164,7 @@ import {
   type PublishTargetInspection,
   type ReadyTaskRow,
   type ResolvedCommentResult,
+  type UpdatedCommentResult,
   type ReviewTaskRow,
   type StoredFileContent,
   type StoredFileDescriptor,
@@ -211,6 +214,7 @@ export {
   type RenameTopicResult,
   type ReorderSidebarResult,
   type ResolvedCommentResult,
+  type UpdatedCommentResult,
   type SetArchivedResult,
   type StorageHealthSummary,
   type StoredFileContent,
@@ -498,6 +502,7 @@ interface RawItemCommentRow {
   resolved_at: string | null;
   resolved_by: string | null;
   created_at: string;
+  updated_at?: string | null;
 }
 
 const MAX_DOCUMENT_REVISIONS = 10;
@@ -704,7 +709,8 @@ export class PharosStore implements PharosStorePort {
         requires_ack INTEGER NOT NULL DEFAULT 0,
         resolved_at TEXT,
         resolved_by TEXT,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        updated_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_item_comments_item ON item_comments(item_id, created_at);
 
@@ -857,6 +863,7 @@ export class PharosStore implements PharosStorePort {
     ensureColumn('item_comments', 'requires_ack', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn('item_comments', 'resolved_at', 'TEXT');
     ensureColumn('item_comments', 'resolved_by', 'TEXT');
+    ensureColumn('item_comments', 'updated_at', 'TEXT');
     ensureColumn('documents', 'warnings_json', "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn('documents', 'comments_json', "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn('documents', 'last_viewed_at', 'TEXT');
@@ -1097,6 +1104,7 @@ export class PharosStore implements PharosStorePort {
       ...(row.resolved_at ? { resolvedAt: row.resolved_at } : {}),
       ...(row.resolved_by ? { resolvedBy: row.resolved_by } : {}),
       createdAt: row.created_at,
+      ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
     };
   }
 
@@ -1594,8 +1602,8 @@ export class PharosStore implements PharosStorePort {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const insComment = this.db.prepare(`
-        INSERT INTO item_comments (id, item_id, author, recipient, body, requires_ack, resolved_at, resolved_by, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO item_comments (id, item_id, author, recipient, body, requires_ack, resolved_at, resolved_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const i of data.items) {
         insItem.run(
@@ -1636,6 +1644,7 @@ export class PharosStore implements PharosStorePort {
             c.resolvedAt ?? null,
             c.resolvedBy ?? null,
             c.createdAt,
+            c.updatedAt ?? null,
           );
         }
       }
@@ -4288,6 +4297,122 @@ export class PharosStore implements PharosStorePort {
     const resolvedBy = input.resolvedBy ?? defaultResolver;
     const now = nowIso();
     return this.withTransaction(() => this.resolveCommentInTx(commentId, resolvedBy, now));
+  }
+
+  updateComment(
+    commentId: string,
+    rawInput: UpdateCommentInput,
+    actor = 'owner',
+  ): UpdatedCommentResult {
+    const input = UpdateCommentInputSchema.parse(rawInput);
+    const normalizedActor = actor.trim().toLowerCase();
+    const now = nowIso();
+
+    return this.withTransaction(() => {
+      const itemCommentRow = this.db
+        .prepare(
+          `SELECT c.id, c.item_id, c.author, c.recipient, c.body, c.requires_ack, c.resolved_at, c.resolved_by, c.created_at, c.updated_at, i.project_id
+           FROM item_comments c
+           JOIN items i ON i.id = c.item_id
+           WHERE c.id = ?`,
+        )
+        .get(commentId) as (RawItemCommentRow & { project_id: string }) | undefined;
+
+      if (itemCommentRow) {
+        if (itemCommentRow.author.trim().toLowerCase() !== normalizedActor) {
+          throw new PharosStoreError('Only your own comments can be edited', 403);
+        }
+        const nextRecipient =
+          input.to !== undefined ? input.to : itemCommentRow.recipient;
+        this.db
+          .prepare('UPDATE item_comments SET body = ?, recipient = ?, updated_at = ? WHERE id = ?')
+          .run(input.body, nextRecipient ?? null, now, commentId);
+        const saved = this.db
+          .prepare('SELECT * FROM item_comments WHERE id = ?')
+          .get(commentId) as unknown as RawItemCommentRow;
+        return {
+          commentId,
+          targetKind: 'item',
+          targetId: itemCommentRow.item_id,
+          projectId: itemCommentRow.project_id,
+          comment: this.mapItemComment(saved),
+        };
+      }
+
+      const docCandidates = this.db
+        .prepare(
+          'SELECT id, project_id, comments_json FROM documents WHERE instr(comments_json, ?) > 0',
+        )
+        .all(commentId) as unknown as Array<{
+        id: string;
+        project_id: string;
+        comments_json: string;
+      }>;
+      for (const docRow of docCandidates) {
+        const comments = safeJsonParse<DocumentComment[]>(docRow.comments_json, []);
+        const idx = comments.findIndex((c) => c.id === commentId);
+        if (idx === -1) continue;
+        const target = comments[idx]!;
+        if (target.author.trim().toLowerCase() !== normalizedActor) {
+          throw new PharosStoreError('Only your own comments can be edited', 403);
+        }
+        const nextComment: DocumentComment = {
+          ...target,
+          body: input.body,
+          ...(input.to !== undefined ? { to: input.to } : {}),
+          updatedAt: now,
+        };
+        comments[idx] = nextComment;
+        this.db
+          .prepare('UPDATE documents SET comments_json = ? WHERE id = ?')
+          .run(JSON.stringify(comments), docRow.id);
+        return {
+          commentId,
+          targetKind: 'document',
+          targetId: docRow.id,
+          projectId: docRow.project_id,
+          comment: nextComment,
+        };
+      }
+
+      const decisionCandidates = this.db
+        .prepare(
+          'SELECT id, project_id, comments_json FROM decisions WHERE instr(comments_json, ?) > 0',
+        )
+        .all(commentId) as unknown as Array<{
+        id: string;
+        project_id: string;
+        comments_json: string;
+      }>;
+      for (const row of decisionCandidates) {
+        const comments = safeJsonParse<DecisionComment[]>(row.comments_json, []);
+        const idx = comments.findIndex((c) => c.id === commentId);
+        if (idx === -1) continue;
+        const target = comments[idx]!;
+        if (target.author.trim().toLowerCase() !== normalizedActor) {
+          throw new PharosStoreError('Only your own comments can be edited', 403);
+        }
+        const nextComment: DecisionComment = {
+          ...target,
+          body: input.body,
+          ...(input.to !== undefined ? { to: input.to } : {}),
+          updatedAt: now,
+        };
+        comments[idx] = nextComment;
+        this.db
+          .prepare('UPDATE decisions SET comments_json = ? WHERE id = ?')
+          .run(JSON.stringify(comments), row.id);
+        return {
+          commentId,
+          targetKind: 'decision',
+          targetId: row.id,
+          projectId: row.project_id,
+          comment: nextComment,
+        };
+      }
+
+      throw new PharosStoreError(`Comment not found: ${commentId}`, 404);
+    });
   }
 
   createRequest(rawInput: CreateRequestInput): ReportRequest {

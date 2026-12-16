@@ -82,6 +82,12 @@ export const ResolveCommentInputSchema = z.object({
 });
 export type ResolveCommentInput = z.infer<typeof ResolveCommentInputSchema>;
 
+export const UpdateCommentInputSchema = z.object({
+  body: z.string().trim().min(1).max(4000),
+  to: z.string().trim().min(1).max(120).optional(),
+});
+export type UpdateCommentInput = z.infer<typeof UpdateCommentInputSchema>;
+
 export const UpdateFileLocationInputSchema = z
   .object({
     name: z.string().trim().min(1).max(200).optional(),

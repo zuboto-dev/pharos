@@ -144,6 +144,7 @@ export const ItemCommentSchema = z.object({
   resolvedAt: z.string().min(1).optional(),
   resolvedBy: z.string().min(1).optional(),
   createdAt: z.string().min(1),
+  updatedAt: z.string().min(1).optional(),
 });
 export type ItemComment = z.infer<typeof ItemCommentSchema>;
 
@@ -378,6 +379,7 @@ export const DocumentCommentSchema = z.object({
   resolvedAt: z.string().min(1).optional(),
   resolvedBy: z.string().min(1).optional(),
   createdAt: z.string().min(1),
+  updatedAt: z.string().min(1).optional(),
 });
 export type DocumentComment = z.infer<typeof DocumentCommentSchema>;
 
@@ -467,6 +469,7 @@ export const DecisionCommentSchema = z.object({
   resolvedAt: z.string().min(1).optional(),
   resolvedBy: z.string().min(1).optional(),
   createdAt: z.string().min(1),
+  updatedAt: z.string().min(1).optional(),
 });
 export type DecisionComment = z.infer<typeof DecisionCommentSchema>;
 

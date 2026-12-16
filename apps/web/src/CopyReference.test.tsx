@@ -465,6 +465,11 @@ describe('Unified copy-reference icon convention across surfaces', () => {
     expect(copyRefBtn.getAttribute('aria-label')).toBe('Copy reference');
     expect(copyLinkBtn.getAttribute('data-copy-icon')).toBe('link');
     expect(copyLinkBtn.getAttribute('aria-label')).toBe('Copy report link');
+    // Both header icon buttons must keep grid centering (`sm:inline-grid`) so icons stay dead-center in their bounding boxes
+    expect(copyRefBtn.className).toContain('sm:inline-grid');
+    expect(copyRefBtn.className).not.toContain('sm:inline-flex');
+    expect(copyLinkBtn.className).toContain('sm:inline-grid');
+    expect(copyLinkBtn.className).not.toContain('sm:inline-flex');
     expect(pickButton().getAttribute('data-copy-icon')).toBe('pick');
 
     await act(async () => {

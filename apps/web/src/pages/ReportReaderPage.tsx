@@ -1104,7 +1104,7 @@ export function ReportReaderPage() {
             <CopyReferenceButton
               kind="report"
               id={doc.id}
-              className="ph-icon-btn hidden w-ctl-sm px-0 sm:inline-flex"
+              className="ph-icon-btn hidden w-ctl-sm px-0 sm:inline-grid"
             />
             <button
               type="button"
@@ -1114,7 +1114,7 @@ export function ReportReaderPage() {
               data-copy-report-link=""
               data-copy-icon="link"
               data-copied={linkCopied ? 'true' : undefined}
-              className="ph-icon-btn hidden w-ctl-sm px-0 sm:inline-flex"
+              className="ph-icon-btn hidden w-ctl-sm px-0 sm:inline-grid"
             >
               {linkCopied ? (
                 <Check className="h-3.5 w-3.5" style={{ color: 'var(--ok)' }} aria-hidden="true" />

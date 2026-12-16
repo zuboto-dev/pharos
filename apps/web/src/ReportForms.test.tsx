@@ -6,6 +6,7 @@ import {
   normalizeVisualReportHtml,
   type WorkspaceData,
 } from '@pharos/schema';
+import { isViewerSrc } from './components/ImageViewer';
 import { INITIAL_WORKSPACE } from './data/fixtures';
 import { ReportReaderPage } from './pages/ReportReaderPage';
 import { WorkspaceProvider, useWorkspace } from './state/workspace';
@@ -533,6 +534,54 @@ describe('Report picture zoom bridge', () => {
       posted.length = 0;
       fireEvent.click(document.getElementById('linked')!);
       fireEvent.click(document.getElementById('remote')!);
+      expect(posted.filter((m) => (m as { type?: string }).type === 'pharos:open-image')).toHaveLength(0);
+    } finally {
+      if (origParentDesc) Object.defineProperty(window, 'parent', origParentDesc);
+    }
+  });
+
+  it('opens same-origin /api/files/<id>/content report images (including signed ?mt= tokens) and rejects traversal/external URLs', () => {
+    const posted: unknown[] = [];
+    const origParentDesc = Object.getOwnPropertyDescriptor(window, 'parent');
+    Object.defineProperty(window, 'parent', {
+      value: { postMessage: (msg: unknown) => posted.push(msg) },
+      configurable: true,
+    });
+    try {
+      const f1 = '/api/files/file_952bd43d/content';
+      const f2 = '/api/files/file_c6afb531/content?mt=1797000000.abcdef123456';
+      const badTraversal = '/api/files/../secret/content';
+      const body = `
+        <section>
+          <figure class="shot"><img id="f1" src="${f1}" alt="Concept A Bridge" /></figure>
+          <figure class="shot"><img id="f2" src="${f2}" alt="Concept A Deck" /></figure>
+          <img id="bad" src="${badTraversal}" alt="Bad path" />
+        </section>`;
+      document.body.innerHTML = body;
+      new Function(extractBridgeScript(body))();
+      posted.length = 0;
+
+      fireEvent.click(document.getElementById('f2')!);
+      const msg = posted.find(
+        (m) => (m as { type?: string }).type === 'pharos:open-image',
+      ) as { src: string; alt: string; index: number; images: { src: string; alt: string }[] };
+      expect(msg).toBeTruthy();
+      expect(msg.src).toBe(f2);
+      expect(msg.index).toBe(1);
+      expect(msg.images).toEqual([
+        { src: f1, alt: 'Concept A Bridge' },
+        { src: f2, alt: 'Concept A Deck' },
+      ]);
+
+      expect(isViewerSrc(f1)).toBe(true);
+      expect(isViewerSrc(f2)).toBe(true);
+      expect(isViewerSrc(badTraversal)).toBe(false);
+      expect(isViewerSrc('https://example.com/api/files/file_1/content')).toBe(false);
+      expect(isViewerSrc('//evil.example/api/files/file_1/content')).toBe(false);
+      expect(isViewerSrc('/api/backup')).toBe(false);
+
+      posted.length = 0;
+      fireEvent.click(document.getElementById('bad')!);
       expect(posted.filter((m) => (m as { type?: string }).type === 'pharos:open-image')).toHaveLength(0);
     } finally {
       if (origParentDesc) Object.defineProperty(window, 'parent', origParentDesc);

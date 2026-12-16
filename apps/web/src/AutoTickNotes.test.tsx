@@ -1,5 +1,5 @@
-import { cleanup, render } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Decision, WorkspaceData } from '@pharos/schema';
 import { INITIAL_WORKSPACE } from './data/fixtures';
 import { CommentThread, type ThreadEntry } from './components/CommentThread';
@@ -8,6 +8,7 @@ import { WorkspaceProvider } from './state/workspace';
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   window.localStorage.clear();
 });
 
@@ -97,5 +98,130 @@ describe('A note Pharos ticked when the owner answered its decision', () => {
     expect(card('cmt_hand').hasAttribute('data-comment-resolved')).toBe(true);
     expect(card('cmt_open').hasAttribute('title')).toBe(false);
     expect(card('cmt_open').hasAttribute('data-comment-resolved')).toBe(false);
+  });
+
+  it('lets the owner edit only their own comments inline (and cancels cleanly on Escape)', async () => {
+    const item = INITIAL_WORKSPACE.items[0]!;
+    const comments: ThreadEntry[] = [
+      {
+        id: 'cmt_owner_1',
+        author: 'owner',
+        to: 'all',
+        body: 'Original owner comment',
+        createdAt: '2026-12-16T08:00:00.000Z',
+      },
+      {
+        id: 'cmt_agent_1',
+        author: 'claude',
+        to: 'owner',
+        body: 'Agent comment cannot be edited',
+        createdAt: '2026-12-16T08:01:00.000Z',
+      },
+    ];
+    const seededData: WorkspaceData = {
+      ...data,
+      items: data.items.map((i) =>
+        i.id === item.id
+          ? {
+              ...i,
+              comments: comments.map((c) => ({ ...c, itemId: item.id })),
+            }
+          : i,
+      ),
+    };
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/comments/cmt_owner_1' && init?.method === 'PATCH') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              updated: {
+                commentId: 'cmt_owner_1',
+                targetKind: 'item',
+                targetId: item.id,
+                projectId: item.projectId,
+                comment: {
+                  id: 'cmt_owner_1',
+                  itemId: item.id,
+                  author: 'owner',
+                  to: 'all',
+                  body: 'Updated owner comment',
+                  createdAt: '2026-12-16T08:00:00.000Z',
+                  updatedAt: '2026-12-16T08:05:00.000Z',
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify(seededData), { status: 200 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { container, rerender } = render(
+      <WorkspaceProvider initialData={seededData} initialConnectionMode="server">
+        <CommentThread target={{ kind: 'item', id: item.id }} comments={comments} />
+      </WorkspaceProvider>,
+    );
+
+    // Edit button appears ONLY on owner comments, never on agent comments
+    expect(container.querySelector('[data-comment-edit="cmt_owner_1"]')).toBeTruthy();
+    expect(container.querySelector('[data-comment-edit="cmt_agent_1"]')).toBeNull();
+
+    // Open editor, type draft, press Escape -> cancels without sending PATCH
+    fireEvent.click(container.querySelector('[data-comment-edit="cmt_owner_1"]')!);
+    const editorBox = container.querySelector<HTMLTextAreaElement>(
+      '[data-comment-editor="cmt_owner_1"] textarea',
+    )!;
+    expect(editorBox.value).toBe('Original owner comment');
+    fireEvent.change(editorBox, { target: { value: 'Discarded edit' } });
+    fireEvent.keyDown(editorBox, { key: 'Escape' });
+    expect(container.querySelector('[data-comment-editor="cmt_owner_1"]')).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      '/api/comments/cmt_owner_1',
+      expect.objectContaining({ method: 'PATCH' }),
+    );
+
+    // Reopen, edit text, click Save -> sends PATCH /api/comments/cmt_owner_1
+    fireEvent.click(container.querySelector('[data-comment-edit="cmt_owner_1"]')!);
+    const editorBox2 = container.querySelector<HTMLTextAreaElement>(
+      '[data-comment-editor="cmt_owner_1"] textarea',
+    )!;
+    fireEvent.change(editorBox2, { target: { value: 'Updated owner comment' } });
+    fireEvent.click(container.querySelector('[data-comment-edit-save]')!);
+
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/comments/cmt_owner_1',
+        expect.objectContaining({
+          method: 'PATCH',
+          body: JSON.stringify({ body: 'Updated owner comment', to: 'all' }),
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(container.querySelector('[data-comment-editor="cmt_owner_1"]')).toBeNull(),
+    );
+
+    // Rerender with updatedAt displays subtle "· edited" indicator
+    rerender(
+      <WorkspaceProvider initialData={seededData} initialConnectionMode="server">
+        <CommentThread
+          target={{ kind: 'item', id: item.id }}
+          comments={[
+            {
+              ...comments[0]!,
+              body: 'Updated owner comment',
+              updatedAt: '2026-12-16T08:05:00.000Z',
+            },
+            comments[1]!,
+          ]}
+        />
+      </WorkspaceProvider>,
+    );
+    expect(container.querySelector('[data-comment="cmt_owner_1"]')!.textContent).toContain(
+      '· edited',
+    );
   });
 });

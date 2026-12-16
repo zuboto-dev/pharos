@@ -4288,4 +4288,114 @@ describe("The owner's read state stays out of agent tools", () => {
       store.close();
     }
   });
+
+  it('edits owner-authored comments on tasks, reports, and decisions via PATCH /api/comments/:id and blocks editing agent comments', async () => {
+    const store = new PharosStore(makeTempHome());
+    const handle = createPharosHttpServer({ store });
+    try {
+      const { url } = await handle.listen(0, '127.0.0.1');
+      const project = store.createProject({ name: 'Comment Edit Test', summary: 'Verify PATCH /api/comments/:id' });
+      const { itemIds } = store.upsertProgress({
+        project: { id: project.id },
+        items: [
+          {
+            title: 'Task with comments',
+            kind: 'action',
+            status: 'open',
+            summary: 'Check edit flow',
+            doneWhen: 'Owner can edit own comments via PATCH /api/comments/:id',
+            reviewers: ['codex'],
+          },
+        ],
+      });
+      const itemId = itemIds[0]!;
+      const { document: doc } = store.publishDocument({
+        projectId: project.id,
+        topic: 'General',
+        title: 'Report with comments',
+        summary: 'Report summary',
+        takeaway: 'Key takeaway',
+        html: '<main class="page pharos-editorial"><h1>Takeaway</h1><p>Body text.</p></main>',
+      });
+      const dec = store.askDecision({
+        projectId: project.id,
+        title: 'Decision with comments',
+        context: 'Choose an option',
+        options: [
+          { id: 'a', label: 'Option A', summary: 'First' },
+          { id: 'b', label: 'Option B', summary: 'Second' },
+        ],
+      });
+
+      const ownerItemCmt = store.addItemComment(itemId, { body: 'Original task note', to: 'all' }, 'owner').comment;
+      const agentItemCmt = store.addItemComment(itemId, { body: 'Agent task note', to: 'owner' }, 'claude').comment;
+      const ownerDocCmt = store.addDocumentComment(doc.id, { body: 'Original doc note', to: 'codex' }, 'owner').comment;
+      const ownerDecCmt = store.addDecisionComment(dec.id, { body: 'Original dec note', to: 'gemini' }, 'owner').comment;
+
+      // 1. Owner edits task comment (body + recipient)
+      const editItemRes = await fetch(`${url}/api/comments/${ownerItemCmt.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body: 'Edited task note', to: 'claude' }),
+      });
+      expect(editItemRes.status).toBe(200);
+      const editItemJson = (await editItemRes.json()) as {
+        updated: { targetKind: string; comment: { body: string; to?: string; updatedAt?: string } };
+      };
+      expect(editItemJson.updated.targetKind).toBe('item');
+      expect(editItemJson.updated.comment.body).toBe('Edited task note');
+      expect(editItemJson.updated.comment.to).toBe('claude');
+      expect(editItemJson.updated.comment.updatedAt).toBeTruthy();
+
+      // 2. Owner edits report comment and decision comment
+      const editDocRes = await fetch(`${url}/api/comments/${ownerDocCmt.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body: 'Edited doc note' }),
+      });
+      expect(editDocRes.status).toBe(200);
+      const editDecRes = await fetch(`${url}/api/comments/${ownerDecCmt.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body: 'Edited dec note', to: 'all' }),
+      });
+      expect(editDecRes.status).toBe(200);
+
+      // 3. Cannot edit an agent's comment (403)
+      const forbiddenRes = await fetch(`${url}/api/comments/${agentItemCmt.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body: 'Tampered' }),
+      });
+      expect(forbiddenRes.status).toBe(403);
+
+      // 4. Rejects empty body (400) and missing comment (404)
+      const emptyRes = await fetch(`${url}/api/comments/${ownerItemCmt.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body: '   ' }),
+      });
+      expect(emptyRes.status).toBe(400);
+      const missingRes = await fetch(`${url}/api/comments/cmt_missing`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body: 'Missing' }),
+      });
+      expect(missingRes.status).toBe(404);
+
+      // 5. Persisted in workspace snapshot with updatedAt intact
+      const ws = store.getWorkspace({ slim: true });
+      const savedItem = ws.items.find((i) => i.id === itemId)!;
+      const savedDoc = ws.documents.find((d) => d.id === doc.id)!;
+      const savedDec = ws.decisions.find((d) => d.id === dec.id)!;
+      expect(savedItem.comments?.find((c) => c.id === ownerItemCmt.id)?.body).toBe('Edited task note');
+      expect(savedItem.comments?.find((c) => c.id === ownerItemCmt.id)?.updatedAt).toBeTruthy();
+      expect(savedDoc.comments?.find((c) => c.id === ownerDocCmt.id)?.body).toBe('Edited doc note');
+      expect(savedDec.comments?.find((c) => c.id === ownerDecCmt.id)?.body).toBe('Edited dec note');
+      expect(savedDec.comments?.find((c) => c.id === ownerDecCmt.id)?.to).toBe('all');
+    } finally {
+      await handle.close();
+      store.close();
+    }
+  });
 });

@@ -784,6 +784,15 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
       const optional501Checks: Array<{ label: string; path: string; init?: RequestInit }> = [
         { label: 'POST /api/items/:id/release', path: '/api/items/itm_any/release', init: { method: 'POST' } },
         {
+          label: 'PATCH /api/comments/:id',
+          path: '/api/comments/cmt_any',
+          init: {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ body: 'Updated note' }),
+          },
+        },
+        {
           label: 'PATCH /api/projects/:id/deployments',
           path: '/api/projects/prj_mem_1/deployments',
           init: {
@@ -877,6 +886,7 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
           projectId: 'prj_mem_1',
           released: true,
           previousClaimedBy: opts?.expectedClaimedBy ?? 'gemini',
+          previousClaimedAt: opts?.expectedClaimedAt ?? null,
           status: opts?.reopenIfInProgress === false ? 'in_progress' : 'open',
         };
       },
@@ -899,6 +909,7 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
         projectId: 'prj_mem_1',
         released: true,
         previousClaimedBy: 'gemini',
+        previousClaimedAt: '2026-12-15T12:00:00.000Z',
         status: 'in_progress',
       });
       expect(seenReleaseCalls).toEqual([

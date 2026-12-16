@@ -232,6 +232,8 @@ body {
   .ph-icon-btn {
     display: inline-grid;
     place-items: center;
+    justify-content: center;
+    align-items: center;
     height: var(--spacing-ctl-sm);
     min-width: var(--spacing-ctl-sm);
     padding: 0 7px;

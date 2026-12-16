@@ -35,6 +35,7 @@ import type {
   ReorderSidebarInput,
   ReportRequest,
   ResolveCommentInput,
+  UpdateCommentInput,
   SearchWorkspaceInput,
   SearchWorkspaceResponse,
   SetArchivedInput,
@@ -295,6 +296,14 @@ export interface ResolvedCommentResult {
   projectId: string;
   resolvedAt: string;
   resolvedBy: string;
+}
+
+export interface UpdatedCommentResult {
+  commentId: string;
+  targetKind: 'item' | 'document' | 'decision';
+  targetId: string;
+  projectId: string;
+  comment: ItemComment | DocumentComment | DecisionComment;
 }
 
 export interface MarkProjectViewedResult {
@@ -558,6 +567,12 @@ export interface PharosStorePort {
     rawInput?: ResolveCommentInput,
     defaultResolver?: string,
   ): MaybePromise<ResolvedCommentResult>;
+  /** Optional owner comment edit (`PATCH /api/comments/:id`; HTTP-only, never MCP). */
+  updateComment?(
+    commentId: string,
+    rawInput: UpdateCommentInput,
+    actor?: string,
+  ): MaybePromise<UpdatedCommentResult>;
 
   createRequest(rawInput: CreateRequestInput): MaybePromise<ReportRequest>;
   dismissRequest(requestId: string): MaybePromise<ReportRequest>;

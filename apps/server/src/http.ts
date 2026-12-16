@@ -2103,7 +2103,12 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
 
     const resolveCommentMatch = pathname.match(/^\/api\/comments\/([^/]+)\/resolve$/);
     if (resolveCommentMatch && method === 'POST') {
-      const commentId = decodeURIComponent(resolveCommentMatch[1]!);
+      let commentId: string;
+      try {
+        commentId = decodeURIComponent(resolveCommentMatch[1]!);
+      } catch {
+        throw new PharosStoreError('Invalid percent-encoding in comment ID', 400);
+      }
       const body = await readJsonBody(req);
       const resolved = await store.resolveComment(commentId, body as never, 'owner');
       sseHub.broadcast('comment_resolved', {
@@ -2111,6 +2116,31 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         entityId: resolved.commentId,
       });
       sendJson(res, 200, { resolved });
+      return;
+    }
+
+    const updateCommentMatch = pathname.match(/^\/api\/comments\/([^/]+)$/);
+    if (updateCommentMatch && method === 'PATCH') {
+      if (!store.updateComment) {
+        sendJson(res, 501, {
+          error: 'Comment editing is not supported by this storage adapter',
+        });
+        return;
+      }
+      let commentId: string;
+      try {
+        commentId = decodeURIComponent(updateCommentMatch[1]!);
+      } catch {
+        throw new PharosStoreError('Invalid percent-encoding in comment ID', 400);
+      }
+      assertEmptyOrJsonContentType(req);
+      const body = await readJsonBody(req);
+      const updated = await store.updateComment(commentId, body as never, 'owner');
+      sseHub.broadcast('comment_updated', {
+        projectId: updated.projectId,
+        entityId: updated.commentId,
+      });
+      sendJson(res, 200, { updated });
       return;
     }
 

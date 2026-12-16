@@ -181,6 +181,8 @@ interface WorkspaceContextValue {
   ) => Promise<ThreadComment | null>;
   /** Marks a comment (on a task, report or decision) resolved, so it leaves the Inbox. */
   resolveComment: (commentId: string) => void;
+  /** Edits an owner-authored comment (body and optional recipient) across tasks, reports, or decisions. */
+  updateComment: (commentId: string, body: string, to?: string) => Promise<boolean>;
 
   // Global drawers & modals
   previewFileId: string | null;
@@ -1505,6 +1507,86 @@ export function WorkspaceProvider({
     [pushToast, refreshFromServer, track],
   );
 
+  const updateComment = useCallback(
+    async (commentId: string, rawBody: string, rawTo?: string): Promise<boolean> => {
+      const body = rawBody.trim();
+      const recipient = rawTo?.trim();
+      if (!body) return false;
+      const now = new Date().toISOString();
+
+      const apply = <T extends { id: string; body: string; to?: string; updatedAt?: string }>(
+        list: T[] | undefined,
+      ): T[] | undefined => {
+        if (!list?.some((c) => c.id === commentId)) return list;
+        return list.map((c) =>
+          c.id === commentId
+            ? {
+                ...c,
+                body,
+                ...(recipient ? { to: recipient } : {}),
+                updatedAt: now,
+              }
+            : c,
+        );
+      };
+
+      if (modeRef.current === 'server') {
+        try {
+          const res = await fetch(`/api/comments/${encodeURIComponent(commentId)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              body,
+              ...(recipient ? { to: recipient } : {}),
+            }),
+          });
+          if (!res.ok) {
+            pushToast('Could not save comment edits', 'info');
+            return false;
+          }
+          setData((prev) => ({
+            ...prev,
+            items: prev.items.map((i) => {
+              const comments = apply(i.comments);
+              return comments === i.comments ? i : { ...i, comments };
+            }),
+            documents: prev.documents.map((d) => {
+              const comments = apply(d.comments);
+              return comments === d.comments ? d : { ...d, comments };
+            }),
+            decisions: prev.decisions.map((d) => {
+              const comments = apply(d.comments);
+              return comments === d.comments ? d : { ...d, comments };
+            }),
+          }));
+          void refreshFromServer();
+          return true;
+        } catch {
+          pushToast('Could not save comment edits', 'info');
+          return false;
+        }
+      }
+
+      setData((prev) => ({
+        ...prev,
+        items: prev.items.map((i) => {
+          const comments = apply(i.comments);
+          return comments === i.comments ? i : { ...i, comments };
+        }),
+        documents: prev.documents.map((d) => {
+          const comments = apply(d.comments);
+          return comments === d.comments ? d : { ...d, comments };
+        }),
+        decisions: prev.decisions.map((d) => {
+          const comments = apply(d.comments);
+          return comments === d.comments ? d : { ...d, comments };
+        }),
+      }));
+      return true;
+    },
+    [pushToast, refreshFromServer, track],
+  );
+
   const shownData = useMemo(
     () => (samplesHidden ? withoutSamples(data) : data),
     [data, samplesHidden],
@@ -1561,6 +1643,7 @@ export function WorkspaceProvider({
       addItemComment,
       addThreadComment,
       resolveComment,
+      updateComment,
       previewFileId,
       openFilePreview: (fileId) => setPreviewFileId(fileId),
       closeFilePreview: () => setPreviewFileId(null),
@@ -1618,6 +1701,7 @@ export function WorkspaceProvider({
       addItemComment,
       addThreadComment,
       resolveComment,
+      updateComment,
       previewFileId,
       pending,
       isPending,

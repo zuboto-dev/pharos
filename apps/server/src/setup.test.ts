@@ -631,9 +631,9 @@ describe('runSetupCommand', () => {
     expect(initial.configured).toEqual([]);
     expect(initial.hooks.antigravity?.status).toBe('disabled');
     expect(initial.hooks.claude?.status).toBe('disabled');
-    expect(initial.hooks.codex).toBeUndefined();
+    expect(initial.hooks.codex?.status).toBe('disabled');
 
-    // After setup runs for antigravity + codex, antigravity hook is installed
+    // After setup runs for antigravity + codex, both Antigravity and Codex 4-layer hooks are installed
     runSetupCommand({
       userHome: fakeHome,
       agents: ['antigravity', 'codex'],
@@ -645,6 +645,7 @@ describe('runSetupCommand', () => {
     expect(afterInstall.detected).toEqual(['antigravity', 'claude', 'codex']);
     expect(afterInstall.configured).toEqual(['antigravity', 'codex']);
     expect(afterInstall.hooks.antigravity?.status).toBe('installed');
+    expect(afterInstall.hooks.codex?.status).toBe('installed');
     expect(afterInstall.hooks.claude?.status).toBe('disabled');
 
     // Missing script behind a live registration reports missing_script
@@ -733,6 +734,29 @@ describe('runSetupCommand', () => {
             type: 'command',
             command: 'node ./hooks/session-orient.mjs',
             timeout: 5,
+          },
+        ],
+      },
+      'pharos-turn-cue': {
+        PreInvocation: [
+          {
+            type: 'command',
+            command: 'node ./hooks/turn-cue.mjs',
+            timeout: 5,
+          },
+        ],
+      },
+      'pharos-pretool-guard': {
+        PreToolUse: [
+          {
+            matcher: 'write_file|run_command',
+            hooks: [
+              {
+                type: 'command',
+                command: 'node ./hooks/pretool-guard.mjs',
+                timeout: 5,
+              },
+            ],
           },
         ],
       },
@@ -1027,7 +1051,8 @@ describe('runSetupCommand', () => {
     const settingsPath = join(claudeDir, 'settings.json');
     const canonicalCommand = formatShellNodeCommand(hookScriptPath);
 
-    // 1. Unmanaged user script at the exact target path: preserved AND settings.json untouched on install, --no-hook, AND --uninstall
+    // 1. Unmanaged user script at the exact target path: preserved AND its SessionStart entry untouched on install, --no-hook, AND --uninstall
+    //    (while the other 3 managed Pharos hooks install and uninstall cleanly around it)
     writeFileSync(hookScriptPath, '#!/usr/bin/env node\nconsole.log("user-owned");\n');
     const untouchedSettings = {
       permissions: { allow: ['Bash(git status)'] },
@@ -1047,7 +1072,11 @@ describe('runSetupCommand', () => {
       skillSourceDir: skillDir,
     });
     expect(unmanagedInstall.actions.find((a) => a.path === hookScriptPath)?.action).toBe('preserve');
-    expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual(untouchedSettings);
+    const afterUnmanagedInstall = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    expect(afterUnmanagedInstall.hooks.SessionStart).toEqual(untouchedSettings.hooks.SessionStart);
+    expect(afterUnmanagedInstall.hooks.UserPromptSubmit).toHaveLength(1);
+    expect(afterUnmanagedInstall.hooks.PreToolUse).toHaveLength(1);
+    expect(afterUnmanagedInstall.hooks.Stop).toHaveLength(1);
 
     const unmanagedNoHook = runSetupCommand({
       userHome: fakeHome,
@@ -1068,8 +1097,11 @@ describe('runSetupCommand', () => {
     expect(existsSync(hookScriptPath)).toBe(true);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual(untouchedSettings);
 
-    // Remove unmanaged script so we can exercise full managed lifecycle
+    // Remove unmanaged script & prior backup so we can exercise full managed lifecycle
     rmSync(hookScriptPath);
+    for (const f of readdirSync(claudeDir)) {
+      if (f.includes('.pre-pharos')) rmSync(join(claudeDir, f));
+    }
 
     // 2. Pre-existing settings with:
     //    - an unrelated user hook that ALSO mentions "pharos-session-orient.mjs" in a wrapper command
@@ -1144,8 +1176,43 @@ describe('runSetupCommand', () => {
             hooks: [siblingUserHook],
           },
           {
-            matcher: 'startup',
+            matcher: 'startup|resume|clear|compact',
             hooks: [canonicalPharosHook],
+          },
+        ],
+        UserPromptSubmit: [
+          {
+            matcher: '*',
+            hooks: [
+              {
+                type: 'command',
+                command: formatShellNodeCommand(join(hooksDir, 'pharos-turn-cue.mjs')),
+                timeout: 5,
+              },
+            ],
+          },
+        ],
+        PreToolUse: [
+          {
+            matcher: 'Write|Bash',
+            hooks: [
+              {
+                type: 'command',
+                command: formatShellNodeCommand(join(hooksDir, 'pharos-pretool-guard.mjs')),
+                timeout: 5,
+              },
+            ],
+          },
+        ],
+        Stop: [
+          {
+            hooks: [
+              {
+                type: 'command',
+                command: formatShellNodeCommand(join(hooksDir, 'pharos-delivery-guard.mjs')),
+                timeout: 5,
+              },
+            ],
           },
         ],
       },
@@ -1711,7 +1778,19 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
-    const priorPreSprint3SkillMd = currentSkillMd.replace(
+    const priorPreVisualProofSkillMd = currentSkillMd
+      .replace(
+        'write your clean report template under `scratch/` (e.g. `scratch/report.template.html`), run `pharos impulse embed --dir <out> --into scratch/report.template.html --out scratch/report.html --poster-file-id <posterId> --audio-file-id <audioId> --asset-file-id hero_ui=<imgId>` (merges `css`, `sectionHtml`, and `script` deterministically, validates locally, and prints only compact `{ outPath, byteLength, sha256 }` so you never pull the ~250 KB player bundle into chat), then on HTTP MCP servers publish via **staged HTML upload** instead of inline `html` or falling back to a rendered MP4: (a) call `publish_document` with `{ projectId, id?, prepareHtmlUpload: { byteLength, sha256 } }`, (b) run `curl --fail-with-body -sS -X PUT -H "Content-Type: text/html; charset=utf-8" --data-binary @scratch/report.html "<htmlUploadUrl>"`',
+        'write your clean report template locally (e.g. `report.template.html`), run `pharos impulse embed --dir <out> --into report.template.html --out report.html --poster-file-id <posterId> --audio-file-id <audioId> --asset-file-id hero_ui=<imgId>` (merges `css`, `sectionHtml`, and `script` deterministically, validates locally, and prints only compact `{ outPath, byteLength, sha256 }` so you never pull the ~250 KB player bundle into chat), then on HTTP MCP servers publish via **staged HTML upload** instead of inline `html` or falling back to a rendered MP4: (a) call `publish_document` with `{ projectId, id?, prepareHtmlUpload: { byteLength, sha256 } }`, (b) run `curl --fail-with-body -sS -X PUT -H "Content-Type: text/html; charset=utf-8" --data-binary @report.html "<htmlUploadUrl>"`',
+      )
+      .replace(
+        '1. **Visual within 90 words & concrete "how it works" proof:** Place `.kpis`, `<figure data-pharos-diagram="...">`, `<figure data-pharos-chart="...">`, `<svg>`, or `<table>` immediately after `<h1>` and a 1-sentence `<p class="lead">`. Whenever reporting completed features, releases, audits, or refactors, show *how* the deliverable looks and works with concrete visual examples (live captured screenshots, playable `<video>` clips, live working chart/UI examples, `flow`/`sequence` mechanism diagrams, or `.compare` diffs — never just "100% done" track bars or test-count charts; see `references/WRITING-CRAFT.md` §4c).',
+        '1. **Visual within 90 words & concrete proof:** Place `.kpis`, `<figure data-pharos-diagram="...">`, `<figure data-pharos-chart="...">`, `<svg>`, or `<table>` immediately after `<h1>` and a 1-sentence `<p class="lead">`. In audit, review, and engineering reports, illustrate key catches and resolutions with concrete visual proof (`dumbbell` before/after metrics, `sequence`/`tree` diagrams, `.compare` rendered diffs, or cropped screenshots) instead of plain text rows.',
+      );
+    expect(createHash('sha256').update(priorPreVisualProofSkillMd, 'utf8').digest('hex')).toBe(
+      'ea9f66d0fa980206ff85360638ac4f8d57e3d0a057dd8a181c1f06644b95e5e4',
+    );
+    const priorPreSprint3SkillMd = priorPreVisualProofSkillMd.replace(
       '- **Supported chart types (`data-pharos-chart`):** `waterfall`, `sankey`, `quadrant`, `swimlane`, `plan-bars`, `dumbbell`, `bar`, `line`, `bar-table` — every chart compiles with a built-in `Chart / Table / Sources` switcher and auto-links optional `sources: [{ fileId?, label, note? }]` (see `references/VISUAL-REPORT-STYLE-GUIDE.md` §11a–§11b and §11e Visual Routing Matrix; for trade-off & cutline briefs, follow `references/WRITING-CRAFT.md` §4b Decision Audit craft and `examples/09-decision-audit-report.html`).',
       '- **Supported chart types (`data-pharos-chart`):** `waterfall`, `sankey`, `quadrant`, `swimlane`, `plan-bars`, `dumbbell`, `bar`, `line` — every chart compiles with a built-in `Chart / Table / Sources` switcher and auto-links optional `sources: [{ fileId?, label, note? }]` (full JSON reference in `references/VISUAL-REPORT-STYLE-GUIDE.md` §11a–§11b).',
     );
@@ -2062,7 +2141,19 @@ describe('runSetupCommand', () => {
       join(skillDir, 'references', 'WRITING-CRAFT.md'),
       'utf8',
     ).replace(/\r\n/g, '\n');
-    const priorPreSprint3WritingCraft = currentWritingCraft.replace(
+    const priorPreVisualProofWritingCraft = currentWritingCraft
+      .replace(
+        /## 4c\. Visual Completion Proof \(Show How It Works, Not Just Numbers Done\)[\s\S]*?(?=## 5\. The 10-Second Pre-Publish Reader Check)/,
+        '',
+      )
+      .replace(
+        '\n7. **If reporting something completed/shipped:** Does the brief *show* how the deliverable looks or works (live screenshots, playable media, live working examples, or mechanism diagrams) rather than relying only on 100%-done progress bars or test-count charts?',
+        '',
+      );
+    expect(createHash('sha256').update(priorPreVisualProofWritingCraft, 'utf8').digest('hex')).toBe(
+      '3e1b5165211171dd9571573d389093a97b4421ebdebb58ffc65fb81634cd375a',
+    );
+    const priorPreSprint3WritingCraft = priorPreVisualProofWritingCraft.replace(
       /## 4b\. Decision Audit Executive Craft[\s\S]*?(?=## 5\. The 10-Second Pre-Publish Reader Check)/,
       '',
     );
@@ -2220,8 +2311,41 @@ describe('runSetupCommand', () => {
     const hooksDir = join(matcherHome, '.claude', 'hooks');
     mkdirSync(hooksDir, { recursive: true });
     const scriptPath = join(hooksDir, 'pharos-session-orient.mjs');
+    const turnCuePath = join(hooksDir, 'pharos-turn-cue.mjs');
+    const preToolPath = join(hooksDir, 'pharos-pretool-guard.mjs');
+    const stopPath = join(hooksDir, 'pharos-delivery-guard.mjs');
     const settingsPath = join(matcherHome, '.claude', 'settings.json');
-    writeFileSync(scriptPath, '#!/usr/bin/env node\n// pharos-managed-hook\n');
+    for (const p of [scriptPath, turnCuePath, preToolPath, stopPath]) {
+      writeFileSync(p, '#!/usr/bin/env node\n// pharos-managed-hook\n');
+    }
+
+    const baseOtherClaudeHooks = {
+      UserPromptSubmit: [
+        { matcher: '*', hooks: [{ type: 'command', command: formatShellNodeCommand(turnCuePath), timeout: 5 }] },
+      ],
+      PreToolUse: [
+        { matcher: 'Write|Bash', hooks: [{ type: 'command', command: formatShellNodeCommand(preToolPath), timeout: 5 }] },
+      ],
+      Stop: [
+        { hooks: [{ type: 'command', command: formatShellNodeCommand(stopPath), timeout: 5 }] },
+      ],
+    };
+
+    // Partial install (SessionStart only, missing newer 4-layer hooks) reports unregistered so upgrade is surfaced
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        hooks: {
+          SessionStart: [
+            {
+              matcher: 'startup',
+              hooks: [{ type: 'command', command: formatShellNodeCommand(scriptPath), timeout: 5 }],
+            },
+          ],
+        },
+      }),
+    );
+    expect(inspectLocalAgentSetup(matcherHome).hooks.claude?.status).toBe('unregistered');
 
     for (const nonStartupMatcher of ['resume', '^resume$', 'compact|clear']) {
       writeFileSync(
@@ -2234,6 +2358,7 @@ describe('runSetupCommand', () => {
                 hooks: [{ type: 'command', command: formatShellNodeCommand(scriptPath), timeout: 5 }],
               },
             ],
+            ...baseOtherClaudeHooks,
           },
         }),
       );
@@ -2251,6 +2376,7 @@ describe('runSetupCommand', () => {
                 hooks: [{ type: 'command', command: formatShellNodeCommand(scriptPath), timeout: 5 }],
               },
             ],
+            ...baseOtherClaudeHooks,
           },
         }),
       );
@@ -3601,5 +3727,1128 @@ describe('runSetupCommand', () => {
     expect(inspectLocalAgentSetup(fakeHome).hooks.antigravity?.status).toBe('installed');
     rmSync(guardScript);
     expect(inspectLocalAgentSetup(fakeHome).hooks.antigravity?.status).toBe('missing_script');
+  });
+
+  it('enforces 4-layer Pharos-first hooks (SessionStart ancestor walk, TurnCue, PreToolUse hard-deny, Stop chat/decision guard) across Antigravity, Claude Code, and Codex', () => {
+    const fakeHome = makeTempDir('pharos-4layer-all-');
+    mkdirSync(join(fakeHome, '.gemini', 'config'), { recursive: true });
+    mkdirSync(join(fakeHome, '.claude'), { recursive: true });
+    mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+
+    const repoRoot = makeTempDir('pharos-4layer-repo-');
+    const nestedDir = join(repoRoot, 'apps', 'web', 'src', 'components');
+    mkdirSync(nestedDir, { recursive: true });
+    mkdirSync(join(repoRoot, 'docs'), { recursive: true });
+    writeFileSync(join(repoRoot, 'docs', 'DESKTOP-APP.md'), '# Existing Repo Doc\n', 'utf8');
+
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['antigravity', 'claude', 'codex'],
+      skillSourceDir: skillDir,
+      projectId: 'prj_ancestor_pin',
+      projectDir: repoRoot,
+    });
+
+    const agyHooks = join(fakeHome, '.gemini', 'config', 'plugins', 'pharos', 'hooks');
+    const claudeHooks = join(fakeHome, '.claude', 'hooks');
+    const codexHooks = join(fakeHome, '.codex', 'hooks');
+    const runHook = (script: string, payload: unknown) =>
+      execFileSync(process.execPath, [script], {
+        input: JSON.stringify(payload),
+        encoding: 'utf8',
+      });
+
+    // Layer 1a: SessionStart walks ancestor directories from nested subdir to resolve pinned project ID
+    const agyOrient = JSON.parse(runHook(join(agyHooks, 'session-orient.mjs'), { cwd: nestedDir }));
+    expect(agyOrient.injectSteps[0].systemMessage.systemMessage).toContain('"prj_ancestor_pin"');
+
+    const claudeOrient = runHook(join(claudeHooks, 'pharos-session-orient.mjs'), { cwd: nestedDir });
+    expect(claudeOrient).toContain('"prj_ancestor_pin"');
+
+    const codexOrient = JSON.parse(runHook(join(codexHooks, 'pharos-session-orient.mjs'), { cwd: nestedDir }));
+    expect(codexOrient.hookSpecificOutput.hookEventName).toBe('SessionStart');
+    expect(codexOrient.hookSpecificOutput.additionalContext).toContain('"prj_ancestor_pin"');
+
+    // Layer 1b: Turn-start cue (PreInvocation[0] on Antigravity; UserPromptSubmit on Claude & Codex)
+    const agyCue0 = JSON.parse(
+      runHook(join(agyHooks, 'turn-cue.mjs'), {
+        invocationNum: 0,
+        cwd: nestedDir,
+        lastUserInput: 'Run an architecture review of our sync layer.',
+      }),
+    );
+    expect(agyCue0.injectSteps[0].systemMessage.systemMessage).toContain('"prj_ancestor_pin"');
+    // invocationNum !== 0 stays silent (runs strictly once per user turn)
+    expect(
+      JSON.parse(
+        runHook(join(agyHooks, 'turn-cue.mjs'), {
+          invocationNum: 1,
+          cwd: nestedDir,
+          lastUserInput: 'Run an architecture review of our sync layer.',
+        }),
+      ),
+    ).toEqual({});
+    // Short acks, slash commands, and explicit chat-only opt-outs stay silent
+    for (const silentPrompt of ['yes', '/learn', 'just tell me quickly', 'audit this chat-only']) {
+      expect(
+        JSON.parse(
+          runHook(join(agyHooks, 'turn-cue.mjs'), {
+            invocationNum: 0,
+            cwd: nestedDir,
+            lastUserInput: silentPrompt,
+          }),
+        ),
+      ).toEqual({});
+      expect(
+        JSON.parse(
+          runHook(join(claudeHooks, 'pharos-turn-cue.mjs'), {
+            cwd: nestedDir,
+            prompt: silentPrompt,
+          }),
+        ),
+      ).toEqual({});
+    }
+    const claudeCue = JSON.parse(
+      runHook(join(claudeHooks, 'pharos-turn-cue.mjs'), {
+        cwd: nestedDir,
+        prompt: 'Write a security audit of the HTTP token signing flow.',
+      }),
+    );
+    expect(claudeCue.hookSpecificOutput.hookEventName).toBe('UserPromptSubmit');
+    expect(claudeCue.hookSpecificOutput.additionalContext).toContain('"prj_ancestor_pin"');
+
+    const codexCue = JSON.parse(
+      runHook(join(codexHooks, 'pharos-turn-cue.mjs'), {
+        cwd: nestedDir,
+        prompt: 'Compare SQLite WAL vs Postgres options for hosted Pharos.',
+      }),
+    );
+    expect(codexCue.hookSpecificOutput.hookEventName).toBe('UserPromptSubmit');
+    expect(codexCue.hookSpecificOutput.additionalContext).toContain('"prj_ancestor_pin"');
+
+    // Layer 2: PreToolUse hard-deny across Antigravity, Claude Code, and Codex
+    const agyDenyMd = JSON.parse(
+      runHook(join(agyHooks, 'pretool-guard.mjs'), {
+        cwd: repoRoot,
+        lastUserInput: 'Audit our auth module.',
+        toolCall: { name: 'write_file', args: { Path: join(repoRoot, 'security-audit.md') } },
+      }),
+    );
+    expect(agyDenyMd.decision).toBe('deny');
+    expect(agyDenyMd.reason).toContain('pharos:publish_document');
+
+    const agyDenyArtifact = JSON.parse(
+      runHook(join(agyHooks, 'pretool-guard.mjs'), {
+        cwd: repoRoot,
+        lastUserInput: 'Summarize what changed.',
+        toolCall: {
+          name: 'write_file',
+          args: {
+            Path: '/Users/dev/.gemini/antigravity-cli/brain/conv-42/walkthrough.md',
+            ArtifactMetadata: { UserFacing: true },
+          },
+        },
+      }),
+    );
+    expect(agyDenyArtifact.decision).toBe('deny');
+
+    const agyDenyShell = JSON.parse(
+      runHook(join(agyHooks, 'pretool-guard.mjs'), {
+        cwd: repoRoot,
+        lastUserInput: 'Write the audit report.',
+        toolCall: {
+          name: 'run_command',
+          args: { CommandLine: "cat <<'EOF' > security-audit.md\n# Audit\nEOF" },
+        },
+      }),
+    );
+    expect(agyDenyShell.decision).toBe('deny');
+
+    const agyDenyTee = JSON.parse(
+      runHook(join(agyHooks, 'pretool-guard.mjs'), {
+        cwd: repoRoot,
+        lastUserInput: 'Write the review.',
+        toolCall: {
+          name: 'run_command',
+          args: { CommandLine: 'echo "<h1>Brief</h1>" | tee reports/brief.html' },
+        },
+      }),
+    );
+    expect(agyDenyTee.decision).toBe('deny');
+
+    const claudeDenyWrite = JSON.parse(
+      runHook(join(claudeHooks, 'pharos-pretool-guard.mjs'), {
+        cwd: repoRoot,
+        tool_name: 'Write',
+        tool_input: { file_path: join(repoRoot, 'architecture-plan.md') },
+      }),
+    );
+    expect(claudeDenyWrite.hookSpecificOutput.permissionDecision).toBe('deny');
+
+    const claudeDenyBash = JSON.parse(
+      runHook(join(claudeHooks, 'pharos-pretool-guard.mjs'), {
+        cwd: repoRoot,
+        tool_name: 'Bash',
+        tool_input: { command: "cat <<'EOF' > analysis.html\n<main/>\nEOF" },
+      }),
+    );
+    expect(claudeDenyBash.hookSpecificOutput.permissionDecision).toBe('deny');
+
+    const codexDenyPatch = JSON.parse(
+      runHook(join(codexHooks, 'pharos-pretool-guard.mjs'), {
+        cwd: repoRoot,
+        tool_name: 'apply_patch',
+        tool_input: {
+          command: '*** Begin Patch\n*** Add File: research-findings.md\n+# Findings\n*** End Patch',
+        },
+      }),
+    );
+    expect(codexDenyPatch.hookSpecificOutput.permissionDecision).toBe('deny');
+
+    const codexDenyExec = JSON.parse(
+      runHook(join(codexHooks, 'pharos-pretool-guard.mjs'), {
+        cwd: repoRoot,
+        tool_name: 'exec_command',
+        tool_input: { cmd: 'echo "<html></html>" > scorecard.html' },
+      }),
+    );
+    expect(codexDenyExec.hookSpecificOutput.permissionDecision).toBe('deny');
+
+    // Layer 2 zero-false-positive carve-outs: scratch/, /tmp/, learning_proposal.md, README.md, existing docs/, heredoc body text, and opt-outs
+    const allowedWritePaths = [
+      join(repoRoot, 'scratch', 'draft-report.html'),
+      '/tmp/pharos-preview.html',
+      '/Users/dev/.gemini/antigravity-cli/brain/conv-42/learning_proposal.md',
+      join(repoRoot, 'README.md'),
+      join(repoRoot, 'docs', 'DESKTOP-APP.md'),
+      join(repoRoot, 'apps', 'web', 'src', 'preview.html'),
+    ];
+    for (const allowedPath of allowedWritePaths) {
+      expect(
+        JSON.parse(
+          runHook(join(agyHooks, 'pretool-guard.mjs'), {
+            cwd: repoRoot,
+            lastUserInput: 'Update docs and preview.',
+            toolCall: { name: 'write_file', args: { Path: allowedPath } },
+          }),
+        ),
+        allowedPath,
+      ).toEqual({});
+    }
+    // Heredoc body containing "> report.md" does NOT falsely trigger shell redirect detection
+    expect(
+      JSON.parse(
+        runHook(join(claudeHooks, 'pharos-pretool-guard.mjs'), {
+          cwd: repoRoot,
+          tool_name: 'Bash',
+          tool_input: { command: "cat <<'EOF' | grep foo\n> report.md\nEOF" },
+        }),
+      ),
+    ).toEqual({});
+    // Explicit "local file" opt-out and /learn prompt both allow local writes
+    expect(
+      JSON.parse(
+        runHook(join(agyHooks, 'pretool-guard.mjs'), {
+          cwd: repoRoot,
+          lastUserInput: 'Save this audit as a local file only.',
+          toolCall: { name: 'write_file', args: { Path: join(repoRoot, 'security-audit.md') } },
+        }),
+      ),
+    ).toEqual({});
+    expect(
+      JSON.parse(
+        runHook(join(agyHooks, 'pretool-guard.mjs'), {
+          cwd: repoRoot,
+          lastUserInput: '/learn',
+          toolCall: { name: 'write_file', args: { Path: join(repoRoot, 'proposal.md') } },
+        }),
+      ),
+    ).toEqual({});
+
+    // Layer 4: Tightened Stop guard across Claude Code, Codex CLI, and Antigravity (chat dumps, shell writes, multi-option decisions)
+    const txDir = makeTempDir('pharos-4layer-tx-');
+    const writeTx = (name: string, entries: unknown[]) => {
+      const p = join(txDir, name);
+      writeFileSync(p, `${entries.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+      return p;
+    };
+
+    // 4a. Claude Code Stop catches >=220-word report-intent chat dump & flush-race via last_assistant_message
+    const claudeDumpTx = writeTx('claude-dump.jsonl', [
+      { type: 'user', message: { role: 'user', content: 'Audit our hook coverage.' } },
+      { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Checking...' }] } },
+    ]);
+    const mediumReportText =
+      'Our hook enforcement review shows critical gaps across pre-tool checks, session boundaries, and stop guards across clients. '.repeat(
+        16,
+      );
+    const claudeStopDump = JSON.parse(
+      runHook(join(claudeHooks, 'pharos-delivery-guard.mjs'), {
+        cwd: repoRoot,
+        stop_hook_active: false,
+        transcript_path: claudeDumpTx,
+        last_assistant_message: mediumReportText,
+      }),
+    );
+    expect(claudeStopDump.decision).toBe('block');
+    expect(claudeStopDump.reason).toContain('pharos:publish_document');
+
+    // stop_hook_active: true ALWAYS allows stop (1-shot, never loops)
+    expect(
+      JSON.parse(
+        runHook(join(claudeHooks, 'pharos-delivery-guard.mjs'), {
+          cwd: repoRoot,
+          stop_hook_active: true,
+          transcript_path: claudeDumpTx,
+          last_assistant_message: mediumReportText,
+        }),
+      ),
+    ).toEqual({});
+
+    // 4b. Claude Code Stop passes cleanly after non-errored mcp__pharos__publish_document
+    const claudePublishedTx = writeTx('claude-pub.jsonl', [
+      { type: 'user', message: { role: 'user', content: 'Audit our hook coverage.' } },
+      {
+        type: 'assistant',
+        message: {
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'tu_1',
+              name: 'mcp__pharos__publish_document',
+              input: { projectId: 'prj_1', html: '<main>Brief</main>' },
+            },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: '{"document":{"id":"doc_1"}}' }],
+        },
+      },
+    ]);
+    expect(
+      JSON.parse(
+        runHook(join(claudeHooks, 'pharos-delivery-guard.mjs'), {
+          cwd: repoRoot,
+          stop_hook_active: false,
+          transcript_path: claudePublishedTx,
+          last_assistant_message: 'Published "Hook Coverage Audit" to Pharos.',
+        }),
+      ),
+    ).toEqual({});
+
+    // 4c. Codex Stop catches unpublished apply_patch deliverable AND skips bootstrap <environment_context>
+    const codexPatchTx = writeTx('codex-patch.jsonl', [
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: '<environment_context><cwd>/repo</cwd></environment_context>' }],
+        },
+      },
+      {
+        type: 'event_msg',
+        payload: { type: 'user_message', message: 'Draft the migration plan.' },
+      },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call_1',
+          name: 'apply_patch',
+          input: '*** Begin Patch\n*** Add File: migration-plan.md\n+# Plan\n*** End Patch',
+        },
+      },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call_1',
+          output: [{ type: 'input_text', text: 'Success. Updated the following files:\nA migration-plan.md' }],
+        },
+      },
+    ]);
+    const codexStopPatch = JSON.parse(
+      runHook(join(codexHooks, 'pharos-delivery-guard.mjs'), {
+        cwd: repoRoot,
+        stop_hook_active: false,
+        transcript_path: codexPatchTx,
+        last_assistant_message: 'Saved migration-plan.md.',
+      }),
+    );
+    expect(codexStopPatch.decision).toBe('block');
+    expect(codexStopPatch.reason).toContain('migration-plan.md');
+
+    // 4c-ii. Real modern Codex `custom_tool_call` (name: "exec") JS runner & structured `custom_tool_call_output`
+    const codexExecWriteTx = writeTx('codex-exec-write.jsonl', [
+      { type: 'event_msg', payload: { type: 'user_message', message: 'Audit the deployment pipeline.' } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call_exec_1',
+          name: 'exec',
+          input: 'await tools.exec_command({cmd:"echo ok>deployment-audit.md",workdir:"' + repoRoot + '"})',
+        },
+      },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call_exec_1',
+          output: [{ type: 'input_text', text: 'Exit code: 0' }],
+        },
+      },
+    ]);
+    const codexStopExecWrite = JSON.parse(
+      runHook(join(codexHooks, 'pharos-delivery-guard.mjs'), {
+        cwd: repoRoot,
+        stop_hook_active: false,
+        transcript_path: codexExecWriteTx,
+        last_assistant_message: 'Wrote deployment-audit.md.',
+      }),
+    );
+    expect(codexStopExecWrite.decision).toBe('block');
+    expect(codexStopExecWrite.reason).toContain('deployment-audit.md');
+
+    // Modern Codex `exec` calling tools.mcp__pharos__publish_document satisfies Stop cleanly;
+    // failed custom_tool_call_output (e.g. blocked patch or MCP error) is NOT credited as written or published!
+    const codexExecPublishedTx = writeTx('codex-exec-pub.jsonl', [
+      { type: 'event_msg', payload: { type: 'user_message', message: 'Audit the deployment pipeline.' } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call_exec_pub',
+          name: 'exec',
+          input:
+            'await tools.mcp__pharos__publish_document({projectId:"prj_1",title:"Deploy Audit",html:"<main>OK</main>"})',
+        },
+      },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call_exec_pub',
+          output: [{ type: 'input_text', text: '{"document":{"id":"doc_ok"}}' }],
+        },
+      },
+    ]);
+    expect(
+      JSON.parse(
+        runHook(join(codexHooks, 'pharos-delivery-guard.mjs'), {
+          cwd: repoRoot,
+          stop_hook_active: false,
+          transcript_path: codexExecPublishedTx,
+          last_assistant_message: mediumReportText,
+        }),
+      ),
+    ).toEqual({});
+
+    const codexFailedPatchTx = writeTx('codex-failed-patch.jsonl', [
+      { type: 'event_msg', payload: { type: 'user_message', message: 'Draft the migration plan.' } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call_denied',
+          name: 'apply_patch',
+          input: '*** Begin Patch\n*** Add File: blocked-plan.md\n+# Plan\n*** End Patch',
+        },
+      },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call_denied',
+          output: [{ type: 'input_text', text: '[Pharos] Blocked local deliverable write (blocked-plan.md).' }],
+        },
+      },
+    ]);
+    expect(
+      JSON.parse(
+        runHook(join(codexHooks, 'pharos-delivery-guard.mjs'), {
+          cwd: repoRoot,
+          stop_hook_active: false,
+          transcript_path: codexFailedPatchTx,
+          last_assistant_message: 'Understood, skipping local file.',
+        }),
+      ),
+    ).toEqual({});
+
+    // 4d. Unposted multi-option decision question in chat triggers ask_decision nudge across all 3 clients
+    const decisionMsg =
+      'Which approach should we take?\n- **Option A · Full 4-layer hooks**: Maximum enforcement across all clients.\n- **Option B · Stop guard only**: Lighter footprint.';
+    const agyDecisionTx = writeTx('agy-decision.jsonl', [
+      { type: 'USER_INPUT', content: 'How should we enforce Pharos-first behavior?' },
+      { type: 'PLANNER_RESPONSE', content: decisionMsg },
+    ]);
+    const agyDecisionStop = JSON.parse(
+      runHook(join(agyHooks, 'delivery-guard.mjs'), {
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        continuationActive: false,
+        lastUserInput: 'How should we enforce Pharos-first behavior?',
+        transcriptPath: agyDecisionTx,
+      }),
+    );
+    expect(agyDecisionStop.decision).toBe('continue');
+    expect(agyDecisionStop.reason).toContain('pharos:ask_decision');
+
+    const codexDecisionTx = writeTx('codex-decision.jsonl', [
+      { type: 'event_msg', payload: { type: 'user_message', message: 'Pick the rollout strategy.' } },
+      { type: 'event_msg', payload: { type: 'agent_message', message: decisionMsg } },
+    ]);
+    const codexDecisionStop = JSON.parse(
+      runHook(join(codexHooks, 'pharos-delivery-guard.mjs'), {
+        cwd: repoRoot,
+        stop_hook_active: false,
+        transcript_path: codexDecisionTx,
+        last_assistant_message: decisionMsg,
+      }),
+    );
+    expect(codexDecisionStop.decision).toBe('block');
+    expect(codexDecisionStop.reason).toContain('pharos:ask_decision');
+
+    // Once ask_decision (or ask_question) was called, Stop allows cleanly
+    const agyDecisionPostedTx = writeTx('agy-decision-posted.jsonl', [
+      { type: 'USER_INPUT', content: 'How should we enforce Pharos-first behavior?' },
+      {
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'call_mcp_tool',
+            args: {
+              ServerName: '"pharos"',
+              ToolName: '"ask_decision"',
+              Arguments: JSON.stringify({ projectId: 'prj_1', title: 'Enforcement Level' }),
+            },
+          },
+        ],
+      },
+      { type: 'GENERIC', status: 'DONE', content: '{"decision":{"id":"dec_1"}}' },
+      { type: 'PLANNER_RESPONSE', content: decisionMsg },
+    ]);
+    expect(
+      JSON.parse(
+        runHook(join(agyHooks, 'delivery-guard.mjs'), {
+          terminationReason: 'NO_TOOL_CALL',
+          fullyIdle: true,
+          continuationActive: false,
+          lastUserInput: 'How should we enforce Pharos-first behavior?',
+          transcriptPath: agyDecisionPostedTx,
+        }),
+      ),
+    ).toEqual({});
+  }, 15_000);
+
+  it('hardens 4-layer hooks against shell false positives, repo doc/existing-file blocks, slash/compact entries, read-only reviews, and symlink/repo-root traversal', () => {
+    const fakeHome = makeTempDir('pharos-4layer-hardening-');
+    mkdirSync(join(fakeHome, '.gemini', 'config'), { recursive: true });
+    mkdirSync(join(fakeHome, '.claude'), { recursive: true });
+    mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+
+    const repoRoot = makeTempDir('pharos-4layer-hrepo-');
+    mkdirSync(join(repoRoot, 'docs'), { recursive: true });
+    mkdirSync(join(repoRoot, 'apps'), { recursive: true });
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['antigravity', 'claude', 'codex'],
+      skillSourceDir: skillDir,
+      projectId: 'prj_ancestor_pin',
+      projectDir: repoRoot,
+    });
+
+    const agyHooks = join(fakeHome, '.gemini', 'config', 'plugins', 'pharos', 'hooks');
+    const claudeHooks = join(fakeHome, '.claude', 'hooks');
+    const codexHooks = join(fakeHome, '.codex', 'hooks');
+    const runHook = (script: string, payload: unknown) =>
+      execFileSync(process.execPath, [script], {
+        input: JSON.stringify(payload),
+        encoding: 'utf8',
+        timeout: 2000,
+      });
+    const txDir = makeTempDir('pharos-4layer-htx-');
+    const writeTx = (name: string, entries: unknown[]) => {
+      const p = join(txDir, name);
+      writeFileSync(p, `${entries.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+      return p;
+    };
+    const mediumReportText =
+      'Our hook enforcement review shows critical gaps across pre-tool checks, session boundaries, and stop guards across clients. '.repeat(
+        16,
+      );
+
+    // 5a. Shell parser precision & zero-hang guarantee (2>&1, >&2, $(...), (...), &, &>, quoted args, non-doc extensions)
+    for (const safeCmd of [
+      'pnpm test 2>&1',
+      'echo err >&2',
+      'echo $(date)',
+      '(cd x && ls)',
+      'server &',
+      'cmd &>log',
+      "rg 'tee audit.md' scripts/",
+      'echo ok > report.md.json',
+      'echo ok > plan.md.bak',
+      'cat <<< "hello > audit.md"',
+      "cat <<-EOF\n\t> hidden.md\n\tEOF",
+      'echo hi > "$TMPDIR/preview.html"',
+      'echo hi > /private/var/folders/xx/preview.html',
+    ]) {
+      expect(
+        JSON.parse(
+          runHook(join(claudeHooks, 'pharos-pretool-guard.mjs'), {
+            cwd: repoRoot,
+            tool_name: 'Bash',
+            tool_input: { command: safeCmd },
+          }),
+        ),
+        safeCmd,
+      ).toEqual({});
+    }
+    for (const unsafeCmd of [
+      'echo ok>report.md',
+      'echo "ok">report.md',
+      'echo ok >| brief.html',
+      'cmd &>audit.md',
+    ]) {
+      const res = JSON.parse(
+        runHook(join(claudeHooks, 'pharos-pretool-guard.mjs'), {
+          cwd: repoRoot,
+          tool_name: 'Bash',
+          tool_input: { command: unsafeCmd },
+        }),
+      );
+      expect(res.hookSpecificOutput?.permissionDecision, unsafeCmd).toBe('deny');
+    }
+
+    // 5b. PreToolUse narrowing: new docs/, existing HTML anywhere, user-named file, UserFacing:false brain file, report.template.html, nested scratch/src cwd
+    mkdirSync(join(repoRoot, 'extension'), { recursive: true });
+    writeFileSync(join(repoRoot, 'extension', 'popup.html'), '<html></html>\n', 'utf8');
+    mkdirSync(join(repoRoot, 'scratch'), { recursive: true });
+    mkdirSync(join(repoRoot, 'src', 'components'), { recursive: true });
+    expect(
+      JSON.parse(
+        runHook(join(agyHooks, 'pretool-guard.mjs'), {
+          cwd: repoRoot,
+          lastUserInput: 'Document the architecture.',
+          toolCall: { name: 'write_file', args: { Path: join(repoRoot, 'docs', 'architecture.md') } },
+        }),
+      ),
+    ).toEqual({});
+    expect(
+      JSON.parse(
+        runHook(join(agyHooks, 'pretool-guard.mjs'), {
+          cwd: repoRoot,
+          lastUserInput: 'Fix popup styles.',
+          toolCall: { name: 'write_file', args: { Path: join(repoRoot, 'extension', 'popup.html') } },
+        }),
+      ),
+    ).toEqual({});
+    expect(
+      JSON.parse(
+        runHook(join(agyHooks, 'pretool-guard.mjs'), {
+          cwd: repoRoot,
+          lastUserInput: 'Save the findings to audit.md.',
+          toolCall: { name: 'write_file', args: { Path: join(repoRoot, 'audit.md') } },
+        }),
+      ),
+    ).toEqual({});
+    expect(
+      JSON.parse(
+        runHook(join(agyHooks, 'pretool-guard.mjs'), {
+          cwd: repoRoot,
+          lastUserInput: 'Track plan progress.',
+          toolCall: {
+            name: 'write_file',
+            args: {
+              Path: '/Users/dev/.gemini/antigravity-cli/brain/conv-42/task.md',
+              ArtifactMetadata: { UserFacing: false },
+            },
+          },
+        }),
+      ),
+    ).toEqual({});
+    expect(
+      JSON.parse(
+        runHook(join(agyHooks, 'pretool-guard.mjs'), {
+          cwd: join(repoRoot, 'scratch'),
+          lastUserInput: 'Stage preview HTML.',
+          toolCall: { name: 'write_file', args: { Path: 'preview.html' } },
+        }),
+      ),
+    ).toEqual({});
+    expect(
+      JSON.parse(
+        runHook(join(agyHooks, 'pretool-guard.mjs'), {
+          cwd: join(repoRoot, 'src', 'components'),
+          lastUserInput: 'Create modal markup.',
+          toolCall: { name: 'write_file', args: { Path: 'modal.html' } },
+        }),
+      ),
+    ).toEqual({});
+
+    // 5c. Missing-prompt fail-open (>1 MiB tail), 2-turn opt-out ("save locally" -> "yes"), and 1-shot-per-path retry safety
+    const emptyPromptTx = writeTx('claude-no-prompt.jsonl', [
+      { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Working...' }] } },
+    ]);
+    expect(
+      JSON.parse(
+        runHook(join(claudeHooks, 'pharos-pretool-guard.mjs'), {
+          cwd: repoRoot,
+          transcript_path: emptyPromptTx,
+          tool_name: 'Write',
+          tool_input: { file_path: join(repoRoot, 'audit-report.md') },
+        }),
+      ),
+    ).toEqual({});
+
+    const twoTurnOptOutTx = writeTx('claude-two-turn-optout.jsonl', [
+      { type: 'user', message: { role: 'user', content: 'Save the audit as a local file only.' } },
+      { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Proceed?' }] } },
+      { type: 'user', message: { role: 'user', content: 'yes' } },
+    ]);
+    expect(
+      JSON.parse(
+        runHook(join(claudeHooks, 'pharos-pretool-guard.mjs'), {
+          cwd: repoRoot,
+          transcript_path: twoTurnOptOutTx,
+          tool_name: 'Write',
+          tool_input: { file_path: join(repoRoot, 'audit-report.md') },
+        }),
+      ),
+    ).toEqual({});
+
+    const retriedPathTx = writeTx('claude-retried.jsonl', [
+      { type: 'user', message: { role: 'user', content: 'Run an audit.' } },
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'tu_prev',
+              is_error: true,
+              content: '[Pharos] Blocked local deliverable write (audit-report.md).',
+            },
+          ],
+        },
+      },
+    ]);
+    expect(
+      JSON.parse(
+        runHook(join(claudeHooks, 'pharos-pretool-guard.mjs'), {
+          cwd: repoRoot,
+          transcript_path: retriedPathTx,
+          tool_name: 'Write',
+          tool_input: { file_path: join(repoRoot, 'audit-report.md') },
+        }),
+      ),
+    ).toEqual({});
+
+    // 5d. Claude <command-name> & <command-message> plugin slash commands, isCompactSummary, read-only review opt-out, Codex exit_code & exec correlation
+    const claudeSlashTx = writeTx('claude-slash.jsonl', [
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content:
+            '<command-message>feature-dev:feature-dev</command-message>\n<command-name>/feature-dev:feature-dev</command-name>',
+        },
+      },
+    ]);
+    expect(
+      JSON.parse(
+        runHook(join(claudeHooks, 'pharos-delivery-guard.mjs'), {
+          cwd: repoRoot,
+          stop_hook_active: false,
+          transcript_path: claudeSlashTx,
+          last_assistant_message: mediumReportText,
+        }),
+      ),
+    ).toEqual({});
+
+    // Codex failed writes (`Exit code: 1`, `Process exited with code 1`, `{"exit_code":1}`) are NOT credited as written files
+    for (const errOut of [
+      'Exit code: 1\nPermission denied',
+      'Process exited with code 1',
+      '{"exit_code":1,"stdout":""}',
+    ]) {
+      const failedWriteTx = writeTx(`codex-fail-${errOut.length}.jsonl`, [
+        { type: 'event_msg', payload: { type: 'user_message', message: 'Audit the cluster.' } },
+        {
+          type: 'response_item',
+          payload: {
+            type: 'custom_tool_call',
+            call_id: 'call_wf',
+            name: 'exec',
+            input: 'await tools.exec_command({cmd:"echo ok>cluster-audit.md"})',
+          },
+        },
+        {
+          type: 'response_item',
+          payload: {
+            type: 'custom_tool_call_output',
+            call_id: 'call_wf',
+            output: [{ type: 'input_text', text: errOut }],
+          },
+        },
+      ]);
+      expect(
+        JSON.parse(
+          runHook(join(codexHooks, 'pharos-delivery-guard.mjs'), {
+            cwd: repoRoot,
+            stop_hook_active: false,
+            transcript_path: failedWriteTx,
+            last_assistant_message: 'Command failed.',
+          }),
+        ),
+        errOut,
+      ).toEqual({});
+    }
+
+    // Codex exec with succeeded write + failed publish_document STILL catches the unpublished deliverable;
+    // prepareHtmlUpload with ')' in title is NOT credited as published; long (>5KB) HTML publish IS credited!
+    const writePlusFailedPubTx = writeTx('codex-write-pubfail.jsonl', [
+      { type: 'event_msg', payload: { type: 'user_message', message: 'Audit the cluster.' } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call_wpf',
+          name: 'exec',
+          input:
+            'await tools.exec_command({cmd:"echo ok>cluster-audit.md"}); await tools.mcp__pharos__publish_document({projectId:"prj_1",title:"Audit (Draft)",html:"<main>OK</main>"})',
+        },
+      },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call_wpf',
+          output: [{ type: 'input_text', text: 'MCP error -32603: internal error' }],
+        },
+      },
+    ]);
+    const writePlusFailedPubStop = JSON.parse(
+      runHook(join(codexHooks, 'pharos-delivery-guard.mjs'), {
+        cwd: repoRoot,
+        stop_hook_active: false,
+        transcript_path: writePlusFailedPubTx,
+        last_assistant_message: 'Saved cluster-audit.md locally.',
+      }),
+    );
+    expect(writePlusFailedPubStop.decision).toBe('block');
+    expect(writePlusFailedPubStop.reason).toContain('cluster-audit.md');
+
+    const refErrorExecTx = writeTx('codex-referror.jsonl', [
+      { type: 'event_msg', payload: { type: 'user_message', message: 'Audit the cluster.' } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call_re',
+          name: 'exec',
+          input:
+            'await tools.exec_command({cmd:"echo ok>cluster-audit.md"}); await tools.mcp__pharos__publish_document({projectId:"prj_1",html})',
+        },
+      },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call_re',
+          output: [{ type: 'input_text', text: 'ReferenceError: html is not defined' }],
+        },
+      },
+    ]);
+    expect(
+      JSON.parse(
+        runHook(join(codexHooks, 'pharos-delivery-guard.mjs'), {
+          cwd: repoRoot,
+          stop_hook_active: false,
+          transcript_path: refErrorExecTx,
+          last_assistant_message: 'Saved cluster-audit.md.',
+        }),
+      ).decision,
+    ).toBe('block');
+
+    const prepareWithParenTx = writeTx('codex-prep-paren.jsonl', [
+      { type: 'event_msg', payload: { type: 'user_message', message: 'Audit the cluster.' } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call_pp',
+          name: 'exec',
+          input:
+            'await tools.mcp__pharos__publish_document({projectId:"prj_1",title:"Audit (v1)",prepareHtmlUpload:{byteLength:1200,sha256:"abc"}})',
+        },
+      },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call_pp',
+          output: [{ type: 'input_text', text: '{"htmlUploadUrl":"http://127.0.0.1/upload"}' }],
+        },
+      },
+    ]);
+    expect(
+      JSON.parse(
+        runHook(join(codexHooks, 'pharos-delivery-guard.mjs'), {
+          cwd: repoRoot,
+          stop_hook_active: false,
+          transcript_path: prepareWithParenTx,
+          last_assistant_message: mediumReportText,
+        }),
+      ).decision,
+    ).toBe('block');
+
+    const longHtmlPubTx = writeTx('codex-long-html.jsonl', [
+      { type: 'event_msg', payload: { type: 'user_message', message: 'Audit the cluster.' } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call_lh',
+          name: 'exec',
+          input:
+            'await tools.mcp__pharos__publish_document({projectId:"prj_1",title:"Audit (Final)",html:"<main>' +
+            'x'.repeat(6000) +
+            '</main>"})',
+        },
+      },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call_lh',
+          output: [{ type: 'input_text', text: '{"document":{"id":"doc_final"}}' }],
+        },
+      },
+    ]);
+    expect(
+      JSON.parse(
+        runHook(join(codexHooks, 'pharos-delivery-guard.mjs'), {
+          cwd: repoRoot,
+          stop_hook_active: false,
+          transcript_path: longHtmlPubTx,
+          last_assistant_message: mediumReportText,
+        }),
+      ),
+    ).toEqual({});
+
+    const claudeCompactTx = writeTx('claude-compact.jsonl', [
+      { type: 'user', message: { role: 'user', content: 'Audit our sync layer.' } },
+      {
+        type: 'user',
+        isCompactSummary: true,
+        message: { role: 'user', content: 'Summary: no edits were requested earlier.' },
+      },
+    ]);
+    expect(
+      JSON.parse(
+        runHook(join(claudeHooks, 'pharos-delivery-guard.mjs'), {
+          cwd: repoRoot,
+          stop_hook_active: false,
+          transcript_path: claudeCompactTx,
+          last_assistant_message: mediumReportText,
+        }),
+      ).decision,
+    ).toBe('block');
+
+    const readOnlyReviewTx = writeTx('claude-ro-review.jsonl', [
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content:
+            'Do a thorough read-only code review of the uncommitted diff. Do NOT run builds, tests, or edit files. Final verdict: APPROVE or REQUEST_CHANGES.',
+        },
+      },
+    ]);
+    expect(
+      JSON.parse(
+        runHook(join(claudeHooks, 'pharos-delivery-guard.mjs'), {
+          cwd: repoRoot,
+          stop_hook_active: false,
+          transcript_path: readOnlyReviewTx,
+          last_assistant_message: mediumReportText,
+        }),
+      ),
+    ).toEqual({});
+
+    // Negated opt-outs ("do not save locally", "don't publish the npm package") still enforce; curly apostrophe "don’t publish" opts out
+    expect(
+      JSON.parse(
+        runHook(join(agyHooks, 'pretool-guard.mjs'), {
+          cwd: repoRoot,
+          lastUserInput: 'Publish this audit to Pharos and do not save locally.',
+          toolCall: { name: 'write_file', args: { Path: join(repoRoot, 'security-audit.md') } },
+        }),
+      ).decision,
+    ).toBe('deny');
+    expect(
+      JSON.parse(
+        runHook(join(agyHooks, 'pretool-guard.mjs'), {
+          cwd: repoRoot,
+          lastUserInput: "Audit release readiness and don't publish the npm package yet.",
+          toolCall: { name: 'write_file', args: { Path: join(repoRoot, 'release-audit.md') } },
+        }),
+      ).decision,
+    ).toBe('deny');
+    expect(
+      JSON.parse(
+        runHook(join(agyHooks, 'pretool-guard.mjs'), {
+          cwd: repoRoot,
+          lastUserInput: 'Run audit, don\u2019t publish to Pharos.',
+          toolCall: { name: 'write_file', args: { Path: join(repoRoot, 'release-audit.md') } },
+        }),
+      ),
+    ).toEqual({});
+
+    // Past-tense recap mentioning Option A and Option B with "Anything else?" is NOT flagged as an unposted decision
+    const recapTx = writeTx('agy-recap.jsonl', [
+      { type: 'USER_INPUT', content: 'What happened with the rollout decision?' },
+      { type: 'PLANNER_RESPONSE', content: 'Option A was rejected, Option B shipped. Anything else?' },
+    ]);
+    expect(
+      JSON.parse(
+        runHook(join(agyHooks, 'delivery-guard.mjs'), {
+          terminationReason: 'NO_TOOL_CALL',
+          fullyIdle: true,
+          continuationActive: false,
+          lastUserInput: 'What happened with the rollout decision?',
+          transcriptPath: recapTx,
+        }),
+      ),
+    ).toEqual({});
+
+    // 5e. Ancestor AGENTS.md walk stops at nested .git repo boundary AND rejects intermediate symlink dirs
+    const nestedUnanchoredRepo = join(repoRoot, 'packages', 'child-repo');
+    mkdirSync(join(nestedUnanchoredRepo, '.git'), { recursive: true });
+    mkdirSync(join(nestedUnanchoredRepo, 'src'), { recursive: true });
+    const nestedRepoOrient = JSON.parse(
+      runHook(join(agyHooks, 'session-orient.mjs'), { cwd: join(nestedUnanchoredRepo, 'src') }),
+    );
+    expect(nestedRepoOrient.injectSteps[0].systemMessage.systemMessage).not.toContain('prj_ancestor_pin');
+    expect(nestedRepoOrient.injectSteps[0].systemMessage.systemMessage).toContain('pharos:list_projects');
+
+    const symlinkParentHost = makeTempDir('pharos-symlink-mid-');
+    symlinkSync(repoRoot, join(symlinkParentHost, 'linked-repo'));
+    const symlinkMidOrient = JSON.parse(
+      runHook(join(agyHooks, 'session-orient.mjs'), { cwd: join(symlinkParentHost, 'linked-repo', 'apps') }),
+    );
+    expect(symlinkMidOrient.injectSteps[0].systemMessage.systemMessage).not.toContain('prj_ancestor_pin');
+
+    // 5f. Health inspection checks Antigravity report-nudge.mjs AND Claude PreToolUse matcher applicability
+    rmSync(join(agyHooks, 'report-nudge.mjs'));
+    expect(inspectLocalAgentSetup(fakeHome).hooks.antigravity?.status).toBe('missing_script');
+    const claudeSettingsPath = join(fakeHome, '.claude', 'settings.json');
+    const badPreToolSettings = JSON.parse(readFileSync(claudeSettingsPath, 'utf8'));
+    badPreToolSettings.hooks.PreToolUse[0].matcher = 'Read';
+    writeFileSync(claudeSettingsPath, `${JSON.stringify(badPreToolSettings, null, 2)}\n`);
+    expect(inspectLocalAgentSetup(fakeHome).hooks.claude?.status).toBe('unregistered');
+  }, 15_000);
+
+  it('manages Codex CLI hooks.json lifecycle safely across user hooks, idempotency, health inspection, --no-hook, and --uninstall', () => {
+    const fakeHome = makeTempDir('pharos-codex-hooks-');
+    const codexDir = join(fakeHome, '.codex');
+    const codexHooksDir = join(codexDir, 'hooks');
+    const hooksJsonPath = join(codexDir, 'hooks.json');
+    mkdirSync(codexDir, { recursive: true });
+
+    const userStopHook = { type: 'command', command: 'echo user-codex-stop' };
+    const initialCodexHooks = {
+      hooks: {
+        Stop: [{ matcher: '*', hooks: [userStopHook] }],
+      },
+    };
+    writeFileSync(hooksJsonPath, `${JSON.stringify(initialCodexHooks, null, 2)}\n`);
+
+    // Live install registers all 4 Pharos hooks while preserving userStopHook
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['codex'],
+      skillSourceDir: skillDir,
+    });
+    expect(inspectLocalAgentSetup(fakeHome).hooks.codex?.status).toBe('installed');
+    expect(existsSync(`${hooksJsonPath}.pre-pharos.bak`)).toBe(true);
+    const afterInstall = JSON.parse(readFileSync(hooksJsonPath, 'utf8'));
+    expect(afterInstall.hooks.SessionStart).toHaveLength(1);
+    expect(afterInstall.hooks.UserPromptSubmit).toHaveLength(1);
+    expect(afterInstall.hooks.PreToolUse).toHaveLength(1);
+    expect(afterInstall.hooks.Stop).toHaveLength(2);
+    expect(afterInstall.hooks.Stop[0]).toEqual({ matcher: '*', hooks: [userStopHook] });
+
+    // Repeat setup is idempotent
+    const repeat = runSetupCommand({
+      userHome: fakeHome,
+      agents: ['codex'],
+      skillSourceDir: skillDir,
+    });
+    expect(repeat.actions.find((a) => a.path === hooksJsonPath)?.action).toBe('preserve');
+
+    // Missing script reports missing_script
+    rmSync(join(codexHooksDir, 'pharos-pretool-guard.mjs'));
+    expect(inspectLocalAgentSetup(fakeHome).hooks.codex?.status).toBe('missing_script');
+
+    // Reinstall restores script -> --no-hook removes ONLY Pharos hooks while preserving userStopHook
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['codex'],
+      skillSourceDir: skillDir,
+    });
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['codex'],
+      skillSourceDir: skillDir,
+      includeHook: false,
+    });
+    expect(inspectLocalAgentSetup(fakeHome).hooks.codex?.status).toBe('disabled');
+    expect(JSON.parse(readFileSync(hooksJsonPath, 'utf8'))).toEqual(initialCodexHooks);
+    expect(existsSync(join(codexHooksDir, 'pharos-session-orient.mjs'))).toBe(false);
+
+    // Reinstall then --uninstall cleans everything while preserving userStopHook
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['codex'],
+      skillSourceDir: skillDir,
+    });
+    runSetupCommand({
+      userHome: fakeHome,
+      agents: ['codex'],
+      uninstall: true,
+    });
+    expect(inspectLocalAgentSetup(fakeHome).hooks.codex?.status).toBe('disabled');
+    expect(JSON.parse(readFileSync(hooksJsonPath, 'utf8'))).toEqual(initialCodexHooks);
+    expect(existsSync(join(codexHooksDir, 'pharos-delivery-guard.mjs'))).toBe(false);
+
+    // Dry-run and live uninstall agree upfront when an empty hooks/ sits under a 0555 client dir
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      mkdirSync(codexHooksDir, { recursive: true });
+      chmodSync(codexDir, 0o555);
+      try {
+        for (const dryRun of [true, false]) {
+          expect(() =>
+            runSetupCommand({
+              userHome: fakeHome,
+              agents: ['codex'],
+              uninstall: true,
+              dryRun,
+            }),
+          ).toThrow(/EACCES|permission denied/i);
+        }
+      } finally {
+        chmodSync(codexDir, 0o755);
+      }
+    }
   });
 });

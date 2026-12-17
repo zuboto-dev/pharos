@@ -79,6 +79,21 @@ Whenever a report supports an owner choice (architecture cutline, vendor selecti
 4. **Assumptions & reversal trigger (`.honesty`):** Name what was not measured, what assumption would flip the recommendation, and how costly it is to reverse later.
 5. **1-click owner action (`ask_decision`):** Pair the report with a structured `ask_decision` card referencing `documentId` and matching option labels so the owner decides in one click without re-reading chat.
 
+## 4c. Visual Completion Proof (Show How It Works, Not Just Numbers Done)
+
+When reporting a finished feature, milestone, or release, never treat a "100% done" progress bar chart or a test-count bar chart as sufficient visual proof. Completion numbers confirm checks passed; they do not show the owner *what* changed or *how* it works. Put test and commit counts in `.kpis` or task `outcomes`, and spend your primary visual real estate showing the live deliverable:
+
+| What was completed | Required visual proof inside the brief | Anti-pattern to avoid |
+| :--- | :--- | :--- |
+| **UI, onboarding, modal, or layout change** | Capture live screenshots from the running app (attach via `attach_file`, embed `<img src="/api/files/<id>/content">` for click-to-zoom) and/or embed a playable `<figure class="video-brief">` clip | Text-only feature list or a `100%` track-completion chart |
+| **New chart, diagram, or interactive control** | Render a **live working instance** right inside the brief (with real clickable `Table` / `Sources` or controls) paired with screenshots showing toggled/interactive states | Static table listing "Chart type added: Done" |
+| **Backend, pipeline, security, or refactor** | Draw a concrete **how-it-works diagram** (`flow`, `sequence`, `state`, or `schema`) tracing the actual mechanism plus a before/after `.compare` showing what changed structurally | Bar chart of test counts or files modified |
+
+### Concrete Completion Rewrite
+- **Before (Completion Scorecard — avoid):** `bar-table` with 6 tracks all at `100%` + `bar` chart of passing test counts.
+- **After (Visual Proof Showcase — do this):** Playable walkthrough `<video>`, side-by-side live screenshots of the updated screens/modals, screenshots of a live `bar-table` toggling from **Chart** to **Table**, an interactive `bar-table` with real clickable `Sources`, and a `flow` diagram showing how the pipeline works end-to-end.
+- **When live capture isn't possible (honest fallback):** If a screenshot or clip cannot be captured (e.g. a headless backend/CLI change or an unavailable browser), use a concrete mechanism diagram (`flow`/`sequence`/`state`/`schema`) plus a before/after `.compare` showing real behavior, note plainly what could not be captured, and never fabricate screenshots or placeholder visuals.
+
 ## 5. The 10-Second Pre-Publish Reader Check
 
 Before calling `publish_document`, read only your `<h1>`, `takeaway`, `.kpis`, and `data-section` outline:
@@ -89,5 +104,6 @@ Before calling `publish_document`, read only your `<h1>`, `takeaway`, `.kpis`, a
 4. **Is technical detail tucked neatly** into `upsert_progress` `outcomes`, linked source files (`.refs`), or a collapsed `<details>` block?
 5. **Zero first-person work-diary prose** (*"I updated… I ran… I verified…"*) in the main body?
 6. **If the report is long (`>= 700` words, or `>= 4` sections and `>= 450` words):** Did you open with a narrated `impulse-pharos-video` walkthrough (never a `<figure data-pharos-motion>` slideshow, which is rejected on publish) so the owner can grasp the brief in under 90 seconds?
+7. **If reporting something completed/shipped:** Does the brief *show* how the deliverable looks or works (live screenshots, playable media, live working examples, or mechanism diagrams) rather than relying only on 100%-done progress bars or test-count charts?
 
 > Pharos's non-blocking report linter automatically flags unmistakable activity-log headlines, diary section pairs, and first-person narration walls so you can rewrite before leaving the report for the owner.

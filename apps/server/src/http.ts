@@ -49,8 +49,12 @@ import {
   normalizeEnvLabel,
   parseAllowedHosts,
   parseAllowedOrigins,
+  parseBooleanEnv,
   parseHostHeader,
+  parseMaxUploadBytes,
+  validateAuthTokenConfig,
   verifyTokenAuth,
+  type PharosActorRole,
   type PharosAuthContext,
   type PharosAuthHook,
   type PharosAuthScope,
@@ -159,10 +163,20 @@ export interface PharosServerOptions {
   staticDir?: string;
   /** Optional shared secret protecting /mcp (Bearer) and, when authScope is "all", UI/API routes (Bearer or Basic). */
   authToken?: string;
+  /** Optional separate Bearer secret exclusively for /mcp (rejected with 403 on owner UI/REST routes). */
+  mcpAuthToken?: string;
   /** Which routes built-in authToken guards: "all" (default) or "mcp" (for deployments behind SSO reverse proxies). */
   authScope?: PharosAuthScope;
   /** Optional custom authentication hook; when provided, overrides built-in authToken checks. */
   authenticate?: PharosAuthHook;
+  /** Cloud deployment mode: disables host-local setup, probes, DB snapshots, sourcePath imports, and host-path health output; restricts MCP ask_decision to open cards only. */
+  cloudMode?: boolean;
+  /** When true, deployment health probes reject RFC 1918, CGNAT/Tailscale/Mesh, ULA, NAT64, and non-public hosts. */
+  probePublicOnly?: boolean;
+  /** Maximum binary upload size in bytes for PUT /api/files/:id/content (default 100 MiB, bounded 1 KiB..100 MiB). */
+  maxUploadBytes?: number;
+  /** When true, disables PUT /api/documents/:id/fields writes (403). */
+  disableReportFields?: boolean;
   /** Optional environment label (e.g. "staging", "dev") surfaced on /api/health and prefixed onto served HTML <title>. */
   envLabel?: string;
   /** Optional version override surfaced on /api/health (defaults to @pharos/server package.json version). */
@@ -382,9 +396,10 @@ function sendJson(res: ServerResponse, status: number, body: unknown, req?: Inco
   );
 }
 
-function sendError(res: ServerResponse, err: unknown): void {
+function sendError(res: ServerResponse, err: unknown, redactUnexpected = false): void {
   if (err instanceof PharosStoreError) {
-    sendJson(res, err.statusCode, { error: err.message });
+    const msg = redactUnexpected && err.statusCode >= 500 ? 'Internal server error' : err.message;
+    sendJson(res, err.statusCode, { error: msg });
     return;
   }
   if (err instanceof ZodError) {
@@ -398,7 +413,11 @@ function sendError(res: ServerResponse, err: unknown): void {
     sendJson(res, 400, { error: 'Invalid percent-encoding in URL path' });
     return;
   }
-  const msg = err instanceof Error ? err.message : 'Internal server error';
+  const msg = redactUnexpected
+    ? 'Internal server error'
+    : err instanceof Error
+      ? err.message
+      : 'Internal server error';
   sendJson(res, 500, { error: msg });
 }
 
@@ -1186,20 +1205,40 @@ function collectCandidateReportMediaFileIds(html: string): string[] {
 export function createPharosHttpServer(options: PharosServerOptions): PharosHttpServerHandle {
   const { store, staticDir } = options;
   const normalizedAuthToken = options.authToken?.trim() || undefined;
+  const normalizedMcpAuthToken = options.mcpAuthToken?.trim() || undefined;
   const authScope: PharosAuthScope = options.authScope ?? 'all';
   const customAuth = options.authenticate;
-  const authEnabled = Boolean(normalizedAuthToken || customAuth);
+  const cloudMode = options.cloudMode ?? parseBooleanEnv(process.env['PHAROS_CLOUD_MODE']);
+  validateAuthTokenConfig({
+    authToken: normalizedAuthToken,
+    mcpAuthToken: normalizedMcpAuthToken,
+    authScope,
+    hasCustomAuth: Boolean(customAuth),
+    cloudMode,
+  });
+  const authEnabled = Boolean(normalizedAuthToken || normalizedMcpAuthToken || customAuth);
+  const probePublicOnly =
+    options.probePublicOnly ??
+    (cloudMode || parseBooleanEnv(process.env['PHAROS_PROBE_PUBLIC_ONLY']));
+  const maxBinaryUploadBytes = parseMaxUploadBytes(
+    options.maxUploadBytes ?? process.env['PHAROS_MAX_UPLOAD_BYTES'],
+    MAX_BINARY_UPLOAD_BYTES,
+    MAX_BINARY_UPLOAD_BYTES,
+  );
+  const disableReportFields =
+    options.disableReportFields ?? parseBooleanEnv(process.env['PHAROS_DISABLE_REPORT_FIELDS']);
   const envLabel = normalizeEnvLabel(options.envLabel);
   const commitSha = normalizeCommitSha(options.commitSha);
   const version = options.version?.trim() || readServerPackageVersion();
   // Validate configured reportFrameAncestors eagerly at server startup so invalid origins fail fast.
   buildReportCspHeader(options.reportFrameAncestors);
+  const signingSeed = normalizedAuthToken ?? normalizedMcpAuthToken ?? 'pharos-local';
   const mediaGrantKey = createHmac('sha256', randomBytes(32))
-    .update(normalizedAuthToken ?? 'pharos-local')
+    .update(signingSeed)
     .update('pharos-report-media-v1')
     .digest();
   const uploadGrantKey = createHmac('sha256', randomBytes(32))
-    .update(normalizedAuthToken ?? 'pharos-local')
+    .update(signingSeed)
     .update('pharos-file-upload-v1')
     .digest();
   const pendingUploadGrants = new Map<
@@ -1213,7 +1252,9 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       ...(store.paths?.homeDir
         ? { stagingDir: join(store.paths.homeDir, 'tmp', 'report-uploads') }
         : {}),
-      ...(normalizedAuthToken ? { signingSecret: normalizedAuthToken } : {}),
+      ...(normalizedAuthToken || normalizedMcpAuthToken
+        ? { signingSecret: normalizedAuthToken ?? normalizedMcpAuthToken }
+        : {}),
     });
   const allowedHosts =
     options.allowedHosts !== undefined
@@ -1224,11 +1265,12 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       ? options.allowedOrigins.map((entry) => normalizeAllowedOrigin(entry))
       : parseAllowedOrigins(process.env['PHAROS_ALLOWED_ORIGINS']),
   );
-  const importRoots =
+  const configuredImportRoots =
     options.importRoots !== undefined
       ? [...options.importRoots]
       : parseImportRoots(process.env['PHAROS_IMPORT_ROOTS']);
-  const allowNetworkSourcePath = importRoots.length > 0;
+  const importRoots = cloudMode ? [] : configuredImportRoots;
+  const allowNetworkSourcePath = cloudMode ? false : importRoots.length > 0;
   const allowUnauthenticatedLan =
     options.allowUnauthenticatedLan ?? process.env['PHAROS_ALLOW_UNAUTHENTICATED_LAN'] === '1';
   let boundHost = '127.0.0.1';
@@ -1404,6 +1446,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
   }
 
   function isLoopbackLocalSetupAllowed(req: IncomingMessage): boolean {
+    if (cloudMode) return false;
     if (!isLoopbackHost(boundHost)) return false;
     // Never write unauthenticated localhost configs when auth or custom allowedHosts are active
     if (authEnabled || allowedHosts.length > 0) return false;
@@ -1419,22 +1462,50 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
   );
   let fallbackAgentConnection: AgentConnection = { lastConnectedAt: null, client: null };
 
-  async function isRequestAuthorized(
+  async function resolveRequestAuth(
     req: IncomingMessage,
     ctx: PharosAuthContext,
-  ): Promise<boolean> {
-    if (!authEnabled) return true;
-    if (customAuth) {
-      return Boolean(await customAuth(req, ctx));
+  ): Promise<{ authorized: boolean; actorRole?: PharosActorRole }> {
+    if (!authEnabled) {
+      return { authorized: true, actorRole: ctx.isMcp ? 'mcp' : 'owner' };
     }
-    if (!normalizedAuthToken) return true;
+    if (customAuth) {
+      const raw = await customAuth(req, ctx);
+      if (typeof raw === 'boolean') {
+        return { authorized: raw, actorRole: raw ? (ctx.isMcp ? 'mcp' : 'owner') : undefined };
+      }
+      if (!raw || typeof raw !== 'object') {
+        return { authorized: false };
+      }
+      if (typeof raw.authorized !== 'boolean' || !raw.authorized) {
+        return { authorized: false };
+      }
+      if (raw.actorRole !== undefined && raw.actorRole !== 'owner' && raw.actorRole !== 'mcp') {
+        // Fail closed on unrecognized or mis-cased actor roles returned by a custom hook.
+        return { authorized: false };
+      }
+      return {
+        authorized: true,
+        actorRole: raw.actorRole ?? (ctx.isMcp ? 'mcp' : 'owner'),
+      };
+    }
     if (ctx.isMcp) {
-      return verifyTokenAuth(req, normalizedAuthToken, false);
+      const expectedMcpToken = normalizedMcpAuthToken ?? normalizedAuthToken;
+      if (!expectedMcpToken) return { authorized: true, actorRole: 'mcp' };
+      const ok = verifyTokenAuth(req, expectedMcpToken, false);
+      return { authorized: ok, actorRole: ok ? 'mcp' : undefined };
+    }
+    if (normalizedMcpAuthToken && verifyTokenAuth(req, normalizedMcpAuthToken, true)) {
+      return { authorized: true, actorRole: 'mcp' };
     }
     if (authScope === 'mcp') {
-      return true;
+      return { authorized: true, actorRole: 'owner' };
     }
-    return verifyTokenAuth(req, normalizedAuthToken, true);
+    if (!normalizedAuthToken) {
+      return { authorized: false };
+    }
+    const ok = verifyTokenAuth(req, normalizedAuthToken, true);
+    return { authorized: ok, actorRole: ok ? 'owner' : undefined };
   }
 
   function sendUnauthorized(res: ServerResponse, pathname: string, isMcp: boolean): void {
@@ -1449,7 +1520,9 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           jsonrpc: '2.0',
           error: {
             code: -32001,
-            message: 'Unauthorized: provide Authorization: Bearer <PHAROS_AUTH_TOKEN>',
+            message: normalizedMcpAuthToken
+              ? 'Unauthorized: provide Authorization: Bearer <PHAROS_MCP_AUTH_TOKEN>'
+              : 'Unauthorized: provide Authorization: Bearer <PHAROS_AUTH_TOKEN>',
           },
           id: null,
         }),
@@ -1493,7 +1566,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
   const server = createServer((req, res) => {
     void handleRequest(req, res).catch((err) => {
       if (!res.headersSent) {
-        sendError(res, err);
+        sendError(res, err, cloudMode);
       } else {
         res.end();
       }
@@ -1512,7 +1585,9 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     // Base Host enforcement on whether THIS route requires built-in auth (under authScope='mcp',
     // UI/API routes remain unauthenticated locally and must still reject untrusted Host headers).
     const routeAuthRequired =
-      Boolean(customAuth) || (Boolean(normalizedAuthToken) && (isMcp || authScope === 'all'));
+      Boolean(customAuth) ||
+      (isMcp && Boolean(normalizedMcpAuthToken || normalizedAuthToken)) ||
+      (!isMcp && authScope === 'all' && Boolean(normalizedAuthToken));
     const enforceHostCheck =
       allowedHosts.length > 0 || (!routeAuthRequired && isLoopbackHost(boundHost));
     if (enforceHostCheck) {
@@ -1594,14 +1669,22 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     let verifiedUploadGrant: { fileId: string; projectId: string } | null = null;
     if (fileUploadRouteMatch && authEnabled) {
       const utValues = url.searchParams.getAll('ut');
-      const rawUt = utValues.length === 1 ? utValues[0] : null;
-      if (rawUt) {
-        try {
-          const candidateFid = decodeURIComponent(fileUploadRouteMatch[1]!);
-          const nowSec = Math.floor(Date.now() / 1000);
-          verifiedUploadGrant = verifyAndConsumeFileUploadToken(rawUt, candidateFid, nowSec);
-        } catch {
-          verifiedUploadGrant = null;
+      if (utValues.length > 0) {
+        const rawUt = utValues.length === 1 ? utValues[0] : null;
+        if (rawUt) {
+          try {
+            const candidateFid = decodeURIComponent(fileUploadRouteMatch[1]!);
+            const nowSec = Math.floor(Date.now() / 1000);
+            verifiedUploadGrant = verifyAndConsumeFileUploadToken(rawUt, candidateFid, nowSec);
+          } catch {
+            verifiedUploadGrant = null;
+          }
+        }
+        // Fail closed on expired, replayed, mismatched, or malformed ?ut= tokens so they never
+        // fall through to authScope="mcp" or ambient proxy auth.
+        if (!verifiedUploadGrant) {
+          sendUnauthorized(res, pathname, false);
+          return;
         }
       }
     }
@@ -1684,9 +1767,17 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     }
 
     if (!isHealth && !verifiedMediaGrantFileId && !verifiedUploadGrant) {
-      const authorized = await isRequestAuthorized(req, authCtx);
-      if (!authorized) {
+      const authResult = await resolveRequestAuth(req, authCtx);
+      if (!authResult.authorized) {
         sendUnauthorized(res, pathname, isMcp);
+        return;
+      }
+      if (!isMcp && authResult.actorRole !== 'owner') {
+        sendForbidden(
+          res,
+          false,
+          'Forbidden: MCP credentials are restricted to /mcp and cannot access owner UI or REST routes.',
+        );
         return;
       }
     }
@@ -1756,12 +1847,15 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         {
           allowSourcePath: allowNetworkSourcePath,
           importRoots,
+          cloudMode,
+          maxUploadBytes: maxBinaryUploadBytes,
+          disableReportFields,
           ...(store.writeStoredFileContent
             ? {
                 mintFileUploadUrl: ({ id, projectId }) => {
                   const path = `/api/files/${encodeURIComponent(id)}/content`;
                   const base = mcpOrigin ? `${mcpOrigin}${path}` : path;
-                  if (!authEnabled || (authScope === 'mcp' && !customAuth)) {
+                  if (!authEnabled || (!cloudMode && authScope === 'mcp' && !customAuth)) {
                     return { uploadUrl: base, uploadAuthMode: 'none' as const };
                   }
                   const minted = mintFileUploadToken(
@@ -1913,24 +2007,26 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
 
     // ── Health & Live SSE ───────────────────────────────────────────────────
     if (isHealth) {
-      let healthAuthorized = false;
+      let healthOwnerAuthorized = false;
       try {
-        healthAuthorized = await isRequestAuthorized(req, authCtx);
+        const authResult = await resolveRequestAuth(req, authCtx);
+        healthOwnerAuthorized = authResult.authorized && authResult.actorRole === 'owner';
       } catch {
         // Keep liveness checks healthy (200 redacted) even if a custom auth hook throws
-        healthAuthorized = false;
+        healthOwnerAuthorized = false;
       }
       const baseHealth = {
         ok: true,
         version,
         ...(commitSha ? { commitSha } : {}),
         ...(envLabel ? { envLabel } : {}),
+        ...(cloudMode ? { cloudMode: true } : {}),
         authRequired: authEnabled,
         ...(authEnabled && !customAuth ? { authScope } : {}),
         mcpEndpoint: '/mcp',
         toolCount: MCP_TOOL_NAMES.length,
       };
-      if (!healthAuthorized) {
+      if (!healthOwnerAuthorized) {
         sendJson(res, 200, baseHealth);
         return;
       }
@@ -1944,15 +2040,17 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         }
       }
 
-      const paths = store.paths;
-      const homeDir = storageHealth?.homeDir ?? paths?.homeDir;
-      const dbPath = storageHealth?.dbPath ?? paths?.dbPath;
-      const filesDir = storageHealth?.filesDir ?? paths?.filesDir;
-      const backupsDir = storageHealth?.backupsDir ?? paths?.backupsDir;
+      const paths = cloudMode ? undefined : store.paths;
+      const homeDir = cloudMode ? undefined : (storageHealth?.homeDir ?? paths?.homeDir);
+      const dbPath = cloudMode ? undefined : (storageHealth?.dbPath ?? paths?.dbPath);
+      const filesDir = cloudMode ? undefined : (storageHealth?.filesDir ?? paths?.filesDir);
+      const backupsDir = cloudMode ? undefined : (storageHealth?.backupsDir ?? paths?.backupsDir);
 
-      let backupCount: number | undefined = storageHealth?.backups?.count;
-      let latestBackupAt: string | null | undefined = storageHealth?.backups?.latestAt;
-      if (backupCount === undefined && store.listBackups) {
+      let backupCount: number | undefined = cloudMode ? undefined : storageHealth?.backups?.count;
+      let latestBackupAt: string | null | undefined = cloudMode
+        ? undefined
+        : storageHealth?.backups?.latestAt;
+      if (!cloudMode && backupCount === undefined && store.listBackups) {
         backupCount = 0;
         latestBackupAt = null;
         try {
@@ -2450,6 +2548,10 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       /^\/api\/projects\/([^/]+)\/deployments\/probe$/,
     );
     if (projectDeploymentsProbeMatch && method === 'POST') {
+      if (cloudMode) {
+        sendForbidden(res, false, 'Deployment health probing is disabled in cloud mode.');
+        return;
+      }
       if (!store.upsertProjectDeployments) {
         sendJson(res, 501, {
           error: 'Project deployment probing is not supported by this storage adapter',
@@ -2522,7 +2624,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
 
       const settled = await Promise.allSettled(
         toProbe.map(async ({ key, healthUrl, prev }) => {
-          const outcome = await probeFn(healthUrl);
+          const outcome = await probeFn(healthUrl, { publicOnly: probePublicOnly });
           return { key, prev, outcome: { key, ...outcome } as DeploymentProbeOutcome };
         }),
       );
@@ -2677,6 +2779,10 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     // ── Document Form Field Values ──────────────────────────────────────────
     const docFieldsMatch = pathname.match(/^\/api\/documents\/([^/]+)\/fields$/);
     if (docFieldsMatch && method === 'PUT') {
+      if (disableReportFields) {
+        sendForbidden(res, false, 'Report form field writes are disabled on this deployment.');
+        return;
+      }
       const docId = decodeURIComponent(docFieldsMatch[1]!);
       const body = await readJsonBody(req);
       const result = await store.updateDocumentFields(docId, body as never, 'owner');
@@ -2741,6 +2847,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const file = await store.attachFile(body as never, {
         allowSourcePath: allowNetworkSourcePath,
         importRoots,
+        maxBytes: maxBinaryUploadBytes,
       });
       sseHub.broadcast('file_attached', { projectId: file.projectId, entityId: file.id });
       sendJson(res, 201, {
@@ -2801,7 +2908,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined;
       const { file, projectId } = await store.writeStoredFileContent(fileId, req, {
         ...(rawContentType ? { mimeType: rawContentType } : {}),
-        maxBytes: MAX_BINARY_UPLOAD_BYTES,
+        maxBytes: maxBinaryUploadBytes,
       });
       sseHub.broadcast('file_updated', { projectId, entityId: file.id });
       sendJson(res, 200, {
@@ -3242,6 +3349,10 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
 
     // ── Workspace backup download: one consistent copy of the database ──────
     if (pathname === '/api/backup' && method === 'GET') {
+      if (cloudMode) {
+        sendForbidden(res, false, 'Database snapshot downloads are disabled in cloud mode.');
+        return;
+      }
       if (!store.writeSnapshot) {
         sendJson(res, 501, {
           error: 'Database snapshot download is not supported by this storage adapter',

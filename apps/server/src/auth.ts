@@ -3,6 +3,16 @@ import type { IncomingMessage } from 'node:http';
 
 export type PharosAuthScope = 'all' | 'mcp';
 
+export type PharosActorRole = 'owner' | 'mcp';
+
+export interface PharosAuthResult {
+  authorized: boolean;
+  /** Optional actor role; 'mcp' credentials are strictly limited to /mcp and receive 403 on owner UI/API routes. */
+  actorRole?: PharosActorRole;
+}
+
+export type PharosAuthDecision = boolean | PharosAuthResult;
+
 export interface PharosAuthContext {
   pathname: string;
   method: string;
@@ -13,7 +23,84 @@ export interface PharosAuthContext {
 export type PharosAuthHook = (
   req: IncomingMessage,
   ctx: PharosAuthContext,
-) => boolean | Promise<boolean>;
+) => PharosAuthDecision | Promise<PharosAuthDecision>;
+
+export function parseBooleanEnv(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const v = raw.trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'yes';
+}
+
+export function parseMaxUploadBytes(
+  raw: string | number | undefined,
+  fallbackBytes: number,
+  maxAllowedBytes: number,
+): number {
+  if (raw === undefined || raw === '') return fallbackBytes;
+  const parsed = typeof raw === 'number' ? raw : Number(raw.trim());
+  if (!Number.isInteger(parsed) || parsed < 1024 || parsed > maxAllowedBytes) {
+    throw new Error(
+      `Invalid PHAROS_MAX_UPLOAD_BYTES "${String(raw)}": expected an integer between 1024 and ${maxAllowedBytes}.`,
+    );
+  }
+  return parsed;
+}
+
+const INVISIBLE_IDENTITY_CHARS_RE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+
+const RESERVED_OWNER_IDENTITIES = new Set(['owner', 'you']);
+
+/**
+ * Returns true when an actor label normalizes (NFKC + stripped control/format/default-ignorable
+ * Unicode code points + trimmed lowercase) to a reserved owner identity ("owner" or "you").
+ */
+export function isReservedOwnerIdentity(raw: string | undefined): boolean {
+  if (typeof raw !== 'string') return false;
+  const normalized = raw
+    .normalize('NFKC')
+    .replace(INVISIBLE_IDENTITY_CHARS_RE, '')
+    .trim()
+    .toLowerCase();
+  return RESERVED_OWNER_IDENTITIES.has(normalized);
+}
+
+/**
+ * Returns true when a name normalizes to a reserved owner identity ("owner" or "you")
+ * WITHOUT being the exact canonical ASCII string "owner" (catches "you", variation selectors,
+ * tag characters, zero-width spaces, and fullwidth/NFKC lookalikes).
+ */
+export function isSpoofedOwnerLookalike(raw: string | undefined): boolean {
+  if (typeof raw !== 'string') return false;
+  return isReservedOwnerIdentity(raw) && raw.trim().toLowerCase() !== 'owner';
+}
+
+export function validateAuthTokenConfig(opts: {
+  authToken?: string;
+  mcpAuthToken?: string;
+  authScope: PharosAuthScope;
+  hasCustomAuth?: boolean;
+  cloudMode?: boolean;
+}): void {
+  const ownerToken = opts.authToken?.trim() || undefined;
+  const mcpToken = opts.mcpAuthToken?.trim() || undefined;
+  if (ownerToken && mcpToken && constantTimeTokenEquals(ownerToken, mcpToken)) {
+    throw new Error(
+      'PHAROS_MCP_AUTH_TOKEN must be distinct from PHAROS_AUTH_TOKEN so MCP credentials cannot authorize owner UI/API routes.',
+    );
+  }
+  if (!opts.hasCustomAuth && mcpToken && !ownerToken && opts.authScope === 'all') {
+    throw new Error(
+      'PHAROS_MCP_AUTH_TOKEN cannot be used with PHAROS_AUTH_SCOPE="all" without PHAROS_AUTH_TOKEN. Set PHAROS_AUTH_TOKEN for owner UI/API routes, or set PHAROS_AUTH_SCOPE="mcp" behind an authenticating reverse proxy.',
+    );
+  }
+  if (opts.cloudMode && !opts.hasCustomAuth && (ownerToken || mcpToken)) {
+    if (!ownerToken || !mcpToken || opts.authScope !== 'all') {
+      throw new Error(
+        'In cloud mode, configure both PHAROS_AUTH_TOKEN and a distinct PHAROS_MCP_AUTH_TOKEN with PHAROS_AUTH_SCOPE="all" (or provide a custom authenticate hook) so MCP credentials cannot access owner routes.',
+      );
+    }
+  }
+}
 
 export function parseAuthScope(raw: string | undefined): PharosAuthScope {
   const trimmed = raw?.trim().toLowerCase();

@@ -16,9 +16,19 @@ services:
       PHAROS_SEED: '${PHAROS_SEED:-1}'
       # Strongly recommended whenever Pharos is reachable beyond localhost.
       PHAROS_AUTH_TOKEN: '${PHAROS_AUTH_TOKEN:-}'
+      # Optional distinct Bearer secret exclusively for /mcp (rejected with 403 on owner UI/REST).
+      PHAROS_MCP_AUTH_TOKEN: '${PHAROS_MCP_AUTH_TOKEN:-}'
       # "all" (default): guards /mcp (Bearer) + UI/API (Bearer or HTTP Basic).
       # "mcp": guards /mcp (Bearer) while an SSO reverse proxy guards UI/API.
       PHAROS_AUTH_SCOPE: '${PHAROS_AUTH_SCOPE:-all}'
+      # Set to "1" in hosted/cloud deployments to disable probes, local setup, backups, and sourcePath imports.
+      PHAROS_CLOUD_MODE: '${PHAROS_CLOUD_MODE:-}'
+      # Set to "1" to restrict deployment health probes strictly to public routable IPs and DNS names.
+      PHAROS_PROBE_PUBLIC_ONLY: '${PHAROS_PROBE_PUBLIC_ONLY:-}'
+      # Optional max upload size in bytes (1024..104857600, default 100 MiB).
+      PHAROS_MAX_UPLOAD_BYTES: '${PHAROS_MAX_UPLOAD_BYTES:-}'
+      # Set to "1" to disable interactive report form field writes (403).
+      PHAROS_DISABLE_REPORT_FIELDS: '${PHAROS_DISABLE_REPORT_FIELDS:-}'
       # Set to "1" ONLY when running behind an isolated SSO reverse proxy with PHAROS_AUTH_SCOPE=mcp
       # (or in a private airgapped lab) so the container permits 0.0.0.0 bind on Docker's internal bridge.
       PHAROS_ALLOW_UNAUTHENTICATED_LAN: '${PHAROS_ALLOW_UNAUTHENTICATED_LAN:-}'

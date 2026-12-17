@@ -133,6 +133,15 @@ export interface AttachFileOptions {
    * are allowed. When non-empty, `sourcePath` must resolve inside one of these roots.
    */
   importRoots?: readonly string[];
+  /** Optional upper bound in bytes enforced on inline contentText/contentBase64 and sourcePath uploads. */
+  maxBytes?: number;
+}
+
+export interface AskDecisionOptions {
+  /** Reject transitions that close an existing open decision card (enforced for MCP callers). */
+  forbidClosingOpenDecision?: boolean;
+  /** Reject any modification to an already-resolved decision card (enforced for MCP callers). */
+  forbidModifyingResolvedDecision?: boolean;
 }
 
 export interface ProjectSummaryRow {
@@ -558,7 +567,13 @@ export interface PharosStorePort {
     precondition: DocumentTargetPrecondition,
   ): MaybePromise<PublishDocumentResult>;
   attachFile(rawInput: AttachFileInput, opts?: AttachFileOptions): MaybePromise<AttachedFile>;
-  askDecision(rawInput: AskDecisionInput): MaybePromise<Decision>;
+  /**
+   * Declares that `askDecision(input, opts)` atomically enforces `AskDecisionOptions`
+   * (`forbidClosingOpenDecision` and `forbidModifyingResolvedDecision`) inside a transaction.
+   * MCP refuses `ask_decision` updates by `id` unless this capability is true.
+   */
+  readonly supportsAtomicMcpDecisionPolicy?: boolean;
+  askDecision(rawInput: AskDecisionInput, opts?: AskDecisionOptions): MaybePromise<Decision>;
 
   // ── Viewer Interactive Mutations ──────────────────────────────────────────
 

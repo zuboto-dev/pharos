@@ -3,6 +3,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
 import type { DeploymentStageKey, DeploymentStatus } from '@pharos/schema';
+import { parseBooleanEnv } from './auth.js';
 
 export interface DeploymentProbeOutcome {
   key: DeploymentStageKey;
@@ -17,10 +18,17 @@ export interface DeploymentProbeOutcome {
   checkedAt: string;
 }
 
+export interface ProbeIpPolicyOptions {
+  /** When true, rejects private RFC 1918, CGNAT/Tailscale/Mesh (100.64/10), ULA, NAT64, and non-global IPs. */
+  publicOnly?: boolean;
+}
+
 export interface ProbeDeploymentHealthOptions {
   timeoutMs?: number;
   allowInsecureHttp?: boolean;
   maxBodyBytes?: number;
+  /** When true, only globally routable public IPs and public DNS names may be probed. */
+  publicOnly?: boolean;
 }
 
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -35,53 +43,189 @@ const BLOCKED_HOSTNAMES = new Set([
   'metadata',
 ]);
 
-function isBlockedIpv4(ip: string): boolean {
+const PUBLIC_ONLY_BLOCKED_SUFFIXES = [
+  '.internal',
+  '.local',
+  '.lan',
+  '.home.arpa',
+  '.ts.net',
+  '.intranet',
+];
+
+function isBlockedIpv4(ip: string, publicOnly = false): boolean {
   const parts = ip.split('.').map((p) => Number.parseInt(p, 10));
   if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
-  const [a, b, c] = parts as [number, number, number, number];
+  const [a, b, c, d] = parts as [number, number, number, number];
   if (a === 0) return true; // 0.0.0.0/8 unspecified
   if (a === 127) return true; // 127.0.0.0/8 loopback
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true; // Alibaba Cloud metadata
+  if (a === 168 && b === 63 && c === 129 && d === 16) return true; // Azure platform WireServer
   if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
-  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved + 255.255.255.255/32
+  if (publicOnly) {
+    if (a === 10) return true; // 10.0.0.0/8 RFC 1918 private
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC 1918 private
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC 1918 private
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / Tailscale / Cloudflare Mesh (100.96/12)
+    if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
+    if (a === 192 && b === 31 && c === 196) return true; // 192.31.196.0/24 AS112-v4 (RFC 7535)
+    if (a === 192 && b === 52 && c === 193) return true; // 192.52.193.0/24 AMT (RFC 7450)
+    if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 6to4 relay anycast (deprecated RFC 7526)
+    if (a === 192 && b === 175 && c === 48) return true; // 192.175.48.0/24 Direct Delegation AS112 (RFC 7534)
+    if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+    if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
+  }
   return false;
 }
 
-function isBlockedIpv6(rawIp: string): boolean {
+function parseIpv6Hextets(rawIp: string): number[] | null {
   const ip = rawIp.toLowerCase().split('%')[0]!;
-  if (ip === '::' || ip === '::1') return true;
-  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:169.254.169.254)
-  if (ip.startsWith('::ffff:')) {
-    const tail = ip.slice('::ffff:'.length);
-    if (isIP(tail) === 4) return isBlockedIpv4(tail);
-    // Hex-encoded IPv4-mapped form (e.g. ::ffff:7f00:1)
-    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
-    if (hexMatch) {
-      const hi = Number.parseInt(hexMatch[1]!, 16);
-      const lo = Number.parseInt(hexMatch[2]!, 16);
-      return isBlockedIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+  if (!ip) return null;
+
+  let working = ip;
+  const lastColon = working.lastIndexOf(':');
+  if (lastColon !== -1 && working.slice(lastColon + 1).includes('.')) {
+    const ipv4Tail = working.slice(lastColon + 1);
+    if (isIP(ipv4Tail) !== 4) return null;
+    const octets = ipv4Tail.split('.').map((p) => Number.parseInt(p, 10));
+    if (octets.length !== 4 || octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+      return null;
     }
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = working.split('::');
+  if (halves.length > 2) return null;
+
+  const parseParts = (part: string): number[] | null => {
+    if (!part) return [];
+    const segs = part.split(':');
+    const out: number[] = [];
+    for (const seg of segs) {
+      if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+      out.push(Number.parseInt(seg, 16));
+    }
+    return out;
+  };
+
+  if (halves.length === 1) {
+    const full = parseParts(halves[0]!);
+    return full && full.length === 8 ? full : null;
+  }
+
+  const left = parseParts(halves[0]!);
+  const right = parseParts(halves[1]!);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function embeddedIpv4FromHextets(hi: number, lo: number): string {
+  return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+}
+
+function isBlockedIpv6(rawIp: string, publicOnly = false): boolean {
+  const hextets = parseIpv6Hextets(rawIp);
+  if (!hextets) return true;
+  const [h0, h1, h2, h3, h4, h5, h6, h7] = hextets as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+
+  // Unspecified (::) and loopback (::1)
+  const prefixZero6 = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0;
+  if (prefixZero6 && h6 === 0 && (h7 === 0 || h7 === 1)) return true;
+
+  // IPv4-mapped (::ffff:0:0/96)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+    return isBlockedIpv4(embeddedIpv4FromHextets(h6, h7), publicOnly);
+  }
+  // IPv4-translated (::ffff:0:0:0/96)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) {
+    return isBlockedIpv4(embeddedIpv4FromHextets(h6, h7), publicOnly);
+  }
+  // Deprecated IPv4-compatible (::/96)
+  if (prefixZero6) {
+    return isBlockedIpv4(embeddedIpv4FromHextets(h6, h7), publicOnly);
+  }
+
+  // AWS IPv6 IMDS (fd00:ec2::254/128) — blocked in both default and public-only modes
+  if (
+    h0 === 0xfd00 &&
+    h1 === 0x0ec2 &&
+    h2 === 0 &&
+    h3 === 0 &&
+    h4 === 0 &&
+    h5 === 0 &&
+    h6 === 0 &&
+    h7 === 0x0254
+  ) {
     return true;
   }
-  const firstHextet = Number.parseInt(ip.split(':')[0] || '0', 16);
-  if (Number.isNaN(firstHextet)) return true;
-  if ((firstHextet & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-  if ((firstHextet & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+
+  // NAT64 well-known prefix (64:ff9b::/96)
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+    return publicOnly || isBlockedIpv4(embeddedIpv4FromHextets(h6, h7), false);
+  }
+  // Local-use NAT64 (64:ff9b:1::/48, RFC 8215) supports multiple network-dependent RFC 6052
+  // prefix lengths (/48, /56, /64, /96) whose embedded IPv4 offset cannot be disambiguated safely
+  // from the address alone; fail closed unconditionally in both modes (just like Teredo).
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0x0001) {
+    return true;
+  }
+
+  // Teredo (2001::/32) — blocked in both default and public-only modes
+  if (h0 === 0x2001 && h1 === 0x0000) return true;
+
+  // 6to4 (2002::/16) embeds IPv4 in h1:h2
+  if (h0 === 0x2002) {
+    return publicOnly || isBlockedIpv4(embeddedIpv4FromHextets(h1, h2), false);
+  }
+
+  // Link-local (fe80::/10) and multicast (ff00::/8)
+  if ((h0 & 0xffc0) === 0xfe80) return true;
+  if ((h0 & 0xff00) === 0xff00) return true;
+
+  if (publicOnly) {
+    // Only IPv6 Global Unicast (2000::/3) is publicly routable (rejects ULA fc00::/7, site-local fec0::/10, discard 100::/64, etc.)
+    if ((h0 & 0xe000) !== 0x2000) return true;
+    // Block IANA IPv6 Special-Purpose non-global / protocol-assignment / documentation ranges within 2000::/3
+    if (h0 === 0x2001 && (h1 & 0xfe00) === 0x0000) return true; // 2001::/23 IETF Protocol Assignments (Teredo, PCP/TURN, Benchmarking, AMT, AS112, ORCHID, Drone RID)
+    if (h0 === 0x2001 && h1 === 0x0db8) return true; // 2001:db8::/32 Documentation
+    if (h0 === 0x2620 && h1 === 0x004f && h2 === 0x8000) return true; // 2620:4f:8000::/48 Direct Delegation AS112
+    if (h0 === 0x3fff && (h1 & 0xf000) === 0x0000) return true; // 3fff::/20 Documentation (RFC 9637)
+  }
   return false;
 }
 
-export function isBlockedProbeIp(ip: string): boolean {
+export function isBlockedProbeIp(ip: string, options?: ProbeIpPolicyOptions): boolean {
+  const publicOnly = Boolean(options?.publicOnly);
   const fam = isIP(ip);
-  if (fam === 4) return isBlockedIpv4(ip);
-  if (fam === 6) return isBlockedIpv6(ip);
+  if (fam === 4) return isBlockedIpv4(ip, publicOnly);
+  if (fam === 6) return isBlockedIpv6(ip, publicOnly);
   return true;
 }
 
-function isBlockedHostname(hostname: string): boolean {
+function isBlockedHostname(hostname: string, publicOnly = false): boolean {
   const h = hostname.trim().toLowerCase().replace(/\.$/, '');
   if (!h) return true;
   if (BLOCKED_HOSTNAMES.has(h)) return true;
   if (h.endsWith('.localhost') || h.endsWith('.localdomain')) return true;
+  if (publicOnly) {
+    if (isIP(h) === 0 && !h.includes('.')) return true; // Single-label internal service names (e.g. Docker DNS)
+    if (PUBLIC_ONLY_BLOCKED_SUFFIXES.some((suffix) => h.endsWith(suffix))) return true;
+  }
   return false;
 }
 
@@ -330,8 +474,13 @@ export async function probeDeploymentHealthUrl(
   const checkedAt = new Date().toISOString();
   const timeoutMs = Math.max(500, Math.min(15_000, options.timeoutMs ?? DEFAULT_TIMEOUT_MS));
   const maxBodyBytes = Math.max(1024, Math.min(65_536, options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES));
-  const allowInsecureHttp =
-    options.allowInsecureHttp ?? process.env['PHAROS_ALLOW_INSECURE_PROBES'] === '1';
+  const publicOnly =
+    options.publicOnly ??
+    (parseBooleanEnv(process.env['PHAROS_PROBE_PUBLIC_ONLY']) ||
+      parseBooleanEnv(process.env['PHAROS_CLOUD_MODE']));
+  const allowInsecureHttp = publicOnly
+    ? false
+    : (options.allowInsecureHttp ?? process.env['PHAROS_ALLOW_INSECURE_PROBES'] === '1');
 
   let parsed: URL;
   try {
@@ -360,12 +509,14 @@ export async function probeDeploymentHealthUrl(
   }
 
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
-  if (isBlockedHostname(host)) {
+  if (isBlockedHostname(host, publicOnly)) {
     return {
       healthUrl,
       ok: false,
       status: 'unknown',
-      note: 'Probe blocked for loopback/metadata host',
+      note: publicOnly
+        ? 'Probe blocked for loopback/private/internal host'
+        : 'Probe blocked for loopback/metadata host',
       checkedAt,
     };
   }
@@ -378,12 +529,14 @@ export async function probeDeploymentHealthUrl(
   let pinnedFamily: 4 | 6;
   const literalFam = isIP(host);
   if (literalFam === 4 || literalFam === 6) {
-    if (isBlockedProbeIp(host)) {
+    if (isBlockedProbeIp(host, { publicOnly })) {
       return {
         healthUrl,
         ok: false,
         status: 'unknown',
-        note: 'Probe blocked for loopback/link-local/metadata IP',
+        note: publicOnly
+          ? 'Probe blocked for non-public IP range'
+          : 'Probe blocked for loopback/link-local/metadata IP',
         checkedAt,
       };
     }
@@ -416,12 +569,14 @@ export async function probeDeploymentHealthUrl(
       return { healthUrl, ok: false, status: 'down', note: 'Host did not resolve', checkedAt };
     }
     for (const rec of records) {
-      if (isBlockedProbeIp(rec.address)) {
+      if (isBlockedProbeIp(rec.address, { publicOnly })) {
         return {
           healthUrl,
           ok: false,
           status: 'unknown',
-          note: 'Probe blocked: host resolved to restricted IP range',
+          note: publicOnly
+            ? 'Probe blocked: host resolved to non-public IP range'
+            : 'Probe blocked: host resolved to restricted IP range',
           checkedAt,
         };
       }

@@ -466,7 +466,7 @@ export const UpsertItemInputSchema = z.object({
     .min(1)
     .max(120)
     .optional()
-    .describe('Who asked for it ("owner" or your agent name); saved only when the task is created'),
+    .describe('Who initiated the task (use your agent name over MCP; "owner" is reserved for UI-created owner tasks); saved only on create'),
   createdAt: z
     .string()
     .min(1)

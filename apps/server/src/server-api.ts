@@ -20,20 +20,33 @@ export {
   extractBearerToken,
   isAllowedHostHeader,
   isLoopbackHost,
+  isReservedOwnerIdentity,
+  isSpoofedOwnerLookalike,
   normalizeAllowedOrigin,
   normalizeCommitSha,
   normalizeEnvLabel,
   parseAllowedHosts,
   parseAllowedOrigins,
   parseAuthScope,
+  parseBooleanEnv,
   parseHostHeader,
+  parseMaxUploadBytes,
   parseReportFrameAncestors,
+  validateAuthTokenConfig,
   verifyTokenAuth,
   type ParsedHostHeader,
+  type PharosActorRole,
   type PharosAuthContext,
+  type PharosAuthDecision,
   type PharosAuthHook,
+  type PharosAuthResult,
   type PharosAuthScope,
 } from './auth.js';
+export {
+  isBlockedProbeIp,
+  type ProbeDeploymentHealthOptions,
+  type ProbeIpPolicyOptions,
+} from './deployment-probe.js';
 export { SseHub, type WorkspaceEventPayload } from './events.js';
 export {
   backupFileName,
@@ -83,6 +96,7 @@ export {
 } from './paths.js';
 export {
   PharosStoreError,
+  type AskDecisionOptions,
   type AttachFileOptions,
   type BackupInfo,
   type DeleteDocumentResult,

@@ -16,6 +16,8 @@ import {
   type PublishDocumentInput,
 } from '@pharos/schema';
 import type { ReportUploadStore } from './report-uploads.js';
+import { isReservedOwnerIdentity, isSpoofedOwnerLookalike } from './auth.js';
+import { ZodError } from 'zod';
 import {
   PharosStoreError,
   type DocumentTargetPrecondition,
@@ -59,6 +61,28 @@ export interface CreatePharosMcpServerOptions {
    * finalize publication atomically via authenticated MCP.
    */
   reportUploads?: ReportUploadMcpBridge;
+  /**
+   * Cloud mode restricts MCP callers to proposing open decision cards only (never recording
+   * decided/deferred/declined status over MCP) and disables server-local sourcePath imports.
+   */
+  cloudMode?: boolean;
+  /** Optional upload byte cap enforced on attach_file inline content and reflected in tool guidance. */
+  maxUploadBytes?: number;
+  /** When true, rejects publish_document fieldValues writes over MCP (matching HTTP disableReportFields). */
+  disableReportFields?: boolean;
+}
+
+function formatMcpUploadCap(maxUploadBytes: number | undefined): string {
+  const bytes = maxUploadBytes ?? 100 * 1024 * 1024;
+  if (bytes >= 1024 * 1024) {
+    const mb = bytes / (1024 * 1024);
+    return `${Number.isInteger(mb) ? mb : mb.toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    const kb = bytes / 1024;
+    return `${Number.isInteger(kb) ? kb : kb.toFixed(1)} KB`;
+  }
+  return `${bytes} bytes`;
 }
 
 /**
@@ -82,8 +106,19 @@ function okJson(data: unknown) {
   };
 }
 
-function errResult(err: unknown) {
-  const message = err instanceof Error ? err.message : String(err);
+function errResult(err: unknown, cloudMode = false) {
+  let message: string;
+  if (cloudMode) {
+    if (err instanceof PharosStoreError && err.statusCode < 500) {
+      message = err.message;
+    } else if (err instanceof ZodError) {
+      message = 'Validation failed';
+    } else {
+      message = 'Internal server error';
+    }
+  } else {
+    message = err instanceof Error ? err.message : String(err);
+  }
   return {
     isError: true as const,
     content: [{ type: 'text' as const, text: message }],
@@ -236,8 +271,14 @@ export function createPharosMcpServer(
   onMutation?: MutationNotifier,
   options?: CreatePharosMcpServerOptions,
 ): McpServer {
-  const importRoots = options?.importRoots;
-  const allowSourcePath = options?.allowSourcePath ?? Boolean(importRoots && importRoots.length > 0);
+  const cloudMode = Boolean(options?.cloudMode);
+  const disableReportFields = Boolean(options?.disableReportFields);
+  const maxUploadBytes = options?.maxUploadBytes;
+  const uploadCapLabel = formatMcpUploadCap(maxUploadBytes);
+  const importRoots = cloudMode ? [] : options?.importRoots;
+  const allowSourcePath = cloudMode
+    ? false
+    : (options?.allowSourcePath ?? Boolean(importRoots && importRoots.length > 0));
   const server = new McpServer(
     {
       name: 'pharos-v2',
@@ -256,7 +297,12 @@ export function createPharosMcpServer(
       description:
         'Call once at the start of substantive work to map the session to an existing Pharos project before creating a new one. Lists Pharos projects with current stage, progress percent, open decisions, open report requests, document/file counts, nearest deadline, optional parentProjectId, and rolled-up subproject summary (pass parentProjectId to filter by parent or "root" for top-level projects only).',
       inputSchema: ListProjectsInputSchema,
-      annotations: { readOnlyHint: true, idempotentHint: true },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async (args) => {
       try {
@@ -267,7 +313,7 @@ export function createPharosMcpServer(
         });
         return okJson({ count: projects.length, projects });
       } catch (err) {
-        return errResult(err);
+        return errResult(err, cloudMode);
       }
     },
   );
@@ -280,13 +326,18 @@ export function createPharosMcpServer(
       description:
         'Compact read of one project by ID or slug: parentProject (if subproject), child subprojects + subprojectRollup, phases, items/deadlines/blockers (claims, comments, assignee/reviewers/priority), topics/folders, report metadata (comments + fill-in fieldValues), mapped source files (locationType + location + contentUrl), open requests, and decisions (including decision comments).',
       inputSchema: ProjectSnapshotInputSchema,
-      annotations: { readOnlyHint: true, idempotentHint: true },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async (args) => {
       try {
         return okJson(await store.getProjectSnapshot(args.projectId));
       } catch (err) {
-        return errResult(err);
+        return errResult(err, cloudMode);
       }
     },
   );
@@ -299,7 +350,12 @@ export function createPharosMcpServer(
       description:
         'Call at session start to catch owner decisions, open report requests, ready unclaimed tasks, peer-review queues (needsReview), and addressed notes/handoffs across tasks and reports without waiting to be asked (pass forAgent to filter notes and needsReview for a specific recipient such as "claude", "gemini", "codex", or "owner").',
       inputSchema: ListInboxInputSchema,
-      annotations: { readOnlyHint: true, idempotentHint: true },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async (args) => {
       try {
@@ -311,7 +367,7 @@ export function createPharosMcpServer(
           }),
         );
       } catch (err) {
-        return errResult(err);
+        return errResult(err, cloudMode);
       }
     },
   );
@@ -324,10 +380,74 @@ export function createPharosMcpServer(
       description:
         'Keep Pharos progress live proactively as substantive work starts, hits blockers, or finishes — do not wait to be reminded. Create or update a project (including optional 1-level parentProjectId), stages/phases, items (outcomes, dependencies, atomic claim/release, assignee, reviewers list, reviewPolicy "any"|"all", confirmReview/revokeReview, priority, createdBy), addressed comments on tasks (itemId), reports (documentId) or decisions (decisionId), and resolveComments. Tasks with listed reviewers can only move to status="done" after reviewer confirmation satisfies reviewPolicy ("any" by default = at least one listed reviewer confirms; "all" = every listed reviewer confirms); reviewers confirm via confirmReview (never self-approving as assignee or active claimant). Keep comments short and scannable (1–3 sentences, <= 280 chars) and use human-readable titles (never bare internal IDs like doc_… or file_… in visible prose) — for longer details, publish a visual report or attach a file and link it as [Report Title](doc_…), [File Name](file_…), or [label](url). Normal owner comments clear automatically like blue dots when opened; set requiresAck: true only when the owner must explicitly confirm reading a note. Address peer hand-offs to a specific agent via `to` (or inline `@claude`, `@codex`, `@reviewers`, `@assignee`, `@all` tags in `body`) rather than pinging everyone; comments without `to` or `@tags` stay quiet plain notes. Claim a task before working on it; send only the fields you mean to change.',
       inputSchema: UpsertProgressInputSchema,
-      annotations: { idempotentHint: false },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     async (args) => {
       try {
+        if (args.comments?.some((c) => isReservedOwnerIdentity(c.author))) {
+          throw new PharosStoreError(
+            'Agents cannot post comments with author="owner" over MCP; use your agent name instead.',
+            400,
+          );
+        }
+        if (args.resolveComments?.some((r) => isReservedOwnerIdentity(r.resolvedBy))) {
+          throw new PharosStoreError(
+            'Agents cannot resolve comments as resolvedBy="owner" over MCP; use your agent name instead.',
+            400,
+          );
+        }
+        if (
+          args.items?.some(
+            (i) => isReservedOwnerIdentity(i.claim?.agent) || isReservedOwnerIdentity(i.release?.agent),
+          )
+        ) {
+          throw new PharosStoreError(
+            'Agents cannot claim or release tasks as "owner" over MCP; use your agent name instead.',
+            400,
+          );
+        }
+        if (
+          args.items?.some(
+            (i) =>
+              isReservedOwnerIdentity(i.confirmReview?.reviewer) ||
+              isReservedOwnerIdentity(i.revokeReview?.reviewer),
+          )
+        ) {
+          throw new PharosStoreError(
+            'Owner review confirmations can only be recorded or withdrawn by the owner in Pharos.',
+            400,
+          );
+        }
+        if (args.items?.some((i) => isReservedOwnerIdentity(i.createdBy))) {
+          throw new PharosStoreError(
+            'Agents cannot set item createdBy to a reserved owner identity ("owner" / "you") over MCP; use your agent name instead.',
+            400,
+          );
+        }
+        if (
+          args.items?.some(
+            (i) =>
+              isSpoofedOwnerLookalike(i.assignee ?? undefined) ||
+              isSpoofedOwnerLookalike(i.reviewer ?? undefined) ||
+              i.reviewers?.some((r) => isSpoofedOwnerLookalike(r)),
+          )
+        ) {
+          throw new PharosStoreError(
+            'Tasks cannot use spoofed owner aliases in assignee or reviewers over MCP; use the exact string "owner" or an agent name.',
+            400,
+          );
+        }
+        if (args.deployments?.some((d) => isReservedOwnerIdentity(d.updatedBy))) {
+          throw new PharosStoreError(
+            'Agents cannot set deployment updatedBy="owner" over MCP; use your agent name instead.',
+            400,
+          );
+        }
         if (
           args.deployments &&
           args.deployments.length > 0 &&
@@ -338,11 +458,22 @@ export function createPharosMcpServer(
             501,
           );
         }
-        const res = await store.upsertProgress(args);
+        // Default omitted deployment updatedBy to 'agent' so MCP writes never inherit a prior owner attribution.
+        const normalizedArgs =
+          args.deployments && args.deployments.length > 0
+            ? {
+                ...args,
+                deployments: args.deployments.map((d) => ({
+                  ...d,
+                  updatedBy: d.updatedBy ?? 'agent',
+                })),
+              }
+            : args;
+        const res = await store.upsertProgress(normalizedArgs);
         notifyMutationBestEffort(onMutation, 'mcp:upsert_progress', { projectId: res.project.id });
         return okJson(res);
       } catch (err) {
-        return errResult(err);
+        return errResult(err, cloudMode);
       }
     },
   );
@@ -367,10 +498,27 @@ export function createPharosMcpServer(
       description:
         `Proactively publish owner-facing research, audits, plans, scorecards, and milestone recaps here rather than leaving deliverables only in chat or local Markdown. Publishes a self-contained interactive HTML/CSS/SVG editorial visual report under a project topic (or folder; validated for CSP safety; rejects raw Markdown). ${publishTransferNote}First-pass 0-warning checklist: (1) write a reader-first executive brief (conclusions, impact, risks, and trade-offs — never a "What I did" / "Files changed" activity log; apply installed writing skills and WRITING-CRAFT.md, and keep file/commit lists in task outcomes or <details>); (2) wrap in <main class="page pharos-editorial"> and put .kpis or first visual within <=90 words; (3) for long reports (>= 700 words, or >= 4 sections and >= 450 words; excluding map boards and short interactive fill-in checklists), proactively load the impulse-pharos-video skill when installed (or verify \`pharos impulse status\` resolves a local source != "npx") and ${publishImpulseHint}; (4) cite attached sourceFileIds with <button data-file-id="..."> (group 2+ refs inside <div class="refs">); (5) use html.dark tokens only (never [data-theme="dark"] or fixed white diagram fills); (6) use readable claim-based data-section titles and short data-explain (<60 chars) with details in data-tip; (7) never print raw internal Pharos IDs in visible prose/takeaway or repeat KPI ratios in <h1>. Build on Pharos's Swiss Base Kit (.lead, .kpis/.kpi with .val/.lab/.delta, section.sec, .sec-grid, aside.side, .refs/.refs-label, open table with .num, .st/.dot, details, button[data-file-id]); avoid card soup, thick left-stripe boxes, eyebrows above <h1>, spaced capitals, rounded boxes above 4 px, more than 2 accent colours, pill walls, rainbow chart palettes, and step-circle cards. If the response includes revisionNeeded: true, apply every item in fixHints/qualityWarnings and re-call publish_document with the same id (at most 2 revision rounds, then report any remaining notes to the owner). If the response includes videoSuggestion.recommended: true and impulse-pharos-video is available, generate and embed the narrated Impulse walkthrough and re-publish with the same id. Pass requestId to fulfill an open request, or fieldValues to prefill/update data-field inputs; re-publishing with the same id preserves saved field values and comments. To draw a board on the project map, publish with kind "board" (topic "Boards") and put the board in the HTML as <script type="application/pharos-board+json">{"title":"…","nodes":[{"id":"a","ref":"task:<id>"},{"id":"g","label":"Goal","kind":"goal"}],"edges":[{"from":"a","to":"g","label":"…"}]}</script>; ref is task:, decision:, report: or file: plus an id in this project; x/y are optional (laid out by itself); at most 60 nodes; Pharos shows the live state of each ref. Draw only what no map view already shows.`,
       inputSchema: PublishDocumentMcpInputSchema,
-      annotations: { idempotentHint: false },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     async (args) => {
       try {
+        if (isReservedOwnerIdentity(args.agent)) {
+          throw new PharosStoreError(
+            'Agents cannot publish documents with agent="owner" over MCP; use your agent name instead.',
+            400,
+          );
+        }
+        if (disableReportFields && args.fieldValues !== undefined) {
+          throw new PharosStoreError(
+            'Report form field writes are disabled on this deployment.',
+            403,
+          );
+        }
         const normalizedDocId = args.id?.trim() || undefined;
 
         // Mode 2: Prepare staged HTML upload (writes nothing to SQLite)
@@ -534,7 +682,7 @@ export function createPharosMcpServer(
         });
         return okJson(payload);
       } catch (err) {
-        return errResult(err);
+        return errResult(err, cloudMode);
       }
     },
   );
@@ -545,9 +693,14 @@ export function createPharosMcpServer(
     {
       title: 'Attach or Map Source File',
       description:
-        'Register a project source file (pdf, spreadsheet, image, video, audio, document, note) under a topic (or folder): map its real location (local path, cloud link, remote host:/path, or web URL via locationType + location) and/or store a frozen proof copy in ~/.pharos-v2/files/ via sourcePath, contentBase64, or contentText. For videos, audio, or large binaries (> 1 MB) on remote/container Pharos hosts, call attach_file for metadata first and stream raw bytes directly via HTTP PUT to the returned uploadUrl (up to 100 MB, zero base64 token bloat; on authenticated HTTP servers uploadUrl carries a 5-minute single-use signed token so no PHAROS_AUTH_TOKEN is required in your shell); stored media streams with HTTP 206 byte ranges and plays inline in Pharos and same-origin <video>/<audio> tags inside reports.',
+        `Register a project source file (pdf, spreadsheet, image, video, audio, document, note) under a topic (or folder): map its real location (local path, cloud link, remote host:/path, or web URL via locationType + location) and/or store a frozen proof copy in ~/.pharos-v2/files/ via sourcePath, contentBase64, or contentText. For videos, audio, or large binaries (> 1 MB) on remote/container Pharos hosts, call attach_file for metadata first and stream raw bytes directly via HTTP PUT to the returned uploadUrl (up to ${uploadCapLabel}, zero base64 token bloat; on authenticated HTTP servers uploadUrl carries a 5-minute single-use signed token so no PHAROS_AUTH_TOKEN is required in your shell); stored media streams with HTTP 206 byte ranges and plays inline in Pharos and same-origin <video>/<audio> tags inside reports.`,
       inputSchema: AttachFileInputSchema,
-      annotations: { idempotentHint: false },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     async (args) => {
       try {
@@ -563,6 +716,7 @@ export function createPharosMcpServer(
         const file = await store.attachFile(args, {
           allowSourcePath,
           ...(importRoots !== undefined ? { importRoots } : {}),
+          ...(maxUploadBytes !== undefined ? { maxBytes: maxUploadBytes } : {}),
         });
         notifyMutationBestEffort(onMutation, 'mcp:attach_file', {
           projectId: file.projectId,
@@ -590,7 +744,7 @@ export function createPharosMcpServer(
           ...(minted?.uploadError ? { uploadError: minted.uploadError } : {}),
         });
       } catch (err) {
-        return errResult(err);
+        return errResult(err, cloudMode);
       }
     },
   );
@@ -603,7 +757,12 @@ export function createPharosMcpServer(
       description:
         'Call automatically whenever substantive work reaches a trade-off or choice that awaits owner input instead of burying questions in chat. Posts a structured decision card with 2+ options, trade-offs, recommendation, and linked evidence/report/stage so the owner can decide in one click (or record an already-made decision). When documentId is provided, Pharos automatically inherits sourceFileIds (if omitted) and an unambiguous stageId from the linked report and its tasks.',
       inputSchema: AskDecisionInputSchema,
-      annotations: { idempotentHint: false },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     async (args) => {
       try {
@@ -613,14 +772,50 @@ export function createPharosMcpServer(
             400,
           );
         }
-        const decision = await store.askDecision(args);
+        if (args.ownerNote !== undefined) {
+          throw new PharosStoreError(
+            'Agents cannot set ownerNote over MCP; only the owner can record owner notes in Pharos.',
+            400,
+          );
+        }
+        if (
+          cloudMode &&
+          ((args.status !== undefined && args.status !== 'open') ||
+            args.chosenOptionId !== undefined ||
+            args.decidedBy !== undefined)
+        ) {
+          throw new PharosStoreError(
+            'In cloud mode, agents can only propose open decision cards over MCP; decisions must be answered by the owner in Pharos.',
+            403,
+          );
+        }
+        const effectiveStatus = args.status ?? 'open';
+        if (
+          effectiveStatus === 'open' &&
+          (args.chosenOptionId !== undefined || args.decidedBy !== undefined)
+        ) {
+          throw new PharosStoreError(
+            'Open decision cards cannot pre-set chosenOptionId or decidedBy over MCP.',
+            400,
+          );
+        }
+        if (args.id !== undefined && !store.supportsAtomicMcpDecisionPolicy) {
+          throw new PharosStoreError(
+            'Updating existing decisions by id over MCP requires a storage adapter with atomic MCP decision policy enforcement.',
+            501,
+          );
+        }
+        const decision = await store.askDecision(args, {
+          forbidClosingOpenDecision: true,
+          forbidModifyingResolvedDecision: true,
+        });
         notifyMutationBestEffort(onMutation, 'mcp:ask_decision', {
           projectId: decision.projectId,
           entityId: decision.id,
         });
         return okJson({ decision });
       } catch (err) {
-        return errResult(err);
+        return errResult(err, cloudMode);
       }
     },
   );

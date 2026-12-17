@@ -23,6 +23,7 @@ import {
 import { join, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
+import { isReservedOwnerIdentity, isSpoofedOwnerLookalike } from './auth.js';
 import {
   AnswerDecisionInputSchema,
   AskDecisionInputSchema,
@@ -297,10 +298,7 @@ function copyFileSafelyToStorage(
       throw new PharosStoreError(`Source path is not a regular file: ${displaySourcePath}`, 400);
     }
     if (st.size > maxBytes) {
-      throw new PharosStoreError(
-        `File exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`,
-        413,
-      );
+      throw new PharosStoreError(`File exceeds ${formatBytes(maxBytes)} limit`, 413);
     }
 
     dstFd = openSync(
@@ -316,10 +314,7 @@ function copyFileSafelyToStorage(
       if (bytesRead === 0) break;
       totalBytes += bytesRead;
       if (totalBytes > maxBytes) {
-        throw new PharosStoreError(
-          `File exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`,
-          413,
-        );
+        throw new PharosStoreError(`File exceeds ${formatBytes(maxBytes)} limit`, 413);
       }
       let written = 0;
       while (written < bytesRead) {
@@ -652,6 +647,7 @@ interface CachedDocumentMeta {
 const MAX_DOC_META_CACHE_ENTRIES = 5_000;
 
 export class PharosStore implements PharosStorePort {
+  readonly supportsAtomicMcpDecisionPolicy = true;
   readonly paths: PharosPaths;
   private readonly db: DatabaseSync;
   private readonly documentTextCache = new DocumentTextCache();
@@ -2972,7 +2968,19 @@ export class PharosStore implements PharosStorePort {
             sentReviewers !== undefined
               ? uniqueNames(sentReviewers ?? [])
               : parseReviewers(prevItem?.reviewers_json ?? null, prevItem?.reviewer ?? null);
-          const hasPeerReviewer = reviewers.some((r) => r.trim().toLowerCase() !== 'owner');
+          if (reviewers.some((r) => isSpoofedOwnerLookalike(r))) {
+            throw new PharosStoreError(
+              `Task "${item.title}" cannot list a spoofed owner alias in reviewers; use the exact string "owner" to assign the owner as a reviewer.`,
+              400,
+            );
+          }
+          if (item.assignee && isSpoofedOwnerLookalike(item.assignee)) {
+            throw new PharosStoreError(
+              `Task "${item.title}" cannot use a spoofed owner alias in assignee; use the exact string "owner" or an agent name.`,
+              400,
+            );
+          }
+          const hasPeerReviewer = reviewers.some((r) => !isReservedOwnerIdentity(r));
           if (isNewOrConvertedAction && !hasPeerReviewer) {
             throw new PharosStoreError(
               `Action task "${item.title}" must include at least one independent agent/peer reviewer in reviewers (not empty and not only "owner").`,
@@ -3115,7 +3123,7 @@ export class PharosStore implements PharosStorePort {
           if (item.confirmReview) {
             const reviewerInput = item.confirmReview.reviewer.trim();
             const reviewerLower = reviewerInput.toLowerCase();
-            if (reviewerLower === 'owner') {
+            if (isReservedOwnerIdentity(reviewerInput)) {
               throw new PharosStoreError(
                 `Owner review confirmation on task "${item.title}" can only be recorded by the owner in the Pharos UI (POST /api/items/:id/review).`,
                 400,
@@ -3167,7 +3175,7 @@ export class PharosStore implements PharosStorePort {
           } else if (item.revokeReview) {
             const reviewerInput = item.revokeReview.reviewer.trim();
             const reviewerLower = reviewerInput.toLowerCase();
-            if (reviewerLower === 'owner') {
+            if (isReservedOwnerIdentity(reviewerInput)) {
               throw new PharosStoreError(
                 `Owner review confirmation on task "${item.title}" can only be withdrawn by the owner in the Pharos UI (POST /api/items/:id/review).`,
                 400,
@@ -4117,32 +4125,38 @@ export class PharosStore implements PharosStorePort {
           canonicalSourcePath = realpathSync(input.sourcePath);
         }
 
+        const effectiveSourceMax =
+          opts?.maxBytes !== undefined
+            ? Math.min(MAX_STREAM_UPLOAD_BYTES, opts.maxBytes)
+            : MAX_STREAM_UPLOAD_BYTES;
         sizeBytes = copyFileSafelyToStorage(
           this.paths.filesDir,
           storageKey,
           canonicalSourcePath,
           input.sourcePath,
-          MAX_STREAM_UPLOAD_BYTES,
+          effectiveSourceMax,
         );
         sizeLabel = formatBytes(sizeBytes);
       } else if (input.contentBase64 !== undefined) {
+        const effectiveInlineMax =
+          opts?.maxBytes !== undefined
+            ? Math.min(MAX_ATTACH_FILE_BYTES, opts.maxBytes)
+            : MAX_ATTACH_FILE_BYTES;
         const buf = Buffer.from(input.contentBase64, 'base64');
-        if (buf.byteLength > MAX_ATTACH_FILE_BYTES) {
-          throw new PharosStoreError(
-            `File exceeds ${Math.round(MAX_ATTACH_FILE_BYTES / (1024 * 1024))} MB limit`,
-            413,
-          );
+        if (buf.byteLength > effectiveInlineMax) {
+          throw new PharosStoreError(`File exceeds ${formatBytes(effectiveInlineMax)} limit`, 413);
         }
         writeBufferAtomicallyToStorage(this.paths.filesDir, storageKey, buf);
         sizeBytes = buf.byteLength;
         sizeLabel = formatBytes(buf.byteLength);
       } else if (input.contentText !== undefined) {
+        const effectiveInlineMax =
+          opts?.maxBytes !== undefined
+            ? Math.min(MAX_ATTACH_FILE_BYTES, opts.maxBytes)
+            : MAX_ATTACH_FILE_BYTES;
         const buf = Buffer.from(input.contentText, 'utf-8');
-        if (buf.byteLength > MAX_ATTACH_FILE_BYTES) {
-          throw new PharosStoreError(
-            `File exceeds ${Math.round(MAX_ATTACH_FILE_BYTES / (1024 * 1024))} MB limit`,
-            413,
-          );
+        if (buf.byteLength > effectiveInlineMax) {
+          throw new PharosStoreError(`File exceeds ${formatBytes(effectiveInlineMax)} limit`, 413);
         }
         writeBufferAtomicallyToStorage(this.paths.filesDir, storageKey, buf);
         sizeBytes = buf.byteLength;
@@ -4270,7 +4284,10 @@ export class PharosStore implements PharosStorePort {
     });
   }
 
-  askDecision(rawInput: AskDecisionInput): Decision {
+  askDecision(
+    rawInput: AskDecisionInput,
+    opts?: { forbidClosingOpenDecision?: boolean; forbidModifyingResolvedDecision?: boolean },
+  ): Decision {
     const input = AskDecisionInputSchema.parse(rawInput);
     const project = this.resolveProject(input.projectId);
     const decId = input.id ?? makeId('dec');
@@ -4314,6 +4331,12 @@ export class PharosStore implements PharosStorePort {
       let decidedBy: string | null;
       let ownerNote: string | null;
       if (existing && existing.status !== 'open') {
+        if (opts?.forbidModifyingResolvedDecision) {
+          throw new PharosStoreError(
+            `Cannot modify resolved decision "${decId}" over MCP; create a new decision card instead.`,
+            409,
+          );
+        }
         if (input.status !== undefined && input.status !== existing.status) {
           throw new PharosStoreError(
             `Cannot change status of already ${existing.status} decision "${decId}" to "${input.status}" via ask_decision; only the owner can update a resolved decision in Pharos.`,
@@ -4374,10 +4397,21 @@ export class PharosStore implements PharosStorePort {
         decidedBy = existing.decided_by;
         ownerNote = existing.owner_note;
       } else {
+        if (
+          opts?.forbidClosingOpenDecision &&
+          existing?.status === 'open' &&
+          input.status !== undefined &&
+          input.status !== 'open'
+        ) {
+          throw new PharosStoreError(
+            `Agents cannot close open decision "${decId}" over MCP; only the owner can answer open decisions in Pharos.`,
+            409,
+          );
+        }
         status = input.status ?? 'open';
         chosenOption = input.chosenOptionId ?? null;
         decidedBy = status === 'open' ? null : (input.decidedBy ?? 'agent');
-        ownerNote = input.ownerNote ?? null;
+        ownerNote = input.ownerNote ?? existing?.owner_note ?? null;
       }
 
       const resolvedDocId =
@@ -6370,10 +6404,7 @@ export class PharosStore implements PharosStorePort {
           bytesWritten += buf.byteLength;
           if (bytesWritten > maxBytes) {
             fail(
-              new PharosStoreError(
-                `File exceeds ${Math.round(maxBytes / (1024 * 1024))} MB upload limit`,
-                413,
-              ),
+              new PharosStoreError(`File exceeds ${formatBytes(maxBytes)} upload limit`, 413),
             );
           }
         });

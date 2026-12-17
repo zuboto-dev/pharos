@@ -11,7 +11,12 @@ Pharos runs as a single Node.js `22.13+`, `24.x`, or `26+` process serving the w
 | `PHAROS_HOME`                   | `~/.pharos-v2` | Data directory storing `pharos.db`, `files/`, and `backups/` (`/data` in Docker)                                                                                                                                                                                             |
 | `PHAROS_SEED`                   | `1`            | Set to `0` to prevent seeding starter demo projects into an empty database                                                                                                                                                                                                   |
 | `PHAROS_AUTH_TOKEN`             | _(unset)_      | Shared secret enabling constant-time authentication. Strongly recommended outside `127.0.0.1`.                                                                                                                                                                               |
+| `PHAROS_MCP_AUTH_TOKEN`         | _(unset)_      | Optional distinct Bearer secret exclusively for `/mcp`. Rejected with HTTP `403` on owner UI and REST routes (and `/api/health` remains redacted). Required alongside `PHAROS_AUTH_TOKEN` when built-in token auth is used in `PHAROS_CLOUD_MODE=1`.                         |
 | `PHAROS_AUTH_SCOPE`             | `all`          | `all`: protects `/mcp` (`Bearer`) plus UI, `/api/*`, and `/reports/*` (`Bearer` or browser HTTP Basic with password = token). `mcp`: protects `/mcp` (`Bearer`) only, for deployments behind an SSO reverse proxy (Authentik, Authelia, Cloudflare Access, Tailscale Serve). |
+| `PHAROS_CLOUD_MODE`             | `0`            | Set to `1` for hosted/cloud deployments: disables deployment probes (`403`), `/api/local-agents*`, `/api/backup` (`403`), `sourcePath` imports, container paths on `/api/health`, raw 500 error details, and non-open MCP `ask_decision` writes.                              |
+| `PHAROS_PROBE_PUBLIC_ONLY`      | `0`            | Set to `1` to restrict deployment health probes strictly to globally routable public IPs and public DNS names (blocks RFC 1918, CGNAT/Tailscale/Mesh `100.64/10`, ULA `fc00::/7`, NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`, and internal hostnames). Automatically on in cloud mode. |
+| `PHAROS_MAX_UPLOAD_BYTES`       | `104857600`    | Optional upload byte cap (`1024`–`104857600`, default 100 MiB) enforced across `PUT /api/files/:id/content`, `POST /api/files`, and MCP `attach_file`.                                                                                                                         |
+| `PHAROS_DISABLE_REPORT_FIELDS`  | `0`            | Set to `1` to disable `PUT /api/documents/:id/fields` and MCP `publish_document` `fieldValues` writes (`403`).                                                                                                                                                                |
 | `PHAROS_ENV_LABEL`              | _(unset)_      | Optional environment tag (e.g. `STAGING`, `DEV`) exposed on `/api/health` and prefixed onto the browser `<title>` as `[STAGING] ...`                                                                                                                                         |
 | `PHAROS_COMMIT_SHA`             | _(unset)_      | Optional build commit SHA exposed on `/api/health`                                                                                                                                                                                                                           |
 | `PHAROS_REPORT_FRAME_ANCESTORS` | _(unset)_      | Optional space- or comma-separated `http(s)://host[:port]` origins added to `/reports/:docId` CSP `frame-ancestors`                                                                                                                                                          |
@@ -79,11 +84,12 @@ Configure MCP clients with your server's `/mcp` URL and Bearer token:
       "type": "http",
       "url": "https://pharos.example.com/mcp",
       "headers": {
-        "Authorization": "Bearer YOUR_PHAROS_AUTH_TOKEN"
+        "Authorization": "Bearer YOUR_PHAROS_MCP_AUTH_TOKEN"
       }
     }
   }
 }
 ```
+*(When running with a single shared secret instead of a separate `PHAROS_MCP_AUTH_TOKEN`, pass `PHAROS_AUTH_TOKEN` here.)*
 
 **Important for remote `attach_file` calls:** Client-local file paths passed via `sourcePath` do not exist on a remote server or inside a container. Remote agents should pass `contentBase64` or `contentText` to upload a stored copy, and record the real external path or URL using `location` + `locationType` (`local`, `cloud`, `remote`, or `web`).

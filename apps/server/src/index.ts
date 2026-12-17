@@ -9,7 +9,10 @@ import {
   parseAllowedHosts,
   parseAllowedOrigins,
   parseAuthScope,
+  parseBooleanEnv,
+  parseMaxUploadBytes,
   parseReportFrameAncestors,
+  validateAuthTokenConfig,
   type PharosAuthScope,
 } from './auth.js';
 import { PharosStore } from './db.js';
@@ -27,7 +30,12 @@ export interface StartPharosServerOptions {
   seed?: boolean;
   staticDir?: string;
   authToken?: string;
+  mcpAuthToken?: string;
   authScope?: PharosAuthScope;
+  cloudMode?: boolean;
+  probePublicOnly?: boolean;
+  maxUploadBytes?: number;
+  disableReportFields?: boolean;
   envLabel?: string;
   commitSha?: string;
   reportFrameAncestors?: readonly string[];
@@ -58,8 +66,24 @@ export async function startPharosServer(
   const host = (options.host ?? process.env['PHAROS_HOST'] ?? '127.0.0.1').trim() || '127.0.0.1';
   const shouldSeed = options.seed ?? process.env['PHAROS_SEED'] !== '0';
   const authToken = (options.authToken ?? process.env['PHAROS_AUTH_TOKEN'])?.trim() || undefined;
+  const mcpAuthToken =
+    (options.mcpAuthToken ?? process.env['PHAROS_MCP_AUTH_TOKEN'])?.trim() || undefined;
   const rawAuthScope = options.authScope ?? process.env['PHAROS_AUTH_SCOPE']?.trim();
   const authScope = parseAuthScope(rawAuthScope);
+  const cloudMode = options.cloudMode ?? parseBooleanEnv(process.env['PHAROS_CLOUD_MODE']);
+  const probePublicOnly =
+    options.probePublicOnly ??
+    (cloudMode || parseBooleanEnv(process.env['PHAROS_PROBE_PUBLIC_ONLY']));
+  const maxUploadBytes =
+    options.maxUploadBytes !== undefined || process.env['PHAROS_MAX_UPLOAD_BYTES'] !== undefined
+      ? parseMaxUploadBytes(
+          options.maxUploadBytes ?? process.env['PHAROS_MAX_UPLOAD_BYTES'],
+          100 * 1024 * 1024,
+          100 * 1024 * 1024,
+        )
+      : undefined;
+  const disableReportFields =
+    options.disableReportFields ?? parseBooleanEnv(process.env['PHAROS_DISABLE_REPORT_FIELDS']);
   const envLabel = normalizeEnvLabel(options.envLabel ?? process.env['PHAROS_ENV_LABEL']);
   const commitSha = normalizeCommitSha(options.commitSha ?? process.env['PHAROS_COMMIT_SHA']);
   const reportFrameAncestors =
@@ -74,9 +98,15 @@ export async function startPharosServer(
     options.allowUnauthenticatedLan ?? process.env['PHAROS_ALLOW_UNAUTHENTICATED_LAN'] === '1';
 
   // Fail closed before opening storage or binding a non-loopback listener without safe auth.
+  validateAuthTokenConfig({
+    authToken,
+    mcpAuthToken,
+    authScope,
+    cloudMode,
+  });
   assertSafeNetworkBindConfig({
     host,
-    authEnabled: Boolean(authToken),
+    authEnabled: Boolean(authToken || mcpAuthToken),
     authScope,
     allowUnauthenticatedLan,
   });
@@ -97,7 +127,13 @@ export async function startPharosServer(
   const handle = createPharosHttpServer({
     store,
     staticDir: options.staticDir ?? process.env['PHAROS_STATIC_DIR'] ?? defaultStaticDir,
-    ...(authToken ? { authToken, authScope } : {}),
+    ...(authToken ? { authToken } : {}),
+    ...(mcpAuthToken ? { mcpAuthToken } : {}),
+    ...(authToken || mcpAuthToken ? { authScope } : {}),
+    cloudMode,
+    probePublicOnly,
+    ...(maxUploadBytes !== undefined ? { maxUploadBytes } : {}),
+    disableReportFields,
     ...(envLabel ? { envLabel } : {}),
     ...(commitSha ? { commitSha } : {}),
     ...(reportFrameAncestors.length > 0 ? { reportFrameAncestors } : {}),
@@ -122,8 +158,10 @@ export async function startPharosServer(
       .join(' ');
     logger.log(`[pharos] build info: ${meta}`);
   }
-  if (authToken) {
-    logger.log(`[pharos] auth: enabled (scope=${authScope})`);
+  if (authToken || mcpAuthToken) {
+    logger.log(
+      `[pharos] auth: enabled (scope=${authScope}${mcpAuthToken ? ', separate-mcp-token=yes' : ''}${cloudMode ? ', cloudMode=1' : ''})`,
+    );
     if (!isLoopbackHost(host) && authScope === 'mcp') {
       logger.warn(
         `[pharos] warning: PHAROS_ALLOW_UNAUTHENTICATED_LAN=1 enabled with PHAROS_AUTH_SCOPE="mcp" on "${host}"; ensure an isolated reverse proxy enforces UI/API authentication.`,

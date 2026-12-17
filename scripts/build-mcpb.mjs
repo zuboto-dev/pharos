@@ -34,6 +34,7 @@ export const EXPECTED_MCP_TOOLS = [
 
 const STDIO_SERVER_FILES = [
   'agent-connection.js',
+  'auth.js',
   'db.js',
   'friction-ledger.js',
   'mcp-stdio.js',

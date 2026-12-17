@@ -62,16 +62,17 @@ Filesystem- and SQLite-specific capabilities are optional on `PharosStorePort` s
 | `writeSnapshot?(dest)`                                      | `GET /api/backup` writes a consistent SQLite snapshot and streams it as `application/vnd.sqlite3` (`pharos-backup-*.db`).   | `GET /api/backup` returns HTTP `501 Not Implemented` (recommended for non-SQLite backends using external backups or managed cloud PITR). |
 | `readAgentConnection?()` & `recordAgentConnection?(client)` | Implement both together to persist MCP client connection metadata in your backend (e.g., database or cache).                | If either method is omitted, falls back to `<paths.homeDir>/agent-connection.json` when `paths` exists, or server-lifetime memory.       |
 | `recordFrictionEvent?(input)` & `getFrictionSummary?(days)` | Persist strictly zero-PII coarse UI navigation friction events (sidecar `<paths.homeDir>/friction.db` in SQLite adapter) for `POST /api/friction` and `GET /api/friction/summary`. | `POST /api/friction` returns `204 No Content` and `GET /api/friction/summary` returns `501 Not Implemented`. Never exposed on MCP. |
+| `supportsAtomicMcpDecisionPolicy?: boolean`                 | Declares that `askDecision(input, opts)` atomically enforces `forbidClosingOpenDecision` and `forbidModifyingResolvedDecision` inside a transaction (true on the default SQLite `PharosStore`). | MCP `ask_decision` refuses updates targeting an existing decision by `id` (`501`) while still allowing new decision cards. |
 
 ### Validation & Error Mapping Contract
 
 `createPharosHttpServer` maps errors thrown by a `PharosStorePort` implementation as follows:
 
-- `PharosStoreError(message, statusCode)` → JSON `{ "error": message }` with HTTP `statusCode` (`400`, `404`, `409`, `428`, etc.).
+- `PharosStoreError(message, statusCode)` → JSON `{ "error": message }` with HTTP `statusCode` (`400`, `404`, `409`, `428`, etc.); in `cloudMode`, `5xx` messages are redacted to `"Internal server error"`.
 - `ZodError` (from validating payloads with `@pharos/schema` `*InputSchema.parse(...)`) → JSON `{ "error": "Validation failed", "issues": [...] }` with HTTP `400`.
-- Any other thrown error → JSON `{ "error": message }` with HTTP `500`.
+- Any other thrown error → JSON `{ "error": message }` with HTTP `500` (redacted to `"Internal server error"` in `cloudMode`).
 
-Inside MCP tool handlers, thrown errors are caught and returned as structured MCP tool error results (`isError: true`).
+Inside MCP tool handlers, thrown errors are caught and returned as structured MCP tool error results (`isError: true`); in `cloudMode`, unexpected errors and `5xx` `PharosStoreError` instances are redacted to `"Internal server error"`.
 
 ### Embedding Example
 
@@ -100,11 +101,12 @@ console.log(`Pharos server engine listening at ${url}`);
 
 Pharos supports two authentication layers in `createPharosHttpServer`:
 
-### 1. Built-In Shared Secret (`PHAROS_AUTH_TOKEN` + `PHAROS_AUTH_SCOPE`)
+### 1. Built-In Shared Secrets (`PHAROS_AUTH_TOKEN` + `PHAROS_MCP_AUTH_TOKEN` + `PHAROS_AUTH_SCOPE`)
 
-For self-hosted deployments using the default CLI (`apps/server/src/index.ts`):
+For self-hosted and hosted deployments using the default CLI (`apps/server/src/index.ts`):
 
-- `PHAROS_AUTH_TOKEN`: enables constant-time SHA-256 token verification (`constantTimeTokenEquals`).
+- `PHAROS_AUTH_TOKEN`: enables constant-time SHA-256 token verification (`constantTimeTokenEquals`) for owner UI/API/report routes (and `/mcp` when `PHAROS_MCP_AUTH_TOKEN` is unset).
+- `PHAROS_MCP_AUTH_TOKEN`: optional distinct Bearer secret exclusively for `/mcp`. Rejected with HTTP `403` on owner UI and REST routes (and `/api/health` remains redacted). Required alongside `PHAROS_AUTH_TOKEN` with `PHAROS_AUTH_SCOPE=all` whenever built-in token auth is used in `PHAROS_CLOUD_MODE=1`.
 - `PHAROS_AUTH_SCOPE=all` _(default)_: protects `/mcp` (`Authorization: Bearer <token>` only — Basic is rejected on `/mcp`) plus UI, `/api/*`, and `/reports/*` (`Bearer` or browser HTTP Basic with password = token).
 - `PHAROS_AUTH_SCOPE=mcp`: protects `/mcp` (`Bearer`) only, allowing an upstream SSO reverse proxy to handle browser routes.
 
@@ -120,13 +122,17 @@ export interface PharosAuthContext {
   isHealth: boolean;
 }
 
+export type PharosActorRole = 'owner' | 'mcp';
+
+export type PharosAuthDecision = boolean | { authorized: boolean; actorRole?: PharosActorRole };
+
 export type PharosAuthHook = (
   req: IncomingMessage,
   ctx: PharosAuthContext,
-) => boolean | Promise<boolean>;
+) => PharosAuthDecision | Promise<PharosAuthDecision>;
 ```
 
-When `authenticate` is supplied, it overrides built-in `authToken` checks for every route except liveness probes (`/api/health`, which always returns redacted HTTP 200 when unauthenticated) and pre-authorized short-lived HMAC-signed grants (`GET /api/files/:id/content?mt=...`, `PUT /api/files/:id/content?ut=...`, and `PUT /api/report-uploads/:uploadId?ut=...`). Returning `false` yields:
+When `authenticate` is supplied, it overrides built-in `authToken` checks for every route except liveness probes (`/api/health`, which always returns redacted HTTP 200 when unauthenticated or when `actorRole` is `'mcp'`) and pre-authorized short-lived HMAC-signed grants (`GET /api/files/:id/content?mt=...`, `PUT /api/files/:id/content?ut=...`, and `PUT /api/report-uploads/:uploadId?ut=...`). Returning `{ authorized: true, actorRole: 'mcp' }` strictly limits the caller to `/mcp` and yields HTTP `403` on all owner UI/REST routes; unrecognized `actorRole` values fail closed with `401`. Returning `false` yields:
 
 - HTTP `401` JSON-RPC error (`-32001`) with `WWW-Authenticate: Bearer realm="Pharos MCP"` on `/mcp`.
 - HTTP `401` JSON `{ "error": "Unauthorized" }` on `/api/*` and plain text `Unauthorized` on UI/report routes with `WWW-Authenticate: Basic realm="Pharos", charset="UTF-8"`.

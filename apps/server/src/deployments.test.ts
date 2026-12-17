@@ -478,4 +478,172 @@ describe('Project deployment stages & SSRF-hardened remote health probes', () =>
       store.close();
     }
   });
+
+  it('hardens NAT64/expanded IPv6 in default mode, enforces publicOnly IP/host blocking, and forwards probePublicOnly over HTTP', async () => {
+    // Default mode: blocks expanded IPv4-mapped, cloud IMDS/WireServer, Teredo, NAT64 metadata/loopback, and 6to4 loopback/metadata
+    expect(isBlockedProbeIp('0:0:0:0:0:ffff:169.254.169.254')).toBe(true);
+    expect(isBlockedProbeIp('0000:0000:0000:0000:0000:ffff:7f00:0001')).toBe(true);
+    expect(isBlockedProbeIp('::ffff:0:127.0.0.1')).toBe(true);
+    expect(isBlockedProbeIp('100.100.100.200')).toBe(true); // Alibaba IMDS
+    expect(isBlockedProbeIp('168.63.129.16')).toBe(true); // Azure WireServer
+    expect(isBlockedProbeIp('fd00:ec2::254')).toBe(true); // AWS IPv6 IMDS
+    expect(isBlockedProbeIp('2001::1')).toBe(true); // Teredo
+    expect(isBlockedProbeIp('64:ff9b::169.254.169.254')).toBe(true);
+    expect(isBlockedProbeIp('64:ff9b::a9fe:a9fe')).toBe(true);
+    expect(isBlockedProbeIp('64:ff9b::7f00:1')).toBe(true);
+    // RFC 8215 local-use NAT64 (64:ff9b:1::/48) fails closed unconditionally in both modes
+    expect(isBlockedProbeIp('64:ff9b:1:a9fe:a9:fe00:808:808')).toBe(true);
+    expect(isBlockedProbeIp('64:ff9b:1:a9fe:a9:fe01:808:808')).toBe(true);
+    expect(isBlockedProbeIp('64:ff9b:1:5db8:d8:2200::')).toBe(true);
+    expect(isBlockedProbeIp('2002:7f00:1::1')).toBe(true);
+    expect(isBlockedProbeIp('2002:a9fe:a9fe::1')).toBe(true);
+    // Default mode still permits private/Tailscale targets for self-hosted LAN deployments
+    expect(isBlockedProbeIp('10.0.0.12')).toBe(false);
+    expect(isBlockedProbeIp('100.88.12.4')).toBe(false);
+    expect(isBlockedProbeIp('192.168.1.50')).toBe(false);
+
+    // Public-only mode: rejects RFC 1918, CGNAT/Tailscale/Cloudflare Mesh (100.96/12), IANA special-purpose IPv4/IPv6, ULA, and NAT64
+    for (const blocked of [
+      '10.0.0.1',
+      '172.16.0.1',
+      '172.31.255.254',
+      '192.168.1.50',
+      '100.64.0.1',
+      '100.88.12.4',
+      '100.96.0.1',
+      '100.100.100.200',
+      '100.127.255.254',
+      '168.63.129.16',
+      '192.0.2.1',
+      '192.31.196.1',
+      '192.52.193.1',
+      '192.88.99.1',
+      '192.175.48.1',
+      '198.18.0.1',
+      '198.51.100.1',
+      '203.0.113.1',
+      '::ffff:10.0.0.1',
+      '::ffff:100.96.1.2',
+      'fc00::1',
+      'fd00::1',
+      'fd00:ec2::254',
+      'fec0::1',
+      '100::1',
+      '64:ff9b::93.184.216.34',
+      '64:ff9b:1::1',
+      '64:ff9b:1:5db8:d8:2200::',
+      '2001::1',
+      '2001:4:112::1',
+      '2001:db8::1',
+      '2002:5db8:d822::1',
+      '2620:4f:8000::1',
+      '3fff::1',
+    ]) {
+      expect(isBlockedProbeIp(blocked, { publicOnly: true }), blocked).toBe(true);
+    }
+
+    // Public-only mode permits genuine globally routable IPv4 and IPv6 addresses
+    for (const allowed of [
+      '93.184.216.34',
+      '1.1.1.1',
+      '172.32.0.1',
+      '100.128.0.1',
+      '2001:4860:4860::8888',
+      '2606:2800:220:1:248:1893:25c8:1946',
+    ]) {
+      expect(isBlockedProbeIp(allowed, { publicOnly: true }), allowed).toBe(false);
+    }
+
+    // probeDeploymentHealthUrl in publicOnly mode rejects private literals, NAT64, internal hosts, and insecure http
+    for (const url of [
+      'https://10.0.0.1/health',
+      'https://100.96.0.1/health',
+      'https://[fd00::1]/health',
+      'https://[64:ff9b::a9fe:a9fe]/health',
+      'https://postgres/health',
+      'https://app.internal/health',
+      'https://axion.tail123.ts.net/health',
+    ]) {
+      const outcome = await probeDeploymentHealthUrl(url, { publicOnly: true });
+      expect(outcome.ok, url).toBe(false);
+      expect(outcome.note, url).toMatch(/blocked/i);
+    }
+    const insecurePublicOnly = await probeDeploymentHealthUrl('http://93.184.216.34/health', {
+      publicOnly: true,
+      allowInsecureHttp: true,
+    });
+    expect(insecurePublicOnly.ok).toBe(false);
+    expect(insecurePublicOnly.note).toMatch(/https/i);
+
+    // HTTP server forwards explicit { publicOnly: true } and { publicOnly: false } overrides
+    const home = makeTempHome('pharos-dep-public-only-');
+    const store = new PharosStore(home);
+    store.upsertProgress({
+      project: { id: 'prj_pub_probe', name: 'Public Probe', summary: 'Forwards publicOnly' },
+      deployments: [
+        {
+          key: 'remote_production',
+          status: 'healthy',
+          healthUrl: 'https://app.example.com/api/health',
+        },
+      ],
+    });
+    const probeSpy = vi.fn(async (healthUrl: string, opts?: { publicOnly?: boolean }) => ({
+      healthUrl,
+      ok: Boolean(opts?.publicOnly),
+      status: opts?.publicOnly ? ('healthy' as const) : ('down' as const),
+      checkedAt: '2026-12-17T00:00:00.000Z',
+    }));
+    const handle = createPharosHttpServer({
+      store,
+      probePublicOnly: true,
+      probeDeploymentHealth: probeSpy,
+    });
+    const { url } = await handle.listen(0, '127.0.0.1');
+    try {
+      const res = await fetch(`${url}/api/projects/prj_pub_probe/deployments/probe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(res.status).toBe(200);
+      expect(probeSpy).toHaveBeenCalledWith('https://app.example.com/api/health', {
+        publicOnly: true,
+      });
+    } finally {
+      await handle.close();
+    }
+
+    // Explicit probePublicOnly: false overrides PHAROS_PROBE_PUBLIC_ONLY=1
+    const prevEnv = process.env['PHAROS_PROBE_PUBLIC_ONLY'];
+    process.env['PHAROS_PROBE_PUBLIC_ONLY'] = '1';
+    const overrideSpy = vi.fn(async (healthUrl: string) => ({
+      healthUrl,
+      ok: true,
+      status: 'healthy' as const,
+      checkedAt: '2026-12-17T00:01:00.000Z',
+    }));
+    const overrideHandle = createPharosHttpServer({
+      store,
+      probePublicOnly: false,
+      probeDeploymentHealth: overrideSpy,
+    });
+    const overrideBound = await overrideHandle.listen(0, '127.0.0.1');
+    try {
+      const res = await fetch(`${overrideBound.url}/api/projects/prj_pub_probe/deployments/probe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(res.status).toBe(200);
+      expect(overrideSpy).toHaveBeenCalledWith('https://app.example.com/api/health', {
+        publicOnly: false,
+      });
+    } finally {
+      if (prevEnv === undefined) delete process.env['PHAROS_PROBE_PUBLIC_ONLY'];
+      else process.env['PHAROS_PROBE_PUBLIC_ONLY'] = prevEnv;
+      await overrideHandle.close();
+      store.close();
+    }
+  });
 });

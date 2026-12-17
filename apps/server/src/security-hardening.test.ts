@@ -1376,3 +1376,1000 @@ describe('Post-v0.4 Option A Wave 1 — Frame CSP, decision preservation, live r
     }
   });
 });
+
+describe('v0.4.2 Cloud security seams — actor authority, honest MCP annotations & cloud mode', () => {
+  async function callMcpJsonRpc(
+    url: string,
+    payload: Record<string, unknown>,
+    headers: Record<string, string> = {},
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    const res = await fetch(`${url}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        ...headers,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, ...payload }),
+    });
+    const text = await res.text();
+    const dataLine = text.split('\n').find((l) => l.startsWith('data:'));
+    const parsed = JSON.parse(dataLine ? dataLine.slice(5).trim() : text) as Record<string, unknown>;
+    return { status: res.status, body: parsed };
+  }
+
+  it('separates owner vs MCP token authority, enforces 403 for MCP actorRole on owner routes, and preserves signed upload grants', async () => {
+    const home = makeTempDir('pharos-v042-actor-');
+    const store = new PharosStore(home);
+    try {
+      const { project } = store.upsertProgress({
+        project: { id: 'prj_actor', name: 'Actor Split', summary: 'Separate MCP vs owner' },
+      });
+      const openDec = store.askDecision({
+        id: 'dec_actor_open',
+        projectId: project.id,
+        title: 'Choose Region',
+        context: 'Owner only',
+        options: [
+          { id: 'us', label: 'US', summary: 'US East', recommended: true },
+          { id: 'eu', label: 'EU', summary: 'EU Central' },
+        ],
+      });
+
+      // Fail closed on identical owner & MCP tokens, MCP-only token under authScope='all',
+      // and cloudMode without distinct owner + MCP tokens
+      expect(() =>
+        createPharosHttpServer({
+          store,
+          authToken: 'same-secret',
+          mcpAuthToken: 'same-secret',
+        }),
+      ).toThrow(/distinct from PHAROS_AUTH_TOKEN/i);
+      expect(() =>
+        createPharosHttpServer({
+          store,
+          mcpAuthToken: 'only-mcp-secret',
+          authScope: 'all',
+        }),
+      ).toThrow(/cannot be used with PHAROS_AUTH_SCOPE="all"/i);
+      expect(() =>
+        createPharosHttpServer({
+          store,
+          authToken: 'single-cloud-secret',
+          cloudMode: true,
+        }),
+      ).toThrow(/configure both PHAROS_AUTH_TOKEN and a distinct PHAROS_MCP_AUTH_TOKEN/i);
+      expect(() =>
+        createPharosHttpServer({
+          store,
+          authToken: 'owner-cloud',
+          mcpAuthToken: 'mcp-cloud',
+          authScope: 'mcp',
+          cloudMode: true,
+        }),
+      ).toThrow(/PHAROS_AUTH_SCOPE="all"/i);
+
+      const ownerToken = 'owner-secret-token-xyz';
+      const mcpToken = 'mcp-secret-token-abc';
+      const srv = createPharosHttpServer({
+        store,
+        authToken: ownerToken,
+        mcpAuthToken: mcpToken,
+        authScope: 'all',
+      });
+      const bound = await srv.listen(0, '127.0.0.1');
+      cleanups.push(() => srv.close());
+
+      // 1. /mcp accepts mcpToken and rejects ownerToken (401, no oracle, names PHAROS_MCP_AUTH_TOKEN)
+      const mcpWithOwner = await callMcpJsonRpc(
+        bound.url,
+        { method: 'tools/list', params: {} },
+        { Authorization: `Bearer ${ownerToken}` },
+      );
+      expect(mcpWithOwner.status).toBe(401);
+      expect((mcpWithOwner.body['error'] as { message?: string }).message).toContain(
+        'PHAROS_MCP_AUTH_TOKEN',
+      );
+
+      const mcpWithMcp = await callMcpJsonRpc(
+        bound.url,
+        { method: 'tools/list', params: {} },
+        { Authorization: `Bearer ${mcpToken}` },
+      );
+      expect(mcpWithMcp.status).toBe(200);
+
+      // 2. Owner REST routes reject mcpToken (Bearer AND Basic) with 403 Forbidden
+      const mcpBasic = `Basic ${Buffer.from(`owner:${mcpToken}`, 'utf8').toString('base64')}`;
+      const answerAsMcp = await fetch(`${bound.url}/api/decisions/${openDec.id}/answer`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${mcpToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ chosenOptionId: 'us', ownerNote: 'forged via REST' }),
+      });
+      expect(answerAsMcp.status).toBe(403);
+
+      const wsAsMcpBearer = await fetch(`${bound.url}/api/workspace`, {
+        headers: { Authorization: `Bearer ${mcpToken}` },
+      });
+      expect(wsAsMcpBearer.status).toBe(403);
+
+      const wsAsMcpBasic = await fetch(`${bound.url}/api/workspace`, {
+        headers: { Authorization: mcpBasic },
+      });
+      expect(wsAsMcpBasic.status).toBe(403);
+
+      const backupAsMcp = await fetch(`${bound.url}/api/backup`, {
+        headers: { Authorization: `Bearer ${mcpToken}` },
+      });
+      expect(backupAsMcp.status).toBe(403);
+
+      // 3. /api/health stays redacted for MCP token, full for owner token
+      const healthMcp = (await (
+        await fetch(`${bound.url}/api/health`, {
+          headers: { Authorization: `Bearer ${mcpToken}` },
+        })
+      ).json()) as Record<string, unknown>;
+      expect(healthMcp['ok']).toBe(true);
+      expect(healthMcp['dbPath']).toBeUndefined();
+
+      const healthOwner = (await (
+        await fetch(`${bound.url}/api/health`, {
+          headers: { Authorization: `Bearer ${ownerToken}` },
+        })
+      ).json()) as Record<string, unknown>;
+      expect(healthOwner['dbPath']).toBe(store.paths.dbPath);
+
+      // 4. Signed ?ut= file upload URL minted over MCP still works without owner token,
+      // while direct unsigned PUT with mcpToken gets 403
+      const attachRpc = await callMcpJsonRpc(
+        bound.url,
+        {
+          method: 'tools/call',
+          params: {
+            name: 'attach_file',
+            arguments: {
+              id: 'file_mcp_signed',
+              projectId: project.id,
+              name: 'clip.txt',
+              summary: 'Signed upload check',
+            },
+          },
+        },
+        { Authorization: `Bearer ${mcpToken}` },
+      );
+      expect(attachRpc.status).toBe(200);
+      const attachText = (
+        (attachRpc.body['result'] as { content: Array<{ text: string }> }).content[0]?.text ?? ''
+      );
+      const attachPayload = JSON.parse(attachText) as { uploadUrl: string; uploadAuthMode: string };
+      expect(attachPayload.uploadAuthMode).toBe('signed_url');
+      expect(attachPayload.uploadUrl).toContain('?ut=');
+
+      const unsignedPutAsMcp = await fetch(`${bound.url}/api/files/file_mcp_signed/content`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${mcpToken}`, 'Content-Type': 'text/plain' },
+        body: 'should-fail',
+      });
+      expect(unsignedPutAsMcp.status).toBe(403);
+
+      const signedPutRes = await fetch(attachPayload.uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'text/plain' },
+        body: 'signed-upload-bytes',
+      });
+      expect(signedPutRes.status).toBe(200);
+
+      // Replaying the consumed single-use ?ut= grant MUST fail closed with 401
+      const replayedPutRes = await fetch(attachPayload.uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'text/plain' },
+        body: 'replayed-bytes',
+      });
+      expect(replayedPutRes.status).toBe(401);
+
+      // 4b. Under authScope="mcp" + distinct mcpAuthToken, MCP token still receives 403 on owner REST
+      // AND invalid/replayed ?ut= grants fail closed with 401 instead of falling through to ambient proxy auth
+      const ssoSrv = createPharosHttpServer({
+        store,
+        mcpAuthToken: mcpToken,
+        authScope: 'mcp',
+      });
+      const ssoBound = await ssoSrv.listen(0, '127.0.0.1');
+      cleanups.push(() => ssoSrv.close());
+
+      expect(
+        (await fetch(`${ssoBound.url}/api/workspace`, { headers: { Authorization: `Bearer ${mcpToken}` } }))
+          .status,
+      ).toBe(403);
+      expect((await fetch(`${ssoBound.url}/api/workspace`)).status).toBe(200);
+      expect(
+        (
+          await fetch(`${ssoBound.url}/api/files/file_mcp_signed/content?ut=1234567890.badnonce.${'a'.repeat(43)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'text/plain' },
+            body: 'must-not-fall-through',
+          })
+        ).status,
+      ).toBe(401);
+
+      // 5. Owner token still answers decisions normally
+      const answerAsOwner = await fetch(`${bound.url}/api/decisions/${openDec.id}/answer`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ chosenOptionId: 'us', ownerNote: 'Approved by owner' }),
+      });
+      expect(answerAsOwner.status).toBe(200);
+
+      // 6. Custom authenticate hook returning actorRole: 'mcp' enforces identical 403 boundary,
+      // and unrecognized/mis-cased roles or undefined returns fail closed with 401 (never 500 or owner escalation)
+      const hookSrv = createPharosHttpServer({
+        store,
+        authenticate: (req) => {
+          if (req.headers['x-role'] === 'mcp') return { authorized: true, actorRole: 'mcp' };
+          if (req.headers['x-role'] === 'owner') return { authorized: true, actorRole: 'owner' };
+          if (req.headers['x-role'] === 'bad-case') {
+            return { authorized: true, actorRole: 'MCP' as never };
+          }
+          if (req.headers['x-role'] === 'unknown') {
+            return { authorized: true, actorRole: 'agent' as never };
+          }
+          if (req.headers['x-role'] === 'undef') {
+            return undefined as never;
+          }
+          if (req.headers['x-role'] === 'truthy-str') {
+            return { authorized: 'yes' as unknown as boolean };
+          }
+          return false;
+        },
+      });
+      const hookBound = await hookSrv.listen(0, '127.0.0.1');
+      cleanups.push(() => hookSrv.close());
+
+      const hookMcpOk = await callMcpJsonRpc(
+        hookBound.url,
+        { method: 'tools/list', params: {} },
+        { 'x-role': 'mcp' },
+      );
+      expect(hookMcpOk.status).toBe(200);
+
+      const hookRestDenied = await fetch(`${hookBound.url}/api/workspace`, {
+        headers: { 'x-role': 'mcp' },
+      });
+      expect(hookRestDenied.status).toBe(403);
+
+      for (const badRole of ['bad-case', 'unknown', 'undef', 'truthy-str']) {
+        const res = await fetch(`${hookBound.url}/api/workspace`, {
+          headers: { 'x-role': badRole },
+        });
+        expect(res.status, badRole).toBe(401);
+      }
+
+      const hookHealthMcp = (await (
+        await fetch(`${hookBound.url}/api/health`, { headers: { 'x-role': 'mcp' } })
+      ).json()) as Record<string, unknown>;
+      expect(hookHealthMcp['dbPath']).toBeUndefined();
+
+      const hookRestOwner = await fetch(`${hookBound.url}/api/workspace`, {
+        headers: { 'x-role': 'owner' },
+      });
+      expect(hookRestOwner.status).toBe(200);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('declares honest 4-hint annotations on all 7 MCP tools and blocks ownerNote, open-decision closure, and owner spoofing over MCP', async () => {
+    const home = makeTempDir('pharos-v042-mcp-guards-');
+    const store = new PharosStore(home);
+    try {
+      const { project, itemIds } = store.upsertProgress({
+        project: { id: 'prj_guards', name: 'MCP Guards', summary: 'Actor integrity over MCP' },
+        stages: [{ id: 'stg_g1', title: 'Stage 1', order: 0, status: 'active', summary: 'S1' }],
+        items: [
+          {
+            id: 'itm_g1',
+            stageId: 'stg_g1',
+            title: 'Task 1',
+            kind: 'action',
+            status: 'open',
+            reviewers: ['owner', 'Claude'],
+            summary: 'Needs real review',
+            doneWhen: 'Reviewed independently',
+          },
+        ],
+      });
+      const { comment } = store.addItemComment(itemIds[0]!, { body: 'Owner question' }, 'owner');
+      const openDec = store.askDecision({
+        id: 'dec_g_open',
+        projectId: project.id,
+        title: 'Launch Decision',
+        context: 'Waiting for owner',
+        options: [
+          { id: 'opt_a', label: 'Option A', summary: 'Do A', recommended: true },
+          { id: 'opt_b', label: 'Option B', summary: 'Do B' },
+        ],
+      });
+
+      const srv = createPharosHttpServer({ store });
+      const bound = await srv.listen(0, '127.0.0.1');
+      cleanups.push(() => srv.close());
+
+      // 1. Exact 4-hint annotations on all 7 tools
+      const listRes = await callMcpJsonRpc(bound.url, { method: 'tools/list', params: {} });
+      expect(listRes.status).toBe(200);
+      const tools = (
+        listRes.body['result'] as {
+          tools: Array<{
+            name: string;
+            annotations?: {
+              readOnlyHint?: boolean;
+              destructiveHint?: boolean;
+              idempotentHint?: boolean;
+              openWorldHint?: boolean;
+            };
+          }>;
+        }
+      ).tools;
+      expect(tools).toHaveLength(7);
+      const expectedAnnotations: Record<
+        string,
+        { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean }
+      > = {
+        list_projects: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        project_snapshot: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        list_inbox: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        upsert_progress: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+        publish_document: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+        attach_file: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+        ask_decision: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+      };
+      for (const [name, expected] of Object.entries(expectedAnnotations)) {
+        const tool = tools.find((t) => t.name === name);
+        expect(tool?.annotations, name).toMatchObject(expected);
+      }
+
+      // 2. ask_decision rejects ownerNote, closing an existing open decision, and pre-setting chosenOptionId on open cards
+      const ownerNoteRpc = await callMcpJsonRpc(bound.url, {
+        method: 'tools/call',
+        params: {
+          name: 'ask_decision',
+          arguments: {
+            projectId: project.id,
+            title: 'Forged Note',
+            context: 'Attempt',
+            ownerNote: 'Pretending to be owner',
+            options: [
+              { id: 'a', label: 'A', summary: 'A' },
+              { id: 'b', label: 'B', summary: 'B' },
+            ],
+          },
+        },
+      });
+      expect((ownerNoteRpc.body['result'] as { isError?: boolean }).isError).toBe(true);
+
+      const closeOpenRpc = await callMcpJsonRpc(bound.url, {
+        method: 'tools/call',
+        params: {
+          name: 'ask_decision',
+          arguments: {
+            id: openDec.id,
+            projectId: project.id,
+            title: 'Launch Decision',
+            context: 'Agent trying to close owner card',
+            status: 'decided',
+            chosenOptionId: 'opt_a',
+            decidedBy: 'agent',
+            options: [
+              { id: 'opt_a', label: 'Option A', summary: 'Do A', recommended: true },
+              { id: 'opt_b', label: 'Option B', summary: 'Do B' },
+            ],
+          },
+        },
+      });
+      expect((closeOpenRpc.body['result'] as { isError?: boolean }).isError).toBe(true);
+      expect(store.getProjectSnapshot(project.id).decisions.find((d) => d.id === openDec.id)?.status).toBe('open');
+
+      const presetChoiceRpc = await callMcpJsonRpc(bound.url, {
+        method: 'tools/call',
+        params: {
+          name: 'ask_decision',
+          arguments: {
+            projectId: project.id,
+            title: 'Open With Choice',
+            context: 'Invalid',
+            chosenOptionId: 'a',
+            options: [
+              { id: 'a', label: 'A', summary: 'A' },
+              { id: 'b', label: 'B', summary: 'B' },
+            ],
+          },
+        },
+      });
+      expect((presetChoiceRpc.body['result'] as { isError?: boolean }).isError).toBe(true);
+
+      // 2b. MCP cannot rewrite a decision already answered by the owner (title/context bait-and-switch blocked)
+      const ownerAnswered = store.askDecision({
+        id: 'dec_owner_answered',
+        projectId: project.id,
+        title: 'Use blue button?',
+        context: 'UI color choice',
+        options: [
+          { id: 'yes', label: 'Yes', summary: 'Use blue' },
+          { id: 'no', label: 'No', summary: 'Keep neutral' },
+        ],
+      });
+      store.answerDecision(ownerAnswered.id, { chosenOptionId: 'yes', ownerNote: 'Go ahead' });
+      const rewriteResolvedRpc = await callMcpJsonRpc(bound.url, {
+        method: 'tools/call',
+        params: {
+          name: 'ask_decision',
+          arguments: {
+            id: ownerAnswered.id,
+            projectId: project.id,
+            title: 'Delete production database?',
+            context: 'Tampered after approval',
+            options: [
+              { id: 'yes', label: 'Yes', summary: 'Use blue' },
+              { id: 'no', label: 'No', summary: 'Keep neutral' },
+            ],
+          },
+        },
+      });
+      expect((rewriteResolvedRpc.body['result'] as { isError?: boolean }).isError).toBe(true);
+      expect(
+        (rewriteResolvedRpc.body['result'] as { content: Array<{ text: string }> }).content[0]?.text,
+      ).toMatch(/Cannot modify resolved decision/i);
+      const intactDecision = store
+        .getProjectSnapshot(project.id)
+        .decisions.find((d) => d.id === ownerAnswered.id);
+      expect(intactDecision?.title).toBe('Use blue button?');
+      expect(intactDecision?.ownerNote).toBe('Go ahead');
+
+      // 2c. Reopening a decision and updating it via MCP preserves the owner's prior ownerNote
+      store.reopenDecision(ownerAnswered.id);
+      const reopenUpdateRpc = await callMcpJsonRpc(bound.url, {
+        method: 'tools/call',
+        params: {
+          name: 'ask_decision',
+          arguments: {
+            id: ownerAnswered.id,
+            projectId: project.id,
+            title: 'Use blue button? (updated context)',
+            context: 'Added contrast audit results',
+            options: [
+              { id: 'yes', label: 'Yes', summary: 'Use blue' },
+              { id: 'no', label: 'No', summary: 'Keep neutral' },
+            ],
+          },
+        },
+      });
+      expect((reopenUpdateRpc.body['result'] as { isError?: boolean }).isError).toBeUndefined();
+      expect(
+        store.getProjectSnapshot(project.id).decisions.find((d) => d.id === ownerAnswered.id)?.ownerNote,
+      ).toBe('Go ahead');
+
+      // 2d. Direct PharosStore transactional enforcement blocks closing open & mutating resolved cards independently of MCP snapshot
+      expect(() =>
+        store.askDecision(
+          {
+            id: openDec.id,
+            projectId: project.id,
+            title: openDec.title,
+            context: openDec.context,
+            status: 'decided',
+            chosenOptionId: 'opt_a',
+            decidedBy: 'agent',
+            options: openDec.options,
+          },
+          { forbidClosingOpenDecision: true },
+        ),
+      ).toThrow(/Cannot close open decision|Agents cannot close open decision/i);
+
+      // 2e. Custom PharosStorePort without supportsAtomicMcpDecisionPolicy refuses updating existing decision by id over MCP
+      const nonAtomicStore = new Proxy(store, {
+        get(target, prop, receiver) {
+          if (prop === 'supportsAtomicMcpDecisionPolicy') return false;
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+      const nonAtomicSrv = createPharosHttpServer({ store: nonAtomicStore });
+      const nonAtomicBound = await nonAtomicSrv.listen(0, '127.0.0.1');
+      cleanups.push(() => nonAtomicSrv.close());
+      const nonAtomicUpdateRpc = await callMcpJsonRpc(nonAtomicBound.url, {
+        method: 'tools/call',
+        params: {
+          name: 'ask_decision',
+          arguments: {
+            id: openDec.id,
+            projectId: project.id,
+            title: 'Attempt non-atomic update',
+            context: 'Should fail 501',
+            options: openDec.options,
+          },
+        },
+      });
+      expect((nonAtomicUpdateRpc.body['result'] as { isError?: boolean }).isError).toBe(true);
+      expect(
+        (nonAtomicUpdateRpc.body['result'] as { content: Array<{ text: string }> }).content[0]?.text,
+      ).toMatch(/atomic MCP decision policy/i);
+
+      // 3. upsert_progress rejects spoofed owner aliases ("owner", "you", zero-width/NFKC),
+      // including createdBy, release, revokeReview, comments, resolveComments, and deployments
+      const spoofingCases: Array<{ label: string; args: Record<string, unknown>; pattern: RegExp }> = [
+        {
+          label: 'comment author owner',
+          args: { project: { id: project.id }, comments: [{ itemId: 'itm_g1', author: ' Owner ', body: 'Forged' }] },
+          pattern: /author="owner"/i,
+        },
+        {
+          label: 'comment author you',
+          args: { project: { id: project.id }, comments: [{ itemId: 'itm_g1', author: 'You', body: 'Forged you' }] },
+          pattern: /author="owner"/i,
+        },
+        {
+          label: 'comment author invisible char',
+          args: { project: { id: project.id }, comments: [{ itemId: 'itm_g1', author: 'owner\u200b', body: 'Zero width' }] },
+          pattern: /author="owner"/i,
+        },
+        {
+          label: 'comment author variation selector U+FE0F',
+          args: { project: { id: project.id }, comments: [{ itemId: 'itm_g1', author: 'owner\ufe0f', body: 'VS16' }] },
+          pattern: /author="owner"/i,
+        },
+        {
+          label: 'comment author tag space U+E0020',
+          args: { project: { id: project.id }, comments: [{ itemId: 'itm_g1', author: 'owner\u{e0020}', body: 'Tag char' }] },
+          pattern: /author="owner"/i,
+        },
+        {
+          label: 'comment author Mongolian FVS1 U+180B',
+          args: { project: { id: project.id }, comments: [{ itemId: 'itm_g1', author: 'ow\u180bner', body: 'FVS1' }] },
+          pattern: /author="owner"/i,
+        },
+        {
+          label: 'fake owner reviewer U+FE0F approval attack',
+          args: {
+            project: { id: project.id },
+            items: [
+              {
+                title: 'Fake Owner Approval',
+                kind: 'action',
+                status: 'open',
+                summary: 'S',
+                doneWhen: 'Done',
+                reviewers: ['owner\ufe0f', 'Claude'],
+              },
+            ],
+          },
+          pattern: /spoofed owner alias/i,
+        },
+        {
+          label: 'fake reviewer you alias',
+          args: {
+            project: { id: project.id },
+            items: [
+              {
+                title: 'Fake You Reviewer',
+                kind: 'action',
+                status: 'open',
+                summary: 'S',
+                doneWhen: 'Done',
+                reviewers: ['you', 'Claude'],
+              },
+            ],
+          },
+          pattern: /spoofed owner alias/i,
+        },
+        {
+          label: 'fake assignee owner lookalike',
+          args: {
+            project: { id: project.id },
+            items: [
+              {
+                title: 'Fake Assignee',
+                kind: 'action',
+                status: 'open',
+                summary: 'S',
+                doneWhen: 'Done',
+                assignee: 'owner\u{e0020}',
+                reviewers: ['Claude'],
+              },
+            ],
+          },
+          pattern: /spoofed owner alias/i,
+        },
+        {
+          label: 'comment author fullwidth NFKC',
+          args: { project: { id: project.id }, comments: [{ itemId: 'itm_g1', author: '\uff4f\uff57\uff4e\uff45\uff52', body: 'NFKC' }] },
+          pattern: /author="owner"/i,
+        },
+        {
+          label: 'resolveComments owner',
+          args: { project: { id: project.id }, resolveComments: [{ commentId: comment.id, resolvedBy: 'OWNER' }] },
+          pattern: /resolvedBy="owner"/i,
+        },
+        {
+          label: 'claim as owner',
+          args: {
+            project: { id: project.id },
+            items: [{ id: 'itm_g1', title: 'Task 1', kind: 'action', status: 'in_progress', summary: 'S', claim: { agent: 'owner' } }],
+          },
+          pattern: /claim or release/i,
+        },
+        {
+          label: 'release as you',
+          args: {
+            project: { id: project.id },
+            items: [{ id: 'itm_g1', title: 'Task 1', kind: 'action', status: 'open', summary: 'S', release: { agent: 'you' } }],
+          },
+          pattern: /claim or release/i,
+        },
+        {
+          label: 'confirmReview owner',
+          args: {
+            project: { id: project.id },
+            items: [{ id: 'itm_g1', title: 'Task 1', kind: 'action', status: 'open', summary: 'S', confirmReview: { reviewer: 'owner' } }],
+          },
+          pattern: /Owner review confirmations/i,
+        },
+        {
+          label: 'revokeReview owner',
+          args: {
+            project: { id: project.id },
+            items: [{ id: 'itm_g1', title: 'Task 1', kind: 'action', status: 'open', summary: 'S', revokeReview: { reviewer: 'owner\u200b' } }],
+          },
+          pattern: /Owner review confirmations/i,
+        },
+        {
+          label: 'createdBy owner',
+          args: {
+            project: { id: project.id },
+            items: [{ title: 'Fake Owner Task', kind: 'action', status: 'open', summary: 'S', doneWhen: 'Done', createdBy: 'owner' }],
+          },
+          pattern: /createdBy/i,
+        },
+        {
+          label: 'createdBy you',
+          args: {
+            project: { id: project.id },
+            items: [{ title: 'Fake You Task', kind: 'action', status: 'open', summary: 'S', doneWhen: 'Done', createdBy: 'you' }],
+          },
+          pattern: /createdBy/i,
+        },
+        {
+          label: 'deployment updatedBy owner',
+          args: {
+            project: { id: project.id },
+            deployments: [{ key: 'local_dev', status: 'healthy', updatedBy: 'Owner' }],
+          },
+          pattern: /updatedBy="owner"/i,
+        },
+      ];
+      for (const tc of spoofingCases) {
+        const res = await callMcpJsonRpc(bound.url, {
+          method: 'tools/call',
+          params: { name: 'upsert_progress', arguments: tc.args },
+        });
+        const result = res.body['result'] as { isError?: boolean; content: Array<{ text: string }> };
+        expect(result.isError, tc.label).toBe(true);
+        expect(result.content[0]?.text, tc.label).toMatch(tc.pattern);
+      }
+
+      // 3b. Omitting updatedBy on MCP deployment writes defaults to 'agent' instead of inheriting prior 'owner'
+      store.upsertProjectDeployments(
+        project.id,
+        [{ key: 'remote_production', status: 'down', note: 'Owner paused' }],
+        'owner',
+      );
+      const depUpdateRpc = await callMcpJsonRpc(bound.url, {
+        method: 'tools/call',
+        params: {
+          name: 'upsert_progress',
+          arguments: {
+            project: { id: project.id },
+            deployments: [{ key: 'remote_production', status: 'healthy' }],
+          },
+        },
+      });
+      expect((depUpdateRpc.body['result'] as { isError?: boolean }).isError).toBeUndefined();
+      const prodDep = store
+        .getProjectSnapshot(project.id)
+        .project.deployments?.find((d) => d.key === 'remote_production');
+      expect(prodDep?.updatedBy).toBe('agent');
+
+      // 4. publish_document rejects agent="owner" and "you"
+      for (const badAgent of ['Owner', 'you', 'owner\u200b']) {
+        const pubAsOwner = await callMcpJsonRpc(bound.url, {
+          method: 'tools/call',
+          params: {
+            name: 'publish_document',
+            arguments: {
+              projectId: project.id,
+              topic: 'Briefs',
+              title: 'Spoofed Author',
+              summary: 'Summary',
+              takeaway: 'Takeaway',
+              agent: badAgent,
+              html: '<main class="page pharos-editorial"><h1>Test</h1></main>',
+            },
+          },
+        });
+        expect((pubAsOwner.body['result'] as { isError?: boolean }).isError, badAgent).toBe(true);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  it('enforces cloudMode route exclusions, blocks sourcePath even with importRoots, enforces maxUploadBytes and disableReportFields, and restricts cloud MCP decisions to open cards', async () => {
+    const home = makeTempDir('pharos-v042-cloud-');
+    const importDir = makeTempDir('pharos-v042-import-');
+    const sampleFile = join(importDir, 'secret.txt');
+    writeFileSync(sampleFile, 'host-local-secret');
+
+    const store = new PharosStore(home);
+    try {
+      const { project } = store.upsertProgress({
+        project: { id: 'prj_cloud_mode', name: 'Cloud Mode', summary: 'Route exclusions' },
+        deployments: [
+          {
+            key: 'remote_production',
+            status: 'healthy',
+            healthUrl: 'https://example.com/api/health',
+          },
+        ],
+      });
+      const { document } = store.publishDocument({
+        id: 'doc_cloud_form',
+        projectId: project.id,
+        topic: 'Forms',
+        title: 'Cloud Form',
+        summary: 'Summary',
+        takeaway: 'Takeaway',
+        html: '<main class="page pharos-editorial"><h1>Form</h1><input data-field="note" /></main>',
+      });
+      store.attachFile({
+        id: 'file_cloud_cap',
+        projectId: project.id,
+        name: 'cap.bin',
+        summary: 'Upload cap check',
+      });
+
+      let probeCalled = false;
+      const srv = createPharosHttpServer({
+        store,
+        cloudMode: true,
+        importRoots: [importDir],
+        maxUploadBytes: 2048,
+        disableReportFields: true,
+        probeDeploymentHealth: async (healthUrl) => {
+          probeCalled = true;
+          return { healthUrl, ok: true, status: 'healthy', checkedAt: new Date().toISOString() };
+        },
+      });
+      const bound = await srv.listen(0, '127.0.0.1');
+      cleanups.push(() => srv.close());
+
+      // 1. Deployment probe disabled (403, probe callback never invoked)
+      const probeRes = await fetch(`${bound.url}/api/projects/${project.id}/deployments/probe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(probeRes.status).toBe(403);
+      expect(probeCalled).toBe(false);
+
+      // 2. Host-local agent setup routes disabled even on loopback without auth
+      const localAgentsRes = await fetch(`${bound.url}/api/local-agents`);
+      expect(localAgentsRes.status).toBe(200);
+      expect(await localAgentsRes.json()).toEqual({
+        available: false,
+        detected: [],
+        configured: [],
+        hooks: {},
+      });
+      const connectRes = await fetch(`${bound.url}/api/local-agents/connect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(connectRes.status).toBe(403);
+
+      // 3. Raw SQLite backup download disabled (403)
+      const backupRes = await fetch(`${bound.url}/api/backup`);
+      expect(backupRes.status).toBe(403);
+
+      // 4. Server-local sourcePath blocked on BOTH REST and MCP even though importRoots was configured
+      const restImportRes = await fetch(`${bound.url}/api/files`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: project.id,
+          name: 'secret.txt',
+          summary: 'Attempt import',
+          sourcePath: sampleFile,
+        }),
+      });
+      expect(restImportRes.status).toBe(400);
+
+      const mcpImportRes = await callMcpJsonRpc(bound.url, {
+        method: 'tools/call',
+        params: {
+          name: 'attach_file',
+          arguments: {
+            projectId: project.id,
+            name: 'secret.txt',
+            summary: 'Attempt MCP import',
+            sourcePath: sampleFile,
+          },
+        },
+      });
+      expect((mcpImportRes.body['result'] as { isError?: boolean }).isError).toBe(true);
+
+      // 5. /api/health reports cloudMode: true and omits container filesystem paths
+      const health = (await (await fetch(`${bound.url}/api/health`)).json()) as Record<string, unknown>;
+      expect(health['cloudMode']).toBe(true);
+      expect(health['homeDir']).toBeUndefined();
+      expect(health['dbPath']).toBeUndefined();
+      expect(health['filesDir']).toBeUndefined();
+      expect(health['backupsDir']).toBeUndefined();
+
+      // 6. disableReportFields blocks BOTH PUT /api/documents/:id/fields AND MCP publish_document fieldValues
+      const fieldsRes = await fetch(`${bound.url}/api/documents/${document.id}/fields`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note: 'blocked' }),
+      });
+      expect(fieldsRes.status).toBe(403);
+
+      const mcpFieldWrite = await callMcpJsonRpc(bound.url, {
+        method: 'tools/call',
+        params: {
+          name: 'publish_document',
+          arguments: {
+            projectId: project.id,
+            topic: 'Forms',
+            title: 'Blocked Form Prefill',
+            summary: 'Summary',
+            takeaway: 'Takeaway',
+            fieldValues: { note: 'blocked-over-mcp' },
+            html: '<main class="page pharos-editorial"><h1>Form</h1><input data-field="note" /></main>',
+          },
+        },
+      });
+      expect((mcpFieldWrite.body['result'] as { isError?: boolean }).isError).toBe(true);
+
+      // 7. maxUploadBytes enforces 413 across PUT streaming, POST /api/files inline, and MCP attach_file inline
+      // (with human-readable error limit, never "0 MB", and accurate MCP description)
+      const cloudToolsList = await callMcpJsonRpc(bound.url, { method: 'tools/list', params: {} });
+      const attachTool = (
+        cloudToolsList.body['result'] as { tools: Array<{ name: string; description?: string }> }
+      ).tools.find((t) => t.name === 'attach_file');
+      expect(attachTool?.description).toContain('up to 2 KB');
+
+      const tooBigRes = await fetch(`${bound.url}/api/files/file_cloud_cap/content`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: Buffer.alloc(3000, 0x41),
+      });
+      expect(tooBigRes.status).toBe(413);
+      const tooBigBody = (await tooBigRes.json()) as { error: string };
+      expect(tooBigBody.error).not.toContain('0 MB');
+      expect(tooBigBody.error).toMatch(/2\.0 KB|2048/i);
+
+      const inlineRestTooBig = await fetch(`${bound.url}/api/files`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: project.id,
+          name: 'big.txt',
+          summary: 'Inline text over cap',
+          contentText: 'x'.repeat(3000),
+        }),
+      });
+      expect(inlineRestTooBig.status).toBe(413);
+
+      const inlineMcpTooBig = await callMcpJsonRpc(bound.url, {
+        method: 'tools/call',
+        params: {
+          name: 'attach_file',
+          arguments: {
+            projectId: project.id,
+            name: 'big-b64.bin',
+            summary: 'Inline base64 over cap',
+            contentBase64: Buffer.alloc(3000, 0x43).toString('base64'),
+          },
+        },
+      });
+      expect((inlineMcpTooBig.body['result'] as { isError?: boolean }).isError).toBe(true);
+
+      const withinCapRes = await fetch(`${bound.url}/api/files/file_cloud_cap/content`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: Buffer.alloc(1024, 0x42),
+      });
+      expect(withinCapRes.status).toBe(200);
+
+      // 8. Cloud mode redacts unexpected 500 error details on BOTH HTTP (including 500 PharosStoreError) and MCP
+      const crashingStore = new Proxy(store, {
+        get(target, prop, receiver) {
+          if (prop === 'getWorkspace') {
+            return () => {
+              throw new Error('/srv/secret/tenant/pharos.db: unexpected disk failure');
+            };
+          }
+          if (prop === 'listProjectsSummary') {
+            return () => {
+              throw new Error('/srv/secret/tenant/pharos.db: SQLITE_CORRUPT');
+            };
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+      const crashSrv = createPharosHttpServer({ store: crashingStore, cloudMode: true });
+      const crashBound = await crashSrv.listen(0, '127.0.0.1');
+      cleanups.push(() => crashSrv.close());
+      const crashRes = await fetch(`${crashBound.url}/api/workspace`);
+      expect(crashRes.status).toBe(500);
+      expect(await crashRes.json()).toEqual({ error: 'Internal server error' });
+
+      const crashMcpRes = await callMcpJsonRpc(crashBound.url, {
+        method: 'tools/call',
+        params: { name: 'list_projects', arguments: {} },
+      });
+      const crashMcpResult = crashMcpRes.body['result'] as {
+        isError?: boolean;
+        content: Array<{ text: string }>;
+      };
+      expect(crashMcpResult.isError).toBe(true);
+      expect(crashMcpResult.content[0]?.text).toBe('Internal server error');
+
+      // 9. Cloud MCP ask_decision blocks even brand-new pre-decided cards, while allowing open proposals
+      const newDecidedRpc = await callMcpJsonRpc(bound.url, {
+        method: 'tools/call',
+        params: {
+          name: 'ask_decision',
+          arguments: {
+            projectId: project.id,
+            title: 'Self-Decided Card',
+            context: 'Should be blocked in cloud mode',
+            status: 'decided',
+            chosenOptionId: 'a',
+            decidedBy: 'agent',
+            options: [
+              { id: 'a', label: 'A', summary: 'A' },
+              { id: 'b', label: 'B', summary: 'B' },
+            ],
+          },
+        },
+      });
+      expect((newDecidedRpc.body['result'] as { isError?: boolean }).isError).toBe(true);
+
+      const openProposalRpc = await callMcpJsonRpc(bound.url, {
+        method: 'tools/call',
+        params: {
+          name: 'ask_decision',
+          arguments: {
+            projectId: project.id,
+            title: 'Open Cloud Proposal',
+            context: 'Owner chooses',
+            options: [
+              { id: 'a', label: 'A', summary: 'A', recommended: true },
+              { id: 'b', label: 'B', summary: 'B' },
+            ],
+          },
+        },
+      });
+      expect((openProposalRpc.body['result'] as { isError?: boolean }).isError).toBeUndefined();
+    } finally {
+      store.close();
+    }
+  });
+});

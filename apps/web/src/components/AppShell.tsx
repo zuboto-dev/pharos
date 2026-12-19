@@ -85,6 +85,7 @@ export function AppShell() {
     samplesHidden,
     setSamplesHidden,
     previewFileId,
+    updateUiPreferences,
   } = useWorkspace();
   const location = useLocation();
   const [params] = useSearchParams();
@@ -94,7 +95,10 @@ export function AppShell() {
 
   // Pinned: the full sidebar. Unpinned (and on a narrow window): the slim icon rail, with the
   // full sidebar sliding over the page while the pointer or the keyboard focus is on the rail.
-  const [pinned, setPinned] = useSidebarPinned();
+  const pinned = useSidebarPinned();
+  const setPinned = (next: boolean) => {
+    void updateUiPreferences({ sidebarPinned: next });
+  };
   const narrow = useNarrowScreen();
   const showFull = pinned && !narrow;
   const alertPrefs = useAlertPrefs();

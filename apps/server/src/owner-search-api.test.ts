@@ -926,6 +926,7 @@ describe('Owner escape hatches, backup cleanup, auth enforcement & zero surface 
           'requests',
           'revoked_sessions',
           'stages',
+          'workspace_settings',
         ]);
       } finally {
         db.close();

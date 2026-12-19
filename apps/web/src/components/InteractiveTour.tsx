@@ -120,11 +120,17 @@ export function InteractiveTour({ onOpenFinder }: { onOpenFinder?: () => void })
 
   const step = TOUR_STEPS[tour.stepIndex] ?? TOUR_STEPS[0]!;
 
-  // Ensure a project is visible to tour when starting from a blank workspace with hidden examples
+  // Ensure a project is visible to tour at most once per tour activation (avoids retry loops if persistence fails)
+  const revealedForTourRef = useRef(false);
   useEffect(() => {
-    if (!tour.active) return;
+    if (!tour.active) {
+      revealedForTourRef.current = false;
+      return;
+    }
+    if (revealedForTourRef.current) return;
     const hasOwn = data.projects.some((p) => !p.isSample && !p.archivedAt);
     if (!hasOwn && samplesHidden && exampleProjectId) {
+      revealedForTourRef.current = true;
       setSamplesHidden(false);
     }
   }, [data.projects, exampleProjectId, samplesHidden, setSamplesHidden, tour.active]);

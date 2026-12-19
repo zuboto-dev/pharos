@@ -56,12 +56,16 @@ if (typeof window !== 'undefined') {
 }
 
 /** Redirects cleanly to `/auth/login?next=...` (preserving query + `#hash`) when a server returns 401 with `loginUrl`. */
-export async function redirectIfLoginRequired(res: Response): Promise<boolean> {
+export async function redirectIfLoginRequired(
+  res: Response,
+  shouldStillRedirect?: () => boolean,
+): Promise<boolean> {
   if (signingOutInProgress || res.status !== 401 || typeof window === 'undefined') return false;
   if (window.location.pathname.startsWith('/auth/')) return false;
   try {
     const reader = typeof res.clone === 'function' ? res.clone() : res;
     const payload = (await reader.json().catch(() => null)) as { loginUrl?: unknown } | null;
+    if (shouldStillRedirect && !shouldStillRedirect()) return false;
     if (typeof payload?.loginUrl === 'string' && payload.loginUrl.startsWith('/')) {
       const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
       const target =

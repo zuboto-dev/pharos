@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import type { WorkspaceData } from '@pharos/schema';
 import { AppShell } from './components/AppShell';
+import { CommentThread } from './components/CommentThread';
 import { peopleModel } from './components/map/views/people/peopleLayout';
 import { workflowModel } from './components/map/views/workflow/workflowModel';
 import { INITIAL_WORKSPACE } from './data/fixtures';
@@ -354,6 +355,20 @@ describe('Inline @tag comment mentions & custom Settings mention groups', () => 
     expect(thread.querySelector('[data-comment-targets]')?.getAttribute('data-comment-targets')).toBe(
       'otopus',
     );
+    // Live inline highlight appears inside the input field for matched @tags only
+    expect(thread.querySelector('[data-composer-mention="otopus"]')?.textContent).toBe('@otopus');
+
+    // Code-spanned mentions and unknown handles do NOT light up inside the input field
+    fireEvent.change(composer, {
+      target: { value: '@otopus check `@claude` and @nobody', selectionStart: 35 },
+    });
+    expect(thread.querySelector('[data-composer-mention="otopus"]')).toBeTruthy();
+    expect(thread.querySelector('[data-composer-mention="claude"]')).toBeNull();
+    expect(thread.querySelector('[data-composer-mention="nobody"]')).toBeNull();
+
+    // Clearing all @tags removes the backdrop overlay cleanly
+    fireEvent.change(composer, { target: { value: 'Plain note', selectionStart: 10 } });
+    expect(thread.querySelector('[data-composer-highlight-layer]')).toBeNull();
 
     // Also verify @muno appears in autocomplete from the other project and resolves to "muno"
     fireEvent.change(composer, { target: { value: '@mu', selectionStart: 3 } });
@@ -364,6 +379,7 @@ describe('Inline @tag comment mentions & custom Settings mention groups', () => 
     expect(thread.querySelector('[data-comment-targets]')?.getAttribute('data-comment-targets')).toBe(
       'muno',
     );
+    expect(thread.querySelector('[data-composer-mention="muno"]')?.textContent).toBe('@muno');
   });
 
   it('keeps client/server target parity for multi-word agents, discovers reviewer-only agents, and preserves custom orchestrators in People & Workflow views', () => {
@@ -478,5 +494,35 @@ describe('Inline @tag comment mentions & custom Settings mention groups', () => 
       wsHandles,
     );
     expect(crossWm.steps.find((s) => s.n === 2)!.count).toBe(1);
+  });
+
+  it('pauses transparent backdrop masking during active IME composition so composition underlines remain visible', () => {
+    const data = structuredClone(INITIAL_WORKSPACE);
+    const task = data.items[0]!;
+    const { container } = render(
+      <WorkspaceProvider initialData={data} initialConnectionMode="server">
+        <MemoryRouter>
+          <CommentThread
+            target={{ kind: 'item', id: task.id }}
+            comments={[]}
+          />
+        </MemoryRouter>
+      </WorkspaceProvider>,
+    );
+
+    const ta = container.querySelector('textarea[aria-label="Add a comment"]') as HTMLTextAreaElement;
+    fireEvent.change(ta, { target: { value: '@claude 확인해줘', selectionStart: 11 } });
+    expect(container.querySelector('[data-composer-highlight-layer]')).toBeTruthy();
+    expect(ta.style.color).toBe('transparent');
+
+    // During active IME composition, native text & composition underline render directly
+    fireEvent.compositionStart(ta);
+    expect(container.querySelector('[data-composer-highlight-layer]')).toBeNull();
+    expect(ta.style.color).toBe('var(--ink)');
+
+    // Once composition commits, inline @tag highlight immediately resumes
+    fireEvent.compositionEnd(ta);
+    expect(container.querySelector('[data-composer-highlight-layer]')).toBeTruthy();
+    expect(ta.style.color).toBe('transparent');
   });
 });

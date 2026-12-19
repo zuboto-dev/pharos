@@ -23,7 +23,7 @@ import {
 import { decisionHref, taskHref } from '../components/ConnectedStrip';
 import { EmptyLine } from '../components/EmptyLine';
 import { MorePage, MoreSection } from '../components/MorePage';
-import { setPluginEnabled, usePluginPrefs } from '../lib/plugins';
+import { usePluginPrefs } from '../lib/plugins';
 import { useWorkspace } from '../state/workspace';
 
 type CalendarViewMode = 'agenda' | 'month';
@@ -158,7 +158,8 @@ function useCalendarClock(): { timeZone: string; today: string } {
  * in the viewer's local IANA time zone with Agenda + Month views and RFC 5545 `.ics` export.
  */
 export function CalendarPage() {
-  const { data, connectionMode, demoSandbox, samplesHidden, pushToast } = useWorkspace();
+  const { data, connectionMode, demoSandbox, samplesHidden, pushToast, updateUiPreferences } =
+    useWorkspace();
   const pluginPrefs = usePluginPrefs();
   const { timeZone, today } = useCalendarClock();
   const todayParts = useMemo(() => parseYmd(today), [today]);
@@ -248,12 +249,18 @@ export function CalendarPage() {
               type="button"
               data-plugin-enable="calendar"
               onClick={() => {
-                const res = setPluginEnabled('calendar', true);
-                pushToast(
-                  res.persisted
-                    ? 'Calendar plugin enabled'
-                    : 'Calendar enabled for this session (storage unavailable)',
-                  res.persisted ? 'ok' : 'info',
+                void updateUiPreferences(
+                  { plugins: { calendar: true } },
+                  {
+                    onLocalApplied: (localPersisted) => {
+                      pushToast(
+                        localPersisted
+                          ? 'Calendar plugin enabled'
+                          : 'Calendar enabled for this session (storage unavailable)',
+                        localPersisted ? 'ok' : 'info',
+                      );
+                    },
+                  },
                 );
               }}
               className="ph-press inline-flex h-ctl cursor-pointer items-center gap-1.5 rounded-ctl px-3 text-body font-semibold hover:opacity-90"

@@ -22,7 +22,7 @@ import {
 import { EmptyLine } from '../components/EmptyLine';
 import { MorePage, MoreSection } from '../components/MorePage';
 import { DeleteThingConfirm } from '../components/OwnerMenu';
-import { setPluginEnabled, usePluginPrefs } from '../lib/plugins';
+import { usePluginPrefs } from '../lib/plugins';
 import { formatShortDate } from '../lib/theme';
 import {
   isPendingBookmarkId,
@@ -130,7 +130,7 @@ interface EditSnapshot {
  * inline edit, project/topic/text filtering, and explicit DeleteThingConfirm over `/api/files`.
  */
 export function BookmarksPage() {
-  const { data, openFilePreview, pushToast } = useWorkspace();
+  const { data, openFilePreview, pushToast, updateUiPreferences } = useWorkspace();
   const { addBookmark, updateBookmark, removeFile } = useOwnerActions();
   const pluginPrefs = usePluginPrefs();
 
@@ -249,12 +249,18 @@ export function BookmarksPage() {
               type="button"
               data-plugin-enable="bookmarks"
               onClick={() => {
-                const res = setPluginEnabled('bookmarks', true);
-                pushToast(
-                  res.persisted
-                    ? 'Bookmarks plugin enabled'
-                    : 'Bookmarks enabled for this session (storage unavailable)',
-                  res.persisted ? 'ok' : 'info',
+                void updateUiPreferences(
+                  { plugins: { bookmarks: true } },
+                  {
+                    onLocalApplied: (localPersisted) => {
+                      pushToast(
+                        localPersisted
+                          ? 'Bookmarks plugin enabled'
+                          : 'Bookmarks enabled for this session (storage unavailable)',
+                        localPersisted ? 'ok' : 'info',
+                      );
+                    },
+                  },
                 );
               }}
               className="ph-press inline-flex h-ctl cursor-pointer items-center gap-1.5 rounded-ctl px-3 text-body font-semibold hover:opacity-90"

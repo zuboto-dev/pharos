@@ -416,6 +416,9 @@ describe('LiveAlertStack & Settings notification controls', () => {
           headers: { 'Content-Type': 'application/json' },
         });
       }
+      if (url.includes('/api/settings/preferences')) {
+        return new Response(JSON.stringify({ error: 'Not implemented' }), { status: 501 });
+      }
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }) as typeof fetch;
 

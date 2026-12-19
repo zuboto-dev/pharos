@@ -6,6 +6,8 @@ export interface WorkspaceEventPayload {
   reason: string;
   projectId?: string;
   entityId?: string;
+  /** True when an ordinary broadcast also observed an external DB commit so clients reconcile preferences. */
+  syncPreferences?: boolean;
   timestamp: string;
 }
 
@@ -74,16 +76,29 @@ export class SseHub {
   }
 
   broadcast(reason: string, meta?: { projectId?: string; entityId?: string }): void {
-    // Non-SQLite sidecar events (e.g. agent_connected, mention_groups_updated) must not advance
-    // the SQLite PRAGMA data_version baseline or they could mask concurrent external DB commits.
-    if (reason !== 'agent_connected' && reason !== 'mention_groups_updated') {
-      this.lastDataVersion = this.store.getDataVersion();
+    // Events whose client handler refreshes only a narrow slice (agent connection, mention groups,
+    // UI preferences) must not advance the SQLite PRAGMA data_version baseline or they could mask
+    // concurrent external DB commits from a stdio MCP process.
+    // Conversely, when an ordinary broadcast advances past an external DB version tick (e.g. a
+    // sibling server process saving preferences), flag `syncPreferences` so clients reconcile both.
+    let syncPreferences = false;
+    if (
+      reason !== 'agent_connected' &&
+      reason !== 'mention_groups_updated' &&
+      reason !== 'preferences_updated'
+    ) {
+      const current = this.store.getDataVersion();
+      if (current !== this.lastDataVersion) {
+        this.lastDataVersion = current;
+        syncPreferences = true;
+      }
     }
     const payload: WorkspaceEventPayload = {
       seq: ++this.seq,
       reason,
       ...(meta?.projectId ? { projectId: meta.projectId } : {}),
       ...(meta?.entityId ? { entityId: meta.entityId } : {}),
+      ...(syncPreferences ? { syncPreferences: true } : {}),
       timestamp: new Date().toISOString(),
     };
     const frame = `event: workspace_updated\ndata: ${JSON.stringify(payload)}\n\n`;

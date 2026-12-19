@@ -1,6 +1,7 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -10,6 +11,7 @@ import {
 import { AtSign, Check, CheckCheck, Pencil, Send, Users, X } from 'lucide-react';
 import {
   extractMentionTokens,
+  findMentionTokenSpans,
   formatAgentClaimLabel,
   isOrchestratorAgentIdentity,
   isRecipientOwnerOnly,
@@ -208,6 +210,7 @@ function MentionComposer({
   autoFocus = false,
   disabled = false,
   options,
+  matchedHandles,
   resolvedTargets,
   actions,
 }: {
@@ -220,14 +223,17 @@ function MentionComposer({
   autoFocus?: boolean;
   disabled?: boolean;
   options: readonly MentionOption[];
+  matchedHandles: readonly string[];
   resolvedTargets: readonly string[];
   actions: ReactNode;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const backdropRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const listId = useId();
   const [activeQuery, setActiveQuery] = useState<ActiveMentionQuery | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [isComposing, setIsComposing] = useState(false);
 
   const filtered = useMemo(() => {
     if (!activeQuery) return [];
@@ -381,6 +387,70 @@ function MentionComposer({
         ? 'All agents'
         : resolvedTargets.map(agentName).join(', ');
 
+  // Mirror matched @mentions directly inside the input field using identical typography so the
+  // owner immediately sees which @tags are live links without breaking native textarea behavior.
+  const highlightedPreview = useMemo(() => {
+    if (matchedHandles.length === 0 || !value.includes('@')) return null;
+    const matchedSet = new Set(matchedHandles.map((h) => h.toLowerCase()));
+    const spans = findMentionTokenSpans(value).filter((s) => matchedSet.has(s.token));
+    if (spans.length === 0) return null;
+    const nodes: ReactNode[] = [];
+    let cursor = 0;
+    for (const span of spans) {
+      if (span.start < cursor) continue;
+      if (span.start > cursor) {
+        nodes.push(value.slice(cursor, span.start));
+      }
+      nodes.push(
+        <mark
+          key={`cm-${span.start}`}
+          data-composer-mention={span.token}
+          className="rounded-ctl"
+          style={{
+            color: 'var(--accent)',
+            background: 'var(--accent-soft)',
+          }}
+        >
+          {span.raw}
+        </mark>,
+      );
+      cursor = span.end;
+    }
+    if (cursor < value.length) {
+      nodes.push(value.slice(cursor));
+    }
+    if (value.endsWith('\n')) {
+      nodes.push('\u200b');
+    }
+    return nodes;
+  }, [value, matchedHandles]);
+
+  const showHighlightOverlay = Boolean(highlightedPreview) && !isComposing;
+
+  const syncBackdropGeometry = () => {
+    const backdrop = backdropRef.current;
+    const textarea = textareaRef.current;
+    if (!backdrop || !textarea) return;
+    // Apply measured inner width BEFORE scroll offsets so line wrapping finalizes before scrollTop clamps.
+    if (textarea.clientWidth > 0) {
+      backdrop.style.width = `${textarea.clientWidth}px`;
+    }
+    backdrop.scrollTop = textarea.scrollTop;
+    backdrop.scrollLeft = textarea.scrollLeft;
+  };
+
+  useEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncBackdropGeometry);
+    observer.observe(textarea);
+    return () => observer.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    if (showHighlightOverlay) syncBackdropGeometry();
+  }, [value, showHighlightOverlay]);
+
   return (
     <div ref={rootRef} className="relative space-y-1.5">
       {menuOpen && (
@@ -432,36 +502,61 @@ function MentionComposer({
           })}
         </ul>
       )}
-      <textarea
-        ref={textareaRef}
-        value={value}
-        maxLength={4000}
-        autoFocus={autoFocus}
-        disabled={disabled}
-        onChange={(e) => {
-          onChange(e.target.value);
-          syncQueryFromEl(e.target, e.target.value);
-        }}
-        onClick={(e) => syncQueryFromEl(e.currentTarget)}
-        onKeyUp={(e) => {
-          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
-            syncQueryFromEl(e.currentTarget);
-          }
-        }}
-        onKeyDown={onKeyDown}
-        rows={2}
-        placeholder={placeholder}
-        aria-label={ariaLabel}
-        aria-expanded={menuOpen}
-        aria-controls={menuOpen ? listId : undefined}
-        aria-activedescendant={menuOpen ? `${listId}-${activeIndex}` : undefined}
-        className="block min-h-[52px] w-full resize-y rounded-ctl border px-2.5 py-1.5 text-body outline-none focus:border-[var(--accent)]"
+      <div
+        className="relative overflow-hidden rounded-ctl border border-[var(--line-control)] focus-within:border-[var(--accent)]"
         style={{
-          borderColor: 'var(--line-control)',
           background: 'var(--bg)',
-          color: 'var(--ink)',
         }}
-      />
+      >
+        {showHighlightOverlay && (
+          <div
+            ref={backdropRef}
+            aria-hidden="true"
+            data-composer-highlight-layer=""
+            className="pointer-events-none absolute inset-y-0 left-0 overflow-hidden whitespace-pre-wrap break-words px-2.5 py-1.5 text-body"
+            style={{ color: 'var(--ink)', width: '100%' }}
+          >
+            {highlightedPreview}
+          </div>
+        )}
+        <textarea
+          ref={textareaRef}
+          value={value}
+          maxLength={4000}
+          autoFocus={autoFocus}
+          disabled={disabled}
+          onChange={(e) => {
+            onChange(e.target.value);
+            syncQueryFromEl(e.target, e.target.value);
+          }}
+          onCompositionStart={() => setIsComposing(true)}
+          onCompositionEnd={(e) => {
+            setIsComposing(false);
+            syncQueryFromEl(e.currentTarget, e.currentTarget.value);
+          }}
+          onScroll={syncBackdropGeometry}
+          onClick={(e) => syncQueryFromEl(e.currentTarget)}
+          onKeyUp={(e) => {
+            if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+              syncQueryFromEl(e.currentTarget);
+            }
+          }}
+          onKeyDown={onKeyDown}
+          rows={2}
+          placeholder={placeholder}
+          aria-label={ariaLabel}
+          aria-expanded={menuOpen}
+          aria-controls={menuOpen ? listId : undefined}
+          aria-activedescendant={menuOpen ? `${listId}-${activeIndex}` : undefined}
+          className={`relative block min-h-[52px] w-full resize-y bg-transparent px-2.5 py-1.5 text-body outline-none ${
+            showHighlightOverlay ? 'ph-mention-textarea-masked' : ''
+          }`}
+          style={{
+            color: showHighlightOverlay ? 'transparent' : 'var(--ink)',
+            caretColor: 'var(--ink)',
+          }}
+        />
+      </div>
       <div className="flex items-center gap-1.5">
         <div
           className="min-w-0 flex-1 truncate text-small"
@@ -883,6 +978,7 @@ export function CommentThread({
                       autoFocus
                       disabled={savingEdit}
                       options={mentionOptions}
+                      matchedHandles={editResolved.matchedHandles}
                       resolvedTargets={
                         editResolved.resolvedTargets.length > 0
                           ? editResolved.resolvedTargets
@@ -942,6 +1038,7 @@ export function CommentThread({
           placeholder="Add a comment (use @ to tag)"
           disabled={sending}
           options={mentionOptions}
+          matchedHandles={draftResolved.matchedHandles}
           resolvedTargets={draftResolved.resolvedTargets}
           actions={
             <button

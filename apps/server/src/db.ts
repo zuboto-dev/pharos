@@ -77,6 +77,10 @@ import {
   lintVisualReportHtml,
   normalizeVisualReportHtml,
   parseRecipientTargets,
+  DEFAULT_UI_PREFERENCES,
+  mergeUiPreferences,
+  recoverStoredUiPreferences,
+  UpdateUiPreferencesInputSchema,
   agentMatchesIdentity,
   extractMentionTokens,
   isRecognizedAgentName,
@@ -144,6 +148,7 @@ import {
   type UpdateProjectAppearanceInput,
   type UpdateProjectInput,
   type UpdateProjectParentInput,
+  type UpdateUiPreferencesInput,
   type UpsertDeploymentEnvironmentInput,
   type UpsertProgressInput,
   type WorkspaceData,
@@ -190,6 +195,9 @@ import {
   type ReviewTaskRow,
   type StoredFileContent,
   type StoredFileDescriptor,
+  type UiPreferencesResult,
+  type UpdateUiPreferencesOptions,
+  type UpdateUiPreferencesResult,
   type UpsertProjectDeploymentsOptions,
   type UpsertProjectDeploymentsResult,
 } from './store-interface.js';
@@ -240,6 +248,9 @@ export {
   type SetArchivedResult,
   type StorageHealthSummary,
   type StoredFileContent,
+  type UiPreferencesResult,
+  type UpdateUiPreferencesOptions,
+  type UpdateUiPreferencesResult,
   type UpdateDocumentFieldsResult,
   type UpsertProgressResult,
   type UpsertProjectDeploymentsOptions,
@@ -659,6 +670,7 @@ export class PharosStore implements PharosStorePort {
   private readonly db: DatabaseSync;
   private readonly documentTextCache = new DocumentTextCache();
   private readonly documentMetaCache = new Map<string, CachedDocumentMeta>();
+  private readonly instanceEpoch = randomBytes(8).toString('hex');
   private closed = false;
 
   constructor(homeOverride?: string) {
@@ -872,6 +884,13 @@ export class PharosStore implements PharosStorePort {
         last_used_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_passkeys_cred ON passkeys(credential_id);
+
+      CREATE TABLE IF NOT EXISTS workspace_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
+      );
     `);
     this.migrateSchema();
   }
@@ -942,6 +961,7 @@ export class PharosStore implements PharosStorePort {
     ensureColumn('documents', 'last_viewed_revision', 'INTEGER');
     ensureColumn('documents', 'last_content_updated_at', 'TEXT');
     ensureColumn('passkeys', 'owner_key_hash', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn('workspace_settings', 'revision', 'INTEGER NOT NULL DEFAULT 1');
     this.db.exec(`
       UPDATE documents
       SET last_content_updated_at = updated_at
@@ -4856,6 +4876,80 @@ export class PharosStore implements PharosStorePort {
     return writeMentionGroups(this.paths.homeDir, rawInput);
   }
 
+  private readUiPreferencesRow(): UiPreferencesResult {
+    const row = this.db
+      .prepare('SELECT value_json, revision FROM workspace_settings WHERE key = ?')
+      .get('ui_preferences') as { value_json: string; revision?: number } | undefined;
+    if (!row) {
+      return {
+        preferences: mergeUiPreferences(DEFAULT_UI_PREFERENCES, {}),
+        persisted: false,
+        revision: 0,
+        epoch: this.instanceEpoch,
+      };
+    }
+    const storedRev =
+      typeof row.revision === 'number' && Number.isFinite(row.revision) && row.revision >= 1
+        ? Math.trunc(row.revision)
+        : 1;
+    try {
+      const parsed = JSON.parse(row.value_json) as unknown;
+      const recovered = recoverStoredUiPreferences(parsed);
+      if (recovered.hadValidField) {
+        return {
+          preferences: recovered.preferences,
+          persisted: true,
+          revision: storedRev,
+          epoch: this.instanceEpoch,
+        };
+      }
+    } catch {
+      // Fall back safely to defaults on corrupted JSON while preserving storedRev for monotonic writes
+    }
+    return {
+      preferences: mergeUiPreferences(DEFAULT_UI_PREFERENCES, {}),
+      persisted: false,
+      revision: storedRev,
+      epoch: this.instanceEpoch,
+    };
+  }
+
+  getUiPreferences(): UiPreferencesResult {
+    return this.readUiPreferencesRow();
+  }
+
+  updateUiPreferences(
+    rawInput: UpdateUiPreferencesInput,
+    options?: UpdateUiPreferencesOptions,
+  ): UpdateUiPreferencesResult {
+    const patch = UpdateUiPreferencesInputSchema.parse(rawInput);
+    return this.withTransaction(() => {
+      const current = this.readUiPreferencesRow();
+      if (options?.ifAbsent && current.persisted) {
+        return { ...current, changed: false };
+      }
+      const next = mergeUiPreferences(current.preferences, patch);
+      const nextRevision = Math.max(current.revision, 0) + 1;
+      this.db
+        .prepare(
+          `INSERT INTO workspace_settings (key, value_json, revision, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value_json = excluded.value_json,
+             revision = excluded.revision,
+             updated_at = excluded.updated_at`,
+        )
+        .run('ui_preferences', JSON.stringify(next), nextRevision, nowIso());
+      return {
+        preferences: next,
+        persisted: true,
+        revision: nextRevision,
+        epoch: this.instanceEpoch,
+        changed: true,
+      };
+    });
+  }
+
   private collectProjectKnownTargets(projectId: string): string[] {
     const names: string[] = [];
     const pushTarget = (raw: string | null | undefined) => {
@@ -7389,7 +7483,17 @@ export class PharosStore implements PharosStorePort {
           ? ((lockDb.prepare('SELECT COUNT(*) AS count FROM projects').get() as { count: number } | undefined)
               ?.count ?? 0)
           : 0;
-        if (projectCount > 0) {
+        const hasSettingsTable = lockDb
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='workspace_settings'")
+          .get() as { name?: string } | undefined;
+        const settingsCount = hasSettingsTable?.name
+          ? ((
+              lockDb
+                .prepare('SELECT COUNT(*) AS count FROM workspace_settings')
+                .get() as { count: number } | undefined
+            )?.count ?? 0)
+          : 0;
+        if (projectCount > 0 || settingsCount > 0) {
           mkdirSync(paths.backupsDir, { recursive: true, mode: 0o700 });
           const stamp = new Date()
             .toISOString()

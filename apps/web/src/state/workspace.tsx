@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -20,25 +21,65 @@ import type {
   PharosDocument,
   Project,
   ReviewItemInput,
+  UiPreferences,
+  UpdateUiPreferencesInput,
   WorkspaceData,
 } from '@pharos/schema';
 import {
   DocumentSchema,
+  UiPreferencesSchema,
   UpdateMentionGroupsInputSchema,
+  UpdateUiPreferencesInputSchema,
   WorkspaceDataSchema,
   evaluateItemReviewGate,
+  mergeUiPreferencePatches,
+  mergeUiPreferences,
   resolveMentions,
 } from '@pharos/schema';
 import { INITIAL_WORKSPACE, REFERENCE_TODAY } from '../data/fixtures';
 import {
+  ALERT_PREFS_KEY,
   MAX_VISIBLE_LIVE_ALERTS,
+  applyServerAlertPrefs,
+  clearDirtyAlertMemoryField,
   clearOwnerReopenedDecision,
+  deferClearDirtyAlertMemoryField,
   detectWorkspaceAlerts,
   getAlertPrefs,
+  hasDirtyAlertMemoryField,
+  readAlertStorageSnapshot,
+  readExplicitLocalAlertPrefs,
   readOwnerReopenedDecisionIds,
+  reconcileAlertPrefsWithLiveStorage,
   recordOwnerReopenedDecision,
+  setAlertPrefsOverride,
+  type AlertPosition,
   type LiveAlert,
 } from '../lib/liveAlerts';
+import {
+  PLUGIN_KEY_PREFIX,
+  PLUGIN_PREFS_KEY,
+  applyServerPluginPrefs,
+  clearPluginMemoryFallback,
+  getPluginPrefs,
+  hasPluginMemoryFallback,
+  readExplicitLocalPluginPrefs,
+  readPluginStorageSnapshot,
+  reconcilePluginMemoryWithLiveStorage,
+  setPluginPrefsOverride,
+  type PluginPrefs,
+} from '../lib/plugins';
+import {
+  SIDEBAR_PINNED_KEY,
+  applyServerSidebarPinned,
+  clearSidebarMemoryFallback,
+  getSidebarPinned,
+  hasSidebarMemoryFallback,
+  readExplicitLocalSidebarPinned,
+  readSidebarStorageSnapshot,
+  reconcileSidebarMemoryWithLiveStorage,
+  setSidebarPinnedOverride,
+} from '../lib/sidebar';
 import { isSigningOut, redirectIfLoginRequired } from '../lib/serverInfo';
 
 export type ThemeMode = 'light' | 'dark';
@@ -56,6 +97,7 @@ export interface LiveStreamUpdateDetail {
   reason?: string;
   projectId?: string;
   entityId?: string;
+  syncPreferences?: boolean;
 }
 
 export function openLiveStream(handlers: {
@@ -85,6 +127,7 @@ export function openLiveStream(handlers: {
               ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
               ...(typeof parsed.projectId === 'string' ? { projectId: parsed.projectId } : {}),
               ...(typeof parsed.entityId === 'string' ? { entityId: parsed.entityId } : {}),
+              ...(parsed.syncPreferences === true ? { syncPreferences: true } : {}),
             };
           }
         } catch {
@@ -176,6 +219,7 @@ interface WorkspaceContextValue {
   connectLocalAgents: (agents?: string[]) => Promise<boolean>;
   today: string;
   theme: ThemeMode;
+  setTheme: (next: ThemeMode) => void;
   connectionMode: ConnectionMode;
   hydrating: boolean;
   sseConnected: boolean;
@@ -224,6 +268,11 @@ interface WorkspaceContextValue {
   mentionGroupsLoaded: boolean;
   /** Saves custom `@group` mention targets (persisted server-side or in localStorage offline). */
   saveMentionGroups: (groups: MentionGroup[]) => Promise<boolean>;
+  /** Persists a partial patch of workspace UI preferences to SQLite when connected (with SSE sync). */
+  updateUiPreferences: (
+    patch: UpdateUiPreferencesInput,
+    opts?: { onLocalApplied?: (localPersisted: boolean) => void },
+  ) => Promise<boolean>;
 
   // Global drawers & modals
   previewFileId: string | null;
@@ -258,7 +307,659 @@ interface WorkspaceContextValue {
 const LEGACY_STORAGE_KEYS = ['pharos-v2-m1-workspace-v1'];
 const STORAGE_KEY = 'pharos-v2-m1-workspace-v2';
 const THEME_KEY = 'pharos-v2-m1-theme';
+const THEME_REV_KEY = 'pharos-v2-m1-theme-rev';
 const HIDE_SAMPLES_KEY = 'pharos-v2-hide-samples';
+const HIDE_SAMPLES_REV_KEY = 'pharos-v2-hide-samples-rev';
+/** Marks that HIDE_SAMPLES_KEY='1' was set automatically on a blank workspace (never migrated as an explicit user choice). */
+const HIDE_SAMPLES_AUTO_KEY = 'pharos-v2-hide-samples-auto';
+/** Session-scoped marker remembering that the current server epoch returned 501/404 on preference writes. */
+const PREFS_READONLY_EPOCH_KEY = 'pharos-v2-prefs-readonly-epoch';
+/** Shared monotonic watermark of the highest confirmed server preferences epoch/revision persisted to localStorage. */
+const SHARED_PREFS_SERVER_REV_KEY = 'pharos-v2-prefs-server-rev';
+
+interface SharedServerPrefsWatermark {
+  epoch: string;
+  rev: number;
+  seq: number;
+}
+
+function readSharedServerPrefsWatermarkStatus(): {
+  watermark: SharedServerPrefsWatermark | null;
+  unreadable: boolean;
+} {
+  if (typeof window === 'undefined') return { watermark: null, unreadable: false };
+  let raw: string | null;
+  try {
+    raw = window.localStorage.getItem(SHARED_PREFS_SERVER_REV_KEY);
+  } catch {
+    return { watermark: null, unreadable: true };
+  }
+  if (!raw) return { watermark: null, unreadable: false };
+  try {
+    const parsed = JSON.parse(raw) as { epoch?: unknown; rev?: unknown; seq?: unknown } | null;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof parsed.epoch === 'string' &&
+      parsed.epoch.length > 0 &&
+      typeof parsed.rev === 'number' &&
+      Number.isFinite(parsed.rev)
+    ) {
+      const seq = typeof parsed.seq === 'number' && Number.isFinite(parsed.seq) ? parsed.seq : 0;
+      return { watermark: { epoch: parsed.epoch, rev: parsed.rev, seq }, unreadable: false };
+    }
+  } catch {
+    // Ignore parse errors
+  }
+  return { watermark: null, unreadable: false };
+}
+
+function readSharedServerPrefsWatermark(): SharedServerPrefsWatermark | null {
+  return readSharedServerPrefsWatermarkStatus().watermark;
+}
+
+/**
+ * Returns true if another tab has already persisted a newer confirmed server snapshot into
+ * `localStorage` — either a higher revision on the same epoch OR a switch to a newer epoch while
+ * this request was in flight (or while this tab was still bound to an older epoch).
+ */
+function isResponseSupersededBySharedWatermark(params: {
+  reqWatermark: SharedServerPrefsWatermark | null;
+  reqEpoch: string | null;
+  adoptedWatermarkSeq: number;
+  confirmedWatermarkEpoch: string | null;
+  supersededEpochs: ReadonlySet<string>;
+  respEpoch: string | null;
+  respRev: number;
+}): { superseded: boolean; liveKey: string; confirmedLiveSeq?: number } {
+  const live = readSharedServerPrefsWatermark();
+  if (!live || !params.respEpoch) return { superseded: false, liveKey: '' };
+  const liveKey = `${live.epoch}:${live.rev}:${live.seq}`;
+  if (live.epoch === params.respEpoch) {
+    return { superseded: live.rev > params.respRev, liveKey };
+  }
+  // If this tab already knows `live.epoch` was superseded by a newer epoch, it can never win.
+  if (params.supersededEpochs.has(live.epoch)) {
+    return { superseded: false, liveKey, confirmedLiveSeq: live.seq };
+  }
+  // If this request BOTH started and completed under the exact same `live` watermark (meaning no
+  // other tab moved the watermark during this request) and the live server returned `respEpoch`
+  // (which is not an already-confirmed older epoch), then the server is genuinely on `respEpoch`.
+  const stableWatermarkDuringReq =
+    params.reqWatermark !== null &&
+    params.reqWatermark.epoch === live.epoch &&
+    params.reqWatermark.seq === live.seq;
+  if (
+    stableWatermarkDuringReq &&
+    params.respEpoch !== live.epoch &&
+    (params.respEpoch !== params.reqEpoch || params.respEpoch !== params.confirmedWatermarkEpoch)
+  ) {
+    return { superseded: false, liveKey, confirmedLiveSeq: live.seq };
+  }
+  const epochMovedDuringRequest = live.epoch !== params.reqWatermark?.epoch;
+  const epochSupersededSinceAdoption =
+    params.reqEpoch !== null &&
+    params.respEpoch === params.reqEpoch &&
+    live.seq > params.adoptedWatermarkSeq;
+  return {
+    superseded: epochMovedDuringRequest || epochSupersededSinceAdoption,
+    liveKey,
+  };
+}
+
+/**
+ * Returns true if another tab has already confirmed a newer writable epoch — or a strictly newer
+ * writable revision on the same epoch — in shared storage while a read-only (`writable: false`,
+ * `404`, or `501`) response was in flight (or since this tab adopted its current epoch), preventing
+ * a delayed obsolete response from locking the tab into read-only mode.
+ */
+function isReadonlyResponseSupersededBySharedEpoch(params: {
+  reqWatermark: SharedServerPrefsWatermark | null;
+  reqEpoch: string | null;
+  currentEpoch: string | null;
+  adoptedWatermarkSeq: number;
+  currentServerRev: number;
+  supersededEpochs: ReadonlySet<string>;
+  respEpoch: string | null;
+  respRev?: number;
+}): { superseded: boolean; movedDuringReq: boolean; liveKey: string } {
+  const live = readSharedServerPrefsWatermark();
+  if (!live) return { superseded: false, movedDuringReq: false, liveKey: '' };
+  const liveKey = `${live.epoch}:${live.rev}:${live.seq}`;
+  if (params.respEpoch) {
+    if (live.epoch === params.respEpoch) {
+      return {
+        superseded: typeof params.respRev === 'number' && live.rev > params.respRev,
+        movedDuringReq: false,
+        liveKey,
+      };
+    }
+    if (params.supersededEpochs.has(live.epoch)) {
+      return { superseded: false, movedDuringReq: false, liveKey };
+    }
+    const movedDuringReq = live.epoch !== params.reqWatermark?.epoch;
+    const supersededSinceAdoption =
+      params.reqEpoch !== null &&
+      params.respEpoch === params.reqEpoch &&
+      live.seq > params.adoptedWatermarkSeq;
+    return {
+      superseded: movedDuringReq || supersededSinceAdoption,
+      movedDuringReq,
+      liveKey,
+    };
+  }
+  if (params.supersededEpochs.has(live.epoch)) {
+    return { superseded: false, movedDuringReq: false, liveKey };
+  }
+  const movedDuringReq =
+    live.epoch !== params.reqWatermark?.epoch ||
+    live.seq > (params.reqWatermark?.seq ?? 0) ||
+    live.rev > (params.reqWatermark?.rev ?? -1);
+  const effectiveEpoch = params.currentEpoch ?? params.reqEpoch;
+  const supersededSinceAdoption =
+    effectiveEpoch === null
+      ? live.seq > params.adoptedWatermarkSeq
+      : (live.epoch !== effectiveEpoch && live.seq > params.adoptedWatermarkSeq) ||
+        (live.epoch === effectiveEpoch && live.rev > params.currentServerRev);
+  return {
+    superseded: movedDuringReq || supersededSinceAdoption,
+    movedDuringReq,
+    liveKey,
+  };
+}
+
+function recordSharedServerPrefsWatermark(epoch: string | null, rev: number): number | null {
+  if (typeof window === 'undefined' || !epoch || !Number.isFinite(rev) || rev < 0) return null;
+  try {
+    const live = readSharedServerPrefsWatermark();
+    if (live && live.epoch === epoch && live.rev >= rev) return live.seq;
+    const nextSeq = live ? (live.epoch === epoch ? live.seq : live.seq + 1) : 1;
+    window.localStorage.setItem(
+      SHARED_PREFS_SERVER_REV_KEY,
+      JSON.stringify({ epoch, rev, seq: nextSeq }),
+    );
+    return nextSeq;
+  } catch {
+    // Best-effort cross-tab watermark
+    return null;
+  }
+}
+
+let localWorkspaceRevCounter = 0;
+function nextWorkspaceRevToken(): string {
+  localWorkspaceRevCounter += 1;
+  return `${Date.now().toString(36)}-${localWorkspaceRevCounter.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function bumpWorkspaceRevKey(key: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, nextWorkspaceRevToken());
+  } catch {
+    // Best-effort ABA revision marker
+  }
+}
+
+type MigrationFieldKey =
+  | 'theme'
+  | 'hideSamples'
+  | 'screenAlertsEnabled'
+  | 'alertPosition'
+  | 'sidebarPinned'
+  | 'plugin:bookmarks'
+  | 'plugin:calendar';
+
+type PrefsCacheTarget = MigrationFieldKey | 'watermark';
+
+function hasCacheFieldChangedSinceFailure(
+  field: MigrationFieldKey,
+  baseline: MigrationFieldBaseline | undefined,
+): boolean {
+  if (!baseline) return false;
+  if (baseline.wasStoreBlocked && !isMigrationFieldStillStoreBlocked(field)) return true;
+  if (baseline.unreadable) return false;
+  const live = readMigrationFieldStorageSnapshot(field);
+  if (live.unreadable) return false;
+  if (live.value !== baseline.value) return true;
+  if (!baseline.revUnreadable && !live.revUnreadable && live.rev !== baseline.rev) return true;
+  return false;
+}
+
+function didAlertEventValuesChangeField(
+  ev: StorageEvent,
+  alertKey: 'screenEnabled' | 'position',
+): boolean {
+  if (
+    (ev.key !== ALERT_PREFS_KEY && ev.key !== 'pharos-v2-alert-prefs-rev') ||
+    (ev.oldValue === null && ev.newValue === null)
+  ) {
+    return false;
+  }
+  const parseObj = (raw: string | null): Record<string, unknown> | null => {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  const oldObj = parseObj(ev.oldValue) ?? {};
+  const newObj = parseObj(ev.newValue) ?? {};
+  return oldObj[alertKey] !== newObj[alertKey];
+}
+
+interface DeferredCrossTabDrop {
+  hasValue: boolean;
+  value?: unknown;
+}
+
+function parseDeferredCrossTabValue(
+  ev: StorageEvent,
+  field: MigrationFieldKey,
+): DeferredCrossTabDrop {
+  if (field === 'theme' && ev.key === THEME_KEY) {
+    if (ev.newValue === 'light' || ev.newValue === 'dark') {
+      return { hasValue: true, value: ev.newValue };
+    }
+    return { hasValue: false };
+  }
+  if (field === 'hideSamples' && ev.key === HIDE_SAMPLES_KEY) {
+    if (ev.newValue === '1' || ev.newValue === '0') {
+      return { hasValue: true, value: ev.newValue === '1' };
+    }
+    return { hasValue: false };
+  }
+  if (field === 'sidebarPinned' && ev.key === SIDEBAR_PINNED_KEY) {
+    if (ev.newValue === '1' || ev.newValue === '0') {
+      return { hasValue: true, value: ev.newValue === '1' };
+    }
+    return { hasValue: false };
+  }
+  if (field === 'plugin:bookmarks' || field === 'plugin:calendar') {
+    const id = field === 'plugin:bookmarks' ? 'bookmarks' : 'calendar';
+    if (ev.key === `${PLUGIN_KEY_PREFIX}${id}`) {
+      if (ev.newValue === '1' || ev.newValue === '0') {
+        return { hasValue: true, value: ev.newValue === '1' };
+      }
+      return { hasValue: false };
+    }
+    if (ev.key === PLUGIN_PREFS_KEY && ev.newValue) {
+      try {
+        const parsed = JSON.parse(ev.newValue) as Record<string, unknown> | null;
+        if (parsed && typeof parsed === 'object' && typeof parsed[id] === 'boolean') {
+          return { hasValue: true, value: parsed[id] };
+        }
+      } catch {
+        // ignore parse errors
+      }
+    }
+    return { hasValue: false };
+  }
+  if ((field === 'screenAlertsEnabled' || field === 'alertPosition') && ev.key === ALERT_PREFS_KEY) {
+    if (ev.newValue) {
+      try {
+        const parsed = JSON.parse(ev.newValue) as Record<string, unknown> | null;
+        if (parsed && typeof parsed === 'object') {
+          if (field === 'screenAlertsEnabled' && typeof parsed.screenEnabled === 'boolean') {
+            return { hasValue: true, value: parsed.screenEnabled };
+          }
+          if (
+            field === 'alertPosition' &&
+            (parsed.position === 'top-right' ||
+              parsed.position === 'top-left' ||
+              parsed.position === 'bottom-right' ||
+              parsed.position === 'bottom-left')
+          ) {
+            return { hasValue: true, value: parsed.position };
+          }
+        }
+      } catch {
+        // ignore parse errors
+      }
+    }
+    return { hasValue: false };
+  }
+  return { hasValue: false };
+}
+
+function didAlertStorageEventTouchField(
+  ev: StorageEvent,
+  alertKey: 'screenEnabled' | 'position',
+  live: MigrationFieldBaseline,
+): boolean {
+  if (live.unreadable) return false;
+  if (
+    (ev.key === ALERT_PREFS_KEY || ev.key === 'pharos-v2-alert-prefs-rev') &&
+    (ev.oldValue !== null || ev.newValue !== null)
+  ) {
+    return didAlertEventValuesChangeField(ev, alertKey);
+  }
+  if (live.rev !== undefined) return true;
+  let hasAnyRev = false;
+  try {
+    hasAnyRev = window.localStorage.getItem('pharos-v2-alert-prefs-rev') !== null;
+  } catch {
+    return false;
+  }
+  return !hasAnyRev && live.value !== undefined;
+}
+
+interface MigrationFieldBaseline {
+  value: unknown;
+  rev: string | undefined;
+  unreadable: boolean;
+  revUnreadable: boolean;
+  /** True when the pending value was retained in a store's blocked memory fallback. */
+  wasStoreBlocked?: boolean;
+}
+
+type MigrationBaselines = Partial<Record<MigrationFieldKey, MigrationFieldBaseline>>;
+
+function isMigrationFieldStillStoreBlocked(field: MigrationFieldKey): boolean {
+  if (field === 'plugin:bookmarks') return hasPluginMemoryFallback('bookmarks');
+  if (field === 'plugin:calendar') return hasPluginMemoryFallback('calendar');
+  if (field === 'sidebarPinned') return hasSidebarMemoryFallback();
+  if (field === 'screenAlertsEnabled') return hasDirtyAlertMemoryField('screenEnabled');
+  if (field === 'alertPosition') return hasDirtyAlertMemoryField('position');
+  return false;
+}
+
+function captureMigrationFieldBaseline(field: MigrationFieldKey): MigrationFieldBaseline {
+  const snap = readMigrationFieldStorageSnapshot(field);
+  return isMigrationFieldStillStoreBlocked(field) ? { ...snap, wasStoreBlocked: true } : snap;
+}
+
+function readMigrationFieldStorageSnapshot(field: MigrationFieldKey): MigrationFieldBaseline {
+  if (typeof window === 'undefined') {
+    return { value: undefined, rev: undefined, unreadable: false, revUnreadable: false };
+  }
+  if (field === 'theme') {
+    let val: ThemeMode | undefined;
+    let unreadable = false;
+    try {
+      const saved = window.localStorage.getItem(THEME_KEY);
+      if (saved === 'light' || saved === 'dark') val = saved;
+    } catch {
+      unreadable = true;
+    }
+    let rev: string | undefined;
+    let revUnreadable = false;
+    try {
+      rev = window.localStorage.getItem(THEME_REV_KEY) ?? undefined;
+    } catch {
+      revUnreadable = true;
+    }
+    return { value: val, rev, unreadable, revUnreadable };
+  }
+  if (field === 'hideSamples') {
+    let val: boolean | undefined;
+    let unreadable = false;
+    try {
+      const saved = window.localStorage.getItem(HIDE_SAMPLES_KEY);
+      const isAuto = window.localStorage.getItem(HIDE_SAMPLES_AUTO_KEY) === '1';
+      if ((saved === '1' && !isAuto) || saved === '0') val = saved === '1';
+    } catch {
+      unreadable = true;
+    }
+    let rev: string | undefined;
+    let revUnreadable = false;
+    try {
+      rev = window.localStorage.getItem(HIDE_SAMPLES_REV_KEY) ?? undefined;
+    } catch {
+      revUnreadable = true;
+    }
+    return { value: val, rev, unreadable, revUnreadable };
+  }
+  if (field === 'screenAlertsEnabled' || field === 'alertPosition') {
+    const snap = readAlertStorageSnapshot();
+    return field === 'screenAlertsEnabled'
+      ? {
+          value: snap.screenEnabled,
+          rev: snap.screenEnabledRev,
+          unreadable: snap.unreadable,
+          revUnreadable: snap.revUnreadable,
+        }
+      : {
+          value: snap.position,
+          rev: snap.positionRev,
+          unreadable: snap.unreadable,
+          revUnreadable: snap.revUnreadable,
+        };
+  }
+  if (field === 'sidebarPinned') {
+    return readSidebarStorageSnapshot();
+  }
+  return readPluginStorageSnapshot(field === 'plugin:bookmarks' ? 'bookmarks' : 'calendar');
+}
+
+function captureMigrationBaselinesForPatch(patch: UpdateUiPreferencesInput): MigrationBaselines {
+  const out: MigrationBaselines = {};
+  if (patch.theme !== undefined) out.theme = captureMigrationFieldBaseline('theme');
+  if (patch.hideSamples !== undefined) {
+    out.hideSamples = captureMigrationFieldBaseline('hideSamples');
+  }
+  if (patch.screenAlertsEnabled !== undefined) {
+    out.screenAlertsEnabled = captureMigrationFieldBaseline('screenAlertsEnabled');
+  }
+  if (patch.alertPosition !== undefined) {
+    out.alertPosition = captureMigrationFieldBaseline('alertPosition');
+  }
+  if (patch.sidebarPinned !== undefined) {
+    out.sidebarPinned = captureMigrationFieldBaseline('sidebarPinned');
+  }
+  if (patch.plugins?.bookmarks !== undefined) {
+    out['plugin:bookmarks'] = captureMigrationFieldBaseline('plugin:bookmarks');
+  }
+  if (patch.plugins?.calendar !== undefined) {
+    out['plugin:calendar'] = captureMigrationFieldBaseline('plugin:calendar');
+  }
+  return out;
+}
+
+function captureAllMigrationBaselines(): MigrationBaselines {
+  return {
+    theme: captureMigrationFieldBaseline('theme'),
+    hideSamples: captureMigrationFieldBaseline('hideSamples'),
+    screenAlertsEnabled: captureMigrationFieldBaseline('screenAlertsEnabled'),
+    alertPosition: captureMigrationFieldBaseline('alertPosition'),
+    sidebarPinned: captureMigrationFieldBaseline('sidebarPinned'),
+    'plugin:bookmarks': captureMigrationFieldBaseline('plugin:bookmarks'),
+    'plugin:calendar': captureMigrationFieldBaseline('plugin:calendar'),
+  };
+}
+
+function reconcileMigrationPayloadWithStorage(
+  payload: UpdateUiPreferencesInput,
+  baselines: MigrationBaselines,
+  deferredCrossTabDrops?: ReadonlyMap<MigrationFieldKey, DeferredCrossTabDrop>,
+): { next: UpdateUiPreferencesInput; nextBaselines: MigrationBaselines; changed: boolean } {
+  const next: UpdateUiPreferencesInput = {};
+  const nextBaselines: MigrationBaselines = { ...baselines };
+  let changed = false;
+
+  const resolveField = <T,>(
+    key: MigrationFieldKey,
+    hasCurrent: boolean,
+    currentVal: T | undefined,
+    isValidLive: (v: unknown) => v is T,
+  ): { present: boolean; value?: T } => {
+    const live = readMigrationFieldStorageSnapshot(key);
+    if (live.unreadable) {
+      const deferred = deferredCrossTabDrops?.get(key);
+      if (deferred) {
+        if (deferred.hasValue && isValidLive(deferred.value)) {
+          if (!hasCurrent || deferred.value !== currentVal) changed = true;
+          return { present: true, value: deferred.value };
+        }
+        if (hasCurrent) changed = true;
+        return { present: false };
+      }
+      return hasCurrent ? { present: true, value: currentVal } : { present: false };
+    }
+    const base = nextBaselines[key];
+    if (hasCurrent) {
+      // If this field's pending value originated from a blocked store fallback that the store has
+      // already dropped (e.g., superseded by another tab after storage reads recovered), defer to
+      // live storage instead of resurrecting the superseded blocked value.
+      if (base?.wasStoreBlocked && !isMigrationFieldStillStoreBlocked(key)) {
+        nextBaselines[key] = live;
+        if (isValidLive(live.value)) {
+          if (live.value !== currentVal) changed = true;
+          return { present: true, value: live.value };
+        }
+        changed = true;
+        return { present: false };
+      }
+      if (!base) {
+        nextBaselines[key] = live;
+        return { present: true, value: currentVal };
+      }
+      if (base.unreadable) {
+        nextBaselines[key] = base.wasStoreBlocked ? { ...live, wasStoreBlocked: true } : live;
+        return { present: true, value: currentVal };
+      }
+      let revChanged = false;
+      if (base.revUnreadable) {
+        if (!live.revUnreadable) {
+          nextBaselines[key] = { ...base, rev: live.rev, revUnreadable: false };
+        }
+      } else if (!live.revUnreadable && live.rev !== base.rev) {
+        revChanged = true;
+      }
+      const valChanged = live.value !== base.value;
+      if (valChanged || revChanged) {
+        nextBaselines[key] = live;
+        if (isValidLive(live.value)) {
+          if (live.value !== currentVal) changed = true;
+          return { present: true, value: live.value };
+        }
+        changed = true;
+        return { present: false };
+      }
+      return { present: true, value: currentVal };
+    }
+    // Field absent from this tab's payload: if another tab newly added it to localStorage, pull
+    // it into the migration payload so recovery migration never overwrites it with a default.
+    if (!base) {
+      nextBaselines[key] = live;
+      return { present: false };
+    }
+    if (base.unreadable) {
+      nextBaselines[key] = live;
+      if (isValidLive(live.value)) {
+        changed = true;
+        return { present: true, value: live.value };
+      }
+      return { present: false };
+    }
+    let revChanged = false;
+    if (base.revUnreadable) {
+      if (!live.revUnreadable) {
+        nextBaselines[key] = { ...base, rev: live.rev, revUnreadable: false };
+      }
+    } else if (!live.revUnreadable && live.rev !== base.rev) {
+      revChanged = true;
+    }
+    const valChanged = live.value !== base.value;
+    if (valChanged || revChanged) {
+      nextBaselines[key] = live;
+      if (isValidLive(live.value)) {
+        changed = true;
+        return { present: true, value: live.value };
+      }
+    }
+    return { present: false };
+  };
+
+  {
+    const r = resolveField(
+      'theme',
+      payload.theme !== undefined,
+      payload.theme,
+      (v): v is ThemeMode => v === 'light' || v === 'dark',
+    );
+    if (r.present && r.value !== undefined) next.theme = r.value;
+  }
+  {
+    const r = resolveField(
+      'hideSamples',
+      payload.hideSamples !== undefined,
+      payload.hideSamples,
+      (v): v is boolean | null => typeof v === 'boolean',
+    );
+    if (r.present && r.value !== undefined) next.hideSamples = r.value;
+  }
+  {
+    const r = resolveField(
+      'screenAlertsEnabled',
+      payload.screenAlertsEnabled !== undefined,
+      payload.screenAlertsEnabled,
+      (v): v is boolean => typeof v === 'boolean',
+    );
+    if (r.present && r.value !== undefined) next.screenAlertsEnabled = r.value;
+  }
+  {
+    const r = resolveField(
+      'alertPosition',
+      payload.alertPosition !== undefined,
+      payload.alertPosition,
+      (v): v is AlertPosition =>
+        v === 'bottom-left' || v === 'bottom-right' || v === 'top-left' || v === 'top-right',
+    );
+    if (r.present && r.value !== undefined) next.alertPosition = r.value;
+  }
+  {
+    const r = resolveField(
+      'sidebarPinned',
+      payload.sidebarPinned !== undefined,
+      payload.sidebarPinned,
+      (v): v is boolean => typeof v === 'boolean',
+    );
+    if (r.present && r.value !== undefined) next.sidebarPinned = r.value;
+  }
+  {
+    const nextPlugins: NonNullable<UpdateUiPreferencesInput['plugins']> = {};
+    const rb = resolveField(
+      'plugin:bookmarks',
+      payload.plugins?.bookmarks !== undefined,
+      payload.plugins?.bookmarks,
+      (v): v is boolean => typeof v === 'boolean',
+    );
+    if (rb.present && rb.value !== undefined) nextPlugins.bookmarks = rb.value;
+    const rc = resolveField(
+      'plugin:calendar',
+      payload.plugins?.calendar !== undefined,
+      payload.plugins?.calendar,
+      (v): v is boolean => typeof v === 'boolean',
+    );
+    if (rc.present && rc.value !== undefined) nextPlugins.calendar = rc.value;
+    if (Object.keys(nextPlugins).length > 0) next.plugins = nextPlugins;
+  }
+
+  return { next, nextBaselines, changed };
+}
+
+function readReadonlyPrefsEpoch(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.sessionStorage.getItem(PREFS_READONLY_EPOCH_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeReadonlyPrefsEpoch(epoch: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (epoch) window.sessionStorage.setItem(PREFS_READONLY_EPOCH_KEY, epoch);
+    else window.sessionStorage.removeItem(PREFS_READONLY_EPOCH_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 /** '1' hidden, '0' shown, null when the person has not chosen (hidden until they have a project). */
 function loadSamplesChoice(): '1' | '0' | null {
@@ -316,6 +1017,91 @@ function loadInitialTheme(): ThemeMode {
   return 'light';
 }
 
+function captureExplicitLegacyLocalPrefs(): UpdateUiPreferencesInput {
+  const migration: UpdateUiPreferencesInput = {};
+  if (typeof window !== 'undefined') {
+    try {
+      const savedTheme = window.localStorage.getItem(THEME_KEY);
+      if (savedTheme === 'light' || savedTheme === 'dark') migration.theme = savedTheme;
+      const savedSamples = window.localStorage.getItem(HIDE_SAMPLES_KEY);
+      const samplesWasAuto = window.localStorage.getItem(HIDE_SAMPLES_AUTO_KEY) === '1';
+      if ((savedSamples === '1' && !samplesWasAuto) || savedSamples === '0') {
+        migration.hideSamples = savedSamples === '1';
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  const localPlugins = readExplicitLocalPluginPrefs();
+  if (Object.keys(localPlugins).length > 0) migration.plugins = localPlugins;
+  const localAlerts = readExplicitLocalAlertPrefs();
+  if (localAlerts.screenEnabled !== undefined) {
+    migration.screenAlertsEnabled = localAlerts.screenEnabled;
+  }
+  if (localAlerts.position !== undefined) {
+    migration.alertPosition = localAlerts.position;
+  }
+  const localPinned = readExplicitLocalSidebarPinned();
+  if (localPinned !== undefined) migration.sidebarPinned = localPinned;
+  return migration;
+}
+
+/**
+ * Returns the subset of fields in `failed` that are NOT overwritten by `queued`,
+ * or `null` when every failed field has already been superseded by a newer queued write.
+ */
+function subtractSupersededFields(
+  failed: UpdateUiPreferencesInput,
+  queued: UpdateUiPreferencesInput | null,
+): UpdateUiPreferencesInput | null {
+  if (!queued) return failed;
+  const out: UpdateUiPreferencesInput = {};
+  if (failed.theme !== undefined && queued.theme === undefined) out.theme = failed.theme;
+  if (failed.hideSamples !== undefined && queued.hideSamples === undefined) {
+    out.hideSamples = failed.hideSamples;
+  }
+  if (failed.screenAlertsEnabled !== undefined && queued.screenAlertsEnabled === undefined) {
+    out.screenAlertsEnabled = failed.screenAlertsEnabled;
+  }
+  if (failed.alertPosition !== undefined && queued.alertPosition === undefined) {
+    out.alertPosition = failed.alertPosition;
+  }
+  if (failed.sidebarPinned !== undefined && queued.sidebarPinned === undefined) {
+    out.sidebarPinned = failed.sidebarPinned;
+  }
+  if (failed.plugins) {
+    const plugins: NonNullable<UpdateUiPreferencesInput['plugins']> = {};
+    if (failed.plugins.bookmarks !== undefined && queued.plugins?.bookmarks === undefined) {
+      plugins.bookmarks = failed.plugins.bookmarks;
+    }
+    if (failed.plugins.calendar !== undefined && queued.plugins?.calendar === undefined) {
+      plugins.calendar = failed.plugins.calendar;
+    }
+    if (Object.keys(plugins).length > 0) out.plugins = plugins;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Monotonic provider instance tracker so an unmounted provider's late responses never mutate
+ * session markers owned by a replacement provider.
+ */
+let nextWorkspaceProviderInstanceId = 0;
+let activeWorkspaceProviderInstanceId = 0;
+
+/**
+ * Per-field pre-mutation React UI snapshot (ONLY `theme` and `hideSamples`, since `plugins`,
+ * `alerts`, and `sidebarPinned` use pure in-memory store overrides while PUTs are in flight and
+ * never write to `localStorage` until confirmed by the server or accepted in read-only mode).
+ */
+interface PreMutationUiSnapshot {
+  theme?: ThemeMode;
+  hideSamples?: {
+    samplesChoice: '1' | '0' | null;
+    samplesAutoHidden: boolean;
+  };
+}
+
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
 export interface WorkspaceProviderProps {
@@ -324,6 +1110,8 @@ export interface WorkspaceProviderProps {
   initialConnectionMode?: ConnectionMode;
   /** Overrides mentionGroupsLoaded in tests to verify hydration guards. */
   initialMentionGroupsLoaded?: boolean;
+  /** Enables live server hydration & SSE inside Vitest integration tests. */
+  enableLiveSync?: boolean;
   /** How often to ask the server whether an agent connected while none has (tests shorten it). */
   agentPollMs?: number;
 }
@@ -333,12 +1121,97 @@ export function WorkspaceProvider({
   initialData,
   initialConnectionMode,
   initialMentionGroupsLoaded,
+  enableLiveSync = false,
   agentPollMs = 4000,
 }: WorkspaceProviderProps) {
-  const isTest = import.meta.env.MODE === 'test';
+  const isTest = import.meta.env.MODE === 'test' && !enableLiveSync;
+  // Captured in useLayoutEffect strictly BEFORE any mount effect runs.
+  const legacyPrefsRef = useRef<UpdateUiPreferencesInput | null>(null);
+  const legacyFieldBaselinesRef = useRef<MigrationBaselines>({});
+  const lastAcceptedBaselinesRef = useRef<MigrationBaselines>({});
+  const serverPrefsDirtyDuringDemoRef = useRef(false);
+  const demoEntryWatermarkRef = useRef<SharedServerPrefsWatermark | null>(null);
+  const staleCatchupRef = useRef<{ key: string; count: number; inFlight: number }>({
+    key: '',
+    count: 0,
+    inFlight: 0,
+  });
+  const catchupAbortControllersRef = useRef<Set<AbortController>>(new Set());
+  const catchupTimersRef = useRef<Set<number>>(new Set());
   const [data, setData] = useState<WorkspaceData>(() => initialData ?? loadInitialData());
-  const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
+  const [theme, setThemeState] = useState<ThemeMode>(loadInitialTheme);
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+  const serverPrefsRef = useRef<UiPreferences | null>(null);
+  /** Retains the newest confirmed server preferences even across epoch switches or blocked-storage cache misses. */
+  const lastAcceptedServerPrefsRef = useRef<UiPreferences | null>(null);
+  const preMutationUiRef = useRef<PreMutationUiSnapshot | null>(null);
+  const serverPersistedRef = useRef<boolean | null>(null);
+  const serverEpochRef = useRef<string | null>(null);
+  const supersededEpochsRef = useRef<Set<string>>(new Set());
+  const prefsReqSeqRef = useRef(0);
+  const epochAdoptedAtReqSeqRef = useRef(0);
+  const epochAdoptedAtWatermarkSeqRef = useRef(0);
+  const confirmedWatermarkEpochRef = useRef<string | null>(null);
+  /** Tracks the exact `epoch:rev:json` snapshot last persisted to localStorage & base stores by this tab. */
+  const lastPersistedServerKeyRef = useRef('');
+  const failedCacheWritesRef = useRef<{
+    key: string;
+    targets: Set<PrefsCacheTarget>;
+    baselines: MigrationBaselines;
+  } | null>(null);
+  /** Server-cache fields currently holding blocked fallback values (survives read-only transitions until cleared or overwritten). */
+  const blockedServerCacheFieldsRef = useRef<Set<MigrationFieldKey>>(new Set());
+  /** Fields whose genuine cross-tab StorageEvent arrived while this tab's storage was unreadable; flushed once reads recover. */
+  const deferredCrossTabDropRef = useRef<Map<MigrationFieldKey, DeferredCrossTabDrop>>(new Map());
+  /** Fields intentionally omitted from an in-flight/just-migrated rev-1 `ifAbsent=1` migration because their unreadable cross-tab event carried no value; prevents server defaults from overwriting Tab B even if storage recovers mid-PUT or SSE GET beats the PUT response. */
+  const omittedMigrationFieldsRef = useRef<{
+    epoch: string | null;
+    fields: Set<MigrationFieldKey>;
+  } | null>(null);
+  const lastSuccessPrefsGetReqSeqRef = useRef(0);
+  const lastSuccessPrefsPutReqSeqRef = useRef(0);
+  const lastWritableObservedReqSeqRef = useRef(0);
+  const readonlyDetectedAtReqSeqRef = useRef(0);
+  const readonlyGenRef = useRef(0);
+  const serverWritableRef = useRef<boolean | null>(null);
+  const preBatchSamplesAutoRef = useRef<boolean | null>(null);
+  const providerInstanceIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  const serverRevRef = useRef(-1);
+  const inFlightPatchRef = useRef<UpdateUiPreferencesInput | null>(null);
+  const inFlightEpochRef = useRef<string | null>(null);
+  const inFlightReadonlyGenRef = useRef(-1);
+  const queuedPatchRef = useRef<UpdateUiPreferencesInput | null>(null);
+  const flushingPrefsRef = useRef(false);
+  const activeFlushTokenRef = useRef(0);
+  const flushAbortControllerRef = useRef<AbortController | null>(null);
+  const migrationInFlightRef = useRef<{
+    epoch: string | null;
+    readonlyGen: number;
+    promise: Promise<
+      'migrated' | 'exists' | 'unsupported' | 'unauthorized' | 'stale_unauthorized' | 'failed'
+    >;
+  } | null>(null);
+  const prefsWaitersRef = useRef<Array<(ok: boolean) => void>>([]);
+  const prefsPersistenceUnsupportedRef = useRef(false);
+  const migratedPrefsRef = useRef(isTest);
+  const [prefsHydratedOk, setPrefsHydratedOk] = useState(isTest);
   const [samplesChoice, setSamplesChoice] = useState<'1' | '0' | null>(loadSamplesChoice);
+  const samplesAutoHiddenRef = useRef<boolean>(
+    (() => {
+      try {
+        return window.localStorage.getItem(HIDE_SAMPLES_AUTO_KEY) === '1';
+      } catch {
+        return false;
+      }
+    })(),
+  );
+  const demoOverridesRef = useRef<{
+    plugins: PluginPrefs;
+    alerts: { screenEnabled: boolean; position: AlertPosition };
+    sidebarPinned: boolean;
+  } | null>(null);
   const [agentConnectedAt, setAgentConnectedAt] = useState<string | null>(null);
   const [agentClient, setAgentClient] = useState<string | null>(null);
   const [localAgents, setLocalAgents] = useState<LocalAgentSetupInfo>(EMPTY_LOCAL_AGENTS);
@@ -360,21 +1233,1656 @@ export function WorkspaceProvider({
   const preDemoSnapshotRef = useRef<{
     data: WorkspaceData;
     samplesChoice: '1' | '0' | null;
+    samplesAutoHidden: boolean;
+    theme: ThemeMode;
     agentConnectedAt: string | null;
     agentClient: string | null;
     localAgents: LocalAgentSetupInfo;
   } | null>(null);
 
-  const setSamplesHidden = useCallback((hidden: boolean) => {
-    const v = hidden ? '1' : '0';
-    setSamplesChoice(v);
-    if (demoSandboxRef.current) return;
-    try {
-      window.localStorage.setItem(HIDE_SAMPLES_KEY, v);
-    } catch {
-      // Ignore storage errors
+  const pushToastRef = useRef<(text: string, tone?: 'ok' | 'info') => void>(() => undefined);
+  const refreshUiPreferencesRef = useRef<
+    (signal?: AbortSignal, allowMigrate?: boolean, catchupKey?: string) => Promise<void>
+  >(async () => undefined);
+  const flushPendingPreferencesRef = useRef<() => Promise<void>>(async () => undefined);
+
+  /**
+   * Lazily snapshots pre-mutation React UI state (`theme` and `hideSamples`) ONLY for fields
+   * touched by `patch` while `serverPrefsRef` is null. Because writable-server optimistic edits
+   * never write to `localStorage` until the server confirms `200` (or `501`), raw storage needs
+   * zero snapshotting or rollback.
+   */
+  const capturePreMutationUiForPatch = useCallback((patch: UpdateUiPreferencesInput) => {
+    const snap: PreMutationUiSnapshot = preMutationUiRef.current
+      ? { ...preMutationUiRef.current }
+      : {};
+    if (patch.theme !== undefined && snap.theme === undefined) {
+      snap.theme = themeRef.current;
+    }
+    if (patch.hideSamples !== undefined && snap.hideSamples === undefined) {
+      snap.hideSamples = {
+        samplesChoice: samplesChoiceRef.current,
+        samplesAutoHidden: samplesAutoHiddenRef.current,
+      };
+    }
+    if (snap.theme !== undefined || snap.hideSamples !== undefined) {
+      preMutationUiRef.current = snap;
     }
   }, []);
+
+  const clearPreMutationUiFields = useCallback((cleared: UpdateUiPreferencesInput) => {
+    const snap = preMutationUiRef.current;
+    if (!snap) return;
+    if (cleared.theme !== undefined) delete snap.theme;
+    if (cleared.hideSamples !== undefined) delete snap.hideSamples;
+    if (snap.theme === undefined && snap.hideSamples === undefined) {
+      preMutationUiRef.current = null;
+    }
+  }, []);
+
+  /** Returns `inFlightPatchRef.current` only while writable, same readonly generation, and same epoch. */
+  const activeInFlightPatch = useCallback((): UpdateUiPreferencesInput | null => {
+    if (!inFlightPatchRef.current || prefsPersistenceUnsupportedRef.current) return null;
+    if (inFlightReadonlyGenRef.current !== readonlyGenRef.current) return null;
+    if (
+      inFlightEpochRef.current !== null &&
+      serverEpochRef.current !== null &&
+      inFlightEpochRef.current !== serverEpochRef.current
+    ) {
+      return null;
+    }
+    return inFlightPatchRef.current;
+  }, []);
+
+  /**
+   * Synchronizes the store override layers (`plugins`, `liveAlerts`, `sidebar`) so that:
+   * - During demo mode, demo overrides win above `localStorage` and ignore cross-tab `storage` events.
+   * - Outside demo mode, pending in-flight/queued patches win synchronously above `localStorage`
+   *   and cross-tab `storage` events without ever mutating `localStorage` before server confirmation.
+   */
+  const syncStoreOverrides = useCallback(() => {
+    if (!mountedRef.current) return;
+    if (demoSandboxRef.current && demoOverridesRef.current) {
+      setPluginPrefsOverride(demoOverridesRef.current.plugins);
+      setAlertPrefsOverride(demoOverridesRef.current.alerts);
+      setSidebarPinnedOverride(demoOverridesRef.current.sidebarPinned);
+      return;
+    }
+    let pending: UpdateUiPreferencesInput | null = activeInFlightPatch();
+    if (queuedPatchRef.current) {
+      pending = pending
+        ? mergeUiPreferencePatches(pending, queuedPatchRef.current)
+        : queuedPatchRef.current;
+    }
+    if (!pending) {
+      setPluginPrefsOverride(null);
+      setAlertPrefsOverride(null);
+      setSidebarPinnedOverride(null);
+      return;
+    }
+    setPluginPrefsOverride(pending.plugins ?? null);
+    setAlertPrefsOverride(
+      pending.screenAlertsEnabled !== undefined || pending.alertPosition !== undefined
+        ? {
+            ...(pending.screenAlertsEnabled !== undefined
+              ? { screenEnabled: pending.screenAlertsEnabled }
+              : {}),
+            ...(pending.alertPosition !== undefined ? { position: pending.alertPosition } : {}),
+          }
+        : null,
+    );
+    setSidebarPinnedOverride(pending.sidebarPinned !== undefined ? pending.sidebarPinned : null);
+  }, [activeInFlightPatch]);
+
+  /**
+   * Mutates the session-scoped read-only epoch marker ONLY when this provider is still mounted
+   * and owns the active instance slot, preventing late responses from unmounted providers from
+   * corrupting a replacement provider's marker.
+   */
+  const writeOwnedReadonlyPrefsEpoch = useCallback((epoch: string | null) => {
+    if (
+      !mountedRef.current ||
+      providerInstanceIdRef.current !== activeWorkspaceProviderInstanceId
+    ) {
+      return;
+    }
+    writeReadonlyPrefsEpoch(epoch);
+  }, []);
+
+  /**
+   * Validates and adopts a server instance/DB epoch. Rejects stale delayed responses from
+   * superseded epochs or requests started before a newer epoch was already adopted.
+   * When switching from one epoch to a newer epoch, preserves rollback UI values for any active
+   * in-flight/queued patch before clearing the previous epoch's preference snapshot.
+   */
+  const acceptServerEpoch = useCallback(
+    (epoch: unknown, reqSeq: number, reqWatermarkSeq = 0): boolean => {
+      if (typeof epoch !== 'string' || epoch.length === 0) {
+        return serverEpochRef.current === null || reqSeq >= epochAdoptedAtReqSeqRef.current;
+      }
+      if (epoch === serverEpochRef.current) return true;
+      if (supersededEpochsRef.current.has(epoch)) return false;
+      if (serverEpochRef.current !== null && reqSeq < epochAdoptedAtReqSeqRef.current) {
+        return false;
+      }
+      if (serverEpochRef.current !== null) {
+        supersededEpochsRef.current.add(serverEpochRef.current);
+        // If a pending write started while the previous epoch's `serverPrefsRef` was set (so no
+        // preMutationUiRef was captured yet), seed rollback UI values from the outgoing server row
+        // before clearing it so a failure against an empty newer epoch still restores UI cleanly.
+        const outgoing = serverPrefsRef.current;
+        const pending =
+          inFlightPatchRef.current && queuedPatchRef.current
+            ? mergeUiPreferencePatches(inFlightPatchRef.current, queuedPatchRef.current)
+            : (inFlightPatchRef.current ?? queuedPatchRef.current);
+        if (outgoing && pending) {
+          const snap: PreMutationUiSnapshot = preMutationUiRef.current
+            ? { ...preMutationUiRef.current }
+            : {};
+          if (pending.theme !== undefined && snap.theme === undefined) {
+            snap.theme = outgoing.theme;
+          }
+          if (pending.hideSamples !== undefined && snap.hideSamples === undefined) {
+            const wasAuto = outgoing.hideSamples === null && preBatchSamplesAutoRef.current === true;
+            snap.hideSamples = {
+              samplesChoice:
+                outgoing.hideSamples === null ? (wasAuto ? '1' : null) : outgoing.hideSamples ? '1' : '0',
+              samplesAutoHidden: wasAuto,
+            };
+          }
+          if (snap.theme !== undefined || snap.hideSamples !== undefined) {
+            preMutationUiRef.current = snap;
+          }
+        }
+        serverPrefsRef.current = null;
+        serverPersistedRef.current = null;
+        lastWritableObservedReqSeqRef.current = 0;
+      }
+      serverEpochRef.current = epoch;
+      epochAdoptedAtReqSeqRef.current = reqSeq;
+      const liveAtAdopt = readSharedServerPrefsWatermark();
+      const supersededLiveSeq =
+        liveAtAdopt && supersededEpochsRef.current.has(liveAtAdopt.epoch) ? liveAtAdopt.seq : 0;
+      epochAdoptedAtWatermarkSeqRef.current = Math.max(reqWatermarkSeq, supersededLiveSeq);
+      serverRevRef.current = -1;
+      return true;
+    },
+    [],
+  );
+
+  /**
+   * Validates whether a 404/501 PUT response still owns the active server epoch and is not older
+   * than a newer explicit writable observation before marking preference persistence read-only.
+   */
+  const canMarkReadonlyOnPut = useCallback((reqSeq: number, reqEpoch: string | null): boolean => {
+    if (reqSeq < lastSuccessPrefsPutReqSeqRef.current) return false;
+    if (reqSeq < lastWritableObservedReqSeqRef.current) return false;
+    if (reqEpoch !== null && serverEpochRef.current !== null && reqEpoch !== serverEpochRef.current) {
+      return false;
+    }
+    if (reqSeq < epochAdoptedAtReqSeqRef.current) {
+      if (
+        reqEpoch !== null ||
+        supersededEpochsRef.current.size > 0 ||
+        serverWritableRef.current === true
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }, []);
+
+  const flushDeferredCrossTabDrops = useCallback(() => {
+    if (deferredCrossTabDropRef.current.size === 0) return;
+    for (const field of [...deferredCrossTabDropRef.current.keys()]) {
+      const live = readMigrationFieldStorageSnapshot(field);
+      if (live.unreadable) continue;
+      deferredCrossTabDropRef.current.delete(field);
+      const wasBlockedServer = blockedServerCacheFieldsRef.current.delete(field);
+      if (wasBlockedServer) {
+        if (field === 'plugin:bookmarks') {
+          clearPluginMemoryFallback(['bookmarks']);
+        } else if (field === 'plugin:calendar') {
+          clearPluginMemoryFallback(['calendar']);
+        } else if (field === 'sidebarPinned') {
+          clearSidebarMemoryFallback();
+        } else if (field === 'screenAlertsEnabled') {
+          clearDirtyAlertMemoryField('screenEnabled');
+        } else if (field === 'alertPosition') {
+          clearDirtyAlertMemoryField('position');
+        }
+      }
+      if (lastAcceptedBaselinesRef.current[field]?.unreadable) {
+        lastAcceptedBaselinesRef.current = {
+          ...lastAcceptedBaselinesRef.current,
+          [field]: {
+            ...lastAcceptedBaselinesRef.current[field]!,
+            wasStoreBlocked: true,
+          },
+        };
+      }
+      if (
+        wasBlockedServer &&
+        legacyPrefsRef.current !== null &&
+        legacyFieldBaselinesRef.current[field]
+      ) {
+        legacyFieldBaselinesRef.current = {
+          ...legacyFieldBaselinesRef.current,
+          [field]: {
+            ...legacyFieldBaselinesRef.current[field]!,
+            wasStoreBlocked: true,
+          },
+        };
+      }
+    }
+  }, []);
+
+  /**
+   * Persists confirmed server preferences (`base`) into `localStorage` and base preference stores,
+   * while displaying `base` overlaid with any active in-flight/queued patches in React state and
+   * in-memory store overrides. Unconfirmed edits NEVER touch `localStorage`.
+   */
+  const applyEffectivePreferences = useCallback(
+    (
+      base: UiPreferences,
+      opts?: {
+        uiOnly?: boolean;
+        serverEpoch?: string | null;
+        serverRev?: number;
+        watermarkWasReadable?: boolean;
+        preserveDeferredDrops?: boolean;
+      },
+    ) => {
+      if (!mountedRef.current) return;
+      if (demoSandboxRef.current) {
+        if (!opts?.uiOnly) {
+          serverPrefsDirtyDuringDemoRef.current = true;
+          if (
+            opts?.serverEpoch === serverEpochRef.current &&
+            (opts.watermarkWasReadable || !readSharedServerPrefsWatermarkStatus().unreadable)
+          ) {
+            confirmedWatermarkEpochRef.current = opts.serverEpoch;
+          }
+        }
+        return;
+      }
+      flushDeferredCrossTabDrops();
+      if (!opts?.uiOnly) {
+        serverPrefsDirtyDuringDemoRef.current = false;
+        const effectiveEpoch = opts?.serverEpoch ?? serverEpochRef.current ?? '';
+        const effectiveRev = opts?.serverRev ?? serverRevRef.current;
+        if (effectiveRev > 1) {
+          omittedMigrationFieldsRef.current = null;
+        }
+        const activeOmittedMig =
+          omittedMigrationFieldsRef.current &&
+          effectiveRev === 1 &&
+          (omittedMigrationFieldsRef.current.epoch === null ||
+            omittedMigrationFieldsRef.current.epoch === effectiveEpoch)
+            ? omittedMigrationFieldsRef.current.fields
+            : null;
+        const snapshotKey = `${effectiveEpoch}:${effectiveRev}:${JSON.stringify(base)}`;
+        const retryState =
+          lastPersistedServerKeyRef.current === snapshotKey &&
+          failedCacheWritesRef.current?.key === snapshotKey
+            ? failedCacheWritesRef.current
+            : null;
+        const isPartialRetry = retryState !== null;
+        const nextFailed = new Set<PrefsCacheTarget>();
+        const nextFailedBaselines: MigrationBaselines = {};
+        const succeededFields = new Set<MigrationFieldKey>();
+        const shouldAttemptField = (field: MigrationFieldKey): boolean => {
+          if (activeOmittedMig?.has(field)) {
+            return false;
+          }
+          if (opts?.preserveDeferredDrops) {
+            const deferred = deferredCrossTabDropRef.current.get(field);
+            if (deferred && !deferred.hasValue) return false;
+          }
+          if (!isPartialRetry) return true;
+          if (!retryState.targets.has(field)) return false;
+          if (hasCacheFieldChangedSinceFailure(field, retryState.baselines[field])) {
+            if (field === 'plugin:bookmarks' || field === 'plugin:calendar') {
+              reconcilePluginMemoryWithLiveStorage();
+            } else if (field === 'screenAlertsEnabled' || field === 'alertPosition') {
+              reconcileAlertPrefsWithLiveStorage();
+            } else if (field === 'sidebarPinned') {
+              reconcileSidebarMemoryWithLiveStorage();
+            }
+            return false;
+          }
+          return true;
+        };
+        const recordFieldFailure = (field: MigrationFieldKey) => {
+          nextFailed.add(field);
+          blockedServerCacheFieldsRef.current.add(field);
+          deferredCrossTabDropRef.current.delete(field);
+          const prevBaseline = isPartialRetry ? retryState.baselines[field] : undefined;
+          nextFailedBaselines[field] =
+            prevBaseline && !prevBaseline.unreadable
+              ? prevBaseline
+              : captureMigrationFieldBaseline(field);
+        };
+
+        // 1. Write ONLY confirmed server state `base` to offline localStorage cache & base stores
+        // (or on identical snapshot retry, attempt ONLY previously failed targets untouched by other tabs).
+        if (shouldAttemptField('theme')) {
+          try {
+            window.localStorage.setItem(THEME_KEY, base.theme);
+            bumpWorkspaceRevKey(THEME_REV_KEY);
+            succeededFields.add('theme');
+          } catch {
+            recordFieldFailure('theme');
+          }
+        }
+        if (shouldAttemptField('hideSamples')) {
+          if (base.hideSamples === null) {
+            let hideSamplesReadFailed = false;
+            const liveAutoHidden = (() => {
+              try {
+                return (
+                  window.localStorage.getItem(HIDE_SAMPLES_KEY) === '1' &&
+                  window.localStorage.getItem(HIDE_SAMPLES_AUTO_KEY) === '1'
+                );
+              } catch {
+                hideSamplesReadFailed = true;
+                return false;
+              }
+            })();
+            if (hideSamplesReadFailed) {
+              recordFieldFailure('hideSamples');
+            } else if (liveAutoHidden) {
+              samplesAutoHiddenRef.current = true;
+              succeededFields.add('hideSamples');
+            } else if (!samplesAutoHiddenRef.current && preBatchSamplesAutoRef.current !== true) {
+              try {
+                window.localStorage.removeItem(HIDE_SAMPLES_KEY);
+                window.localStorage.removeItem(HIDE_SAMPLES_AUTO_KEY);
+                bumpWorkspaceRevKey(HIDE_SAMPLES_REV_KEY);
+                succeededFields.add('hideSamples');
+              } catch {
+                recordFieldFailure('hideSamples');
+              }
+            } else {
+              succeededFields.add('hideSamples');
+            }
+          } else {
+            try {
+              window.localStorage.setItem(HIDE_SAMPLES_KEY, base.hideSamples ? '1' : '0');
+              window.localStorage.removeItem(HIDE_SAMPLES_AUTO_KEY);
+              bumpWorkspaceRevKey(HIDE_SAMPLES_REV_KEY);
+              succeededFields.add('hideSamples');
+            } catch {
+              recordFieldFailure('hideSamples');
+            }
+          }
+        }
+        if (shouldAttemptField('plugin:bookmarks')) {
+          if (!applyServerPluginPrefs({ bookmarks: base.plugins.bookmarks })) {
+            recordFieldFailure('plugin:bookmarks');
+          } else {
+            succeededFields.add('plugin:bookmarks');
+          }
+        }
+        if (shouldAttemptField('plugin:calendar')) {
+          if (!applyServerPluginPrefs({ calendar: base.plugins.calendar })) {
+            recordFieldFailure('plugin:calendar');
+          } else {
+            succeededFields.add('plugin:calendar');
+          }
+        }
+        const attemptScreenAlerts = shouldAttemptField('screenAlertsEnabled');
+        const attemptAlertPos = shouldAttemptField('alertPosition');
+        if (attemptScreenAlerts || attemptAlertPos) {
+          if (
+            !applyServerAlertPrefs({
+              ...(attemptScreenAlerts ? { screenEnabled: base.screenAlertsEnabled } : {}),
+              ...(attemptAlertPos ? { position: base.alertPosition } : {}),
+            })
+          ) {
+            if (attemptScreenAlerts) recordFieldFailure('screenAlertsEnabled');
+            if (attemptAlertPos) recordFieldFailure('alertPosition');
+          } else {
+            if (attemptScreenAlerts) succeededFields.add('screenAlertsEnabled');
+            if (attemptAlertPos) succeededFields.add('alertPosition');
+          }
+        }
+        if (shouldAttemptField('sidebarPinned')) {
+          if (!applyServerSidebarPinned(base.sidebarPinned)) {
+            recordFieldFailure('sidebarPinned');
+          } else {
+            succeededFields.add('sidebarPinned');
+          }
+        }
+        if (
+          opts?.serverEpoch &&
+          typeof opts?.serverRev === 'number' &&
+          (!isPartialRetry || retryState.targets.has('watermark'))
+        ) {
+          const { watermark: liveWm, unreadable: wmUnreadable } =
+            readSharedServerPrefsWatermarkStatus();
+          const canWriteWm =
+            !isPartialRetry ||
+            !liveWm ||
+            supersededEpochsRef.current.has(liveWm.epoch) ||
+            (liveWm.epoch === opts.serverEpoch
+              ? liveWm.rev < opts.serverRev
+              : liveWm.seq <= epochAdoptedAtWatermarkSeqRef.current);
+          if (canWriteWm) {
+            const recordedSeq = recordSharedServerPrefsWatermark(opts.serverEpoch, opts.serverRev);
+            if (recordedSeq === null) {
+              nextFailed.add('watermark');
+              if (
+                opts.serverEpoch === serverEpochRef.current &&
+                (!wmUnreadable || opts.watermarkWasReadable)
+              ) {
+                confirmedWatermarkEpochRef.current = opts.serverEpoch;
+              }
+            } else if (opts.serverEpoch === serverEpochRef.current) {
+              confirmedWatermarkEpochRef.current = opts.serverEpoch;
+              epochAdoptedAtWatermarkSeqRef.current = Math.max(
+                epochAdoptedAtWatermarkSeqRef.current,
+                recordedSeq,
+              );
+            }
+          } else if (
+            liveWm &&
+            liveWm.epoch === opts.serverEpoch &&
+            liveWm.rev >= opts.serverRev &&
+            opts.serverEpoch === serverEpochRef.current
+          ) {
+            confirmedWatermarkEpochRef.current = opts.serverEpoch;
+            epochAdoptedAtWatermarkSeqRef.current = Math.max(
+              epochAdoptedAtWatermarkSeqRef.current,
+              liveWm.seq,
+            );
+          }
+        }
+        for (const field of succeededFields) {
+          blockedServerCacheFieldsRef.current.delete(field);
+          deferredCrossTabDropRef.current.delete(field);
+        }
+        lastPersistedServerKeyRef.current = snapshotKey;
+        failedCacheWritesRef.current =
+          nextFailed.size > 0
+            ? { key: snapshotKey, targets: nextFailed, baselines: nextFailedBaselines }
+            : null;
+        if (!isPartialRetry) {
+          lastAcceptedBaselinesRef.current = captureAllMigrationBaselines();
+        } else if (succeededFields.size > 0) {
+          const nextAccepted: MigrationBaselines = { ...lastAcceptedBaselinesRef.current };
+          for (const field of succeededFields) {
+            nextAccepted[field] = captureMigrationFieldBaseline(field);
+          }
+          lastAcceptedBaselinesRef.current = nextAccepted;
+        }
+      }
+
+      // 2. Compute live UI overlay (confirmed base + active same-epoch inFlight + queued).
+      let effective = base;
+      const activeInFlight = activeInFlightPatch();
+      if (activeInFlight) {
+        effective = mergeUiPreferences(effective, activeInFlight);
+      }
+      if (queuedPatchRef.current) {
+        effective = mergeUiPreferences(effective, queuedPatchRef.current);
+      }
+      setThemeState(effective.theme);
+      if (effective.hideSamples === null) {
+        if (!samplesAutoHiddenRef.current) {
+          setSamplesChoice(null);
+        }
+      } else {
+        samplesAutoHiddenRef.current = false;
+        setSamplesChoice(effective.hideSamples ? '1' : '0');
+      }
+      syncStoreOverrides();
+    },
+    [activeInFlightPatch, flushDeferredCrossTabDrops, syncStoreOverrides],
+  );
+
+  /**
+   * Persists a preference patch into browser `localStorage` and base stores. Used ONLY in offline
+   * mode or when server persistence is confirmed read-only (`501`/`404`/`writable:false`), never
+   * for unconfirmed optimistic writes on a writable server.
+   */
+  const persistPatchLocally = useCallback(
+    (patch: UpdateUiPreferencesInput, opts?: { skipReactState?: boolean }): boolean => {
+      const clearServerCacheTracking = (field: MigrationFieldKey) => {
+        blockedServerCacheFieldsRef.current.delete(field);
+        deferredCrossTabDropRef.current.delete(field);
+        if (lastAcceptedBaselinesRef.current[field]) {
+          const nextAccepted = { ...lastAcceptedBaselinesRef.current };
+          delete nextAccepted[field];
+          lastAcceptedBaselinesRef.current = nextAccepted;
+        }
+      };
+      let localPersisted = true;
+      if (patch.theme !== undefined) {
+        clearServerCacheTracking('theme');
+        if (!opts?.skipReactState) setThemeState(patch.theme);
+        if (demoSandboxRef.current && preDemoSnapshotRef.current) {
+          preDemoSnapshotRef.current.theme = patch.theme;
+        }
+        try {
+          window.localStorage.setItem(THEME_KEY, patch.theme);
+          bumpWorkspaceRevKey(THEME_REV_KEY);
+        } catch {
+          localPersisted = false;
+        }
+      }
+      if (patch.hideSamples !== undefined) {
+        clearServerCacheTracking('hideSamples');
+        const nextChoice = patch.hideSamples === null ? null : patch.hideSamples ? '1' : '0';
+        if (!opts?.skipReactState) {
+          samplesAutoHiddenRef.current = false;
+          setSamplesChoice(nextChoice);
+        }
+        if (demoSandboxRef.current && preDemoSnapshotRef.current) {
+          preDemoSnapshotRef.current.samplesChoice = nextChoice;
+          preDemoSnapshotRef.current.samplesAutoHidden = false;
+        }
+        try {
+          if (nextChoice === null) {
+            window.localStorage.removeItem(HIDE_SAMPLES_KEY);
+            window.localStorage.removeItem(HIDE_SAMPLES_AUTO_KEY);
+          } else {
+            window.localStorage.setItem(HIDE_SAMPLES_KEY, nextChoice);
+            window.localStorage.removeItem(HIDE_SAMPLES_AUTO_KEY);
+          }
+          bumpWorkspaceRevKey(HIDE_SAMPLES_REV_KEY);
+        } catch {
+          localPersisted = false;
+        }
+      }
+      if (patch.plugins) {
+        if (patch.plugins.bookmarks !== undefined) {
+          clearServerCacheTracking('plugin:bookmarks');
+        }
+        if (patch.plugins.calendar !== undefined) {
+          clearServerCacheTracking('plugin:calendar');
+        }
+        const ok = applyServerPluginPrefs(patch.plugins);
+        if (!ok) localPersisted = false;
+      }
+      if (patch.screenAlertsEnabled !== undefined || patch.alertPosition !== undefined) {
+        if (patch.screenAlertsEnabled !== undefined) {
+          clearServerCacheTracking('screenAlertsEnabled');
+        }
+        if (patch.alertPosition !== undefined) {
+          clearServerCacheTracking('alertPosition');
+        }
+        const ok = applyServerAlertPrefs({
+          ...(patch.screenAlertsEnabled !== undefined
+            ? { screenEnabled: patch.screenAlertsEnabled }
+            : {}),
+          ...(patch.alertPosition !== undefined ? { position: patch.alertPosition } : {}),
+        });
+        if (!ok) localPersisted = false;
+      }
+      if (patch.sidebarPinned !== undefined) {
+        clearServerCacheTracking('sidebarPinned');
+        const ok = applyServerSidebarPinned(patch.sidebarPinned);
+        if (!ok) localPersisted = false;
+      }
+      return localPersisted;
+    },
+    [],
+  );
+
+  const scheduleBoundedStaleCatchup = useCallback((liveKey: string): boolean => {
+    if (!liveKey || !mountedRef.current) return false;
+    if (staleCatchupRef.current.key !== liveKey) {
+      staleCatchupRef.current = { key: liveKey, count: 0, inFlight: 0 };
+    }
+    if (staleCatchupRef.current.count >= 2) {
+      return staleCatchupRef.current.inFlight > 0;
+    }
+    staleCatchupRef.current.count += 1;
+    staleCatchupRef.current.inFlight += 1;
+    const controller = new AbortController();
+    catchupAbortControllersRef.current.add(controller);
+    let timer: number | null = null;
+    if (typeof window !== 'undefined') {
+      const t = window.setTimeout(() => {
+        catchupTimersRef.current.delete(t);
+        controller.abort();
+      }, 15_000);
+      timer = t;
+      catchupTimersRef.current.add(t);
+    }
+    void refreshUiPreferencesRef.current(controller.signal, false, liveKey).finally(() => {
+      catchupAbortControllersRef.current.delete(controller);
+      if (timer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(timer);
+        catchupTimersRef.current.delete(timer);
+      }
+    });
+    return true;
+  }, []);
+
+  /**
+   * Checks whether shared `localStorage` already reflects a newer confirmed server revision or
+   * epoch than this tab currently holds, triggering a bounded catch-up refresh when needed.
+   */
+  const catchUpIfSharedWatermarkAhead = useCallback(() => {
+    if (connectionModeRef.current !== 'server') return;
+    const live = readSharedServerPrefsWatermark();
+    if (!live || !mountedRef.current) return;
+    if (supersededEpochsRef.current.has(live.epoch)) return;
+    const liveKey = `${live.epoch}:${live.rev}:${live.seq}`;
+    const curEpoch = serverEpochRef.current;
+    if (curEpoch === null) {
+      // Unbound tab (e.g., initial 404/501 read-only or pre-hydration): another tab confirming a
+      // live writable epoch in shared storage warrants a bounded catch-up refresh.
+      scheduleBoundedStaleCatchup(liveKey);
+      return;
+    }
+    if (live.epoch === curEpoch) {
+      if (live.rev > serverRevRef.current) {
+        scheduleBoundedStaleCatchup(liveKey);
+      }
+      return;
+    }
+    if (live.seq > epochAdoptedAtWatermarkSeqRef.current) {
+      scheduleBoundedStaleCatchup(liveKey);
+    }
+  }, [scheduleBoundedStaleCatchup]);
+
+  /**
+   * Reconciles pending migration fields (and blocked base store fallbacks) against live storage
+   * values and write revisions so another tab's newer direct or ABA update is never resurrected
+   * over during recovery migration to an empty writable server.
+   */
+  const reconcileLegacyPrefsWithLiveStorage = useCallback(() => {
+    flushDeferredCrossTabDrops();
+    reconcilePluginMemoryWithLiveStorage();
+    reconcileSidebarMemoryWithLiveStorage();
+    reconcileAlertPrefsWithLiveStorage();
+    if (legacyPrefsRef.current === null) {
+      if (prefsPersistenceUnsupportedRef.current || serverPersistedRef.current !== true) {
+        if (lastAcceptedServerPrefsRef.current !== null) {
+          const accepted = lastAcceptedServerPrefsRef.current;
+          const seeded: UpdateUiPreferencesInput = {
+            theme: accepted.theme,
+            ...(accepted.hideSamples !== null ? { hideSamples: accepted.hideSamples } : {}),
+            screenAlertsEnabled: accepted.screenAlertsEnabled,
+            alertPosition: accepted.alertPosition,
+            sidebarPinned: accepted.sidebarPinned,
+            plugins: { ...accepted.plugins },
+          };
+          const valueOnlyDeferred = new Map<MigrationFieldKey, DeferredCrossTabDrop>();
+          for (const [k, v] of deferredCrossTabDropRef.current.entries()) {
+            if (v.hasValue) valueOnlyDeferred.set(k, v);
+          }
+          const reconciled = reconcileMigrationPayloadWithStorage(
+            seeded,
+            lastAcceptedBaselinesRef.current,
+            valueOnlyDeferred.size > 0 ? valueOnlyDeferred : undefined,
+          );
+          if (reconciled.changed) {
+            legacyPrefsRef.current = reconciled.next;
+            legacyFieldBaselinesRef.current = reconciled.nextBaselines;
+            migratedPrefsRef.current = false;
+          }
+        } else if (prefsPersistenceUnsupportedRef.current) {
+          const explicit = captureExplicitLegacyLocalPrefs();
+          if (Object.keys(explicit).length > 0) {
+            legacyPrefsRef.current = explicit;
+            legacyFieldBaselinesRef.current = captureAllMigrationBaselines();
+            migratedPrefsRef.current = false;
+          }
+        }
+      }
+      return;
+    }
+    const { next, nextBaselines, changed } = reconcileMigrationPayloadWithStorage(
+      legacyPrefsRef.current,
+      legacyFieldBaselinesRef.current,
+      deferredCrossTabDropRef.current,
+    );
+    legacyPrefsRef.current = next;
+    legacyFieldBaselinesRef.current = nextBaselines;
+    if (
+      changed &&
+      (prefsPersistenceUnsupportedRef.current || serverPersistedRef.current !== true) &&
+      Object.keys(next).length > 0
+    ) {
+      migratedPrefsRef.current = false;
+    }
+  }, [flushDeferredCrossTabDrops]);
+
+  /**
+   * Keeps the pending migration payload synchronized with accepted read-only local edits without
+   * ever resurrecting stale mount-time preferences or superseded cross-tab edits.
+   */
+  const recordReadonlyLocalEdit = useCallback(
+    (patch: UpdateUiPreferencesInput) => {
+      let base: UpdateUiPreferencesInput;
+      if (legacyPrefsRef.current !== null) {
+        reconcileLegacyPrefsWithLiveStorage();
+        base = legacyPrefsRef.current ?? {};
+      } else if (lastAcceptedServerPrefsRef.current !== null) {
+        const accepted = lastAcceptedServerPrefsRef.current;
+        const seeded: UpdateUiPreferencesInput = {
+          theme: accepted.theme,
+          ...(accepted.hideSamples !== null ? { hideSamples: accepted.hideSamples } : {}),
+          screenAlertsEnabled: accepted.screenAlertsEnabled,
+          alertPosition: accepted.alertPosition,
+          sidebarPinned: accepted.sidebarPinned,
+          plugins: { ...accepted.plugins },
+        };
+        const reconciled = reconcileMigrationPayloadWithStorage(
+          seeded,
+          lastAcceptedBaselinesRef.current,
+          deferredCrossTabDropRef.current,
+        );
+        base = reconciled.next ?? {};
+        legacyFieldBaselinesRef.current = reconciled.nextBaselines;
+      } else {
+        base = captureExplicitLegacyLocalPrefs();
+        legacyFieldBaselinesRef.current = captureAllMigrationBaselines();
+      }
+      legacyPrefsRef.current = mergeUiPreferencePatches(base, patch);
+      legacyFieldBaselinesRef.current = {
+        ...legacyFieldBaselinesRef.current,
+        ...captureMigrationBaselinesForPatch(patch),
+      };
+      migratedPrefsRef.current = false;
+    },
+    [reconcileLegacyPrefsWithLiveStorage],
+  );
+
+  /**
+   * Releases the current preference flush loop and aborts any hanging fetch so subsequent saves
+   * after a read-only transition or epoch switch never block behind an obsolete request.
+   */
+  const releaseActiveFlushLoop = useCallback(() => {
+    activeFlushTokenRef.current += 1;
+    flushingPrefsRef.current = false;
+    const ctrl = flushAbortControllerRef.current;
+    flushAbortControllerRef.current = null;
+    ctrl?.abort();
+  }, []);
+
+  /**
+   * Checks whether a 401 response still belongs to the active epoch/session before triggering a
+   * login redirect, preventing delayed 401s from a superseded epoch from redirecting a recovered session.
+   */
+  const shouldRedirectOn401 = useCallback((reqSeq: number, reqEpoch: string | null): boolean => {
+    if (!mountedRef.current) return false;
+    if (reqEpoch !== null && serverEpochRef.current !== null && reqEpoch !== serverEpochRef.current) {
+      return false;
+    }
+    if (
+      reqSeq <
+      Math.max(
+        epochAdoptedAtReqSeqRef.current,
+        lastSuccessPrefsGetReqSeqRef.current,
+        lastSuccessPrefsPutReqSeqRef.current,
+      )
+    ) {
+      return false;
+    }
+    return true;
+  }, []);
+
+  /**
+   * Transitions to browser-local read-only mode atomically: immediately persists & drains any
+   * currently pending in-flight/queued patches in chronological order BEFORE any subsequent direct
+   * read-only edits can occur, and releases any hanging flush loop so future recovery saves never stall.
+   */
+  const enterReadonlyMode = useCallback(
+    (inFlightToPersist?: UpdateUiPreferencesInput | null) => {
+      const wasUnsupported = prefsPersistenceUnsupportedRef.current;
+      const inFlightMatchesGen =
+        inFlightPatchRef.current !== null &&
+        inFlightReadonlyGenRef.current === readonlyGenRef.current;
+      prefsPersistenceUnsupportedRef.current = true;
+      readonlyGenRef.current += 1;
+      lastPersistedServerKeyRef.current = '';
+      failedCacheWritesRef.current = null;
+      omittedMigrationFieldsRef.current = null;
+      serverWritableRef.current = false;
+      preMutationUiRef.current = null;
+      preBatchSamplesAutoRef.current = null;
+      // Clear absorbed in-flight overlay and release any hanging flush loop immediately so a
+      // same-epoch read-only -> writable round-trip (or a second read-only transition) can never
+      // resurrect, re-absorb, or block behind the obsolete batch.
+      inFlightPatchRef.current = null;
+      inFlightEpochRef.current = null;
+      inFlightReadonlyGenRef.current = -1;
+      releaseActiveFlushLoop();
+
+      const queued = queuedPatchRef.current;
+      const queuedWaiters = prefsWaitersRef.current;
+      queuedPatchRef.current = null;
+      prefsWaitersRef.current = [];
+
+      let pending: UpdateUiPreferencesInput | null = null;
+      if (!wasUnsupported && inFlightToPersist && inFlightMatchesGen) {
+        pending = inFlightToPersist;
+      }
+      if (queued) {
+        pending = pending ? mergeUiPreferencePatches(pending, queued) : queued;
+      }
+      if (pending) {
+        persistPatchLocally(pending, { skipReactState: demoSandboxRef.current });
+        // Pending in-flight/queued patches are ALWAYS real pre-demo edits (demo mode never enqueues),
+        // so always record them for writable recovery migration even if demo mode opened mid-flight.
+        recordReadonlyLocalEdit(pending);
+      }
+      syncStoreOverrides();
+      for (const resolve of queuedWaiters) resolve(true);
+    },
+    [persistPatchLocally, recordReadonlyLocalEdit, releaseActiveFlushLoop, syncStoreOverrides],
+  );
+
+  const hasPendingLegacyMigration = useCallback((): boolean => {
+    if (serverPersistedRef.current === true || prefsPersistenceUnsupportedRef.current) {
+      return false;
+    }
+    reconcileLegacyPrefsWithLiveStorage();
+    return (
+      !migratedPrefsRef.current &&
+      legacyPrefsRef.current !== null &&
+      Object.keys(legacyPrefsRef.current).length > 0
+    );
+  }, [reconcileLegacyPrefsWithLiveStorage]);
+
+  const runMigrationIfNeeded = useCallback(
+    async (
+      signal?: AbortSignal,
+    ): Promise<
+      'migrated' | 'exists' | 'unsupported' | 'unauthorized' | 'stale_unauthorized' | 'failed'
+    > => {
+      if (!hasPendingLegacyMigration()) {
+        return serverPersistedRef.current === true ? 'exists' : 'migrated';
+      }
+      const curEpoch = serverEpochRef.current;
+      const curReadonlyGen = readonlyGenRef.current;
+      if (
+        migrationInFlightRef.current &&
+        migrationInFlightRef.current.epoch === curEpoch &&
+        migrationInFlightRef.current.readonlyGen === curReadonlyGen
+      ) {
+        return migrationInFlightRef.current.promise;
+      }
+      const migration = legacyPrefsRef.current!;
+      const omittedForMig = new Set<MigrationFieldKey>();
+      for (const [field, entry] of deferredCrossTabDropRef.current.entries()) {
+        if (!entry.hasValue) omittedForMig.add(field);
+      }
+      omittedMigrationFieldsRef.current =
+        omittedForMig.size > 0 ? { epoch: curEpoch, fields: omittedForMig } : null;
+      const reqSeq = ++prefsReqSeqRef.current;
+      const reqEpoch = curEpoch;
+      const { watermark: reqWatermark, unreadable: reqWatermarkUnreadable } =
+        readSharedServerPrefsWatermarkStatus();
+      let task!: Promise<
+        'migrated' | 'exists' | 'unsupported' | 'unauthorized' | 'stale_unauthorized' | 'failed'
+      >;
+      task = (async (): Promise<
+        'migrated' | 'exists' | 'unsupported' | 'unauthorized' | 'stale_unauthorized' | 'failed'
+      > => {
+        try {
+          const migRes = await fetch('/api/settings/preferences?ifAbsent=1', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', 'X-Pharos-UI': '1' },
+            body: JSON.stringify(migration),
+            signal,
+          });
+          if (migRes.status === 401) {
+            if (shouldRedirectOn401(reqSeq, reqEpoch)) {
+              await redirectIfLoginRequired(migRes, () => shouldRedirectOn401(reqSeq, reqEpoch));
+              return shouldRedirectOn401(reqSeq, reqEpoch) ? 'unauthorized' : 'stale_unauthorized';
+            }
+            return 'stale_unauthorized';
+          }
+          if (!mountedRef.current) return 'failed';
+          if (migRes.status === 501 || migRes.status === 404) {
+            const migRoCheck = isReadonlyResponseSupersededBySharedEpoch({
+              reqWatermark,
+              reqEpoch,
+              currentEpoch: serverEpochRef.current,
+              adoptedWatermarkSeq: epochAdoptedAtWatermarkSeqRef.current,
+              currentServerRev: serverRevRef.current,
+              supersededEpochs: supersededEpochsRef.current,
+              respEpoch: null,
+            });
+            if (
+              migRoCheck.movedDuringReq ||
+              (migRoCheck.superseded && scheduleBoundedStaleCatchup(migRoCheck.liveKey))
+            ) {
+              if (migRoCheck.movedDuringReq) {
+                scheduleBoundedStaleCatchup(migRoCheck.liveKey);
+              }
+              return 'failed';
+            }
+            if (canMarkReadonlyOnPut(reqSeq, reqEpoch)) {
+              readonlyDetectedAtReqSeqRef.current = Math.max(
+                readonlyDetectedAtReqSeqRef.current,
+                reqSeq,
+              );
+              writeOwnedReadonlyPrefsEpoch(reqEpoch ?? serverEpochRef.current ?? '__default__');
+              enterReadonlyMode(inFlightPatchRef.current);
+              return 'unsupported';
+            }
+            return 'failed';
+          }
+          if (!migRes.ok) {
+            return 'failed';
+          }
+          const migJson = (await migRes.json()) as {
+            preferences?: unknown;
+            revision?: unknown;
+            epoch?: unknown;
+            changed?: unknown;
+          };
+          // Never allow a delayed migration response to override read-only mode or clear its marker.
+          if (
+            !mountedRef.current ||
+            prefsPersistenceUnsupportedRef.current ||
+            curReadonlyGen !== readonlyGenRef.current
+          ) {
+            return 'exists';
+          }
+          const migParsed = UiPreferencesSchema.safeParse(migJson?.preferences);
+          if (!migParsed.success) return 'failed';
+          if (!acceptServerEpoch(migJson?.epoch, reqSeq, reqWatermark?.seq ?? 0)) {
+            catchUpIfSharedWatermarkAhead();
+            return 'exists';
+          }
+          lastSuccessPrefsPutReqSeqRef.current = Math.max(
+            lastSuccessPrefsPutReqSeqRef.current,
+            reqSeq,
+          );
+          lastWritableObservedReqSeqRef.current = Math.max(
+            lastWritableObservedReqSeqRef.current,
+            reqSeq,
+          );
+          serverWritableRef.current = true;
+          writeOwnedReadonlyPrefsEpoch(null);
+          const migRev =
+            typeof migJson?.revision === 'number' && Number.isFinite(migJson.revision)
+              ? migJson.revision
+              : serverRevRef.current + 1;
+          const migWatermarkCheck = isResponseSupersededBySharedWatermark({
+            reqWatermark,
+            reqEpoch,
+            adoptedWatermarkSeq: epochAdoptedAtWatermarkSeqRef.current,
+            confirmedWatermarkEpoch: confirmedWatermarkEpochRef.current,
+            supersededEpochs: supersededEpochsRef.current,
+            respEpoch: serverEpochRef.current,
+            respRev: Math.max(migRev, serverRevRef.current),
+          });
+          if (migWatermarkCheck.confirmedLiveSeq !== undefined) {
+            epochAdoptedAtWatermarkSeqRef.current = Math.max(
+              epochAdoptedAtWatermarkSeqRef.current,
+              migWatermarkCheck.confirmedLiveSeq,
+            );
+          }
+          const migSnapshotKey = `${serverEpochRef.current ?? ''}:${migRev}:${JSON.stringify(migParsed.data)}`;
+          const isRedundantMigSnapshot =
+            lastPersistedServerKeyRef.current === migSnapshotKey &&
+            !(
+              failedCacheWritesRef.current?.key === migSnapshotKey &&
+              failedCacheWritesRef.current.targets.size > 0
+            );
+          serverPersistedRef.current = true;
+          migratedPrefsRef.current = true;
+          legacyPrefsRef.current = null;
+          legacyFieldBaselinesRef.current = {};
+          if (migJson?.changed === false) {
+            omittedMigrationFieldsRef.current = null;
+          } else if (omittedMigrationFieldsRef.current && serverEpochRef.current) {
+            omittedMigrationFieldsRef.current = {
+              epoch: serverEpochRef.current,
+              fields: omittedMigrationFieldsRef.current.fields,
+            };
+          }
+          if (migRev >= serverRevRef.current) {
+            serverRevRef.current = migRev;
+            serverPrefsRef.current = migParsed.data;
+            lastAcceptedServerPrefsRef.current = migParsed.data;
+            preMutationUiRef.current = null;
+            applyEffectivePreferences(migParsed.data, {
+              uiOnly: isRedundantMigSnapshot || migWatermarkCheck.superseded,
+              serverEpoch: serverEpochRef.current,
+              serverRev: migRev,
+              watermarkWasReadable: !reqWatermarkUnreadable,
+              preserveDeferredDrops: migJson?.changed !== false,
+            });
+          }
+          if (migWatermarkCheck.superseded) {
+            scheduleBoundedStaleCatchup(migWatermarkCheck.liveKey);
+          } else if (migRev >= serverRevRef.current) {
+            staleCatchupRef.current = { key: '', count: 0, inFlight: 0 };
+          }
+          return migJson?.changed === false ? 'exists' : 'migrated';
+        } catch {
+          return 'failed';
+        } finally {
+          if (migrationInFlightRef.current?.promise === task) {
+            migrationInFlightRef.current = null;
+          }
+        }
+      })();
+      migrationInFlightRef.current = { epoch: curEpoch, readonlyGen: curReadonlyGen, promise: task };
+      return task;
+    },
+    [
+      acceptServerEpoch,
+      applyEffectivePreferences,
+      canMarkReadonlyOnPut,
+      catchUpIfSharedWatermarkAhead,
+      enterReadonlyMode,
+      hasPendingLegacyMigration,
+      scheduleBoundedStaleCatchup,
+      shouldRedirectOn401,
+      writeOwnedReadonlyPrefsEpoch,
+    ],
+  );
+
+  const flushPendingPreferences = useCallback(async () => {
+    if (flushingPrefsRef.current) return;
+    const myFlushToken = ++activeFlushTokenRef.current;
+    flushingPrefsRef.current = true;
+    try {
+      while (queuedPatchRef.current !== null && activeFlushTokenRef.current === myFlushToken) {
+        const batch = queuedPatchRef.current;
+        queuedPatchRef.current = null;
+        const batchWaiters = prefsWaitersRef.current;
+        prefsWaitersRef.current = [];
+
+        // Check true connectionModeRef (not demoSandbox) so a real change queued immediately before
+        // entering demo mode still finishes saving to SQLite instead of being silently dropped.
+        if (connectionModeRef.current !== 'server' || prefsPersistenceUnsupportedRef.current) {
+          syncStoreOverrides();
+          for (const resolve of batchWaiters) resolve(true);
+          continue;
+        }
+
+        const batchStartEpoch = serverEpochRef.current;
+        const batchReadonlyGen = readonlyGenRef.current;
+        inFlightPatchRef.current = batch;
+        inFlightEpochRef.current = batchStartEpoch;
+        inFlightReadonlyGenRef.current = batchReadonlyGen;
+        syncStoreOverrides();
+        let ok = false;
+        let unsupported = false;
+        let authRedirected = false;
+        let authWasCurrent = false;
+        let acceptedByCurrentEpoch = false;
+        let putUpdatedServerState = false;
+        let putSupersededCatchupKey = '';
+        let putWatermarkWasReadable = false;
+        const controller = new AbortController();
+        flushAbortControllerRef.current = controller;
+        try {
+          if (hasPendingLegacyMigration()) {
+            let migStatus = await runMigrationIfNeeded(controller.signal);
+            let migRetries = 0;
+            while (migStatus === 'stale_unauthorized' && migRetries < 2) {
+              // Joined an older migration (or a newer authenticated 200 GET superseded it);
+              // re-evaluate migration eligibility so the unsent user batch is never discarded by a stale 401.
+              if (
+                mountedRef.current &&
+                activeFlushTokenRef.current === myFlushToken &&
+                hasPendingLegacyMigration()
+              ) {
+                migRetries += 1;
+                migStatus = await runMigrationIfNeeded(controller.signal);
+              } else {
+                migStatus = 'exists';
+                break;
+              }
+            }
+            if (migStatus === 'stale_unauthorized' && !hasPendingLegacyMigration()) {
+              migStatus = 'exists';
+            }
+            if (migStatus === 'unauthorized') {
+              authRedirected = true;
+              authWasCurrent = true;
+              ok = false;
+            } else if (migStatus === 'stale_unauthorized') {
+              authRedirected = true;
+              authWasCurrent = false;
+              ok = false;
+            } else if (migStatus === 'unsupported') {
+              unsupported = true;
+              ok = true;
+            } else if (migStatus === 'failed') {
+              ok = false;
+            }
+          }
+
+          // If read-only mode activated while awaiting migration (even if we later recovered to
+          // writable!), `enterReadonlyMode` already persisted this batch locally — never dispatch
+          // it as an obsolete PUT over newer post-read-only edits.
+          if (batchReadonlyGen !== readonlyGenRef.current) {
+            unsupported = true;
+            ok = true;
+          }
+
+          const epochChangedBeforePut =
+            batchStartEpoch !== null &&
+            serverEpochRef.current !== null &&
+            batchStartEpoch !== serverEpochRef.current;
+
+          if (
+            mountedRef.current &&
+            activeFlushTokenRef.current === myFlushToken &&
+            !prefsPersistenceUnsupportedRef.current &&
+            !unsupported &&
+            !authRedirected &&
+            !epochChangedBeforePut &&
+            (!hasPendingLegacyMigration() || ok)
+          ) {
+            const reqSeq = ++prefsReqSeqRef.current;
+            const reqEpoch = serverEpochRef.current;
+            const { watermark: reqWatermark, unreadable: reqWatermarkUnreadable } =
+              readSharedServerPrefsWatermarkStatus();
+            putWatermarkWasReadable = !reqWatermarkUnreadable;
+            inFlightEpochRef.current = reqEpoch;
+            const res = await fetch('/api/settings/preferences', {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json', 'X-Pharos-UI': '1' },
+              body: JSON.stringify(batch),
+              signal: controller.signal,
+            });
+            if (res.status === 401) {
+              authRedirected = true;
+              if (shouldRedirectOn401(reqSeq, reqEpoch)) {
+                await redirectIfLoginRequired(res, () => shouldRedirectOn401(reqSeq, reqEpoch));
+              }
+              // Re-check freshness AFTER awaiting the 401 body so a newer 200 GET arriving during
+              // response parsing neither redirects nor rejects newer queued edits.
+              authWasCurrent = shouldRedirectOn401(reqSeq, reqEpoch);
+            } else if (res.status === 501 || res.status === 404) {
+              const putRoCheck = isReadonlyResponseSupersededBySharedEpoch({
+                reqWatermark,
+                reqEpoch,
+                currentEpoch: serverEpochRef.current,
+                adoptedWatermarkSeq: epochAdoptedAtWatermarkSeqRef.current,
+                currentServerRev: serverRevRef.current,
+                supersededEpochs: supersededEpochsRef.current,
+                respEpoch: null,
+              });
+              const canStillCatchUpPutRo =
+                putRoCheck.superseded &&
+                (staleCatchupRef.current.key !== putRoCheck.liveKey ||
+                  staleCatchupRef.current.count < 2 ||
+                  staleCatchupRef.current.inFlight > 0);
+              if (putRoCheck.movedDuringReq || canStillCatchUpPutRo) {
+                putSupersededCatchupKey = putRoCheck.liveKey;
+              } else if (
+                mountedRef.current &&
+                !prefsPersistenceUnsupportedRef.current &&
+                batchReadonlyGen === readonlyGenRef.current &&
+                canMarkReadonlyOnPut(reqSeq, reqEpoch)
+              ) {
+                readonlyDetectedAtReqSeqRef.current = Math.max(
+                  readonlyDetectedAtReqSeqRef.current,
+                  reqSeq,
+                );
+                writeOwnedReadonlyPrefsEpoch(reqEpoch ?? serverEpochRef.current ?? '__default__');
+                enterReadonlyMode(batch);
+                unsupported = true;
+                ok = true;
+              }
+            } else if (res.ok) {
+              const json = (await res.json()) as {
+                preferences?: unknown;
+                revision?: unknown;
+                epoch?: unknown;
+              };
+              const parsed = UiPreferencesSchema.safeParse(json?.preferences);
+              if (parsed.success) {
+                if (
+                  mountedRef.current &&
+                  !prefsPersistenceUnsupportedRef.current &&
+                  batchReadonlyGen === readonlyGenRef.current
+                ) {
+                  if (!acceptServerEpoch(json?.epoch, reqSeq, reqWatermark?.seq ?? 0)) {
+                    catchUpIfSharedWatermarkAhead();
+                  } else {
+                    acceptedByCurrentEpoch = true;
+                    lastSuccessPrefsPutReqSeqRef.current = Math.max(
+                      lastSuccessPrefsPutReqSeqRef.current,
+                      reqSeq,
+                    );
+                    lastWritableObservedReqSeqRef.current = Math.max(
+                      lastWritableObservedReqSeqRef.current,
+                      reqSeq,
+                    );
+                    serverWritableRef.current = true;
+                    writeOwnedReadonlyPrefsEpoch(null);
+                    const rev =
+                      typeof json?.revision === 'number' && Number.isFinite(json.revision)
+                        ? json.revision
+                        : serverRevRef.current + 1;
+                    const putWatermarkCheck = isResponseSupersededBySharedWatermark({
+                      reqWatermark,
+                      reqEpoch,
+                      adoptedWatermarkSeq: epochAdoptedAtWatermarkSeqRef.current,
+                      confirmedWatermarkEpoch: confirmedWatermarkEpochRef.current,
+                      supersededEpochs: supersededEpochsRef.current,
+                      respEpoch: serverEpochRef.current,
+                      respRev: Math.max(rev, serverRevRef.current),
+                    });
+                    if (putWatermarkCheck.confirmedLiveSeq !== undefined) {
+                      epochAdoptedAtWatermarkSeqRef.current = Math.max(
+                        epochAdoptedAtWatermarkSeqRef.current,
+                        putWatermarkCheck.confirmedLiveSeq,
+                      );
+                    }
+                    const putSnapshotKey = `${serverEpochRef.current ?? ''}:${rev}:${JSON.stringify(parsed.data)}`;
+                    const isRedundantPutSnapshot =
+                      lastPersistedServerKeyRef.current === putSnapshotKey &&
+                      !(
+                        failedCacheWritesRef.current?.key === putSnapshotKey &&
+                        failedCacheWritesRef.current.targets.size > 0
+                      );
+                    serverPersistedRef.current = true;
+                    migratedPrefsRef.current = true;
+                    legacyPrefsRef.current = null;
+                    legacyFieldBaselinesRef.current = {};
+                    if (putWatermarkCheck.superseded) {
+                      putSupersededCatchupKey = putWatermarkCheck.liveKey;
+                    }
+                    if (rev >= serverRevRef.current) {
+                      if (!putWatermarkCheck.superseded && !isRedundantPutSnapshot) {
+                        putUpdatedServerState = true;
+                        staleCatchupRef.current = { key: '', count: 0, inFlight: 0 };
+                      }
+                      serverRevRef.current = rev;
+                      serverPrefsRef.current = parsed.data;
+                      lastAcceptedServerPrefsRef.current = parsed.data;
+                      preMutationUiRef.current = null;
+                      const nextQueued = queuedPatchRef.current as UpdateUiPreferencesInput | null;
+                      if (nextQueued?.hideSamples === undefined) {
+                        preBatchSamplesAutoRef.current = null;
+                      }
+                    }
+                  }
+                }
+                ok = true;
+              }
+            }
+          }
+        } catch {
+          ok = false;
+        } finally {
+          if (flushAbortControllerRef.current === controller) {
+            flushAbortControllerRef.current = null;
+          }
+          if (inFlightPatchRef.current === batch) {
+            inFlightPatchRef.current = null;
+            inFlightEpochRef.current = null;
+            inFlightReadonlyGenRef.current = -1;
+          }
+          syncStoreOverrides();
+        }
+
+        if (!mountedRef.current) {
+          // Optimistic writable-server edits never mutated localStorage, so unmount needs zero storage rollback.
+          if (activeFlushTokenRef.current === myFlushToken) {
+            const remaining = prefsWaitersRef.current;
+            queuedPatchRef.current = null;
+            prefsWaitersRef.current = [];
+            for (const resolve of remaining) resolve(unsupported ? true : false);
+          }
+          for (const resolve of batchWaiters) resolve(ok);
+          break;
+        }
+
+        const restoreUiStateForFailedFields = (target: UpdateUiPreferencesInput) => {
+          const liveAutoHidden = (() => {
+            if (typeof window === 'undefined') return false;
+            try {
+              return (
+                window.localStorage.getItem(HIDE_SAMPLES_KEY) === '1' &&
+                window.localStorage.getItem(HIDE_SAMPLES_AUTO_KEY) === '1'
+              );
+            } catch {
+              return false;
+            }
+          })();
+          // Optimistic writable-server edits never touch shared localStorage, so rollback MUST
+          // restore only the affected UI fields (honoring any newer queued edit) without rewriting
+          // unrelated cross-tab preferences in shared storage.
+          if (serverPrefsRef.current) {
+            const activeNewer = activeInFlightPatch();
+            const pendingOverlay =
+              activeNewer && queuedPatchRef.current
+                ? mergeUiPreferencePatches(activeNewer, queuedPatchRef.current)
+                : (activeNewer ?? queuedPatchRef.current);
+            if (target.theme !== undefined) {
+              const nextTheme = pendingOverlay?.theme ?? serverPrefsRef.current.theme;
+              if (demoSandboxRef.current && preDemoSnapshotRef.current) {
+                preDemoSnapshotRef.current.theme = nextTheme;
+              } else {
+                setThemeState(nextTheme);
+              }
+            }
+            if (target.hideSamples !== undefined) {
+              const nextHide =
+                pendingOverlay?.hideSamples !== undefined
+                  ? pendingOverlay.hideSamples
+                  : serverPrefsRef.current.hideSamples;
+              if (nextHide !== null) {
+                if (demoSandboxRef.current && preDemoSnapshotRef.current) {
+                  preDemoSnapshotRef.current.samplesChoice = nextHide ? '1' : '0';
+                  preDemoSnapshotRef.current.samplesAutoHidden = false;
+                } else {
+                  samplesAutoHiddenRef.current = false;
+                  setSamplesChoice(nextHide ? '1' : '0');
+                }
+              } else if (preBatchSamplesAutoRef.current === true || liveAutoHidden) {
+                if (demoSandboxRef.current && preDemoSnapshotRef.current) {
+                  preDemoSnapshotRef.current.samplesChoice = '1';
+                  preDemoSnapshotRef.current.samplesAutoHidden = true;
+                } else {
+                  samplesAutoHiddenRef.current = true;
+                  setSamplesChoice('1');
+                }
+              } else {
+                if (demoSandboxRef.current && preDemoSnapshotRef.current) {
+                  preDemoSnapshotRef.current.samplesChoice = null;
+                  preDemoSnapshotRef.current.samplesAutoHidden = false;
+                } else {
+                  samplesAutoHiddenRef.current = false;
+                  setSamplesChoice(null);
+                }
+              }
+            }
+            syncStoreOverrides();
+          } else if (preMutationUiRef.current) {
+            const snap = preMutationUiRef.current;
+            const restoredSamplesChoice =
+              snap.hideSamples?.samplesChoice === null && liveAutoHidden
+                ? '1'
+                : snap.hideSamples?.samplesChoice;
+            const restoredSamplesAuto =
+              snap.hideSamples?.samplesChoice === null && liveAutoHidden
+                ? true
+                : snap.hideSamples?.samplesAutoHidden;
+            if (demoSandboxRef.current && preDemoSnapshotRef.current) {
+              if (target.theme !== undefined && snap.theme !== undefined) {
+                preDemoSnapshotRef.current.theme = snap.theme;
+              }
+              if (
+                target.hideSamples !== undefined &&
+                snap.hideSamples !== undefined &&
+                restoredSamplesChoice !== undefined &&
+                restoredSamplesAuto !== undefined
+              ) {
+                preDemoSnapshotRef.current.samplesChoice = restoredSamplesChoice;
+                preDemoSnapshotRef.current.samplesAutoHidden = restoredSamplesAuto;
+              }
+              syncStoreOverrides();
+            } else {
+              if (target.theme !== undefined && snap.theme !== undefined) {
+                setThemeState(snap.theme);
+              }
+              if (
+                target.hideSamples !== undefined &&
+                snap.hideSamples !== undefined &&
+                restoredSamplesChoice !== undefined &&
+                restoredSamplesAuto !== undefined
+              ) {
+                samplesAutoHiddenRef.current = restoredSamplesAuto;
+                setSamplesChoice(restoredSamplesChoice);
+              }
+              syncStoreOverrides();
+            }
+            clearPreMutationUiFields(target);
+          } else {
+            syncStoreOverrides();
+          }
+        };
+
+        // If a newer flush generation superseded this loop (via read-only transition or epoch switch),
+        // never touch the newer loop's queue/waiters or wipe newer rollback snapshots.
+        if (activeFlushTokenRef.current !== myFlushToken) {
+          const absorbedByReadonly = batchReadonlyGen !== readonlyGenRef.current;
+          if (
+            !absorbedByReadonly &&
+            !prefsPersistenceUnsupportedRef.current &&
+            !acceptedByCurrentEpoch
+          ) {
+            const activeNewer = activeInFlightPatch();
+            const newerPending =
+              activeNewer && queuedPatchRef.current
+                ? mergeUiPreferencePatches(activeNewer, queuedPatchRef.current)
+                : (activeNewer ?? queuedPatchRef.current);
+            const staleFields = subtractSupersededFields(batch, newerPending);
+            if (staleFields) {
+              restoreUiStateForFailedFields(staleFields);
+              if (staleFields.hideSamples !== undefined) {
+                preBatchSamplesAutoRef.current = null;
+              }
+            }
+          }
+          for (const resolve of batchWaiters) resolve(ok);
+          break;
+        }
+
+        if (ok) {
+          if (
+            !unsupported &&
+            !prefsPersistenceUnsupportedRef.current &&
+            batchReadonlyGen === readonlyGenRef.current
+          ) {
+            if (acceptedByCurrentEpoch && serverPrefsRef.current) {
+              applyEffectivePreferences(serverPrefsRef.current, {
+                uiOnly: !putUpdatedServerState,
+                serverEpoch: serverEpochRef.current,
+                serverRev: serverRevRef.current,
+                watermarkWasReadable: putWatermarkWasReadable,
+              });
+              if (putSupersededCatchupKey) {
+                scheduleBoundedStaleCatchup(putSupersededCatchupKey);
+              }
+            } else if (!acceptedByCurrentEpoch) {
+              // Stale 200 PUT from superseded epoch A -> restore only non-superseded UI fields
+              // without rewriting shared localStorage with an older server snapshot.
+              const staleFields = subtractSupersededFields(batch, queuedPatchRef.current);
+              if (staleFields) {
+                restoreUiStateForFailedFields(staleFields);
+                if (staleFields.hideSamples !== undefined) {
+                  preBatchSamplesAutoRef.current = null;
+                }
+              }
+            }
+          }
+          for (const resolve of batchWaiters) resolve(true);
+          continue;
+        }
+
+        for (const resolve of batchWaiters) resolve(false);
+        // If read-only mode activated while this PUT was in flight, never roll back accepted edits
+        // and never clear rollback snapshots that may belong to a newer post-recovery edit.
+        if (prefsPersistenceUnsupportedRef.current || batchReadonlyGen !== readonlyGenRef.current) {
+          continue;
+        }
+        if (putSupersededCatchupKey) {
+          scheduleBoundedStaleCatchup(putSupersededCatchupKey);
+        }
+
+        if (authRedirected) {
+          const epochMovedOn =
+            batchStartEpoch !== null &&
+            serverEpochRef.current !== null &&
+            batchStartEpoch !== serverEpochRef.current;
+          if (!authWasCurrent || epochMovedOn) {
+            // Delayed 401 (from a superseded epoch or before a newer 200 GET/PUT on the same
+            // epoch): restore ONLY non-superseded UI fields from this obsolete batch and keep
+            // flushing any newer queued writes.
+            const staleFields = subtractSupersededFields(batch, queuedPatchRef.current);
+            if (staleFields) {
+              restoreUiStateForFailedFields(staleFields);
+              if (staleFields.hideSamples !== undefined) {
+                preBatchSamplesAutoRef.current = null;
+              }
+            }
+            continue;
+          }
+          const remainingPatch = queuedPatchRef.current as UpdateUiPreferencesInput | null;
+          const remaining = prefsWaitersRef.current;
+          prefsWaitersRef.current = [];
+          queuedPatchRef.current = null;
+          const rejected = remainingPatch ? mergeUiPreferencePatches(batch, remainingPatch) : batch;
+          restoreUiStateForFailedFields(rejected);
+          preMutationUiRef.current = null;
+          preBatchSamplesAutoRef.current = null;
+          syncStoreOverrides();
+          for (const resolve of remaining) resolve(false);
+          break;
+        }
+
+        // Surface failure & roll back ONLY non-superseded failed fields so queued changes keep
+        // both their optimistic UI overlays and their own pre-mutation UI snapshots intact.
+        const failedFields = subtractSupersededFields(batch, queuedPatchRef.current);
+        if (failedFields) {
+          pushToastRef.current('Could not save setting — restored workspace state', 'info');
+          restoreUiStateForFailedFields(failedFields);
+          if (failedFields.hideSamples !== undefined) {
+            preBatchSamplesAutoRef.current = null;
+          }
+          if (!queuedPatchRef.current) {
+            preMutationUiRef.current = null;
+            preBatchSamplesAutoRef.current = null;
+          }
+          void refreshUiPreferencesRef.current(undefined, true);
+        }
+      }
+    } finally {
+      if (activeFlushTokenRef.current === myFlushToken) {
+        flushingPrefsRef.current = false;
+      }
+      syncStoreOverrides();
+    }
+  }, [
+    acceptServerEpoch,
+    activeInFlightPatch,
+    applyEffectivePreferences,
+    canMarkReadonlyOnPut,
+    catchUpIfSharedWatermarkAhead,
+    clearPreMutationUiFields,
+    enterReadonlyMode,
+    hasPendingLegacyMigration,
+    runMigrationIfNeeded,
+    scheduleBoundedStaleCatchup,
+    shouldRedirectOn401,
+    syncStoreOverrides,
+    writeOwnedReadonlyPrefsEpoch,
+  ]);
+  flushPendingPreferencesRef.current = flushPendingPreferences;
+
+  const updateUiPreferences = useCallback(
+    (
+      patch: UpdateUiPreferencesInput,
+      opts?: { onLocalApplied?: (localPersisted: boolean) => void },
+    ): Promise<boolean> => {
+      if (!mountedRef.current) return Promise.resolve(false);
+      const checked = UpdateUiPreferencesInputSchema.safeParse(patch);
+      if (!checked.success) return Promise.resolve(false);
+
+      // 1. Demo sandbox: pure in-memory demo overrides, never touches localStorage or server.
+      if (demoSandboxRef.current) {
+        if (checked.data.theme !== undefined) setThemeState(checked.data.theme);
+        if (checked.data.hideSamples !== undefined) {
+          samplesAutoHiddenRef.current = false;
+          setSamplesChoice(
+            checked.data.hideSamples === null ? null : checked.data.hideSamples ? '1' : '0',
+          );
+        }
+        const curDemo = demoOverridesRef.current ?? {
+          plugins: getPluginPrefs(),
+          alerts: (() => {
+            const a = getAlertPrefs();
+            return { screenEnabled: a.screenEnabled, position: a.position };
+          })(),
+          sidebarPinned: getSidebarPinned(),
+        };
+        if (checked.data.plugins) {
+          curDemo.plugins = {
+            bookmarks: checked.data.plugins.bookmarks ?? curDemo.plugins.bookmarks,
+            calendar: checked.data.plugins.calendar ?? curDemo.plugins.calendar,
+          };
+        }
+        if (
+          checked.data.screenAlertsEnabled !== undefined ||
+          checked.data.alertPosition !== undefined
+        ) {
+          curDemo.alerts = {
+            screenEnabled: checked.data.screenAlertsEnabled ?? curDemo.alerts.screenEnabled,
+            position: checked.data.alertPosition ?? curDemo.alerts.position,
+          };
+        }
+        if (checked.data.sidebarPinned !== undefined) {
+          curDemo.sidebarPinned = checked.data.sidebarPinned;
+        }
+        demoOverridesRef.current = curDemo;
+        syncStoreOverrides();
+        opts?.onLocalApplied?.(true);
+        return Promise.resolve(true);
+      }
+
+      // 2. Offline or confirmed read-only mode: persist directly to browser storage & base stores.
+      if (modeRef.current !== 'server' || prefsPersistenceUnsupportedRef.current) {
+        const localPersisted = persistPatchLocally(checked.data);
+        opts?.onLocalApplied?.(localPersisted);
+        if (modeRef.current === 'server' && prefsPersistenceUnsupportedRef.current) {
+          recordReadonlyLocalEdit(checked.data);
+          preMutationUiRef.current = null;
+          preBatchSamplesAutoRef.current = null;
+        }
+        return Promise.resolve(true);
+      }
+
+      // 3. Writable server mode: update ONLY React state + in-memory store overrides optimistically;
+      //    never write unconfirmed edits into localStorage until the server confirms 200 (or 501).
+      if (checked.data.hideSamples !== undefined && preBatchSamplesAutoRef.current === null) {
+        preBatchSamplesAutoRef.current = samplesAutoHiddenRef.current;
+      }
+      if (serverPrefsRef.current === null) {
+        capturePreMutationUiForPatch(checked.data);
+      }
+      if (checked.data.theme !== undefined) setThemeState(checked.data.theme);
+      if (checked.data.hideSamples !== undefined) {
+        samplesAutoHiddenRef.current = false;
+        setSamplesChoice(
+          checked.data.hideSamples === null ? null : checked.data.hideSamples ? '1' : '0',
+        );
+      }
+      queuedPatchRef.current = queuedPatchRef.current
+        ? mergeUiPreferencePatches(queuedPatchRef.current, checked.data)
+        : checked.data;
+      syncStoreOverrides();
+      opts?.onLocalApplied?.(true);
+      return new Promise<boolean>((resolve) => {
+        prefsWaitersRef.current.push(resolve);
+        void flushPendingPreferences();
+      });
+    },
+    [
+      capturePreMutationUiForPatch,
+      flushPendingPreferences,
+      persistPatchLocally,
+      recordReadonlyLocalEdit,
+      syncStoreOverrides,
+    ],
+  );
+
+  const setSamplesHidden = useCallback(
+    (hidden: boolean) => {
+      void updateUiPreferences({ hideSamples: hidden });
+    },
+    [updateUiPreferences],
+  );
   const ownProjectCount = useMemo(
     () => data.projects.filter((p) => !p.isSample).length,
     [data.projects],
@@ -434,45 +2942,338 @@ export function WorkspaceProvider({
     });
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    // Runs strictly AFTER any replaced provider's layout cleanup and strictly BEFORE any mount effect.
+    providerInstanceIdRef.current = ++nextWorkspaceProviderInstanceId;
+    activeWorkspaceProviderInstanceId = providerInstanceIdRef.current;
+    mountedRef.current = true;
+    if (legacyPrefsRef.current === null) {
+      legacyPrefsRef.current = captureExplicitLegacyLocalPrefs();
+      legacyFieldBaselinesRef.current = captureAllMigrationBaselines();
+    }
+    const onPrefStorage = (ev: StorageEvent) => {
+      if (ev.key === SHARED_PREFS_SERVER_REV_KEY) {
+        if (!demoSandboxRef.current) catchUpIfSharedWatermarkAhead();
+        return;
+      }
+      if (
+        ev.key === null ||
+        ev.key === THEME_KEY ||
+        ev.key === THEME_REV_KEY ||
+        ev.key === HIDE_SAMPLES_KEY ||
+        ev.key === HIDE_SAMPLES_REV_KEY ||
+        ev.key === HIDE_SAMPLES_AUTO_KEY ||
+        ev.key === ALERT_PREFS_KEY ||
+        ev.key === 'pharos-v2-alert-prefs-rev' ||
+        ev.key === SIDEBAR_PINNED_KEY ||
+        ev.key === 'pharos-v2-sidebar-pinned-rev' ||
+        ev.key === PLUGIN_PREFS_KEY ||
+        ev.key.startsWith(PLUGIN_KEY_PREFIX) ||
+        ev.key.startsWith('pharos-v2-plugin-rev:')
+      ) {
+        const keysToCheck: MigrationFieldKey[] = [];
+        if (ev.key === null) {
+          keysToCheck.push(
+            'theme',
+            'hideSamples',
+            'screenAlertsEnabled',
+            'alertPosition',
+            'sidebarPinned',
+            'plugin:bookmarks',
+            'plugin:calendar',
+          );
+        } else if (ev.key === THEME_KEY || ev.key === THEME_REV_KEY) {
+          keysToCheck.push('theme');
+        } else if (
+          ev.key === HIDE_SAMPLES_KEY ||
+          ev.key === HIDE_SAMPLES_REV_KEY ||
+          ev.key === HIDE_SAMPLES_AUTO_KEY
+        ) {
+          keysToCheck.push('hideSamples');
+        } else if (ev.key === SIDEBAR_PINNED_KEY || ev.key === 'pharos-v2-sidebar-pinned-rev') {
+          keysToCheck.push('sidebarPinned');
+        } else if (ev.key === PLUGIN_PREFS_KEY) {
+          keysToCheck.push('plugin:bookmarks', 'plugin:calendar');
+        } else if (
+          ev.key === `${PLUGIN_KEY_PREFIX}bookmarks` ||
+          ev.key === 'pharos-v2-plugin-rev:bookmarks'
+        ) {
+          keysToCheck.push('plugin:bookmarks');
+        } else if (
+          ev.key === `${PLUGIN_KEY_PREFIX}calendar` ||
+          ev.key === 'pharos-v2-plugin-rev:calendar'
+        ) {
+          keysToCheck.push('plugin:calendar');
+        } else if (ev.key === ALERT_PREFS_KEY || ev.key === 'pharos-v2-alert-prefs-rev') {
+          keysToCheck.push('screenAlertsEnabled', 'alertPosition');
+        }
+        const pendingFailed = failedCacheWritesRef.current;
+        for (const field of keysToCheck) {
+          const isFailedTarget = Boolean(pendingFailed?.targets.has(field));
+          const isBlockedServerField = blockedServerCacheFieldsRef.current.has(field);
+          const hasUnreadableAccepted = Boolean(lastAcceptedBaselinesRef.current[field]?.unreadable);
+          if (!isFailedTarget && !isBlockedServerField && !hasUnreadableAccepted) continue;
+          const base = isFailedTarget
+            ? pendingFailed!.baselines[field]
+            : lastAcceptedBaselinesRef.current[field];
+          const live = readMigrationFieldStorageSnapshot(field);
+          const isAlertField = field === 'screenAlertsEnabled' || field === 'alertPosition';
+          if (live.unreadable) {
+            // While storage is still unreadable, never clear the in-memory fallback (so UI keeps
+            // showing its current value). If the StorageEvent carries concrete value evidence of a
+            // cross-tab edit, drop it from retry targets now and defer clearing until reads recover.
+            const hasConcreteEdit =
+              ev.key !== null &&
+              (ev.oldValue !== null || ev.newValue !== null) &&
+              (!isAlertField ||
+                didAlertEventValuesChangeField(
+                  ev,
+                  field === 'screenAlertsEnabled' ? 'screenEnabled' : 'position',
+                ));
+            if (hasConcreteEdit) {
+              if (isFailedTarget) {
+                pendingFailed!.targets.delete(field);
+                delete pendingFailed!.baselines[field];
+              }
+              const parsedDeferred = parseDeferredCrossTabValue(ev, field);
+              const existingDeferred = deferredCrossTabDropRef.current.get(field);
+              const isRevOnlyKey =
+                ev.key === THEME_REV_KEY ||
+                ev.key === HIDE_SAMPLES_REV_KEY ||
+                ev.key === 'pharos-v2-sidebar-pinned-rev' ||
+                ev.key === 'pharos-v2-alert-prefs-rev' ||
+                Boolean(ev.key && ev.key.startsWith('pharos-v2-plugin-rev:'));
+              const isAutoKeyRemoval = ev.key === HIDE_SAMPLES_AUTO_KEY && ev.newValue !== '1';
+              if (
+                parsedDeferred.hasValue ||
+                !existingDeferred?.hasValue ||
+                (!isRevOnlyKey && !isAutoKeyRemoval)
+              ) {
+                deferredCrossTabDropRef.current.set(field, parsedDeferred);
+              }
+              if (field === 'screenAlertsEnabled') {
+                deferClearDirtyAlertMemoryField('screenEnabled');
+              } else if (field === 'alertPosition') {
+                deferClearDirtyAlertMemoryField('position');
+              }
+            }
+            continue;
+          }
+          let dropField = isFailedTarget ? hasCacheFieldChangedSinceFailure(field, base) : false;
+          if (!dropField && (!base || base.unreadable)) {
+            if (isAlertField && ev.key !== null) {
+              const alertKey = field === 'screenAlertsEnabled' ? 'screenEnabled' : 'position';
+              dropField =
+                didAlertStorageEventTouchField(ev, alertKey, live) ||
+                Boolean(base?.wasStoreBlocked && !isMigrationFieldStillStoreBlocked(field));
+            } else {
+              dropField = true;
+            }
+          }
+          if (dropField) {
+            deferredCrossTabDropRef.current.delete(field);
+            if (isFailedTarget) {
+              pendingFailed!.targets.delete(field);
+              delete pendingFailed!.baselines[field];
+            }
+            if (isFailedTarget || isBlockedServerField) {
+              blockedServerCacheFieldsRef.current.delete(field);
+              if (field === 'plugin:bookmarks') {
+                clearPluginMemoryFallback(['bookmarks']);
+              } else if (field === 'plugin:calendar') {
+                clearPluginMemoryFallback(['calendar']);
+              } else if (field === 'sidebarPinned') {
+                clearSidebarMemoryFallback();
+              } else if (field === 'screenAlertsEnabled') {
+                clearDirtyAlertMemoryField('screenEnabled');
+              } else if (field === 'alertPosition') {
+                clearDirtyAlertMemoryField('position');
+              }
+            }
+            if (hasUnreadableAccepted) {
+              lastAcceptedBaselinesRef.current = {
+                ...lastAcceptedBaselinesRef.current,
+                [field]: {
+                  ...lastAcceptedBaselinesRef.current[field]!,
+                  wasStoreBlocked: true,
+                },
+              };
+            }
+            if (
+              (isFailedTarget || isBlockedServerField) &&
+              legacyPrefsRef.current !== null &&
+              legacyFieldBaselinesRef.current[field]
+            ) {
+              legacyFieldBaselinesRef.current = {
+                ...legacyFieldBaselinesRef.current,
+                [field]: {
+                  ...legacyFieldBaselinesRef.current[field]!,
+                  wasStoreBlocked: true,
+                },
+              };
+            }
+          }
+        }
+        if (pendingFailed && pendingFailed.targets.size === 0) {
+          failedCacheWritesRef.current = null;
+        }
+        reconcileLegacyPrefsWithLiveStorage();
+        if (
+          !demoSandboxRef.current &&
+          (ev.key === null ||
+            ev.key === HIDE_SAMPLES_KEY ||
+            ev.key === HIDE_SAMPLES_REV_KEY ||
+            ev.key === HIDE_SAMPLES_AUTO_KEY) &&
+          activeInFlightPatch()?.hideSamples === undefined &&
+          queuedPatchRef.current?.hideSamples === undefined
+        ) {
+          try {
+            const raw = window.localStorage.getItem(HIDE_SAMPLES_KEY);
+            const isAuto = window.localStorage.getItem(HIDE_SAMPLES_AUTO_KEY) === '1';
+            const liveHideSamples: boolean | null =
+              raw === '1' && !isAuto ? true : raw === '0' ? false : null;
+            const blockedPendingHide =
+              blockedServerCacheFieldsRef.current.has('hideSamples') ||
+              (legacyPrefsRef.current !== null &&
+                legacyPrefsRef.current.hideSamples !== undefined &&
+                legacyPrefsRef.current.hideSamples !== liveHideSamples);
+            if (!blockedPendingHide) {
+              if (raw === '1' && isAuto) {
+                samplesAutoHiddenRef.current = true;
+                setSamplesChoice('1');
+              } else if (raw === '1' || raw === '0') {
+                samplesAutoHiddenRef.current = false;
+                setSamplesChoice(raw);
+              } else if (raw === null) {
+                samplesAutoHiddenRef.current = false;
+                setSamplesChoice(null);
+              }
+            }
+          } catch {
+            // Ignore storage errors
+          }
+        }
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('storage', onPrefStorage);
+    }
     const timers = toastTimersRef.current;
+    const catchupTimers = catchupTimersRef.current;
+    const catchupControllers = catchupAbortControllersRef.current;
     return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('storage', onPrefStorage);
+      }
+      mountedRef.current = false;
+      demoOverridesRef.current = null;
       for (const timer of timers) {
         if (typeof window !== 'undefined') window.clearTimeout(timer);
       }
       timers.clear();
-    };
-  }, []);
-
-  const setDemoSandbox = useCallback((active: boolean) => {
-    if (active) {
-      if (!demoSandboxRef.current) {
-        preDemoSnapshotRef.current = {
-          data: dataRef.current,
-          samplesChoice: samplesChoiceRef.current,
-          agentConnectedAt: agentConnectedAtRef.current,
-          agentClient: agentClientRef.current,
-          localAgents: localAgentsRef.current,
-        };
+      for (const timer of catchupTimers) {
+        if (typeof window !== 'undefined') window.clearTimeout(timer);
       }
-      demoSandboxRef.current = true;
-      setDemoSandboxState(true);
+      catchupTimers.clear();
+      for (const ctrl of catchupControllers) ctrl.abort();
+      catchupControllers.clear();
+      // Always release module-level store overrides on provider unmount.
+      // Because optimistic writable-server edits never mutate localStorage before confirmation,
+      // unmount cleanup needs zero storage writes and can never clobber cross-tab or replacement state.
+      releaseActiveFlushLoop();
+      setPluginPrefsOverride(null);
+      setAlertPrefsOverride(null);
+      setSidebarPinnedOverride(null);
+      const queuedWaiters = prefsWaitersRef.current;
+      queuedPatchRef.current = null;
+      prefsWaitersRef.current = [];
+      const queuedResult = prefsPersistenceUnsupportedRef.current;
+      for (const resolve of queuedWaiters) resolve(queuedResult);
+    };
+  }, [activeInFlightPatch, catchUpIfSharedWatermarkAhead, reconcileLegacyPrefsWithLiveStorage]);
+
+  const setDemoSandbox = useCallback(
+    (active: boolean) => {
+      if (active) {
+        if (!demoSandboxRef.current) {
+          const curAlerts = getAlertPrefs();
+          preDemoSnapshotRef.current = {
+            data: dataRef.current,
+            samplesChoice: samplesChoiceRef.current,
+            samplesAutoHidden: samplesAutoHiddenRef.current,
+            theme: themeRef.current,
+            agentConnectedAt: agentConnectedAtRef.current,
+            agentClient: agentClientRef.current,
+            localAgents: localAgentsRef.current,
+          };
+          // Seed an isolated override layer for demo mode so live-tab storage events never bleed in
+          // and demo edits never touch localStorage or pre-demo session memory fallbacks.
+          demoOverridesRef.current = {
+            plugins: getPluginPrefs(),
+            alerts: { screenEnabled: curAlerts.screenEnabled, position: curAlerts.position },
+            sidebarPinned: getSidebarPinned(),
+          };
+          serverPrefsDirtyDuringDemoRef.current = false;
+          demoEntryWatermarkRef.current = readSharedServerPrefsWatermark();
+        }
+        demoSandboxRef.current = true;
+        modeRef.current = 'offline';
+        syncStoreOverrides();
+        setDemoSandboxState(true);
+        setLiveAlerts([]);
+        return;
+      }
+      const snap = preDemoSnapshotRef.current;
+      preDemoSnapshotRef.current = null;
+      if (snap) {
+        setData(snap.data);
+        samplesAutoHiddenRef.current = snap.samplesAutoHidden;
+        setSamplesChoice(snap.samplesChoice);
+        setThemeState(snap.theme);
+        setAgentConnectedAt(snap.agentConnectedAt);
+        setAgentClient(snap.agentClient);
+        setLocalAgents(snap.localAgents);
+      }
+      // Drop ONLY the demo override layer (preserving untouched localStorage AND pre-demo session memory).
+      demoOverridesRef.current = null;
+      demoSandboxRef.current = false;
+      modeRef.current = connectionModeRef.current;
+      syncStoreOverrides();
+      setDemoSandboxState(false);
       setLiveAlerts([]);
-      return;
-    }
-    const snap = preDemoSnapshotRef.current;
-    preDemoSnapshotRef.current = null;
-    if (snap) {
-      setData(snap.data);
-      setSamplesChoice(snap.samplesChoice);
-      setAgentConnectedAt(snap.agentConnectedAt);
-      setAgentClient(snap.agentClient);
-      setLocalAgents(snap.localAgents);
-    }
-    demoSandboxRef.current = false;
-    setDemoSandboxState(false);
-    setLiveAlerts([]);
-  }, []);
+      if (connectionModeRef.current === 'server') {
+        if (!prefsPersistenceUnsupportedRef.current) {
+          if (serverPrefsRef.current) {
+            const demoWatermarkCheck = isResponseSupersededBySharedWatermark({
+              reqWatermark: demoEntryWatermarkRef.current,
+              reqEpoch: serverEpochRef.current,
+              adoptedWatermarkSeq: epochAdoptedAtWatermarkSeqRef.current,
+              confirmedWatermarkEpoch: confirmedWatermarkEpochRef.current,
+              supersededEpochs: supersededEpochsRef.current,
+              respEpoch: serverEpochRef.current,
+              respRev: serverRevRef.current,
+            });
+            if (demoWatermarkCheck.confirmedLiveSeq !== undefined) {
+              epochAdoptedAtWatermarkSeqRef.current = Math.max(
+                epochAdoptedAtWatermarkSeqRef.current,
+                demoWatermarkCheck.confirmedLiveSeq,
+              );
+            }
+            applyEffectivePreferences(serverPrefsRef.current, {
+              uiOnly: !serverPrefsDirtyDuringDemoRef.current || demoWatermarkCheck.superseded,
+              serverEpoch: serverEpochRef.current,
+              serverRev: serverRevRef.current,
+            });
+          }
+          setPrefsHydratedOk(false);
+          void refreshUiPreferencesRef.current(undefined, true);
+        } else {
+          catchUpIfSharedWatermarkAhead();
+        }
+      }
+    },
+    [applyEffectivePreferences, catchUpIfSharedWatermarkAhead, syncStoreOverrides],
+  );
   const setSimulatedAgentConnection = useCallback((at: string | null, client: string | null) => {
     setAgentConnectedAt(at);
     setAgentClient(client);
@@ -522,6 +3323,8 @@ export function WorkspaceProvider({
   }, []);
   const isPending = useCallback((key: string) => pending.has(key), [pending]);
 
+  const connectionModeRef = useRef<ConnectionMode>(connectionMode);
+  connectionModeRef.current = connectionMode;
   const modeRef = useRef<ConnectionMode>(connectionMode);
   modeRef.current = demoSandbox ? 'offline' : connectionMode;
 
@@ -596,6 +3399,333 @@ export function WorkspaceProvider({
     }, 3200);
     toastTimersRef.current.add(timer);
   }, []);
+
+  pushToastRef.current = pushToast;
+
+  const refreshUiPreferences = useCallback(
+    async (signal?: AbortSignal, allowMigrate = false, catchupKey?: string): Promise<void> => {
+      const reqSeq = ++prefsReqSeqRef.current;
+      const reqEpoch = serverEpochRef.current;
+      const { watermark: reqWatermark, unreadable: reqWatermarkUnreadable } =
+        readSharedServerPrefsWatermarkStatus();
+      let catchupTracked = Boolean(catchupKey);
+      const releaseCatchupSlot = () => {
+        if (!catchupTracked) return;
+        catchupTracked = false;
+        if (
+          catchupKey &&
+          staleCatchupRef.current.key === catchupKey &&
+          staleCatchupRef.current.inFlight > 0
+        ) {
+          staleCatchupRef.current.inFlight -= 1;
+        }
+      };
+      try {
+        const res = await fetch('/api/settings/preferences', {
+          headers: { Accept: 'application/json', 'X-Pharos-UI': '1' },
+          cache: 'no-store',
+          signal,
+        });
+        if (!mountedRef.current) return;
+        if (res.status === 401) {
+          if (shouldRedirectOn401(reqSeq, reqEpoch)) {
+            await redirectIfLoginRequired(res, () => shouldRedirectOn401(reqSeq, reqEpoch));
+          }
+          return;
+        }
+        if (res.status === 404 || res.status === 501) {
+          releaseCatchupSlot();
+          const getRoCheck = isReadonlyResponseSupersededBySharedEpoch({
+            reqWatermark,
+            reqEpoch,
+            currentEpoch: serverEpochRef.current,
+            adoptedWatermarkSeq: epochAdoptedAtWatermarkSeqRef.current,
+            currentServerRev: serverRevRef.current,
+            supersededEpochs: supersededEpochsRef.current,
+            respEpoch: null,
+          });
+          if (
+            getRoCheck.movedDuringReq ||
+            (getRoCheck.superseded && scheduleBoundedStaleCatchup(getRoCheck.liveKey))
+          ) {
+            if (getRoCheck.movedDuringReq) {
+              scheduleBoundedStaleCatchup(getRoCheck.liveKey);
+            }
+            return;
+          }
+          if (
+            reqSeq >=
+            Math.max(
+              lastSuccessPrefsGetReqSeqRef.current,
+              lastSuccessPrefsPutReqSeqRef.current,
+              epochAdoptedAtReqSeqRef.current,
+              lastWritableObservedReqSeqRef.current,
+            )
+          ) {
+            readonlyDetectedAtReqSeqRef.current = Math.max(
+              readonlyDetectedAtReqSeqRef.current,
+              reqSeq,
+            );
+            enterReadonlyMode(inFlightPatchRef.current);
+            setPrefsHydratedOk(true);
+          }
+          return;
+        }
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          preferences?: unknown;
+          persisted?: unknown;
+          revision?: unknown;
+          epoch?: unknown;
+          writable?: unknown;
+        };
+        if (!mountedRef.current) return;
+        const parsed = UiPreferencesSchema.safeParse(json?.preferences);
+        if (!parsed.success) return;
+
+        // Validate epoch ownership BEFORE changing capability flags or read-only markers so a
+        // delayed response from an obsolete epoch can never disable a newer writable server.
+        const prevEpoch = serverEpochRef.current;
+        if (!acceptServerEpoch(json?.epoch, reqSeq, reqWatermark?.seq ?? 0)) {
+          releaseCatchupSlot();
+          catchUpIfSharedWatermarkAhead();
+          return;
+        }
+        const epochChanged = prevEpoch !== serverEpochRef.current;
+        const switchedToNewEpoch = epochChanged && prevEpoch !== null;
+        const epochKey = typeof json?.epoch === 'string' && json.epoch ? json.epoch : '__default__';
+        const storedReadonlyEpoch = readReadonlyPrefsEpoch();
+
+        lastSuccessPrefsGetReqSeqRef.current = Math.max(
+          lastSuccessPrefsGetReqSeqRef.current,
+          reqSeq,
+        );
+
+        if (json?.writable === false) {
+          releaseCatchupSlot();
+          const respRev =
+            typeof json?.revision === 'number' && Number.isFinite(json.revision)
+              ? json.revision
+              : undefined;
+          const writableFalseRoCheck = isReadonlyResponseSupersededBySharedEpoch({
+            reqWatermark,
+            reqEpoch,
+            currentEpoch: serverEpochRef.current,
+            adoptedWatermarkSeq: epochAdoptedAtWatermarkSeqRef.current,
+            currentServerRev: serverRevRef.current,
+            supersededEpochs: supersededEpochsRef.current,
+            respEpoch: serverEpochRef.current,
+            respRev,
+          });
+          if (
+            writableFalseRoCheck.movedDuringReq ||
+            (writableFalseRoCheck.superseded &&
+              scheduleBoundedStaleCatchup(writableFalseRoCheck.liveKey))
+          ) {
+            if (writableFalseRoCheck.movedDuringReq) {
+              scheduleBoundedStaleCatchup(writableFalseRoCheck.liveKey);
+            }
+            return;
+          }
+          // Ignore a delayed same-epoch writable:false GET that started before a newer explicit writable response.
+          if (!epochChanged && reqSeq < lastWritableObservedReqSeqRef.current) {
+            return;
+          }
+          readonlyDetectedAtReqSeqRef.current = Math.max(
+            readonlyDetectedAtReqSeqRef.current,
+            reqSeq,
+          );
+          writeOwnedReadonlyPrefsEpoch(epochKey);
+          enterReadonlyMode(inFlightPatchRef.current);
+          setPrefsHydratedOk(true);
+          return;
+        }
+
+        let recoveredFromReadonly = false;
+        if (json?.writable === true) {
+          const wasUnsupported = prefsPersistenceUnsupportedRef.current;
+          if (wasUnsupported) {
+            if (!switchedToNewEpoch && reqSeq < readonlyDetectedAtReqSeqRef.current) {
+              return;
+            }
+            prefsPersistenceUnsupportedRef.current = false;
+            recoveredFromReadonly = true;
+            preMutationUiRef.current = null;
+            preBatchSamplesAutoRef.current = null;
+          }
+          lastWritableObservedReqSeqRef.current = Math.max(
+            lastWritableObservedReqSeqRef.current,
+            reqSeq,
+          );
+          serverWritableRef.current = true;
+          writeOwnedReadonlyPrefsEpoch(null);
+        } else {
+          if (epochChanged) {
+            serverWritableRef.current = null;
+          }
+          if (storedReadonlyEpoch === epochKey) {
+            enterReadonlyMode(inFlightPatchRef.current);
+            setPrefsHydratedOk(true);
+            return;
+          }
+          // Early 501 PUT happened before the initial GET resolved (either in this mount OR before
+          // a page reload) -> bind the real epoch so browser-local choices stay protected.
+          if (
+            prevEpoch === null &&
+            storedReadonlyEpoch === '__default__' &&
+            epochKey !== '__default__'
+          ) {
+            writeOwnedReadonlyPrefsEpoch(epochKey);
+            enterReadonlyMode(inFlightPatchRef.current);
+            setPrefsHydratedOk(true);
+            return;
+          }
+          if (prefsPersistenceUnsupportedRef.current) {
+            // Recover automatically when reconnected to a new epoch OR when a newer 200 GET
+            // completes after an older 404/501 GET (without a 501 PUT pinning this epoch).
+            const newerThanUnsupportedGet =
+              storedReadonlyEpoch !== '__default__' &&
+              storedReadonlyEpoch !== epochKey &&
+              reqSeq > readonlyDetectedAtReqSeqRef.current;
+            if (switchedToNewEpoch || newerThanUnsupportedGet) {
+              prefsPersistenceUnsupportedRef.current = false;
+              recoveredFromReadonly = true;
+              preMutationUiRef.current = null;
+              preBatchSamplesAutoRef.current = null;
+              writeOwnedReadonlyPrefsEpoch(null);
+            } else {
+              setPrefsHydratedOk(true);
+              return;
+            }
+          }
+        }
+
+        const rev =
+          typeof json?.revision === 'number' && Number.isFinite(json.revision)
+            ? json.revision
+            : json?.persisted === true
+              ? Math.max(serverRevRef.current, 1)
+              : 0;
+        if (rev < serverRevRef.current) {
+          releaseCatchupSlot();
+          const staleRevCheck = isResponseSupersededBySharedWatermark({
+            reqWatermark,
+            reqEpoch,
+            adoptedWatermarkSeq: epochAdoptedAtWatermarkSeqRef.current,
+            confirmedWatermarkEpoch: confirmedWatermarkEpochRef.current,
+            supersededEpochs: supersededEpochsRef.current,
+            respEpoch: serverEpochRef.current,
+            respRev: serverRevRef.current,
+          });
+          if (staleRevCheck.superseded) {
+            scheduleBoundedStaleCatchup(staleRevCheck.liveKey);
+          }
+          return;
+        }
+        // Switching to a new writable epoch retires any obsolete in-flight overlay & hanging flush
+        // loop from the superseded epoch so it can neither block new writes nor resurface if this
+        // epoch later becomes read-only.
+        if (switchedToNewEpoch) {
+          lastPersistedServerKeyRef.current = '';
+          failedCacheWritesRef.current = null;
+          omittedMigrationFieldsRef.current = null;
+          inFlightPatchRef.current = null;
+          inFlightEpochRef.current = null;
+          inFlightReadonlyGenRef.current = -1;
+          releaseActiveFlushLoop();
+          if (queuedPatchRef.current) {
+            void flushPendingPreferencesRef.current();
+          }
+        }
+        const getWatermarkCheck = isResponseSupersededBySharedWatermark({
+          reqWatermark,
+          reqEpoch,
+          adoptedWatermarkSeq: epochAdoptedAtWatermarkSeqRef.current,
+          confirmedWatermarkEpoch: confirmedWatermarkEpochRef.current,
+          supersededEpochs: supersededEpochsRef.current,
+          respEpoch: serverEpochRef.current,
+          respRev: rev,
+        });
+        if (getWatermarkCheck.confirmedLiveSeq !== undefined) {
+          epochAdoptedAtWatermarkSeqRef.current = Math.max(
+            epochAdoptedAtWatermarkSeqRef.current,
+            getWatermarkCheck.confirmedLiveSeq,
+          );
+        }
+        const getSnapshotKey = `${serverEpochRef.current ?? ''}:${rev}:${JSON.stringify(parsed.data)}`;
+        const sameServerSnapshot =
+          !switchedToNewEpoch &&
+          !recoveredFromReadonly &&
+          lastPersistedServerKeyRef.current === getSnapshotKey &&
+          !(
+            failedCacheWritesRef.current?.key === getSnapshotKey &&
+            failedCacheWritesRef.current.targets.size > 0
+          );
+        serverRevRef.current = rev;
+        if (json?.persisted === true) {
+          serverPersistedRef.current = true;
+          serverPrefsRef.current = parsed.data;
+          lastAcceptedServerPrefsRef.current = parsed.data;
+          preMutationUiRef.current = null;
+          migratedPrefsRef.current = true;
+          legacyPrefsRef.current = null;
+          legacyFieldBaselinesRef.current = {};
+          applyEffectivePreferences(parsed.data, {
+            uiOnly: sameServerSnapshot || getWatermarkCheck.superseded,
+            serverEpoch: serverEpochRef.current,
+            serverRev: rev,
+            watermarkWasReadable: !reqWatermarkUnreadable,
+          });
+          setPrefsHydratedOk(true);
+          releaseCatchupSlot();
+          if (getWatermarkCheck.superseded) {
+            scheduleBoundedStaleCatchup(getWatermarkCheck.liveKey);
+          } else {
+            staleCatchupRef.current = { key: '', count: 0, inFlight: 0 };
+          }
+          return;
+        }
+        if (getWatermarkCheck.superseded) {
+          releaseCatchupSlot();
+          scheduleBoundedStaleCatchup(getWatermarkCheck.liveKey);
+          return;
+        }
+        // Unpersisted server row: never store blank defaults as rollback state over local/legacy values.
+        serverPersistedRef.current = false;
+        if (allowMigrate && hasPendingLegacyMigration() && !demoSandboxRef.current) {
+          const migResult = await runMigrationIfNeeded(signal);
+          if (!mountedRef.current) return;
+          if (migResult === 'unsupported') {
+            setPrefsHydratedOk(true);
+            return;
+          }
+        }
+        if (!prefsPersistenceUnsupportedRef.current && !hasPendingLegacyMigration()) {
+          migratedPrefsRef.current = true;
+        }
+        if (allowMigrate || migratedPrefsRef.current || !hasPendingLegacyMigration()) {
+          setPrefsHydratedOk(true);
+        }
+      } catch {
+        // Leave prefsHydratedOk false on network/abort failure so auto-hide never clobbers server state
+      } finally {
+        releaseCatchupSlot();
+      }
+    },
+    [
+      acceptServerEpoch,
+      applyEffectivePreferences,
+      catchUpIfSharedWatermarkAhead,
+      enterReadonlyMode,
+      hasPendingLegacyMigration,
+      releaseActiveFlushLoop,
+      runMigrationIfNeeded,
+      scheduleBoundedStaleCatchup,
+      shouldRedirectOn401,
+      writeOwnedReadonlyPrefsEpoch,
+    ],
+  );
+  refreshUiPreferencesRef.current = refreshUiPreferences;
 
   const refreshMentionGroups = useCallback(async (signal?: AbortSignal): Promise<void> => {
     try {
@@ -697,6 +3827,7 @@ export function WorkspaceProvider({
         });
 
         if (demoSandboxRef.current) {
+          connectionModeRef.current = 'server';
           setConnectionMode('server');
           return true;
         }
@@ -751,6 +3882,7 @@ export function WorkspaceProvider({
         // loadDocumentHtml responses immediately see the newer version.
         syncLatestDocs(hydratedDocs);
         setData(nextSnapshot);
+        connectionModeRef.current = 'server';
         setConnectionMode('server');
         setRevision((r) => r + 1);
         return true;
@@ -934,16 +4066,20 @@ export function WorkspaceProvider({
       setHydrating(false);
       if (!connected) {
         setMentionGroupsLoaded(true);
+        setPrefsHydratedOk(true);
         return;
       }
       void refreshMentionGroups(controller.signal);
+      void refreshUiPreferences(controller.signal, true);
       if (typeof EventSource === 'undefined') return;
       let dropped = false;
       closeStream = openLiveStream({
         onConnected: () => {
           if (!active) return;
           setSseConnected(true);
-          // Changes made while the stream was down sent no event: read them now.
+          // Reconcile preferences (and retry legacy migration if first GET/PUT failed) on both
+          // initial stream attach and reconnects; refresh full workspace & mention groups after a drop.
+          void refreshUiPreferences(undefined, true);
           if (dropped) {
             scheduleWorkspaceRefresh();
             void refreshMentionGroups();
@@ -961,9 +4097,14 @@ export function WorkspaceProvider({
             void refreshMentionGroups();
             return;
           }
+          if (reason === 'preferences_updated') {
+            void refreshUiPreferences(undefined, true);
+            return;
+          }
           scheduleWorkspaceRefresh();
-          if (reason === 'external_db_commit') {
-            void refreshMentionGroups();
+          if (reason === 'external_db_commit' || detail?.syncPreferences) {
+            if (reason === 'external_db_commit') void refreshMentionGroups();
+            void refreshUiPreferences(undefined, true);
           }
         },
         onDrop: () => {
@@ -982,12 +4123,35 @@ export function WorkspaceProvider({
       controller.abort();
       closeStream();
     };
-  }, [isTest, refreshFromServer, refreshMentionGroups]);
+  }, [isTest, refreshFromServer, refreshMentionGroups, refreshUiPreferences]);
 
-  // Keep the samples hidden after the first own project lands, unless the person chose otherwise.
+  // Keep starter examples tucked away on a blank workspace locally without writing an
+  // unsolicited server preference row (HIDE_SAMPLES_AUTO_KEY prevents migrating this auto value).
   useEffect(() => {
-    if (!hydrating && samplesChoice === null && ownProjectCount === 0) setSamplesHidden(true);
-  }, [hydrating, samplesChoice, ownProjectCount, setSamplesHidden]);
+    if (!hydrating && prefsHydratedOk && !demoSandbox && samplesChoice === null && ownProjectCount === 0) {
+      // Recheck live storage before auto-hiding so another tab's explicit choice ("Show examples"
+      // or "Hide examples") recorded during delayed hydration is never overwritten.
+      try {
+        const raw = window.localStorage.getItem(HIDE_SAMPLES_KEY);
+        const isAuto = window.localStorage.getItem(HIDE_SAMPLES_AUTO_KEY) === '1';
+        if ((raw === '1' && !isAuto) || raw === '0') {
+          samplesAutoHiddenRef.current = false;
+          setSamplesChoice(raw);
+          return;
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      samplesAutoHiddenRef.current = true;
+      setSamplesChoice('1');
+      try {
+        window.localStorage.setItem(HIDE_SAMPLES_KEY, '1');
+        window.localStorage.setItem(HIDE_SAMPLES_AUTO_KEY, '1');
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  }, [hydrating, prefsHydratedOk, demoSandbox, samplesChoice, ownProjectCount]);
 
   // Only the first screen needs it: ask the server when an agent last connected, on load,
   // on every live update, and on a slow timer (an agent over stdio sends no event).
@@ -1074,11 +4238,6 @@ export function WorkspaceProvider({
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
-    try {
-      window.localStorage.setItem(THEME_KEY, theme);
-    } catch {
-      // Ignore storage errors
-    }
   }, [theme]);
 
   useEffect(() => {
@@ -1095,9 +4254,17 @@ export function WorkspaceProvider({
     [connectionMode],
   );
 
+  const setTheme = useCallback(
+    (next: ThemeMode) => {
+      void updateUiPreferences({ theme: next });
+    },
+    [updateUiPreferences],
+  );
+
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
-  }, []);
+    const next: ThemeMode = themeRef.current === 'dark' ? 'light' : 'dark';
+    void updateUiPreferences({ theme: next });
+  }, [updateUiPreferences]);
 
   const resetDemo = useCallback(() => {
     // Live SQLite DB cannot be wiped from the UI (gap_02); use `pnpm db:reset` CLI with automatic backup.
@@ -1792,7 +4959,7 @@ export function WorkspaceProvider({
         try {
           const res = await fetch('/api/settings/mention-groups', {
             method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'X-Pharos-UI': '1' },
             body: JSON.stringify({ groups: checked.data.groups }),
           });
           if (!res.ok) {
@@ -2050,6 +5217,7 @@ export function WorkspaceProvider({
       connectLocalAgents,
       today,
       theme,
+      setTheme,
       connectionMode,
       hydrating,
       sseConnected,
@@ -2078,6 +5246,7 @@ export function WorkspaceProvider({
       mentionGroups,
       mentionGroupsLoaded,
       saveMentionGroups,
+      updateUiPreferences,
       previewFileId,
       openFilePreview: (fileId) => setPreviewFileId(fileId),
       closeFilePreview: () => setPreviewFileId(null),
@@ -2112,6 +5281,7 @@ export function WorkspaceProvider({
       connectLocalAgents,
       today,
       theme,
+      setTheme,
       connectionMode,
       hydrating,
       sseConnected,
@@ -2140,6 +5310,7 @@ export function WorkspaceProvider({
       mentionGroups,
       mentionGroupsLoaded,
       saveMentionGroups,
+      updateUiPreferences,
       previewFileId,
       pending,
       isPending,

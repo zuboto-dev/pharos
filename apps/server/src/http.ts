@@ -21,6 +21,7 @@ import {
   collectCalendarEvents,
   extractBoardBlockFromHtml,
   extractReportSectionTitles,
+  DEFAULT_UI_PREFERENCES,
   FrictionEventInputSchema,
   getDeploymentStageDef,
   isProbeableDeploymentScope,
@@ -33,6 +34,7 @@ import {
   ProbeProjectDeploymentsInputSchema,
   ReviewItemInputSchema,
   UpdateMentionGroupsInputSchema,
+  UpdateUiPreferencesInputSchema,
   type CalendarEventKind,
   type DeploymentStageKey,
   type PharosDocument,
@@ -1352,6 +1354,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     !customAuth && !cloudMode && authScope === 'all' && normalizedAuthToken,
   );
   const revokedSessions = new RevokedSessionStore();
+  const serverPreferencesEpoch = randomBytes(8).toString('hex');
   const authRateLimiter = new AuthRateLimiter();
   const passkeyOptionsLimiter = new AuthRateLimiter({ maxFailures: 30, windowMs: 5 * 60 * 1000 });
   const webauthnChallenges = new WebAuthnChallengeStore();
@@ -4156,6 +4159,52 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const groups = await store.saveMentionGroups(parsed);
       sseHub.broadcast('mention_groups_updated');
       sendJson(res, 200, { groups });
+      return;
+    }
+
+    // ── Workspace UI preferences (HTTP-only, never MCP) ────────────────────
+    if (pathname === '/api/settings/preferences' && method === 'GET') {
+      const result = store.getUiPreferences
+        ? await store.getUiPreferences()
+        : {
+            preferences: DEFAULT_UI_PREFERENCES,
+            persisted: false,
+            revision: 0,
+            epoch: serverPreferencesEpoch,
+          };
+      sendJson(res, 200, {
+        ...result,
+        epoch: result.epoch ?? serverPreferencesEpoch,
+        writable: Boolean(store.updateUiPreferences),
+      });
+      return;
+    }
+    if (pathname === '/api/settings/preferences' && method === 'PUT') {
+      if (!store.updateUiPreferences) {
+        sendJson(res, 501, {
+          error: 'Workspace UI preferences are not supported by this storage adapter',
+        });
+        return;
+      }
+      assertEmptyOrJsonContentType(req);
+      const body = await readJsonBody(req, { maxBytes: 16 * 1024 });
+      const parsed = UpdateUiPreferencesInputSchema.parse(body);
+      const ifAbsentParam = url.searchParams.get('ifAbsent');
+      const ifAbsent = ifAbsentParam === '1' || ifAbsentParam === 'true';
+      const saved = await store.updateUiPreferences(
+        parsed,
+        ifAbsent ? { ifAbsent: true } : undefined,
+      );
+      if (saved.changed) {
+        sseHub.broadcast('preferences_updated');
+      }
+      sendJson(res, 200, {
+        preferences: saved.preferences,
+        persisted: saved.persisted,
+        revision: saved.revision,
+        epoch: saved.epoch ?? serverPreferencesEpoch,
+        changed: saved.changed,
+      });
       return;
     }
 

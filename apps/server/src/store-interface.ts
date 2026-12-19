@@ -41,6 +41,8 @@ import type {
   ReviewItemInput,
   ReviewPolicy,
   UpdateCommentInput,
+  UiPreferences,
+  UpdateUiPreferencesInput,
   SearchWorkspaceInput,
   SearchWorkspaceResponse,
   SetArchivedInput,
@@ -441,6 +443,25 @@ export interface ForceReleaseClaimResult {
   released: boolean;
 }
 
+export interface UiPreferencesResult {
+  preferences: UiPreferences;
+  persisted: boolean;
+  /** Monotonic server write revision (0 when no row has been persisted yet). */
+  revision: number;
+  /** Instance/generation epoch; clients reset their revision baseline whenever epoch changes (e.g. restart or DB restore). */
+  epoch?: string;
+}
+
+export interface UpdateUiPreferencesOptions {
+  /** When true, only persist if no valid preferences row exists yet (atomic first-time migration). */
+  ifAbsent?: boolean;
+}
+
+export interface UpdateUiPreferencesResult extends UiPreferencesResult {
+  /** False when `ifAbsent: true` matched an already-persisted row and performed no write. */
+  changed: boolean;
+}
+
 export interface DeleteFileResult {
   deletedFileId: string;
   projectId: string;
@@ -698,6 +719,13 @@ export interface PharosStorePort {
   getMentionGroups?(): MaybePromise<MentionGroup[]>;
   /** Optional custom `@group` mention definitions write (`PUT /api/settings/mention-groups`; HTTP-only, never MCP). */
   saveMentionGroups?(rawInput: UpdateMentionGroupsInput): MaybePromise<MentionGroup[]>;
+  /** Optional persistent workspace UI preferences (`GET /api/settings/preferences`; HTTP-only, never MCP). */
+  getUiPreferences?(): MaybePromise<UiPreferencesResult>;
+  /** Optional partial-merge write for workspace UI preferences (`PUT /api/settings/preferences`; HTTP-only, never MCP). */
+  updateUiPreferences?(
+    rawInput: UpdateUiPreferencesInput,
+    options?: UpdateUiPreferencesOptions,
+  ): MaybePromise<UpdateUiPreferencesResult>;
   /** Optional owner file cleanup (`DELETE /api/files/:id?confirm=1`; HTTP-only, never MCP). */
   deleteFile?(fileId: string): MaybePromise<DeleteFileResult>;
   setArchived(

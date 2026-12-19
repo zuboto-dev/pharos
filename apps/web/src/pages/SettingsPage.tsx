@@ -35,9 +35,11 @@ import { Link } from 'react-router';
 import {
   BUILTIN_AGENT_HANDLES,
   MentionGroupSchema,
+  parseAgentIdentity,
   type MentionGroup,
 } from '@pharos/schema';
 import { agentName } from '../lib/askTargets';
+import { agentsInWorkspace, type AgentSeen } from '../lib/people';
 import { ConnectAgent, useMcpAddress } from '../components/FirstRunPanel';
 import { CONNECTION_WORD, ConnectionDot } from '../components/Marks';
 import { CopyValueButton, LoadSign, MorePage, MoreRow, MoreSection } from '../components/MorePage';
@@ -46,13 +48,11 @@ import {
   ALERT_POSITION_LABELS,
   browserNotificationSupport,
   requestBrowserNotificationPermission,
-  setAlertPosition,
   setBrowserNotificationsEnabled,
-  setScreenAlertsEnabled,
   useAlertPrefs,
   type AlertPosition,
 } from '../lib/liveAlerts';
-import { PHAROS_PLUGINS, setPluginEnabled, usePluginPrefs } from '../lib/plugins';
+import { PHAROS_PLUGINS, usePluginPrefs } from '../lib/plugins';
 import {
   browserSupportsPasskeys,
   deletePasskey,
@@ -99,16 +99,43 @@ function MentionGroupsSection({
   groups,
   loaded,
   onSave,
+  workspaceAgents,
 }: {
   groups: readonly MentionGroup[];
   loaded: boolean;
   onSave: (next: MentionGroup[]) => Promise<boolean>;
+  workspaceAgents: readonly AgentSeen[];
 }) {
+  const normalizeMemberKey = (raw: string): string => {
+    const clean = raw.trim().toLowerCase();
+    if (!clean) return '';
+    const parsed = parseAgentIdentity(clean);
+    return parsed.baseHandle || clean;
+  };
+  const quickAgents: Array<{ key: string; value: string; label: string }> = (() => {
+    const out: Array<{ key: string; value: string; label: string }> = BUILTIN_AGENT_HANDLES.map(
+      (h) => ({
+        key: normalizeMemberKey(h),
+        value: h,
+        label: agentName(h),
+      }),
+    );
+    const seen = new Set<string>(out.map((a) => a.key));
+    for (const a of workspaceAgents) {
+      const val = a.target || a.handle;
+      const key = normalizeMemberKey(val);
+      if (!val || !key || seen.has(key)) continue;
+      seen.add(key);
+      out.push({ key, value: val, label: a.name });
+    }
+    return out;
+  })();
+  const quickByKey = new Map(quickAgents.map((a) => [a.key, a.value]));
   const [editingHandle, setEditingHandle] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [handle, setHandle] = useState('');
   const [label, setLabel] = useState('');
-  const [selectedAgents, setSelectedAgents] = useState<string[]>(['claude', 'codex']);
+  const [selectedKeys, setSelectedKeys] = useState<string[]>(['claude', 'codex']);
   const [extraMembers, setExtraMembers] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -118,7 +145,7 @@ function MentionGroupsSection({
     setEditingHandle(null);
     setHandle('');
     setLabel('');
-    setSelectedAgents(['claude', 'codex']);
+    setSelectedKeys(['claude', 'codex']);
     setExtraMembers('');
     setError(null);
   };
@@ -127,31 +154,41 @@ function MentionGroupsSection({
     setEditingHandle(null);
     setHandle('');
     setLabel('');
-    setSelectedAgents(['claude', 'codex']);
+    setSelectedKeys(['claude', 'codex']);
     setExtraMembers('');
     setError(null);
     setCreating(true);
   };
 
   const openEdit = (g: MentionGroup) => {
-    const builtinSet = new Set<string>(BUILTIN_AGENT_HANDLES);
-    const builtIns = g.members
-      .map((m) => m.trim().toLowerCase())
-      .filter((m) => builtinSet.has(m));
-    const extras = g.members.filter((m) => !builtinSet.has(m.trim().toLowerCase()));
+    const quickSelectedKeys: string[] = [];
+    const seenQuick = new Set<string>();
+    const extras: string[] = [];
+    const seenExtras = new Set<string>();
+    for (const raw of g.members) {
+      const key = normalizeMemberKey(raw);
+      if (!key) continue;
+      if (quickByKey.has(key)) {
+        if (!seenQuick.has(key)) {
+          seenQuick.add(key);
+          quickSelectedKeys.push(key);
+        }
+      } else if (!seenExtras.has(key)) {
+        seenExtras.add(key);
+        extras.push(raw.trim());
+      }
+    }
     setCreating(false);
     setEditingHandle(g.handle);
     setHandle(g.handle);
     setLabel(g.label);
-    setSelectedAgents(builtIns);
+    setSelectedKeys(quickSelectedKeys);
     setExtraMembers(extras.join(', '));
     setError(null);
   };
 
-  const toggleAgent = (agent: string) => {
-    setSelectedAgents((prev) =>
-      prev.includes(agent) ? prev.filter((a) => a !== agent) : [...prev, agent],
-    );
+  const toggleAgentKey = (key: string) => {
+    setSelectedKeys((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
   };
 
   const submitForm = async () => {
@@ -160,7 +197,19 @@ function MentionGroupsSection({
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-    const members = [...new Set([...selectedAgents, ...extras])];
+    const members: string[] = [];
+    const seenKeys = new Set<string>();
+    for (const key of selectedKeys) {
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      members.push(quickByKey.get(key) ?? key);
+    }
+    for (const raw of extras) {
+      const key = normalizeMemberKey(raw);
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      members.push(raw);
+    }
     const cleanHandle = handle.trim().replace(/^@+/, '').toLowerCase();
     const cleanLabel =
       label.trim() || (cleanHandle ? cleanHandle[0]!.toUpperCase() + cleanHandle.slice(1) : '');
@@ -203,6 +252,17 @@ function MentionGroupsSection({
       setSaving(false);
     }
   };
+
+  const displayedQuickAgents = (() => {
+    const out = [...quickAgents];
+    const shown = new Set(out.map((a) => a.key));
+    for (const key of selectedKeys) {
+      if (!key || shown.has(key)) continue;
+      shown.add(key);
+      out.push({ key, value: key, label: agentName(key) });
+    }
+    return out;
+  })();
 
   const formOpen = creating || editingHandle !== null;
 
@@ -330,16 +390,16 @@ function MentionGroupsSection({
               Members
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              {BUILTIN_AGENT_HANDLES.map((agent) => {
-                const on = selectedAgents.includes(agent);
+              {displayedQuickAgents.map((agent) => {
+                const on = selectedKeys.includes(agent.key);
                 return (
                   <button
-                    key={agent}
+                    key={agent.key}
                     type="button"
                     aria-pressed={on}
-                    onClick={() => toggleAgent(agent)}
-                    title={`${on ? 'Remove' : 'Include'} ${agentName(agent)}`}
-                    data-mention-member-toggle={agent}
+                    onClick={() => toggleAgentKey(agent.key)}
+                    title={`${on ? 'Remove' : 'Include'} ${agent.label}`}
+                    data-mention-member-toggle={agent.key}
                     className="inline-flex h-ctl-sm cursor-pointer items-center gap-1 rounded-ctl border px-2.5 text-small font-semibold transition"
                     style={{
                       borderColor: on ? 'var(--accent)' : 'var(--line)',
@@ -348,7 +408,7 @@ function MentionGroupsSection({
                     }}
                   >
                     {on && <Check className="h-3 w-3 shrink-0" aria-hidden="true" />}
-                    <span>{agentName(agent)}</span>
+                    <span>{agent.label}</span>
                   </button>
                 );
               })}
@@ -825,12 +885,14 @@ function SecuritySignInSection({
 /** Look, where the workspace lives on this computer, and how to connect an agent. */
 export function SettingsPage() {
   const {
+    data,
     theme,
-    toggleTheme,
+    setTheme,
     sampleProjectCount,
     samplesHidden,
     setSamplesHidden,
     connectionMode,
+    demoSandbox,
     localAgents,
     refreshLocalAgents,
     connectLocalAgents,
@@ -840,7 +902,9 @@ export function SettingsPage() {
     mentionGroups,
     mentionGroupsLoaded,
     saveMentionGroups,
+    updateUiPreferences,
   } = useWorkspace();
+  const workspaceAgents = agentsInWorkspace(data);
   const health = useServerHealth();
   const authSessionLoad = useAuthSession();
   const authSession = authSessionLoad.state === 'ready' ? authSessionLoad.value : null;
@@ -882,6 +946,10 @@ export function SettingsPage() {
   }, []);
 
   const handleToggleBrowserNotifications = async () => {
+    if (demoSandbox) {
+      pushToast('Browser notifications are turned off during the demo', 'info');
+      return;
+    }
     const livePermission = browserNotificationSupport();
     setBrowserPermission(livePermission);
     if (livePermission === 'denied' || livePermission === 'unsupported') return;
@@ -925,7 +993,7 @@ export function SettingsPage() {
         aria-pressed={on}
         data-theme-choice={mode}
         onClick={() => {
-          if (!on) toggleTheme();
+          if (!on) setTheme(mode);
         }}
         className="ph-icon-btn"
         style={on ? { borderColor: 'var(--line-strong)', color: 'var(--ink)', background: 'var(--surface-2)' } : undefined}
@@ -1001,7 +1069,9 @@ export function SettingsPage() {
           actions={
             <button
               type="button"
-              onClick={() => setScreenAlertsEnabled(!alertPrefs.screenEnabled)}
+              onClick={() => {
+                void updateUiPreferences({ screenAlertsEnabled: !alertPrefs.screenEnabled });
+              }}
               title={alertPrefs.screenEnabled ? 'Mute on-screen alerts' : 'Turn on on-screen alerts'}
               aria-label={alertPrefs.screenEnabled ? 'Mute on-screen alerts' : 'Turn on on-screen alerts'}
               aria-pressed={alertPrefs.screenEnabled}
@@ -1036,7 +1106,7 @@ export function SettingsPage() {
               value={alertPrefs.position}
               onChange={(e) => {
                 const next = e.target.value as AlertPosition;
-                setAlertPosition(next);
+                void updateUiPreferences({ alertPosition: next });
                 if (alertPrefs.screenEnabled) {
                   previewLiveAlert(ALERT_POSITION_LABELS[next]);
                 }
@@ -1154,10 +1224,20 @@ export function SettingsPage() {
                       enabled ? `Turn off ${plugin.name} plugin` : `Turn on ${plugin.name} plugin`
                     }
                     onClick={() => {
-                      const res = setPluginEnabled(plugin.id, !enabled);
-                      if (!res.persisted) {
-                        pushToast('Saved for this session only (browser storage unavailable)', 'info');
-                      }
+                      const nextEnabled = !enabled;
+                      void updateUiPreferences(
+                        { plugins: { [plugin.id]: nextEnabled } },
+                        {
+                          onLocalApplied: (localPersisted) => {
+                            if (!localPersisted) {
+                              pushToast(
+                                'Saved for this session only (browser storage unavailable)',
+                                'info',
+                              );
+                            }
+                          },
+                        },
+                      );
                     }}
                     className="h-ctl-sm cursor-pointer rounded-ctl border px-2.5 text-small font-semibold transition hover:bg-[var(--surface-2)]"
                     style={
@@ -1297,6 +1377,7 @@ export function SettingsPage() {
         groups={mentionGroups}
         loaded={mentionGroupsLoaded}
         onSave={saveMentionGroups}
+        workspaceAgents={workspaceAgents}
       />
 
       {authSession?.browserSignIn && (

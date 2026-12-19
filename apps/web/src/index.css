@@ -479,6 +479,12 @@ body {
   pointer-events: none;
 }
 
+/* Keep selected text sharp and WCAG AA+ legible (>= 6.2:1 light, >= 7.4:1 dark) over the @mention backdrop */
+.ph-mention-textarea-masked::selection {
+  background: var(--accent);
+  color: var(--bg);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

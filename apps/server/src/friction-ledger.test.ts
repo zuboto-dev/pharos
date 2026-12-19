@@ -134,7 +134,7 @@ describe('LocalFrictionLedger (zero-PII local SQLite sidecar)', () => {
             .all() as Array<{ name: string }>
         ).map((t) => t.name);
         expect(tables).not.toContain('friction_events');
-        expect(tables).toHaveLength(12);
+        expect(tables).toHaveLength(13);
       } finally {
         db.close();
       }

@@ -1422,13 +1422,27 @@ describe('@pharos/schema', () => {
       expect(lintVisualReportHtml(sample).warnings.some((w) => /left-stripe/i.test(w))).toBe(true);
     }
 
-    // Pathological adversarial inputs (20,000 unclosed .kpi / <svg>) stay strictly linear and fast
-    const start = Date.now();
+    // Pathological adversarial inputs (20,000 unclosed .kpi / <svg>, including <details> & dark mode)
+    // stay strictly linear and fast across Node 22/24/26
     const unclosedKpis = `<body><h1>Audit 12/12</h1>${'<div class="kpi">x'.repeat(20_000)}</body>`;
+    const unclosedKpisWithDetails = `<body><h1>Audit 12/12</h1>${'<div class="kpi">x'.repeat(20_000)}<details><p>appendix</p></details></body>`;
     const unclosedSvgs = `<body><div class="kpi">ok</div>${'<svg>'.repeat(20_000)}</body>`;
+    const unclosedDarkSvgs = `<body class="pharos-editorial"><div class="kpi">ok</div>${'<svg>'.repeat(20_000)}</body>`;
+    const start = Date.now();
     lintVisualReportHtml(unclosedKpis);
+    lintVisualReportHtml(unclosedKpisWithDetails);
     lintVisualReportHtml(unclosedSvgs);
-    expect(Date.now() - start).toBeLessThan(500);
+    lintVisualReportHtml(unclosedDarkSvgs);
+    expect(Date.now() - start).toBeLessThan(1500);
+
+    // Unicode case-expansion safety: Turkish dotted capital İ (U+0130) before <details> must not shift offsets
+    const turkishDetails = `<!doctype html><html lang="en"><body><main class="page pharos-editorial">
+      <h1>İstanbul warehouse safety cleared before peak shipping</h1>
+      <div class="kpis"><div class="kpi"><div class="val">48 / 48</div><div class="lab">Checks pass</div></div></div>
+      <p>İstanbul corridor summary stays concise.</p>
+      <details><summary>Appendix</summary><p>${'appendix '.repeat(220)}</p></details>
+    </main></body></html>`;
+    expect(lintVisualReportHtml(turkishDetails).warnings).toEqual([]);
 
     // Raw internal Pharos IDs in visible text/takeaway trigger a warning, while attributes stay clean
     const withRawIds = `<!doctype html><html lang="en"><body><main class="page pharos-editorial">

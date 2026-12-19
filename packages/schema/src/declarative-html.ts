@@ -356,23 +356,24 @@ export function scanDeclarativeFigureBlocks(
 
 /** Linear-time O(n) HTML comment stripper (avoids regex backtracking on repeated unclosed `<!--`). */
 function stripHtmlCommentsLinear(input: string): string {
-  let out = '';
+  if (!input.includes('<!--')) return input;
+  const parts: string[] = [];
   let pos = 0;
   while (pos < input.length) {
     const start = input.indexOf('<!--', pos);
     if (start === -1) {
-      out += input.slice(pos);
+      parts.push(input.slice(pos));
       break;
     }
     const end = input.indexOf('-->', start + 4);
     if (end === -1) {
-      out += input.slice(pos);
+      parts.push(input.slice(pos));
       break;
     }
-    out += input.slice(pos, start);
+    parts.push(input.slice(pos, start));
     pos = end + 3;
   }
-  return out;
+  return parts.join('');
 }
 
 /**

@@ -115,51 +115,48 @@ function extractBalancedClassTexts(html: string, targetClass: string): string[] 
 /**
  * Single-pass O(n) strip of nested `<details>...</details>` blocks so progressive
  * disclosure appendices (including nested disclosures) do not trigger prose or activity-log warnings.
+ *
+ * Scans directly on `html` (avoiding `.toLowerCase()` Unicode length shifts and avoiding per-tag
+ * `out += ...` loops that trigger O(n²) temporary allocations under V8 TurboFan on Node 22/24).
  */
 function stripDetailsBlocks(html: string): string {
-  const lower = html.toLowerCase();
-  let out = '';
-  let pos = 0;
+  if (!/<details(?=[\s/>]|$)/i.test(html)) return html;
+
+  const parts: string[] = [];
+  const tagRe = /<(\/?)details(?=[\s/>]|$)/gi;
+  let copyStart = 0;
   let depth = 0;
-  while (pos < html.length) {
-    const nextTag = lower.indexOf('<', pos);
-    if (nextTag === -1) {
-      if (depth === 0) out += html.slice(pos);
-      break;
-    }
-    if (depth === 0 && nextTag > pos) {
-      out += html.slice(pos, nextTag);
-    }
-    if (lower.startsWith('<details', nextTag)) {
-      const ch = lower[nextTag + 8];
-      if (!ch || /[\s/>]/.test(ch)) {
-        const gt = lower.indexOf('>', nextTag + 8);
-        if (gt === -1) {
-          if (depth === 0) out += html.slice(nextTag);
-          break;
-        }
-        depth += 1;
-        pos = gt + 1;
-        continue;
+  let match: RegExpExecArray | null;
+
+  while ((match = tagRe.exec(html)) !== null) {
+    const isClosing = match[1] === '/';
+    const afterTagName = match.index + match[0].length;
+    if (isClosing) {
+      const nextCh = html[afterTagName];
+      if (nextCh && !/[\s>]/.test(nextCh)) continue;
+      const gt = html.indexOf('>', afterTagName);
+      if (gt === -1) break;
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0) copyStart = gt + 1;
       }
-    } else if (lower.startsWith('</details', nextTag)) {
-      const ch = lower[nextTag + 9];
-      if (!ch || /[\s>]/.test(ch)) {
-        const gt = lower.indexOf('>', nextTag + 9);
-        if (gt === -1) {
-          if (depth === 0) out += html.slice(nextTag);
-          break;
-        }
-        if (depth > 0) depth -= 1;
-        else out += html.slice(nextTag, gt + 1);
-        pos = gt + 1;
-        continue;
+      tagRe.lastIndex = gt + 1;
+    } else {
+      const gt = html.indexOf('>', afterTagName);
+      if (gt === -1) break;
+      if (depth === 0 && match.index > copyStart) {
+        parts.push(html.slice(copyStart, match.index));
       }
+      depth += 1;
+      tagRe.lastIndex = gt + 1;
     }
-    if (depth === 0) out += '<';
-    pos = nextTag + 1;
   }
-  return out;
+
+  if (depth === 0) {
+    if (copyStart === 0) return html;
+    if (copyStart < html.length) parts.push(html.slice(copyStart));
+  }
+  return parts.join('');
 }
 
 /**
@@ -187,32 +184,41 @@ function maxParagraphWords(html: string): number {
 }
 
 /**
+ * Single-pass O(n) iterator over closed `<svg ...>...</svg>` blocks directly on `body`.
+ * Terminates immediately once no closing `</svg>` remains so unclosed `<svg>` floods stay O(n).
+ */
+function forEachClosedSvgBlock(
+  body: string,
+  visit: (fragment: string) => boolean | void,
+): void {
+  const openRe = /<svg(?=[\s/>]|$)/gi;
+  const closeRe = /<\/svg\s*>/gi;
+  let openMatch: RegExpExecArray | null;
+  while ((openMatch = openRe.exec(body)) !== null) {
+    const openIdx = openMatch.index;
+    closeRe.lastIndex = openIdx + 4;
+    const closeMatch = closeRe.exec(body);
+    if (!closeMatch) break;
+    const closeEnd = closeMatch.index + closeMatch[0].length;
+    if (visit(body.slice(openIdx, closeEnd)) === true) return;
+    openRe.lastIndex = closeEnd;
+  }
+}
+
+/**
  * Single-pass O(n) scan over closed `<svg>...</svg>` blocks returning the maximum
  * number of distinct saturated hex fills in any single SVG.
  */
 function maxSvgSaturatedColorCount(body: string): number {
-  const lower = body.toLowerCase();
   let maxColors = 0;
-  let pos = 0;
-  while (pos < body.length) {
-    const openIdx = lower.indexOf('<svg', pos);
-    if (openIdx === -1) break;
-    const nextCh = lower[openIdx + 4];
-    if (nextCh && !/[\s/>]/.test(nextCh)) {
-      pos = openIdx + 4;
-      continue;
-    }
-    const closeIdx = lower.indexOf('</svg>', openIdx + 4);
-    if (closeIdx === -1) break;
-    const fragment = body.slice(openIdx, closeIdx + 6);
+  forEachClosedSvgBlock(body, (fragment) => {
     const satColors = new Set<string>();
     for (const c of fragment.matchAll(/fill\s*(?:=\s*["']|:\s*)(#[0-9a-f]{3,6})\b/gi)) {
       const normalized = normalizeSaturatedHex(c[1]!);
       if (normalized) satColors.add(normalized);
     }
     if (satColors.size > maxColors) maxColors = satColors.size;
-    pos = closeIdx + 6;
-  }
+  });
   return maxColors;
 }
 
@@ -431,20 +437,29 @@ function hasFixedLightDiagram(body: string, stylesText: string): boolean {
   const darkPaintsDiagrams =
     /(?:background|fill)\s*:/i.test(darkText) && DIAGRAM_SELECTOR_RE.test(darkText);
 
-  for (const svg of body.matchAll(/<svg\b[\s\S]*?<\/svg>/gi)) {
-    for (const tag of svg[0].matchAll(/<(?:svg|rect|circle|ellipse|polygon|path|g)\b[^>]*>/gi)) {
+  let foundLightSvg = false;
+  forEachClosedSvgBlock(body, (svg) => {
+    for (const tag of svg.matchAll(/<(?:svg|rect|circle|ellipse|polygon|path|g)\b[^>]*>/gi)) {
       const t = tag[0];
       const attr = /\sfill\s*=\s*["']([^"']+)["']/i.exec(t);
       // A fill attribute gives way to any style rule, so a dark rule for drawings can repaint it
-      if (attr && isNearWhite(attr[1]!) && !darkPaintsDiagrams) return true;
+      if (attr && isNearWhite(attr[1]!) && !darkPaintsDiagrams) {
+        foundLightSvg = true;
+        return true;
+      }
       const style = /\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(t);
       if (style) {
         for (const d of (style[1] ?? style[2] ?? '').matchAll(LIGHT_PAINT_DECL_RE)) {
-          if (isNearWhite(d[1]!)) return true;
+          if (isNearWhite(d[1]!)) {
+            foundLightSvg = true;
+            return true;
+          }
         }
       }
     }
-  }
+    return false;
+  });
+  if (foundLightSvg) return true;
 
   for (const { selector, decls } of lightRules) {
     if (selector.startsWith('@') || !DIAGRAM_SELECTOR_RE.test(selector)) continue;
@@ -1000,16 +1015,17 @@ export interface ReportVideoSuggestion {
 /** Strips raw-text elements (`<script>`, `<style>`, `<noscript>`, etc.) in a single linear O(n) pass. */
 function stripRawTextElementsLinear(html: string): string {
   const tags = scanHtmlTags(html);
-  let out = '';
+  const parts: string[] = [];
   let cursor = 0;
   for (const t of tags) {
     if (!t.isClosing && HTML_RAW_TEXT_TAGS.has(t.name)) {
-      if (t.start > cursor) out += html.slice(cursor, t.start);
+      if (t.start > cursor) parts.push(html.slice(cursor, t.start));
       cursor = t.bodyEnd;
     }
   }
-  if (cursor < html.length) out += html.slice(cursor);
-  return out;
+  if (cursor === 0) return html;
+  if (cursor < html.length) parts.push(html.slice(cursor));
+  return parts.join('');
 }
 
 /** Extracts inner `<body>` slice linearly when present, avoiding `<head>` text and regex backtracking. */
@@ -1035,8 +1051,9 @@ function extractBodySliceLinear(html: string): string {
  * content (handling arbitrary nesting and unclosed collapsed `<details>` to EOF).
  */
 function stripCollapsedDetailsOnly(html: string): string {
+  if (!/<details(?=[\s/>]|$)/i.test(html)) return html;
   const tags = scanHtmlTags(html);
-  let out = '';
+  const parts: string[] = [];
   let cursor = 0;
   const stack: boolean[] = [];
   let collapsedCount = 0;
@@ -1047,7 +1064,7 @@ function stripCollapsedDetailsOnly(html: string): string {
       const isOpen = parseHtmlOpenTagAttrs(t.raw).some((a) => a.name === 'open');
       const isCollapsed = !isOpen;
       if (collapsedCount === 0 && isCollapsed && t.start > cursor) {
-        out += html.slice(cursor, t.start);
+        parts.push(html.slice(cursor, t.start));
       }
       stack.push(isCollapsed);
       if (isCollapsed) collapsedCount += 1;
@@ -1061,10 +1078,11 @@ function stripCollapsedDetailsOnly(html: string): string {
       }
     }
   }
-  if (collapsedCount === 0 && cursor < html.length) {
-    out += html.slice(cursor);
+  if (collapsedCount === 0) {
+    if (cursor === 0 && parts.length === 0) return html;
+    if (cursor < html.length) parts.push(html.slice(cursor));
   }
-  return out;
+  return parts.join('');
 }
 
 let cachedWordSegmenter: Intl.Segmenter | null | undefined;

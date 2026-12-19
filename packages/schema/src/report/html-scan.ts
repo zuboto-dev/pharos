@@ -298,14 +298,14 @@ export function stripAuthorCspMetaTags(doc: string): string {
     }
   }
   if (rangesToRemove.length === 0) return doc;
-  let out = '';
+  const parts: string[] = [];
   let cursor = 0;
   for (const r of rangesToRemove) {
-    out += doc.slice(cursor, r.start);
+    parts.push(doc.slice(cursor, r.start));
     cursor = r.end;
   }
-  out += doc.slice(cursor);
-  return out;
+  parts.push(doc.slice(cursor));
+  return parts.join('');
 }
 
 export function injectCspMetaAtTopOfHead(doc: string, cspTag: string): string {

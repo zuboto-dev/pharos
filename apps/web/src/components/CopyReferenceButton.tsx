@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { referenceText, type FinderKind } from '../lib/finder';
 import { useWorkspace } from '../state/workspace';
@@ -8,7 +8,6 @@ import { useWorkspace } from '../state/workspace';
  * - Crosshair (`data-copy-icon="pick"`): Pick-on-screen mode (⌘⇧X) in sidebar/rail & Guides.
  * - Copy (`data-copy-icon="copy"`): 1-click structured reference (place, state, words, ID, link)
  *   in Task/Decision/File drawers, MapFrame, FindBox rows, and ReportReaderPage header.
- * - Link2 (`data-copy-icon="link"`): Plain report URL only (`Copy report link` in ReportReaderPage).
  */
 
 /** Puts text on the clipboard; falls back to a hidden textarea when the Clipboard API is missing. */
@@ -41,21 +40,26 @@ export async function copyToClipboard(text: string): Promise<boolean> {
 }
 
 /** A short tick after a copy, the same sign as the source location's copy button. */
-export function useCopiedTick(): [boolean, () => void] {
+export function useCopiedTick(): [boolean, () => void, () => void] {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (timer.current) clearTimeout(timer.current);
-    },
-    [],
-  );
-  const flash = () => {
+  const reset = useCallback(() => {
+    if (timer.current) {
+      clearTimeout(timer.current);
+      timer.current = null;
+    }
+    setCopied(false);
+  }, []);
+  useEffect(() => reset, [reset]);
+  const flash = useCallback(() => {
     setCopied(true);
     if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => setCopied(false), 1400);
-  };
-  return [copied, flash];
+    timer.current = setTimeout(() => {
+      timer.current = null;
+      setCopied(false);
+    }, 1400);
+  }, []);
+  return [copied, flash, reset];
 }
 
 export function CopiedIcon({ copied }: { copied: boolean }) {
@@ -80,7 +84,10 @@ export function CopyReferenceButton({
   className?: string;
 }) {
   const { data } = useWorkspace();
-  const [copied, flash] = useCopiedTick();
+  const [copied, flash, reset] = useCopiedTick();
+  useEffect(() => {
+    reset();
+  }, [kind, id, reset]);
   const copy = async () => {
     const owner =
       kind === 'task'
@@ -95,17 +102,22 @@ export function CopyReferenceButton({
     if (text && (await copyToClipboard(text))) flash();
   };
   return (
-    <button
-      type="button"
-      onClick={() => void copy()}
-      title={copied ? 'Copied' : 'Copy reference: where it is, its state and words, and a link'}
-      aria-label="Copy reference"
-      data-copy-reference={kind}
-      data-copy-icon="copy"
-      data-copied={copied || undefined}
-      className={className}
-    >
-      <CopiedIcon copied={copied} />
-    </button>
+    <>
+      <button
+        type="button"
+        onClick={() => void copy()}
+        title={copied ? 'Copied' : 'Copy reference: where it is, its state and words, and a link'}
+        aria-label="Copy reference"
+        data-copy-reference={kind}
+        data-copy-icon="copy"
+        data-copied={copied || undefined}
+        className={className}
+      >
+        <CopiedIcon copied={copied} />
+      </button>
+      <span className="sr-only" role="status" aria-live="polite">
+        {copied ? 'Reference copied' : ''}
+      </span>
+    </>
   );
 }

@@ -455,21 +455,16 @@ describe('A picked block reads as lines, and the pick widens and narrows', () =>
 });
 
 describe('Unified copy-reference icon convention across surfaces', () => {
-  it('ReportReaderPage exposes both 1-click Copy reference (Copy icon) and URL-only Copy report link (Link2 icon)', async () => {
+  it('ReportReaderPage exposes a single 1-click Copy reference (Copy icon) without a redundant Copy report link button', async () => {
     renderAt('/projects/prj_permit/docs/doc_prm_escrow');
     const copyRefBtn = document.querySelector<HTMLButtonElement>('[data-copy-reference="report"]')!;
-    const copyLinkBtn = document.querySelector<HTMLButtonElement>('[data-copy-report-link]')!;
     expect(copyRefBtn).toBeTruthy();
-    expect(copyLinkBtn).toBeTruthy();
+    expect(document.querySelector('[data-copy-report-link]')).toBeNull();
     expect(copyRefBtn.getAttribute('data-copy-icon')).toBe('copy');
     expect(copyRefBtn.getAttribute('aria-label')).toBe('Copy reference');
-    expect(copyLinkBtn.getAttribute('data-copy-icon')).toBe('link');
-    expect(copyLinkBtn.getAttribute('aria-label')).toBe('Copy report link');
-    // Both header icon buttons must keep grid centering (`sm:inline-grid`) so icons stay dead-center in their bounding boxes
+    // Header icon button must keep grid centering (`sm:inline-grid`) so icon stays dead-center in its bounding box
     expect(copyRefBtn.className).toContain('sm:inline-grid');
     expect(copyRefBtn.className).not.toContain('sm:inline-flex');
-    expect(copyLinkBtn.className).toContain('sm:inline-grid');
-    expect(copyLinkBtn.className).not.toContain('sm:inline-flex');
     expect(pickButton().getAttribute('data-copy-icon')).toBe('pick');
 
     await act(async () => {

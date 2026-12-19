@@ -5,7 +5,6 @@ import {
   ChevronDown,
   CircleHelp,
   History,
-  Link2,
   List,
   Pin,
   FolderOpen,
@@ -22,8 +21,8 @@ import {
   type ReportSectionDiff,
 } from '@pharos/schema';
 import { CommentThread } from '../components/CommentThread';
-import { ConnectedStrip, reportHref } from '../components/ConnectedStrip';
-import { CopyReferenceButton, copyToClipboard } from '../components/CopyReferenceButton';
+import { ConnectedStrip } from '../components/ConnectedStrip';
+import { CopyReferenceButton } from '../components/CopyReferenceButton';
 import { DecisionDetailsDrawer } from '../components/DecisionDetails';
 import { DecisionRow } from '../components/DecisionRow';
 import { useOpenFile } from '../components/FilePreviewDrawer';
@@ -129,9 +128,6 @@ function buildTocSectionKey(title: string, seen: Map<string, number>): string {
   return occ === 1 ? base : `${base}#${occ}`;
 }
 
-/** How long the copy-link button shows its tick. */
-const LINK_COPIED_MS = 1800;
-
 function findScrollableAncestor(el: HTMLElement | null): HTMLElement | null {
   let cur = el?.parentElement ?? null;
   while (cur && cur !== document.body && cur !== document.documentElement) {
@@ -211,14 +207,6 @@ export function ReportReaderPage() {
   const frameElRef = useRef<HTMLIFrameElement | null>(null);
   const tocMenuRef = useRef<HTMLDivElement | null>(null);
   const fadeTimersRef = useRef<{ fade?: number; hide?: number }>({});
-  const [linkCopied, setLinkCopied] = useState(false);
-  const linkTimerRef = useRef<number | undefined>(undefined);
-  const clearLinkTimer = useCallback(() => {
-    if (linkTimerRef.current !== undefined) {
-      window.clearTimeout(linkTimerRef.current);
-      linkTimerRef.current = undefined;
-    }
-  }, []);
 
   const project = projectId ? getProject(projectId) : undefined;
   const doc = docId ? getDocument(docId) : undefined;
@@ -616,13 +604,10 @@ export function ReportReaderPage() {
     setShowTocMenu(false);
     setFieldSaveStatus('idle');
     setSavedFading(false);
-    clearLinkTimer();
-    setLinkCopied(false);
     return () => {
       clearFadeTimers();
-      clearLinkTimer();
     };
-  }, [activeDocId, clearFadeTimers, clearLinkTimer]);
+  }, [activeDocId, clearFadeTimers]);
 
   // Follow scroll and resize (rAF-throttled) to highlight the current section
   useEffect(() => {
@@ -894,17 +879,6 @@ export function ReportReaderPage() {
     : undefined;
   const panelTask = taskParam ? data.items.find((i) => i.id === taskParam) : undefined;
   const pinBusy = isPending(`pin:${doc.id}`);
-  // The report's own address, without a panel, section or anchor
-  const copyLink = async () => {
-    const url = new URL(reportHref(doc), window.location.origin).toString();
-    if (!(await copyToClipboard(url))) return;
-    clearLinkTimer();
-    setLinkCopied(true);
-    linkTimerRef.current = window.setTimeout(() => {
-      linkTimerRef.current = undefined;
-      setLinkCopied(false);
-    }, LINK_COPIED_MS);
-  };
   const safeActiveIndex = Math.min(
     Math.max(activeSectionIndex, 0),
     Math.max(sections.length - 1, 0),
@@ -1108,25 +1082,6 @@ export function ReportReaderPage() {
               id={doc.id}
               className="ph-icon-btn hidden w-ctl-sm px-0 sm:inline-grid"
             />
-            <button
-              type="button"
-              onClick={() => void copyLink()}
-              title={linkCopied ? 'Report link copied' : 'Copy report link'}
-              aria-label={linkCopied ? 'Report link copied' : 'Copy report link'}
-              data-copy-report-link=""
-              data-copy-icon="link"
-              data-copied={linkCopied ? 'true' : undefined}
-              className="ph-icon-btn hidden w-ctl-sm px-0 sm:inline-grid"
-            >
-              {linkCopied ? (
-                <Check className="h-3.5 w-3.5" style={{ color: 'var(--ok)' }} aria-hidden="true" />
-              ) : (
-                <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-            </button>
-            <span className="sr-only" role="status" aria-live="polite">
-              {linkCopied ? 'Report link copied' : ''}
-            </span>
             <button
               type="button"
               onClick={() => togglePinDocument(doc.id)}

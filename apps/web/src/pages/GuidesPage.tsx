@@ -6,7 +6,6 @@ import {
   Copy,
   Crosshair,
   Eye,
-  Link2,
   Play,
   Plug,
   Search,
@@ -76,12 +75,6 @@ export function GuidesPage() {
           label="Copy reference (place, state, ID, link)"
           value={<span className="text-small" style={{ color: 'var(--mute)' }}>1 click on any card or header</span>}
           dataAttrs={{ 'data-guide': 'copy-reference', 'data-copy-icon': 'copy' }}
-        />
-        <MoreRow
-          icon={<Link2 className="h-4 w-4" />}
-          label="Copy report link (URL only)"
-          value={<span className="text-small" style={{ color: 'var(--mute)' }}>Report top bar</span>}
-          dataAttrs={{ 'data-guide': 'copy-link', 'data-copy-icon': 'link' }}
         />
         <MoreRow
           icon={<X className="h-4 w-4" />}

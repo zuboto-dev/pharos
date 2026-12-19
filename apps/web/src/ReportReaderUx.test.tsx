@@ -99,13 +99,13 @@ function reportStrip(container: HTMLElement): HTMLElement {
 }
 
 function copyButton(): HTMLButtonElement {
-  const btn = document.querySelector<HTMLButtonElement>('[data-copy-report-link]');
+  const btn = document.querySelector<HTMLButtonElement>('[data-copy-reference="report"]');
   expect(btn).toBeTruthy();
   return btn!;
 }
 
-describe('Report reader: copy link', () => {
-  it('copies the report address without panels or anchors, shows a tick, and clears it', async () => {
+describe('Report reader: copy reference (no redundant copy-link button)', () => {
+  it('copies the report reference with its clean canonical URL, omits redundant copy-link, shows a tick, and clears it', async () => {
     const writeText = vi.fn(() => Promise.resolve());
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     renderAt(
@@ -113,9 +113,10 @@ describe('Report reader: copy link', () => {
       uxData(),
     );
 
+    expect(document.querySelector('[data-copy-report-link]')).toBeNull();
     const btn = copyButton();
-    expect(btn.getAttribute('title')).toBe('Copy report link');
-    expect(btn.getAttribute('aria-label')).toBe('Copy report link');
+    expect(btn.getAttribute('title')).toContain('Copy reference');
+    expect(btn.getAttribute('aria-label')).toBe('Copy reference');
     expect(btn.className).toContain('ph-icon-btn');
     expect(btn.querySelector('svg')).toBeTruthy();
 
@@ -123,22 +124,22 @@ describe('Report reader: copy link', () => {
     await act(async () => {
       fireEvent.click(btn);
     });
-    expect(writeText).toHaveBeenCalledWith(
-      `${window.location.origin}/projects/prj_permit/docs/doc_prm_escrow`,
-    );
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const copied = (writeText.mock.calls[0] as unknown as [string])[0];
+    expect(copied).toContain(`${window.location.origin}/projects/prj_permit/docs/doc_prm_escrow`);
+    expect(copied).not.toContain('task=itm_prm_3');
+    expect(copied).not.toContain('decision=dec_prm_1');
     expect(btn.getAttribute('data-copied')).toBe('true');
-    expect(btn.getAttribute('title')).toBe('Report link copied');
-    expect(btn.getAttribute('aria-label')).toBe('Report link copied');
+    expect(btn.getAttribute('title')).toBe('Copied');
     expect(document.querySelector('[aria-live="polite"].sr-only')?.textContent).toBe(
-      'Report link copied',
+      'Reference copied',
     );
 
     act(() => {
-      vi.advanceTimersByTime(1900);
+      vi.advanceTimersByTime(1500);
     });
     expect(btn.getAttribute('data-copied')).toBeNull();
-    expect(btn.getAttribute('title')).toBe('Copy report link');
-    expect(btn.getAttribute('aria-label')).toBe('Copy report link');
+    expect(btn.getAttribute('title')).toContain('Copy reference');
   });
 
   it('falls back to a hidden text box when the Clipboard API is missing', async () => {
@@ -157,7 +158,8 @@ describe('Report reader: copy link', () => {
       fireEvent.click(copyButton());
     });
     expect(exec).toHaveBeenCalledWith('copy');
-    expect(copiedText).toBe(`${window.location.origin}/projects/prj_permit/docs/doc_prm_capital`);
+    expect(copiedText).toContain(`${window.location.origin}/projects/prj_permit/docs/doc_prm_capital`);
+    expect(copiedText).not.toContain('section=Intro');
     expect(document.querySelector('textarea[readonly]')).toBeNull();
     expect(copyButton().getAttribute('data-copied')).toBe('true');
   });
@@ -176,7 +178,7 @@ describe('Report reader: copy link', () => {
     });
     expect(screen.getByTitle('Capital & Exhibit Readiness Brief')).toBeTruthy();
     expect(copyButton().getAttribute('data-copied')).toBeNull();
-    expect(copyButton().getAttribute('title')).toBe('Copy report link');
+    expect(copyButton().getAttribute('title')).toContain('Copy reference');
   });
 });
 

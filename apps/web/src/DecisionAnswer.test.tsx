@@ -268,4 +268,172 @@ describe('Decision panel: one structure for the answer', () => {
     expect(within(panel).getByRole('button', { name: 'Choose' })).toBeTruthy();
     expect(actionsOf(panel)).toEqual(['choose', 'changes', 'defer', 'decline']);
   });
+
+  it('Ask for changes without picking an option shows Send and posts a change request keeping the decision open', async () => {
+    const { panel, container } = openPanel();
+    fireEvent.click(within(panel).getByRole('button', { name: 'Ask for changes' }));
+    const input = within(panel).getByRole('textbox', { name: 'What should change' });
+    const send = within(panel).getByRole('button', {
+      name: 'Send change request',
+    }) as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    expect(send.textContent).toContain('Send');
+    // Whitespace alone keeps Send disabled
+    fireEvent.change(input, { target: { value: '   ' } });
+    expect(send.disabled).toBe(true);
+    // Typing real feedback enables Send
+    fireEvent.change(input, { target: { value: 'Add before/after screenshots' } });
+    expect(send.disabled).toBe(false);
+    // Enter during IME composition must not submit prematurely
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    expect(panel.querySelector('[data-choice-note]')).toBeTruthy();
+    // Clicking Send posts to the thread, shows confirmation toast, closes the box, and keeps the decision open
+    await act(async () => {
+      fireEvent.click(send);
+    });
+    expect(panel.querySelector('[data-choice-note]')).toBeNull();
+    expect(panel.querySelector('[data-details-answer]')).toBeNull();
+    expect(within(panel).getByRole('button', { name: 'Choose' })).toBeTruthy();
+    expect(
+      within(panel.querySelector<HTMLElement>('[data-comment-thread]')!).getByText(
+        'Changes requested: Add before/after screenshots',
+      ),
+    ).toBeTruthy();
+    expect(container.querySelector('[data-toast-stack]')?.textContent).toContain(
+      'Change request sent',
+    );
+  });
+
+  it('standalone Ask for changes submits on Enter and routes explicit @mentions to that agent', async () => {
+    const data = answerData();
+    data.items.push({
+      id: 'itm_otopus_probe',
+      projectId: 'prj_rem',
+      title: 'Otopus visual check',
+      kind: 'action',
+      status: 'in_progress',
+      summary: 'Active agent item',
+      assignee: 'otopus',
+      outcomes: [],
+      dependsOnItemIds: [],
+      relatedDocumentIds: [],
+      evidenceFileIds: [],
+      updatedAt: '2026-12-19T00:00:00Z',
+    });
+    const view = renderAt('/inbox?decision=dec_rem_1', data);
+    const panel = view.container.querySelector<HTMLElement>('[data-decision-details="dec_rem_1"]')!;
+    fireEvent.click(within(panel).getByRole('button', { name: 'Ask for changes' }));
+    const input = within(panel).getByRole('textbox', { name: 'What should change' });
+    fireEvent.change(input, { target: { value: '@otopus attach dark mode capture' } });
+    await act(async () => {
+      fireEvent.keyDown(input, { key: 'Enter' });
+    });
+    expect(panel.querySelector('[data-choice-note]')).toBeNull();
+    const thread = panel.querySelector<HTMLElement>('[data-comment-thread]')!;
+    expect(thread.textContent).toContain('Changes requested: @otopus attach dark mode capture');
+    // Routed directly to otopus rather than broadcast to everyone
+    const postedRow = [...thread.querySelectorAll<HTMLElement>('[data-comment]')].find((el) =>
+      el.textContent?.includes('attach dark mode capture'),
+    );
+    expect(postedRow).toBeTruthy();
+    expect(postedRow?.querySelector('[data-comment-to]')?.getAttribute('data-comment-to')).toBe(
+      'otopus',
+    );
+  });
+
+  it('Ask for changes preserves typed text if the owner then picks an option row, and switches Send to that option', () => {
+    const { panel } = openPanel();
+    fireEvent.click(within(panel).getByRole('button', { name: 'Ask for changes' }));
+    fireEvent.change(within(panel).getByRole('textbox', { name: 'What should change' }), {
+      target: { value: 'Trim intro paragraph' },
+    });
+    fireEvent.click(within(panel).getByRole('button', { name: 'Choose C · Middle' }));
+    const input = within(panel).getByRole('textbox', { name: 'Reason' }) as HTMLInputElement;
+    expect(input.value).toBe('Trim intro paragraph');
+    fireEvent.click(within(panel).getByRole('button', { name: 'Send: C · Middle' }));
+    expect(panel.querySelector('[data-details-answer]')?.textContent).toContain('C · Middle');
+    expect(
+      within(panel.querySelector<HTMLElement>('[data-comment-thread]')!).getByText(
+        'C · Middle: Trim intro paragraph',
+      ),
+    ).toBeTruthy();
+  });
+
+  it('keeps typed change request intact when server comment save fails', async () => {
+    const data = answerData();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/comments') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ error: 'Server error' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const view = render(
+        <WorkspaceProvider
+          initialData={data}
+          initialConnectionMode="server"
+          initialMentionGroupsLoaded={true}
+        >
+          <MemoryRouter initialEntries={['/inbox?decision=dec_rem_1']}>
+            <Routes>
+              <Route element={<AppShell />}>
+                <Route path="/projects/:projectId" element={<ProjectProgressPage />} />
+                <Route path="/inbox" element={<NeedsYouPage />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </WorkspaceProvider>,
+      );
+      const panel = view.container.querySelector<HTMLElement>('[data-decision-details="dec_rem_1"]')!;
+      expect(panel).toBeTruthy();
+      fireEvent.click(within(panel).getByRole('button', { name: 'Ask for changes' }));
+      const input = within(panel).getByRole('textbox', { name: 'What should change' }) as HTMLInputElement;
+      fireEvent.change(input, { target: { value: 'Keep my draft on error' } });
+      await act(async () => {
+        fireEvent.click(within(panel).getByRole('button', { name: 'Send change request' }));
+      });
+      // Box stays open with the user's text preserved so they can retry
+      expect(panel.querySelector('[data-choice-note]')).toBeTruthy();
+      expect(
+        (within(panel).getByRole('textbox', { name: 'What should change' }) as HTMLInputElement).value,
+      ).toBe('Keep my draft on error');
+      expect(view.container.querySelector('[data-toast-stack]')?.textContent).toContain(
+        'Could not save comment',
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('switching to another open decision resets the change request box and option selection', () => {
+    const data = answerData();
+    const ops = data.decisions.find((d) => d.id === 'dec_ops_1')!;
+    ops.status = 'open';
+    ops.chosenOptionId = undefined;
+    const view = renderAt('/inbox?decision=dec_rem_1', data);
+    const panel1 = view.container.querySelector<HTMLElement>('[data-decision-details="dec_rem_1"]')!;
+    fireEvent.click(within(panel1).getByRole('button', { name: 'Ask for changes' }));
+    fireEvent.change(within(panel1).getByRole('textbox', { name: 'What should change' }), {
+      target: { value: 'Only for first decision' },
+    });
+    expect(panel1.querySelector('[data-choice-note]')).toBeTruthy();
+    // Click second open decision row in Inbox
+    const secondRow = view.container.querySelector<HTMLElement>('[data-decision-row="dec_ops_1"] a')!;
+    fireEvent.click(secondRow);
+    const panel2 = view.container.querySelector<HTMLElement>('[data-decision-details="dec_ops_1"]')!;
+    expect(panel2).toBeTruthy();
+    expect(panel2.querySelector('[data-choice-note]')).toBeNull();
+    expect((within(panel2).getByRole('button', { name: 'Choose' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+  });
 });

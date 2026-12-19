@@ -21,8 +21,9 @@ export function ChoiceNoteBox({
   onCancel,
   busy,
   label: labelOverride,
+  sendLabel: sendLabelOverride,
 }: {
-  /** The option the note goes with; null when the owner opened it with "Add a reason". */
+  /** The option the note goes with; null when the owner opened it without picking an option. */
   optionLabel: string | null;
   value: string;
   onChange: (value: string) => void;
@@ -31,23 +32,28 @@ export function ChoiceNoteBox({
   busy: boolean;
   /** Overrides the box's name and placeholder (the decision panel calls it "Reason"). */
   label?: string;
+  /** Overrides the send button's accessible name and tooltip. */
+  sendLabel?: string;
 }) {
   const label =
     labelOverride ??
     (optionLabel ? `What should change (${optionLabel})` : 'Reason for your choice');
+  const sendLabel = sendLabelOverride ?? (optionLabel ? `Send: ${optionLabel}` : 'Send');
+  const canSend = !busy && value.trim().length > 0;
   return (
     <div data-choice-note className="flex items-center gap-1.5">
       <input
         type="text"
         autoFocus
+        disabled={busy}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && onSend && value.trim()) {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing && onSend && canSend) {
             e.preventDefault();
             onSend();
           }
-          if (e.key === 'Escape') {
+          if (e.key === 'Escape' && !busy) {
             e.preventDefault();
             onCancel();
           }
@@ -55,25 +61,32 @@ export function ChoiceNoteBox({
         placeholder={labelOverride ?? (optionLabel ? 'What should change' : 'Reason')}
         aria-label={label}
         title={label}
-        className="h-ctl-sm min-w-0 flex-1 rounded-ctl border px-2.5 text-body outline-none focus:border-[var(--accent)]"
+        className="h-ctl-sm min-w-0 flex-1 rounded-ctl border px-2.5 text-body outline-none focus:border-[var(--accent)] disabled:opacity-60"
         style={{ borderColor: 'var(--accent)', background: 'var(--bg)', color: 'var(--ink)' }}
       />
       {onSend && (
         <button
           type="button"
           onClick={onSend}
-          disabled={busy || !value.trim()}
-          title={optionLabel ? `Send: ${optionLabel}` : 'Send'}
-          aria-label={optionLabel ? `Send: ${optionLabel}` : 'Send'}
-          className="ph-icon-btn shrink-0"
-          style={{ color: 'var(--accent)' }}
+          disabled={!canSend}
+          title={sendLabel}
+          aria-label={sendLabel}
+          data-choice-note-send
+          className="inline-flex h-ctl-sm shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-ctl border px-2.5 text-small font-semibold transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+          style={{
+            borderColor: 'var(--accent)',
+            background: 'var(--accent)',
+            color: 'var(--card)',
+          }}
         >
-          {busy ? <Spinner label="Saving" /> : <Send className="h-3.5 w-3.5" />}
+          {busy ? <Spinner label="Saving" /> : <Send className="h-3.5 w-3.5" aria-hidden="true" />}
+          <span>Send</span>
         </button>
       )}
       <button
         type="button"
         onClick={onCancel}
+        disabled={busy}
         title="Cancel"
         aria-label="Cancel note"
         className="ph-icon-btn shrink-0"

@@ -19,6 +19,7 @@ import {
 import { Link } from 'react-router';
 import {
   computeConnections,
+  resolveMentions,
   type AttachedFile,
   type Decision,
   type DecisionOption,
@@ -26,6 +27,7 @@ import {
 } from '@pharos/schema';
 import { DECISION_TONE } from '../lib/counts';
 import { contextLines, reportFirstImageSrc, reportSectionTitles } from '../lib/decisionDetails';
+import { agentsInWorkspace } from '../lib/people';
 import { useWorkspace } from '../state/workspace';
 import { ConnectedStrip } from './ConnectedStrip';
 import { CopyReferenceButton } from './CopyReferenceButton';
@@ -386,12 +388,30 @@ export function DecisionDetailsBody({ decision, onClose, onOpenTask }: DecisionD
     deferDecision,
     declineDecision,
     reopenDecision,
+    mentionGroups,
+    pushToast,
     isPending,
   } = useWorkspace();
   const openFilePreview = useOpenFile();
-  const busy = isPending(`decision:${decision.id}`);
+  const [submittingChange, setSubmittingChange] = useState(false);
+  const submittingChangeRef = useRef(false);
+  const changeReqSeqRef = useRef(0);
+  const busy = isPending(`decision:${decision.id}`) || submittingChange;
   const thread = useDecisionThread(decision);
   const isOpen = decision.status === 'open';
+  const projectKnownTargets = useMemo(() => {
+    const names: string[] = [];
+    for (const item of data.items) {
+      if (item.projectId !== decision.projectId) continue;
+      if (item.assignee) names.push(item.assignee);
+      if (item.claimedBy) names.push(item.claimedBy);
+      for (const r of item.reviewers ?? []) names.push(r);
+    }
+    for (const a of agentsInWorkspace(data)) {
+      names.push(a.target);
+    }
+    return names;
+  }, [data, decision.projectId]);
   // A click on a row only marks it; "Choose" in the bar sends it.
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const selectedOption = decision.options.find((o) => o.id === selectedId);
@@ -406,13 +426,23 @@ export function DecisionDetailsBody({ decision, onClose, onOpenTask }: DecisionD
     setNote('');
     setNoteByRow(false);
   };
-  // A new state (answered, deferred, reopened, or changed on the server) starts with nothing marked
+  useEffect(
+    () => () => {
+      changeReqSeqRef.current += 1;
+      submittingChangeRef.current = false;
+    },
+    [],
+  );
+  // A new decision or state (answered, deferred, reopened, or changed on the server) starts fresh
   useEffect(() => {
+    changeReqSeqRef.current += 1;
+    submittingChangeRef.current = false;
+    setSubmittingChange(false);
     setSelectedId(null);
     setNoteMode(null);
     setNote('');
     setNoteByRow(false);
-  }, [decision.status]);
+  }, [decision.id, decision.status]);
   const select = (optId: string) => {
     const opt = decision.options.find((o) => o.id === optId);
     if (!opt) return;
@@ -428,13 +458,43 @@ export function DecisionDetailsBody({ decision, onClose, onOpenTask }: DecisionD
     }
   };
   const choose = () => {
-    if (!selectedOption) return;
+    if (!selectedOption || busy) return;
     const reason = noteMode === 'changes' ? note.trim() : '';
     // The reason also stays the answer's note, which agents already read with the decision.
     answerDecision(decision.id, selectedOption.id, reason || undefined);
     if (reason) void addThreadComment(thread.target, `${selectedOption.label}: ${reason}`, 'all');
     closeNote();
     setSelectedId(null);
+  };
+  const sendChangeRequest = async () => {
+    const reason = note.trim();
+    if (!reason || busy || submittingChangeRef.current) return;
+    const seq = ++changeReqSeqRef.current;
+    submittingChangeRef.current = true;
+    setSubmittingChange(true);
+    const resolved = resolveMentions(reason, {
+      author: 'owner',
+      knownTargets: projectKnownTargets,
+      groups: mentionGroups,
+    });
+    const recipient = resolved.to || 'all';
+    try {
+      const saved = await addThreadComment(
+        thread.target,
+        `Changes requested: ${reason}`,
+        recipient,
+      );
+      if (changeReqSeqRef.current !== seq) return;
+      if (saved) {
+        closeNote();
+        pushToast('Change request sent');
+      }
+    } finally {
+      if (changeReqSeqRef.current === seq) {
+        submittingChangeRef.current = false;
+        setSubmittingChange(false);
+      }
+    }
   };
   const askForChanges = () => {
     if (noteMode === 'changes') {
@@ -677,10 +737,25 @@ export function DecisionDetailsBody({ decision, onClose, onOpenTask }: DecisionD
               <ChoiceNoteBox
                 key={noteMode}
                 optionLabel={noteMode === 'changes' ? (selectedOption?.label ?? null) : null}
-                label={noteMode === 'changes' ? 'Reason' : 'Reason for declining'}
+                label={
+                  noteMode === 'changes'
+                    ? selectedOption
+                      ? 'Reason'
+                      : 'What should change'
+                    : 'Reason for declining'
+                }
+                sendLabel={
+                  noteMode === 'changes' && !selectedOption ? 'Send change request' : undefined
+                }
                 value={note}
                 onChange={setNote}
-                onSend={noteMode === 'changes' ? (selectedOption ? choose : undefined) : decline}
+                onSend={
+                  noteMode === 'changes'
+                    ? selectedOption
+                      ? choose
+                      : () => void sendChangeRequest()
+                    : decline
+                }
                 onCancel={closeNote}
                 busy={busy}
               />

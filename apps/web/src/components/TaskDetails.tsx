@@ -15,6 +15,7 @@ import { Link } from 'react-router';
 import {
   computeConnections,
   evaluateItemReviewGate,
+  formatAgentClaimLabel,
   getClaimAgeInfo,
   type Decision,
   type Item,
@@ -49,9 +50,11 @@ export function HeldByMark({
   const ageInfo = getClaimAgeInfo(item.claimedAt, nowMs);
   const stale = Boolean(ageInfo?.stale);
   const ageText = item.claimedAt ? formatRelativeTime(item.claimedAt) : null;
+  const claimDisplay = formatAgentClaimLabel(item.claimedBy);
+  const runDetail = claimDisplay !== item.claimedBy ? ` (${item.claimedBy})` : '';
   const label = stale
-    ? `Being worked on by ${item.claimedBy} since ${formatClaimTime(item.claimedAt)} · stale claim${ageText ? ` (${ageText})` : ''}`
-    : `Being worked on by ${item.claimedBy} since ${formatClaimTime(item.claimedAt)}`;
+    ? `Being worked on by ${claimDisplay}${runDetail} since ${formatClaimTime(item.claimedAt)} · stale claim${ageText ? ` (${ageText})` : ''}`
+    : `Being worked on by ${claimDisplay}${runDetail} since ${formatClaimTime(item.claimedAt)}`;
   return (
     <span
       title={label}
@@ -66,9 +69,9 @@ export function HeldByMark({
       style={{ color: stale ? 'var(--warn)' : 'var(--accent)' }}
     >
       <span className={`inline-flex shrink-0 ${size === 'sm' ? 'scale-[0.8]' : ''}`}>
-        <PersonMark name={item.claimedBy} decorative />
+        <PersonMark name={item.claimedBy} label={claimDisplay} decorative />
       </span>
-      <span className="truncate">{item.claimedBy}</span>
+      <span className="truncate">{claimDisplay}</span>
       {size === 'md' && ageText && (
         <span className="tabular shrink-0 font-normal" data-claim-age="">
           · {ageText}

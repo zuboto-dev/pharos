@@ -348,7 +348,7 @@ export function createPharosMcpServer(
     {
       title: 'List Inbox',
       description:
-        'Call at session start to catch owner decisions, open report requests, ready unclaimed tasks, peer-review queues (needsReview), and addressed notes/handoffs across tasks and reports without waiting to be asked (pass forAgent to filter notes and needsReview for a specific recipient such as "claude", "gemini", "codex", or "owner").',
+        'Call at session start to catch owner decisions, open report requests, ready unclaimed tasks, peer-review queues (needsReview), and addressed notes/handoffs across tasks, reports, and decisions without waiting to be asked (pass forAgent to filter notes and needsReview for a specific recipient such as "claude", "gemini", "codex", "otopus", or "owner"; notes include claimedBy/relatedItemId when the target or linked task is actively claimed so interactive sessions avoid colliding with orchestrator or peer claims).',
       inputSchema: ListInboxInputSchema,
       annotations: {
         readOnlyHint: true,

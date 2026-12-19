@@ -4,6 +4,7 @@ import { MemoryRouter, Route, Routes } from 'react-router';
 import type { WorkspaceData } from '@pharos/schema';
 import { AppShell } from './components/AppShell';
 import { peopleModel } from './components/map/views/people/peopleLayout';
+import { workflowModel } from './components/map/views/workflow/workflowModel';
 import { INITIAL_WORKSPACE } from './data/fixtures';
 import { ProjectProgressPage } from './pages/ProjectProgressPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -292,5 +293,190 @@ describe('Inline @tag comment mentions & custom Settings mention groups', () => 
       fireEvent.click(view.container.querySelector('[data-mention-group-delete="backend"]')!);
     });
     expect(view.container.querySelector('[data-mention-group-form]')).toBeTruthy();
+  });
+
+  it('offers connected workspace agents (@otopus, @muno) in autocomplete, highlights them, and displays readable Otopus claim badges', async () => {
+    const data = structuredClone(INITIAL_WORKSPACE);
+    const otherProject = data.projects[1]!;
+    const targetProject = data.projects[0]!;
+    const otherTask = data.items.find((i) => i.projectId === otherProject.id)!;
+    const targetTask = data.items.find((i) => i.projectId === targetProject.id)!;
+
+    // Otopus & Muno were active in a different project
+    otherTask.status = 'in_progress';
+    otherTask.claimedBy = 'otopus:claude#7';
+    otherTask.claimedAt = '2026-12-18T10:00:00.000Z';
+    otherTask.comments = [
+      {
+        id: 'cmt_muno_other',
+        itemId: otherTask.id,
+        author: 'muno',
+        to: 'owner',
+        body: 'Ready for review.',
+        createdAt: '2026-12-18T10:05:00.000Z',
+      },
+    ];
+
+    // Target task in another project shows clean Otopus claim badge and an existing @otopus comment
+    targetTask.status = 'in_progress';
+    targetTask.claimedBy = 'otopus:antigravity#12';
+    targetTask.claimedAt = '2026-12-18T11:00:00.000Z';
+    targetTask.comments = [
+      {
+        id: 'cmt_ping_otopus',
+        itemId: targetTask.id,
+        author: 'owner',
+        to: 'otopus',
+        body: '@otopus please adjust mobile SVG padding',
+        createdAt: '2026-12-18T11:05:00.000Z',
+      },
+    ];
+
+    const { container } = renderApp(`/projects/${targetProject.id}?task=${targetTask.id}`, data);
+
+    // Readable claim badge preserves exact data-claim-holder while showing clean human label
+    const claimBadge = container.querySelector('[data-claim-holder="otopus:antigravity#12"]') as HTMLElement;
+    expect(claimBadge).toBeTruthy();
+    expect(claimBadge.textContent).toContain('Otopus (Antigravity)');
+    expect(claimBadge.textContent).not.toContain('#12');
+
+    // Existing @otopus mention highlights cleanly in CommentText
+    const thread = container.querySelector<HTMLElement>('[data-comment-thread="item"]')!;
+    expect(thread.querySelector('[data-comment-mention="otopus"]')).toBeTruthy();
+
+    // Typing @o opens autocomplete with @otopus; selecting & posting resolves to "otopus"
+    const composer = within(thread).getByRole('textbox', { name: 'Add a comment' });
+    fireEvent.change(composer, { target: { value: '@o', selectionStart: 2 } });
+    const otopusOpt = thread.querySelector('[data-mention-option="otopus"]');
+    expect(otopusOpt).toBeTruthy();
+    fireEvent.click(otopusOpt!);
+    expect((composer as HTMLTextAreaElement).value).toBe('@otopus ');
+    expect(thread.querySelector('[data-comment-targets]')?.getAttribute('data-comment-targets')).toBe(
+      'otopus',
+    );
+
+    // Also verify @muno appears in autocomplete from the other project and resolves to "muno"
+    fireEvent.change(composer, { target: { value: '@mu', selectionStart: 3 } });
+    const munoOpt = thread.querySelector('[data-mention-option="muno"]');
+    expect(munoOpt).toBeTruthy();
+    fireEvent.click(munoOpt!);
+    expect((composer as HTMLTextAreaElement).value).toBe('@muno ');
+    expect(thread.querySelector('[data-comment-targets]')?.getAttribute('data-comment-targets')).toBe(
+      'muno',
+    );
+  });
+
+  it('keeps client/server target parity for multi-word agents, discovers reviewer-only agents, and preserves custom orchestrators in People & Workflow views', () => {
+    const data = structuredClone(INITIAL_WORKSPACE);
+    const otherProject = data.projects[1]!;
+    const targetProject = data.projects[0]!;
+    const otherTask = data.items.find((i) => i.projectId === otherProject.id)!;
+    const targetTask = data.items.find((i) => i.projectId === targetProject.id)!;
+
+    // Reviewer-only "muno", multi-word "Build Bot", and human "Claude Martin" in another project
+    otherTask.assignee = 'Build Bot';
+    otherTask.reviewers = ['muno', 'Claude Martin'];
+    otherTask.claimedBy = undefined;
+
+    // Custom orchestrator claim + createdBy formatting on target task
+    targetTask.status = 'in_progress';
+    targetTask.claimedBy = 'atlas:claude#7';
+    targetTask.claimedAt = '2026-12-18T11:00:00.000Z';
+    targetTask.createdBy = 'atlas:claude#7';
+    targetTask.comments = [
+      {
+        id: 'cmt_atlas_note',
+        itemId: targetTask.id,
+        author: 'owner',
+        to: 'atlas',
+        body: '@atlas please re-run checks',
+        createdAt: '2026-12-18T11:05:00.000Z',
+      },
+    ];
+
+    const { container } = renderApp(`/projects/${targetProject.id}?task=${targetTask.id}`, data);
+    const fields = container.querySelector('[data-task-fields]') as HTMLElement;
+    expect(fields.textContent).toContain('Atlas (Claude)');
+    expect(fields.textContent).not.toContain('atlas:claude#7');
+
+    const thread = container.querySelector<HTMLElement>('[data-comment-thread="item"]')!;
+    const composer = within(thread).getByRole('textbox', { name: 'Add a comment' });
+
+    // Multi-word "Build Bot" resolves to canonical target "build bot" (matching server)
+    fireEvent.change(composer, { target: { value: '@build-bot check', selectionStart: 16 } });
+    expect(thread.querySelector('[data-comment-targets]')?.getAttribute('data-comment-targets')).toBe(
+      'build bot',
+    );
+
+    // Reviewer-only "muno" from another project resolves on client too
+    fireEvent.change(composer, { target: { value: '@muno hello', selectionStart: 11 } });
+    expect(thread.querySelector('[data-comment-targets]')?.getAttribute('data-comment-targets')).toBe(
+      'muno',
+    );
+
+    // Human "Claude Martin" from another project must NOT resolve in targetProject
+    fireEvent.change(composer, { target: { value: '@claude-martin hi', selectionStart: 17 } });
+    expect(thread.querySelector('[data-comment-targets]')?.getAttribute('data-comment-targets')).toBe(
+      '',
+    );
+
+    // People & Workflow views preserve custom orchestrator "atlas:claude#7" as an agent & dedupe case variants
+    const pm = peopleModel({ items: [targetTask], decisions: [] });
+    const atlasHub = pm.hubs.find((h) => h.key === 'atlas');
+    expect(atlasHub).toMatchObject({ name: 'Atlas', agent: true });
+
+    const dupOtopus = {
+      ...otherTask,
+      id: 'itm_dup_o',
+      projectId: targetProject.id,
+      assignee: 'otopus',
+      claimedBy: 'otopus:wo_1',
+    };
+    const wm = workflowModel({
+      project: targetProject,
+      stages: data.stages.filter((s) => s.projectId === targetProject.id),
+      items: [targetTask, dupOtopus],
+      documents: [],
+      decisions: [],
+      files: [],
+    });
+    const notesStep = wm.steps.find((s) => s.n === 2)!;
+    expect(notesStep.count).toBe(1);
+    const agentStep = wm.steps.find((s) => s.kind === 'agent')!;
+    expect(agentStep.who).toBe('Atlas, Otopus · agent (AI)');
+
+    // Cross-project custom orchestrator ("atlas") stays agent in PeopleView & WorkflowView when passed workspaceAgentHandles
+    const crossTask = {
+      ...targetTask,
+      id: 'itm_cross_atlas',
+      claimedBy: undefined,
+      assignee: undefined,
+      createdBy: 'owner',
+      comments: [
+        {
+          id: 'cmt_cross_atlas',
+          itemId: 'itm_cross_atlas',
+          author: 'owner',
+          to: 'atlas',
+          body: '@atlas please take this cross-project task',
+          createdAt: '2026-12-18T12:00:00.000Z',
+        },
+      ],
+    };
+    const wsHandles = new Set(['atlas']);
+    const crossPm = peopleModel({ items: [crossTask], decisions: [] }, wsHandles);
+    expect(crossPm.hubs.find((h) => h.key === 'atlas')).toMatchObject({ agent: true });
+    const crossWm = workflowModel(
+      {
+        project: targetProject,
+        stages: data.stages.filter((s) => s.projectId === targetProject.id),
+        items: [crossTask],
+        documents: [],
+        decisions: [],
+        files: [],
+      },
+      wsHandles,
+    );
+    expect(crossWm.steps.find((s) => s.n === 2)!.count).toBe(1);
   });
 });

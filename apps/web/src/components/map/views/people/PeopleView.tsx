@@ -4,6 +4,8 @@ import { AlertTriangle, Check, Circle, CircleHelp, Clock, MessageSquare } from '
 import { ChangedMark } from '../../../Marks';
 import { PersonMark } from '../../../PersonMark';
 import { changedSinceTooltip } from '../../../../lib/changes';
+import { agentsInWorkspace } from '../../../../lib/people';
+import { useWorkspace } from '../../../../state/workspace';
 import { computeFitViewport, MIN_MAP_ZOOM } from '../../../../lib/mapZoom';
 import { useDecisionParam } from '../../../../lib/decisionDetails';
 import { useReducedMotion } from '../../../../lib/useReducedMotion';
@@ -33,7 +35,15 @@ export function PeopleView({
 }: MapViewProps) {
   const reducedMotion = useReducedMotion();
   const decisionPanel = useDecisionParam();
-  const model = useMemo(() => peopleModel(data), [data]);
+  const { data: workspaceData } = useWorkspace();
+  const workspaceAgentHandles = useMemo(
+    () => new Set(agentsInWorkspace(workspaceData).map((a) => a.handle)),
+    [workspaceData],
+  );
+  const model = useMemo(
+    () => peopleModel(data, workspaceAgentHandles),
+    [data, workspaceAgentHandles],
+  );
   const layout = useMemo(() => computePeopleLayout(model), [model]);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const selectedTaskId = selected?.kind === 'item' ? selected.id : null;

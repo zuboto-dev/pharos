@@ -74,6 +74,11 @@ describe('People marks instead of circled initials', () => {
     expect(personKind('Gemini')).toBe('gemini');
     expect(personKind('codex')).toBe('codex');
     expect(personKind('all')).toBe('agent');
+    expect(personKind('otopus')).toBe('agent');
+    expect(personKind('muno')).toBe('agent');
+    expect(personKind('otopus:claude#7')).toBe('agent');
+    expect(personKind('otopus:wo_a1b2')).toBe('agent');
+    expect(personKind('claude-opus')).toBe('claude');
     expect(personKind('Helper', 'agent')).toBe('agent');
     expect(personKind('Alex Rivera')).toBe('person');
   });

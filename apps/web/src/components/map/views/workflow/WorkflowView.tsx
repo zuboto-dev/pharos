@@ -6,6 +6,8 @@ import { ChangedMark } from '../../../Marks';
 import { changedSinceTooltip } from '../../../../lib/changes';
 import { useDecisionParam } from '../../../../lib/decisionDetails';
 import { computeFitViewport, MIN_MAP_ZOOM } from '../../../../lib/mapZoom';
+import { agentsInWorkspace } from '../../../../lib/people';
+import { useWorkspace } from '../../../../state/workspace';
 import { useReducedMotion } from '../../../../lib/useReducedMotion';
 import { isTypingTarget, useMapCamera, ZoomControls } from '../../camera';
 import type { MapDecision, MapDocument, MapItem, MapViewProps } from '../../types';
@@ -79,7 +81,15 @@ export function WorkflowView({
 }: MapViewProps) {
   const reducedMotion = useReducedMotion();
   const decisionPanel = useDecisionParam();
-  const model = useMemo(() => workflowModel(data), [data]);
+  const { data: workspaceData } = useWorkspace();
+  const workspaceAgentHandles = useMemo(
+    () => new Set(agentsInWorkspace(workspaceData).map((a) => a.handle)),
+    [workspaceData],
+  );
+  const model = useMemo(
+    () => workflowModel(data, workspaceAgentHandles),
+    [data, workspaceAgentHandles],
+  );
   const [openN, setOpenN] = useState<number | null>(null);
   const [unfolded, setUnfolded] = useState<ReadonlySet<PileKind>>(new Set());
   const openStep = openN !== null ? model.steps.find((s) => s.n === openN) : undefined;

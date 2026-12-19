@@ -4,10 +4,46 @@ import { Link, useInRouterContext } from 'react-router';
 import {
   RESERVED_MENTION_HANDLES,
   findMentionTokenSpans,
+  parseAgentIdentity,
   type MentionTokenSpan,
   type WorkspaceData,
 } from '@pharos/schema';
+import { agentsInWorkspace } from '../lib/people';
 import { useWorkspace } from '../state/workspace';
+
+const baseHandlesByWorkspace = new WeakMap<WorkspaceData, Map<string, Set<string>>>();
+
+function getWorkspaceKnownHandles(data: WorkspaceData, projectId?: string): Set<string> {
+  let byProject = baseHandlesByWorkspace.get(data);
+  if (!byProject) {
+    byProject = new Map();
+    baseHandlesByWorkspace.set(data, byProject);
+  }
+  const cacheKey = projectId ?? '*';
+  const cached = byProject.get(cacheKey);
+  if (cached) return cached;
+
+  const set = new Set<string>(RESERVED_MENTION_HANDLES);
+  for (const a of agentsInWorkspace(data)) {
+    if (a.handle) set.add(a.handle);
+  }
+  for (const item of data.items) {
+    if (projectId && item.projectId !== projectId) continue;
+    for (const raw of [item.assignee, item.claimedBy, ...(item.reviewers ?? [])]) {
+      const clean = raw?.trim().toLowerCase();
+      if (!clean) continue;
+      const parsed = parseAgentIdentity(raw!);
+      if (parsed.orchestrator && parsed.baseHandle) {
+        set.add(parsed.baseHandle);
+      } else {
+        set.add(clean);
+        set.add(clean.replace(/\s+/g, '-'));
+      }
+    }
+  }
+  byProject.set(cacheKey, set);
+  return set;
+}
 
 /** Comments longer than this clamp in narrow panels with a Show more/less toggle. */
 export const COMMENT_COLLAPSE_CHARS = 320;
@@ -364,19 +400,12 @@ export function CommentText({
 
   const lookup = useMemo(() => buildCommentLookup(data, projectId), [data, projectId]);
   const knownHandles = useMemo(() => {
-    const set = new Set<string>(RESERVED_MENTION_HANDLES);
+    const base = getWorkspaceKnownHandles(data, projectId);
+    if (mentionGroups.length === 0) return base;
+    const set = new Set<string>(base);
     for (const g of mentionGroups) set.add(g.handle.toLowerCase());
-    for (const item of data.items) {
-      if (projectId && item.projectId !== projectId) continue;
-      for (const raw of [item.assignee, item.claimedBy, ...(item.reviewers ?? [])]) {
-        const clean = raw?.trim().toLowerCase();
-        if (!clean) continue;
-        set.add(clean);
-        set.add(clean.replace(/\s+/g, '-'));
-      }
-    }
     return set;
-  }, [data.items, mentionGroups, projectId]);
+  }, [data, mentionGroups, projectId]);
   const mentionSpans = useMemo(() => findMentionTokenSpans(body), [body]);
   const collapsible = isLongComment(body);
 

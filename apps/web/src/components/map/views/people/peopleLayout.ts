@@ -1,4 +1,4 @@
-import { parseRecipientTargets } from '@pharos/schema';
+import { parseAgentIdentity, parseRecipientTargets } from '@pharos/schema';
 import { personKind } from '../../../../lib/people';
 import type { MapData, MapDecision, MapItem } from '../../types';
 
@@ -65,6 +65,8 @@ export function hubKeyOf(name: string | undefined): string | null {
   if (!n) return null;
   const low = n.toLowerCase();
   if (low === 'all' || low === 'everyone') return null;
+  const parsed = parseAgentIdentity(n);
+  if (parsed.orchestrator) return parsed.baseHandle;
   const kind = personKind(n);
   if (kind === 'owner') return OWNER;
   if (kind === 'claude' || kind === 'gemini' || kind === 'codex') return kind;
@@ -78,16 +80,31 @@ export function holderOf(item: MapItem): string | null {
   return hubKeyOf(item.assignee) ?? hubKeyOf(item.claimedBy);
 }
 
-export function peopleModel(data: Pick<MapData, 'items' | 'decisions'>): PeopleModel {
+export function peopleModel(
+  data: Pick<MapData, 'items' | 'decisions'>,
+  workspaceAgentHandles?: ReadonlySet<string>,
+): PeopleModel {
   const items = data.items.filter((i) => !i.archivedAt);
   const raws = new Map<string, string>([[OWNER, OWNER]]);
-  const note = (name: string | undefined) => {
+  const agentKeys = new Set<string>(workspaceAgentHandles ?? []);
+  const note = (name: string | undefined, forceAgent = false) => {
     const key = hubKeyOf(name);
-    if (key && !raws.has(key)) raws.set(key, name!.trim());
+    if (!key) return;
+    const trimmed = name!.trim();
+    const parsed = parseAgentIdentity(trimmed);
+    const kind = personKind(trimmed, forceAgent || agentKeys.has(key) ? 'agent' : undefined);
+    if (key !== OWNER && (forceAgent || parsed.orchestrator || (kind !== 'owner' && kind !== 'person'))) {
+      agentKeys.add(key);
+    }
+    const label = parsed.orchestrator ? parsed.groupDisplayName : parsed.groupDisplayName || trimmed;
+    const existing = raws.get(key);
+    if (!existing || (existing === existing.toLowerCase() && label !== label.toLowerCase())) {
+      raws.set(key, label);
+    }
   };
   for (const i of items) {
     note(i.assignee);
-    note(i.claimedBy);
+    note(i.claimedBy, true);
     note(i.createdBy);
     for (const c of i.comments ?? []) {
       note(c.author);
@@ -104,7 +121,7 @@ export function peopleModel(data: Pick<MapData, 'items' | 'decisions'>): PeopleM
       key,
       raw,
       name: key === OWNER ? 'You' : (FAMILY_NAME[key] ?? raw),
-      agent: kind !== 'owner' && kind !== 'person',
+      agent: key !== OWNER && (agentKeys.has(key) || (kind !== 'owner' && kind !== 'person')),
       notDone: held.filter((i) => i.status !== 'done').sort(byStatus),
       inProgress: held.filter((i) => i.status === 'in_progress').length,
       open: held.filter((i) => i.status === 'open' || i.status === 'blocked').length,

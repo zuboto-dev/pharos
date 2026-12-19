@@ -77,6 +77,10 @@ import {
   lintVisualReportHtml,
   normalizeVisualReportHtml,
   parseRecipientTargets,
+  agentMatchesIdentity,
+  extractMentionTokens,
+  isRecognizedAgentName,
+  parseAgentIdentity,
   prepareStoredReportHtml,
   recipientIncludes,
   resolveMentions,
@@ -2151,12 +2155,15 @@ export class PharosStore implements PharosStorePort {
       const reviewers = item.reviewers ?? [];
       if (reviewers.length === 0) continue;
 
-      const claimantNorm = item.claimedBy?.trim().toLowerCase();
-      const assigneeNorm = item.assignee?.trim().toLowerCase();
       const eligibleReviewers = new Set(
         reviewers
           .map((r) => r.trim().toLowerCase())
-          .filter((r) => Boolean(r) && r !== claimantNorm && r !== assigneeNorm),
+          .filter(
+            (r) =>
+              Boolean(r) &&
+              !agentMatchesIdentity(r, item.claimedBy) &&
+              !agentMatchesIdentity(r, item.assignee),
+          ),
       );
       if (eligibleReviewers.size === 0) continue;
 
@@ -2164,31 +2171,72 @@ export class PharosStore implements PharosStorePort {
         [...eligibleReviewers].filter((r) => r !== 'owner'),
       );
 
+      if (
+        targetAgent &&
+        (agentMatchesIdentity(targetAgent, item.claimedBy) ||
+          agentMatchesIdentity(targetAgent, item.assignee))
+      ) {
+        continue;
+      }
+
+      const targetParsed = targetAgent ? parseAgentIdentity(targetAgent) : null;
+      const matchedEligibleReviewers = targetAgent
+        ? [...eligibleReviewers].filter((r) => {
+            if (r === targetAgent) return true;
+            const rParsed = parseAgentIdentity(r);
+            if (!targetParsed?.baseHandle || rParsed.baseHandle !== targetParsed.baseHandle) {
+              return false;
+            }
+            if (targetParsed.orchestrator) {
+              return !rParsed.orchestrator;
+            }
+            return true;
+          })
+        : [];
       if (targetAgent) {
-        if (!eligibleReviewers.has(targetAgent)) continue;
+        if (matchedEligibleReviewers.length === 0) continue;
       } else if (eligiblePeerReviewers.size === 0) {
         continue;
       }
 
+      const matchedReviewerSet = new Set(matchedEligibleReviewers);
       const openReviewNoteCount = (item.comments ?? []).filter((c) => {
         if (c.resolvedAt) return false;
         const targets = parseRecipientTargets(c.to);
         if (targets.length === 0) return false;
         const author = c.author.trim().toLowerCase();
         if (targetAgent) {
-          // Never count a reviewer's own notes (whether direct or broadcast)
-          if (author === targetAgent) return false;
-          return targets.includes(targetAgent) || targets.includes('all');
+          // Never count a reviewer's own notes (whether direct, aliased, scoped, or broadcast),
+          // and never widen a scoped caller (otopus:claude#7) to receive notes explicitly addressed
+          // to a sibling run (otopus:codex#8).
+          const authorParsed = parseAgentIdentity(author);
+          if (
+            author === targetAgent ||
+            matchedReviewerSet.has(author) ||
+            (authorParsed.baseHandle &&
+              (authorParsed.baseHandle === targetParsed?.baseHandle ||
+                matchedEligibleReviewers.some(
+                  (mr) => parseAgentIdentity(mr).baseHandle === authorParsed.baseHandle,
+                )))
+          ) {
+            return false;
+          }
+          return recipientIncludes(c.to, targetAgent, c.author);
         }
         if (targets.includes('all')) {
-          return [...eligiblePeerReviewers].some((r) => r !== author);
+          return [...eligiblePeerReviewers].some((r) => !agentMatchesIdentity(r, author));
         }
-        return targets.some((t) => eligiblePeerReviewers.has(t) && author !== t);
+        return [...eligiblePeerReviewers].some(
+          (r) => !agentMatchesIdentity(r, author) && recipientIncludes(c.to, r, c.author),
+        );
       }).length;
 
       const gate = evaluateItemReviewGate(item);
+      const confirmedLowerSet = new Set(
+        gate.confirmedReviewers.map((r) => r.trim().toLowerCase()),
+      );
       const targetAlreadyConfirmed = targetAgent
-        ? gate.confirmedReviewers.some((r) => r.toLowerCase() === targetAgent)
+        ? matchedEligibleReviewers.every((mr) => confirmedLowerSet.has(mr))
         : false;
       const pendingPeerReviewers = gate.pendingReviewers.filter((r) =>
         eligiblePeerReviewers.has(r.toLowerCase()),
@@ -2235,6 +2283,35 @@ export class PharosStore implements PharosStorePort {
         cmpText(a.id, b.id),
     );
 
+    // Map documents to actively claimed non-done tasks referencing them. Only attach singular
+    // ownership when unambiguous (omit singular relatedItemId if 2+ claimed tasks share a doc,
+    // and omit singular claimedBy if 2+ distinct claimants hold tasks linked to the same doc).
+    const claimedItemsByDocId = new Map<string, Item[]>();
+    for (const item of ws.items) {
+      if (filterProjectId && item.projectId !== filterProjectId) continue;
+      if (!item.claimedBy || item.status === 'done') continue;
+      for (const docId of item.relatedDocumentIds ?? []) {
+        const list = claimedItemsByDocId.get(docId);
+        if (list) list.push(item);
+        else claimedItemsByDocId.set(docId, [item]);
+      }
+    }
+    const resolveLinkedDocClaim = (
+      docId: string | undefined,
+    ): { claimedBy?: string; relatedItemId?: string } => {
+      if (!docId) return {};
+      const linked = claimedItemsByDocId.get(docId);
+      if (!linked || linked.length === 0) return {};
+      const distinctClaimants = new Set(linked.map((i) => i.claimedBy!));
+      if (linked.length === 1) {
+        return { claimedBy: linked[0]!.claimedBy!, relatedItemId: linked[0]!.id };
+      }
+      if (distinctClaimants.size === 1) {
+        return { claimedBy: linked[0]!.claimedBy! };
+      }
+      return {};
+    };
+
     const allNotes: InboxNoteRow[] = [];
     for (const item of ws.items) {
       if (filterProjectId && item.projectId !== filterProjectId) continue;
@@ -2249,6 +2326,7 @@ export class PharosStore implements PharosStorePort {
           author: c.author,
           ...(c.to ? { to: c.to } : {}),
           body: c.body,
+          ...(item.claimedBy ? { claimedBy: item.claimedBy } : {}),
           ...(c.resolvedAt ? { resolvedAt: c.resolvedAt } : {}),
           ...(c.resolvedBy ? { resolvedBy: c.resolvedBy } : {}),
           createdAt: c.createdAt,
@@ -2257,6 +2335,7 @@ export class PharosStore implements PharosStorePort {
     }
     for (const doc of ws.documents) {
       if (filterProjectId && doc.projectId !== filterProjectId) continue;
+      const linkedClaim = resolveLinkedDocClaim(doc.id);
       for (const c of doc.comments ?? []) {
         allNotes.push({
           id: c.id,
@@ -2268,6 +2347,7 @@ export class PharosStore implements PharosStorePort {
           author: c.author,
           ...(c.to ? { to: c.to } : {}),
           body: c.body,
+          ...linkedClaim,
           ...(c.resolvedAt ? { resolvedAt: c.resolvedAt } : {}),
           ...(c.resolvedBy ? { resolvedBy: c.resolvedBy } : {}),
           createdAt: c.createdAt,
@@ -2277,6 +2357,7 @@ export class PharosStore implements PharosStorePort {
 
     for (const dec of ws.decisions) {
       if (filterProjectId && dec.projectId !== filterProjectId) continue;
+      const linkedClaim = resolveLinkedDocClaim(dec.documentId);
       for (const c of dec.comments ?? []) {
         allNotes.push({
           id: c.id,
@@ -2288,6 +2369,7 @@ export class PharosStore implements PharosStorePort {
           author: c.author,
           ...(c.to ? { to: c.to } : {}),
           body: c.body,
+          ...linkedClaim,
           ...(c.resolvedAt ? { resolvedAt: c.resolvedAt } : {}),
           ...(c.resolvedBy ? { resolvedBy: c.resolvedBy } : {}),
           createdAt: c.createdAt,
@@ -3052,9 +3134,7 @@ export class PharosStore implements PharosStorePort {
           if (reviewerTouchedOrNew && reviewers.length > 0) {
             if (
               finalAssignee &&
-              reviewers.some(
-                (r) => r.trim().toLowerCase() === finalAssignee.trim().toLowerCase(),
-              )
+              reviewers.some((r) => agentMatchesIdentity(r, finalAssignee))
             ) {
               throw new PharosStoreError(
                 `Task "${item.title}" cannot list assignee "${finalAssignee}" as a reviewer; choose an independent reviewer.`,
@@ -3063,9 +3143,7 @@ export class PharosStore implements PharosStorePort {
             }
             if (
               finalClaimedBy &&
-              reviewers.some(
-                (r) => r.trim().toLowerCase() === finalClaimedBy.trim().toLowerCase(),
-              )
+              reviewers.some((r) => agentMatchesIdentity(r, finalClaimedBy))
             ) {
               throw new PharosStoreError(
                 `Task "${item.title}" cannot list active claimant "${finalClaimedBy}" as a reviewer; choose an independent reviewer.`,
@@ -3165,8 +3243,8 @@ export class PharosStore implements PharosStorePort {
               );
             }
             if (
-              (finalAssignee && finalAssignee.trim().toLowerCase() === reviewerLower) ||
-              (prevItem?.assignee && prevItem.assignee.trim().toLowerCase() === reviewerLower)
+              agentMatchesIdentity(finalAssignee, reviewerInput) ||
+              agentMatchesIdentity(prevItem?.assignee, reviewerInput)
             ) {
               throw new PharosStoreError(
                 `Assignee "${finalAssignee ?? prevItem?.assignee}" cannot confirm their own review on task "${item.title}".`,
@@ -3174,15 +3252,15 @@ export class PharosStore implements PharosStorePort {
               );
             }
             if (
-              (finalClaimedBy && finalClaimedBy.trim().toLowerCase() === reviewerLower) ||
-              (prevItem?.claimed_by && prevItem.claimed_by.trim().toLowerCase() === reviewerLower)
+              agentMatchesIdentity(finalClaimedBy, reviewerInput) ||
+              agentMatchesIdentity(prevItem?.claimed_by, reviewerInput)
             ) {
               throw new PharosStoreError(
                 `Active claimant "${finalClaimedBy ?? prevItem?.claimed_by}" cannot confirm their own review on task "${item.title}".`,
                 400,
               );
             }
-            if (item.release && item.release.agent.trim().toLowerCase() === reviewerLower) {
+            if (item.release && agentMatchesIdentity(item.release.agent, reviewerInput)) {
               throw new PharosStoreError(
                 `Releasing worker "${item.release.agent}" cannot confirm their own review on task "${item.title}".`,
                 400,
@@ -4779,7 +4857,20 @@ export class PharosStore implements PharosStorePort {
   }
 
   private collectProjectKnownTargets(projectId: string): string[] {
-    const rows = this.db
+    const names: string[] = [];
+    const pushTarget = (raw: string | null | undefined) => {
+      const clean = raw?.trim();
+      if (!clean) return;
+      const parsed = parseAgentIdentity(clean);
+      if (parsed.orchestrator && parsed.baseHandle) {
+        names.push(parsed.baseHandle);
+      } else {
+        names.push(clean);
+      }
+    };
+
+    // 1. Project-local people & agents (assignee, claimant, reviewers)
+    const localRows = this.db
       .prepare('SELECT assignee, claimed_by, reviewer, reviewers_json FROM items WHERE project_id = ?')
       .all(projectId) as unknown as Array<{
       assignee: string | null;
@@ -4787,14 +4878,72 @@ export class PharosStore implements PharosStorePort {
       reviewer: string | null;
       reviewers_json: string | null;
     }>;
-    const names: string[] = [];
-    for (const r of rows) {
-      if (r.assignee) names.push(r.assignee);
-      if (r.claimed_by) names.push(r.claimed_by);
+    for (const r of localRows) {
+      pushTarget(r.assignee);
+      pushTarget(r.claimed_by);
       for (const rev of parseReviewers(r.reviewers_json, r.reviewer)) {
-        names.push(rev);
+        pushTarget(rev);
       }
     }
+
+    // 2. Workspace-wide connected agents (matching Connected agents across all projects)
+    const wsItemRows = this.db
+      .prepare('SELECT assignee, claimed_by, created_by, reviewer, reviewers_json FROM items')
+      .all() as unknown as Array<{
+      assignee: string | null;
+      claimed_by: string | null;
+      created_by: string | null;
+      reviewer: string | null;
+      reviewers_json: string | null;
+    }>;
+    const claimantHandles = new Set<string>();
+    for (const r of wsItemRows) {
+      if (r.claimed_by && !isReservedOwnerIdentity(r.claimed_by)) {
+        pushTarget(r.claimed_by);
+        const h = parseAgentIdentity(r.claimed_by).baseHandle;
+        if (h) claimantHandles.add(h);
+      }
+      if (isRecognizedAgentName(r.assignee)) pushTarget(r.assignee);
+      if (isRecognizedAgentName(r.created_by)) pushTarget(r.created_by);
+      for (const rev of parseReviewers(r.reviewers_json, r.reviewer)) {
+        if (isRecognizedAgentName(rev)) pushTarget(rev);
+      }
+    }
+
+    const pushCommentAuthorIfAgent = (author: string | null | undefined) => {
+      const clean = author?.trim();
+      if (!clean || isReservedOwnerIdentity(clean)) return;
+      const base = parseAgentIdentity(clean).baseHandle;
+      if (isRecognizedAgentName(clean) || (base && claimantHandles.has(base))) {
+        pushTarget(clean);
+      }
+    };
+
+    const itemCommentAuthors = this.db
+      .prepare('SELECT DISTINCT author FROM item_comments')
+      .all() as unknown as Array<{ author: string }>;
+    for (const row of itemCommentAuthors) {
+      pushCommentAuthorIfAgent(row.author);
+    }
+
+    const docCommentRows = this.db
+      .prepare("SELECT comments_json FROM documents WHERE comments_json IS NOT NULL AND comments_json != '[]'")
+      .all() as unknown as Array<{ comments_json: string }>;
+    for (const row of docCommentRows) {
+      for (const c of safeJsonParse<DocumentComment[]>(row.comments_json, [])) {
+        pushCommentAuthorIfAgent(c.author);
+      }
+    }
+
+    const decCommentRows = this.db
+      .prepare("SELECT comments_json FROM decisions WHERE comments_json IS NOT NULL AND comments_json != '[]'")
+      .all() as unknown as Array<{ comments_json: string }>;
+    for (const row of decCommentRows) {
+      for (const c of safeJsonParse<DecisionComment[]>(row.comments_json, [])) {
+        pushCommentAuthorIfAgent(c.author);
+      }
+    }
+
     return uniqueNames(names);
   }
 
@@ -4808,6 +4957,10 @@ export class PharosStore implements PharosStorePort {
     if (opts.explicitTo === null) return undefined;
     if (typeof opts.explicitTo === 'string' && opts.explicitTo.trim()) {
       return formatRecipientTargets(parseRecipientTargets(opts.explicitTo));
+    }
+    // Fast-path plain notes with zero @handle tokens — avoids scanning workspace tables unnecessarily
+    if (extractMentionTokens(opts.body).length === 0) {
+      return undefined;
     }
     const reviewers = opts.itemRow
       ? parseReviewers(opts.itemRow.reviewers_json, opts.itemRow.reviewer)

@@ -10,13 +10,18 @@ import {
 import { AtSign, Check, CheckCheck, Pencil, Send, Users, X } from 'lucide-react';
 import {
   extractMentionTokens,
+  formatAgentClaimLabel,
+  isOrchestratorAgentIdentity,
   isRecipientOwnerOnly,
+  normalizeAgentMentionHandle,
+  parseAgentIdentity,
   parseRecipientTargets,
   resolveMentions,
   type MentionGroup,
 } from '@pharos/schema';
 import { AGENTS, agentLabel, agentName } from '../lib/askTargets';
 import { isForOwner } from '../lib/counts';
+import { agentsInWorkspace, type AgentSeen } from '../lib/people';
 import { formatClaimTime, formatCommentAuthor, formatRelativeTime } from '../lib/theme';
 import { answeredDecisionFor, answeredTooltip } from '../lib/answeredDecision';
 import { useWorkspace } from '../state/workspace';
@@ -84,9 +89,12 @@ function buildMentionOptions(opts: {
   assignee?: string;
   claimedBy?: string;
   groups: readonly MentionGroup[];
+  workspaceAgents?: readonly AgentSeen[];
 }): MentionOption[] {
   const out: MentionOption[] = [];
   const seen = new Set<string>();
+  const workerLabel = (w: string) =>
+    isOrchestratorAgentIdentity(w) ? formatAgentClaimLabel(w) : agentName(w);
 
   const peerReviewers = (opts.reviewers ?? []).filter(
     (r) => r.trim() && r.trim().toLowerCase() !== 'owner',
@@ -109,7 +117,7 @@ function buildMentionOptions(opts: {
     out.push({
       handle: 'assignee',
       label: 'Assignee',
-      detail: workers.map(agentName).join(', '),
+      detail: workers.map(workerLabel).join(', '),
       kind: 'group',
     });
   }
@@ -145,8 +153,33 @@ function buildMentionOptions(opts: {
     });
   }
 
+  for (const a of opts.workspaceAgents ?? []) {
+    const handle = normalizeAgentMentionHandle(a.handle || a.name);
+    if (!handle || seen.has(handle)) continue;
+    seen.add(handle);
+    out.push({
+      handle,
+      label: a.name,
+      kind: 'agent',
+      iconName: a.name,
+    });
+  }
+
   for (const raw of [...peerReviewers, ...workers]) {
     const clean = raw.trim();
+    const parsed = parseAgentIdentity(clean);
+    if (parsed.orchestrator) {
+      const handle = normalizeAgentMentionHandle(parsed.baseHandle);
+      if (!handle || seen.has(handle)) continue;
+      seen.add(handle);
+      out.push({
+        handle,
+        label: parsed.groupDisplayName,
+        kind: 'agent',
+        iconName: parsed.groupDisplayName,
+      });
+      continue;
+    }
     const handle = clean.toLowerCase().replace(/\s+/g, '-');
     if (!handle || seen.has(handle)) continue;
     seen.add(handle);
@@ -554,6 +587,8 @@ export function CommentThread({
         ? data.documents.find((d) => d.id === target.id)?.projectId
         : data.decisions.find((d) => d.id === target.id)?.projectId;
 
+  const workspaceAgents = useMemo(() => agentsInWorkspace(data), [data]);
+
   const projectKnownTargets = useMemo(() => {
     const names: string[] = [];
     for (const item of data.items) {
@@ -562,8 +597,11 @@ export function CommentThread({
       if (item.claimedBy) names.push(item.claimedBy);
       for (const r of item.reviewers ?? []) names.push(r);
     }
+    for (const a of workspaceAgents) {
+      names.push(a.target);
+    }
     return names;
-  }, [data.items, targetProjectId]);
+  }, [data.items, targetProjectId, workspaceAgents]);
 
   const mentionOptions = useMemo(
     () =>
@@ -572,8 +610,9 @@ export function CommentThread({
         assignee: targetItem?.assignee,
         claimedBy: targetItem?.claimedBy,
         groups: mentionGroups,
+        workspaceAgents,
       }),
-    [targetItem?.reviewers, targetItem?.assignee, targetItem?.claimedBy, mentionGroups],
+    [targetItem?.reviewers, targetItem?.assignee, targetItem?.claimedBy, mentionGroups, workspaceAgents],
   );
 
   const resolveTextMentions = (text: string) =>

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Unlock } from 'lucide-react';
-import { getClaimAgeInfo, type Item } from '@pharos/schema';
+import { formatAgentClaimLabel, getClaimAgeInfo, type Item } from '@pharos/schema';
 import { useOwnerActions } from '../state/ownerActions';
 import { useWorkspace } from '../state/workspace';
 
@@ -87,9 +87,10 @@ export function ForceReleaseControl({
 
   if (!item.claimedBy) return null;
 
+  const claimDisplay = formatAgentClaimLabel(item.claimedBy);
   const confirmLabel = ariaContext
-    ? `Force release ${item.claimedBy}'s claim on ${ariaContext}`
-    : `Force release ${item.claimedBy}'s claim`;
+    ? `Force release ${claimDisplay}'s claim on ${ariaContext}`
+    : `Force release ${claimDisplay}'s claim`;
 
   const handleConfirm = async () => {
     if (releasing || !captured) return;
@@ -100,7 +101,8 @@ export function ForceReleaseControl({
         ...(captured.claimedAt ? { expectedClaimedAt: captured.claimedAt } : {}),
       });
       if (res.outcome === 'released') {
-        pushToast(`Released ${res.previousClaimedBy ?? captured.claimedBy}'s claim`, 'info');
+        const releasedLabel = formatAgentClaimLabel(res.previousClaimedBy ?? captured.claimedBy);
+        pushToast(`Released ${releasedLabel}'s claim`, 'info');
       } else if (res.outcome === 'already_released') {
         pushToast('Claim was already released', 'info');
       }

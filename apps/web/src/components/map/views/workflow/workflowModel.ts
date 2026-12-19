@@ -1,4 +1,4 @@
-import { computeConnections, parseRecipientTargets } from '@pharos/schema';
+import { computeConnections, parseAgentIdentity, parseRecipientTargets } from '@pharos/schema';
 import { isTaskStuck } from '../../../../lib/counts';
 import { personKind } from '../../../../lib/people';
 import { isMergeDecision, isMergeReport } from '../../availability';
@@ -58,10 +58,18 @@ export interface WorkflowModel {
 
 const FAMILY_NAME: Record<string, string> = { claude: 'Claude', gemini: 'Gemini', codex: 'Codex' };
 
-/** An agent's name (Claude, Gemini, Codex, or any name that says it is an agent). */
-export function isAgentName(name: string | undefined): boolean {
+/** An agent's name (Claude, Gemini, Codex, orchestrator, or any known agent handle in the project). */
+export function isAgentName(
+  name: string | undefined,
+  knownAgentHandles?: ReadonlySet<string>,
+): boolean {
   const n = (name ?? '').trim();
-  if (!n || /^(all|everyone)$/i.test(n)) return false;
+  if (!n || /^(all|everyone|owner|you)$/i.test(n)) return false;
+  const parsed = parseAgentIdentity(n);
+  if (parsed.orchestrator) return true;
+  if (knownAgentHandles && parsed.baseHandle && knownAgentHandles.has(parsed.baseHandle)) {
+    return true;
+  }
   const kind = personKind(n);
   return kind !== 'owner' && kind !== 'person';
 }
@@ -72,7 +80,10 @@ const byTitle = (a: { title: string }, b: { title: string }) => a.title.localeCo
 const newestFirst = (a: { updatedAt: string }, b: { updatedAt: string }) => b.updatedAt.localeCompare(a.updatedAt);
 const uniq = <T extends { id: string }>(xs: T[]) => [...new Map(xs.map((x) => [x.id, x])).values()];
 
-export function workflowModel(data: MapData): WorkflowModel {
+export function workflowModel(
+  data: MapData,
+  workspaceAgentHandles?: ReadonlySet<string>,
+): WorkflowModel {
   const items = data.items.filter((i) => !i.archivedAt);
   const documents = data.documents.filter((d) => !d.archivedAt);
   const decisions = data.decisions;
@@ -82,16 +93,46 @@ export function workflowModel(data: MapData): WorkflowModel {
   const decById = new Map(decisions.map((d) => [d.id, d]));
   const input = { stages: data.stages, items, documents, decisions, files: data.files };
 
-  // The agents named on this project's tasks, for the "who" line
-  const families: string[] = [];
+  // Collect orchestrator/claimant handles in this project so custom orchestrators (e.g. atlas:claude#7)
+  // keep agent recognition for addressed notes (@atlas) and deduplicated "who" labels.
+  const knownAgentHandles = new Set<string>(workspaceAgentHandles ?? []);
   for (const i of items) {
-    for (const name of [i.assignee, i.claimedBy]) {
-      if (!isAgentName(name)) continue;
-      const kind = personKind(name!);
-      const shown = FAMILY_NAME[kind] ?? name!.trim();
-      if (!families.includes(shown)) families.push(shown);
+    if (i.claimedBy && !/^(owner|you|all|everyone)$/i.test(i.claimedBy.trim())) {
+      const h = parseAgentIdentity(i.claimedBy).baseHandle;
+      if (h) knownAgentHandles.add(h);
+    }
+    for (const raw of [i.assignee, i.createdBy]) {
+      if (!raw || !isAgentName(raw)) continue;
+      const h = parseAgentIdentity(raw).baseHandle;
+      if (h) knownAgentHandles.add(h);
     }
   }
+
+  // The agents named on this project's tasks, for the "who" line (deduped case-insensitively by family/handle)
+  const familyLabels = new Map<string, string>();
+  for (const i of items) {
+    for (const name of [i.assignee, i.claimedBy]) {
+      if (!isAgentName(name, knownAgentHandles)) continue;
+      const parsed = parseAgentIdentity(name!);
+      const kind = personKind(name!);
+      const key =
+        parsed.orchestrator
+          ? parsed.baseHandle
+          : kind === 'claude' || kind === 'gemini' || kind === 'codex'
+            ? kind
+            : parsed.baseHandle;
+      const shown =
+        parsed.orchestrator
+          ? parsed.groupDisplayName
+          : (FAMILY_NAME[kind] ?? parsed.groupDisplayName);
+      if (!key) continue;
+      const existing = familyLabels.get(key);
+      if (!existing || (existing === existing.toLowerCase() && shown !== shown.toLowerCase())) {
+        familyLabels.set(key, shown);
+      }
+    }
+  }
+  const families = [...familyLabels.values()];
   const agentWho = families.length > 0 ? `${families.join(', ')} · agent (AI)` : 'Agent (AI)';
   const who: Record<StepKind | 'git', string> = {
     person: 'You · person',
@@ -125,7 +166,9 @@ export function workflowModel(data: MapData): WorkflowModel {
   let notes = 0;
   for (const i of items) {
     const waiting = (i.comments ?? []).filter(
-      (c) => !c.resolvedAt && parseRecipientTargets(c.to).some((t) => isAgentName(t)),
+      (c) =>
+        !c.resolvedAt &&
+        parseRecipientTargets(c.to).some((t) => isAgentName(t, knownAgentHandles)),
     );
     if (waiting.length === 0) continue;
     notes += waiting.length;
@@ -133,7 +176,9 @@ export function workflowModel(data: MapData): WorkflowModel {
   }
   noteRows.sort((a, b) => b.notes! - a.notes! || byTitle(a.item, b.item));
   // 3: open, waits on nothing, for an agent
-  const ready = items.filter((i) => i.status === 'open' && !isTaskStuck(i, itemById) && isAgentName(i.assignee)).sort(byTitle);
+  const ready = items
+    .filter((i) => i.status === 'open' && !isTaskStuck(i, itemById) && isAgentName(i.assignee, knownAgentHandles))
+    .sort(byTitle);
   // 4: in progress
   const inProgress = items.filter((i) => i.status === 'in_progress').sort(byTitle);
   // 6: merge reports, with the decisions they back and the tasks that point to them

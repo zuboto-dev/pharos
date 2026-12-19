@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { parseAgentIdentity } from './agents.js';
 
 /** Built-in individual agent handles recognized everywhere in Pharos comments. */
 export const BUILTIN_AGENT_HANDLES = ['claude', 'gemini', 'codex'] as const;
@@ -97,10 +98,40 @@ export function recipientIncludes(
   if (targets.length === 0) return false;
   const targetLower = target.trim().toLowerCase();
   if (!targetLower) return false;
+  const targetParsed = parseAgentIdentity(targetLower);
   if (targets.includes(targetLower)) return true;
+  if (targetParsed.orchestrator) {
+    // Scoped orchestrator run (e.g. otopus:claude#7, claude-code:wo_1, build-bot:claude#7)
+    // receives notes addressed to its base handle or equivalent non-scoped spelling ("claude code",
+    // "build bot"), NEVER notes explicitly addressed to a different sibling run ("otopus:codex#8").
+    if (
+      targets.some((t) => {
+        const parsed = parseAgentIdentity(t);
+        return !parsed.orchestrator && parsed.baseHandle === targetParsed.baseHandle;
+      })
+    ) {
+      return true;
+    }
+  } else if (
+    targetParsed.baseHandle &&
+    targets.some((t) => {
+      const parsed = parseAgentIdentity(t);
+      return parsed.baseHandle === targetParsed.baseHandle;
+    })
+  ) {
+    // Base/plain targets match equivalent spellings ("Build Bot" <-> "build-bot") and receive
+    // notes addressed to scoped runs under their orchestrator ("otopus:codex#8" -> "otopus").
+    return true;
+  }
   if (targets.includes('all')) {
     const authorLower = author?.trim().toLowerCase();
-    return !authorLower || authorLower !== targetLower;
+    if (!authorLower) return true;
+    if (authorLower === targetLower) return false;
+    const authorParsed = parseAgentIdentity(authorLower);
+    if (authorParsed.baseHandle && authorParsed.baseHandle === targetParsed.baseHandle) {
+      return false;
+    }
+    return true;
   }
   return false;
 }
@@ -227,7 +258,7 @@ function maskCodeSpans(text: string): string {
 }
 
 const MENTION_TOKEN_RE =
-  /(^|[\s(\[{,:;—–-])(@([a-zA-Z][a-zA-Z0-9_-]{0,31}))(?![a-zA-Z0-9_/-]|\.[a-zA-Z])/g;
+  /(^|[\s(\[{,:;—–-])(@([a-zA-Z][a-zA-Z0-9_-]{0,31}))(?![a-zA-Z0-9_/-]|\.[a-zA-Z0-9])/g;
 
 export interface MentionTokenSpan {
   /** Lowercased handle without leading `@` (e.g. `"codex"`, `"reviewers"`). */
@@ -335,13 +366,17 @@ export function resolveMentions(
     groupByHandle.set(g.handle.trim().toLowerCase(), g);
   }
 
-  // Map handle-form -> canonical lowercase target for known individuals
+  // Map handle-form -> canonical lowercase target for known individuals (first-wins for client/server parity)
   const individualByHandle = new Map<string, string>();
+  const registerHandle = (handle: string, target: string) => {
+    if (!handle || !target || individualByHandle.has(handle)) return;
+    individualByHandle.set(handle, target);
+  };
   for (const agent of BUILTIN_AGENT_HANDLES) {
-    individualByHandle.set(agent, agent);
+    registerHandle(agent, agent);
   }
   if (authorLower !== 'owner') {
-    individualByHandle.set('owner', 'owner');
+    registerHandle('owner', 'owner');
   }
   for (const raw of [
     ...(ctx.knownTargets ?? []),
@@ -351,13 +386,37 @@ export function resolveMentions(
   ]) {
     const clean = raw.trim().toLowerCase();
     if (!clean || (clean === 'owner' && authorLower === 'owner')) continue;
-    individualByHandle.set(clean, clean);
-    individualByHandle.set(toHandleKey(clean), clean);
+    const parsed = parseAgentIdentity(raw);
+    if (parsed.orchestrator && parsed.baseHandle) {
+      if (!(parsed.baseHandle === 'owner' && authorLower === 'owner')) {
+        registerHandle(parsed.baseHandle, parsed.baseHandle);
+      }
+      continue;
+    }
+    registerHandle(clean, clean);
+    registerHandle(toHandleKey(clean), clean);
+    if (parsed.baseHandle) {
+      registerHandle(parsed.baseHandle, parsed.canonicalTarget || clean);
+    }
   }
 
   const matchedHandles: string[] = [];
   const unresolvedTokens: string[] = [];
   const targets: string[] = [];
+  const authorBase = authorLower ? parseAgentIdentity(authorLower).baseHandle : '';
+  const isSameAsAuthor = (candidate: string) => {
+    if (!authorLower) return false;
+    const cLower = candidate.trim().toLowerCase();
+    if (cLower === authorLower) return true;
+    const cBase = parseAgentIdentity(cLower).baseHandle;
+    return Boolean(authorBase && cBase && cBase === authorBase);
+  };
+  const normalizeExpandedTarget = (raw: string): string => {
+    const parsed = parseAgentIdentity(raw);
+    return parsed.orchestrator && parsed.baseHandle
+      ? parsed.baseHandle
+      : raw.trim().toLowerCase();
+  };
 
   const pushExpanded = (names: readonly (string | undefined)[]) => {
     for (const raw of names) {
@@ -367,8 +426,8 @@ export function resolveMentions(
         targets.push('all');
         continue;
       }
-      if (authorLower && clean === authorLower) continue;
-      targets.push(clean);
+      if (isSameAsAuthor(clean)) continue;
+      targets.push(normalizeExpandedTarget(raw!));
     }
   };
 
@@ -380,7 +439,7 @@ export function resolveMentions(
     }
     if (token === 'reviewers') {
       const revs = (ctx.reviewers ?? []).filter(
-        (r) => r.trim() && r.trim().toLowerCase() !== authorLower,
+        (r) => Boolean(r.trim()) && !isSameAsAuthor(r),
       );
       if (revs.length > 0) {
         matchedHandles.push(token);
@@ -391,9 +450,9 @@ export function resolveMentions(
       continue;
     }
     if (token === 'assignee') {
-      const workers = [ctx.assignee, ctx.claimedBy].filter(
-        (w): w is string => Boolean(w?.trim()) && w!.trim().toLowerCase() !== authorLower,
-      );
+      const workers = [ctx.assignee, ctx.claimedBy]
+        .filter((w): w is string => Boolean(w?.trim()) && !isSameAsAuthor(w!))
+        .map(normalizeExpandedTarget);
       if (workers.length > 0) {
         matchedHandles.push(token);
         pushExpanded(workers);

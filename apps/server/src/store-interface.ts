@@ -276,6 +276,8 @@ export interface InboxNoteRow {
   author: string;
   to?: string;
   body: string;
+  claimedBy?: string;
+  relatedItemId?: string;
   resolvedAt?: string;
   resolvedBy?: string;
   createdAt: string;

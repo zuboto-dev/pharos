@@ -1,4 +1,4 @@
-import type { AttachedFile, WorkspaceData } from '@pharos/schema';
+import { parseAgentIdentity, type AttachedFile, type WorkspaceData } from '@pharos/schema';
 
 /**
  * The agents a comment can be for. `value` is the comment's `to`, exactly as agents read it in
@@ -13,16 +13,17 @@ export const AGENTS = [
 
 export type AgentValue = (typeof AGENTS)[number]['value'];
 
-/** "Claude", "Any agent"; an unknown name is shown as written. */
+/** "Claude", "Any agent", "Otopus"; an unknown name is shown as written. */
 export function agentName(to: string): string {
   const known = AGENTS.find((a) => a.value === to.trim().toLowerCase());
-  return known ? known.name : to.trim();
+  if (known) return known.name;
+  return parseAgentIdentity(to).groupDisplayName;
 }
 
 /** The words for a comment addressed to an agent: "For Claude", "For any agent". */
 export function agentLabel(to: string): string {
   const known = AGENTS.find((a) => a.value === to.trim().toLowerCase());
-  if (!known) return `For ${to.trim()}`;
+  if (!known) return `For ${parseAgentIdentity(to).groupDisplayName}`;
   return known.value === 'all' ? 'For any agent' : `For ${known.name}`;
 }
 

@@ -388,4 +388,78 @@ describe('Connected agents page', () => {
     expect(row.querySelector('[data-count="working"]')!.textContent).toBe('1');
     expect(row.querySelector('[data-count="assigned"]')!.textContent).toBe('1');
   });
+
+  it('groups orchestrator runs under one Otopus row, includes Muno from report comments, and displays clean claim labels', () => {
+    const base = INITIAL_WORKSPACE;
+    const project = base.projects[0]!;
+    const item = base.items.find((i) => i.projectId === project.id)!;
+    const doc = base.documents.find((d) => d.projectId === project.id)!;
+    const data: WorkspaceData = {
+      ...base,
+      items: [
+        {
+          ...item,
+          id: 'itm_otopus_1',
+          title: 'First Otopus run',
+          status: 'in_progress',
+          claimedBy: 'otopus:claude#7',
+          claimedAt: '2026-12-18T10:00:00.000Z',
+          assignee: undefined,
+        },
+        {
+          ...item,
+          id: 'itm_otopus_2',
+          title: 'Second Otopus run',
+          status: 'in_progress',
+          claimedBy: 'otopus:wo_a1b2c3',
+          claimedAt: '2026-12-18T11:00:00.000Z',
+          assignee: undefined,
+        },
+        {
+          ...item,
+          id: 'itm_human',
+          title: 'Human review',
+          status: 'open',
+          assignee: 'Alex Rivera',
+          claimedBy: undefined,
+        },
+      ],
+      documents: [
+        {
+          ...doc,
+          comments: [
+            {
+              id: 'cmt_muno_brief',
+              documentId: doc.id,
+              author: 'muno',
+              to: 'owner',
+              body: 'Merge brief updated.',
+              createdAt: '2026-12-18T11:30:00.000Z',
+            },
+          ],
+        },
+      ],
+    };
+
+    const seen = agentsInWorkspace(data);
+    const otopus = seen.find((a) => a.handle === 'otopus');
+    const muno = seen.find((a) => a.handle === 'muno');
+    expect(otopus).toMatchObject({ handle: 'otopus', name: 'Otopus', working: 2, waiting: 0 });
+    expect(muno).toMatchObject({ handle: 'muno', name: 'Muno', working: 0, waiting: 0 });
+    expect(seen.some((a) => a.name.includes(':'))).toBe(false);
+    expect(seen.some((a) => a.name === 'Alex Rivera')).toBe(false);
+
+    renderApp('/agents', { data });
+    const row = document.querySelector('[data-agent="Otopus"]') as HTMLElement;
+    expect(row).toBeTruthy();
+    expect(row.querySelector('[data-count="working"]')!.textContent).toBe('2');
+    expect(document.querySelector('[data-agent="Muno"]')).toBeTruthy();
+
+    // Active claims display readable labels instead of raw run IDs
+    const claimRow1 = document.querySelector('[data-active-claim="itm_otopus_1"]') as HTMLElement;
+    const claimRow2 = document.querySelector('[data-active-claim="itm_otopus_2"]') as HTMLElement;
+    expect(claimRow1.textContent).toContain('Otopus (Claude)');
+    expect(claimRow2.textContent).toContain('Otopus');
+    expect(claimRow2.textContent).not.toContain('wo_a1b2c3');
+  });
 });

@@ -1,4 +1,5 @@
 export * from './entities.js';
+export * from './agents.js';
 export * from './contracts.js';
 export * from './mentions.js';
 export * from './calendar.js';

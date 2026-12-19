@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { ArrowRight, Clock, Plug, Wrench } from 'lucide-react';
 import { Link } from 'react-router';
-import { getClaimAgeInfo, type ItemStatus, type WorkspaceData } from '@pharos/schema';
+import { formatAgentClaimLabel, getClaimAgeInfo } from '@pharos/schema';
 import { taskHref } from '../components/ConnectedStrip';
 import { EmptyLine } from '../components/EmptyLine';
 import { ForceReleaseControl, useNowTick } from '../components/ForceReleaseControl';
@@ -13,48 +13,12 @@ import {
 } from '../components/Marks';
 import { LoadSign, MorePage, MoreRow, MoreSection } from '../components/MorePage';
 import { PersonMark } from '../components/PersonMark';
-import { personKind } from '../lib/people';
+import { agentsInWorkspace, type AgentSeen } from '../lib/people';
 import { formatClaimTime, formatRelativeTime } from '../lib/theme';
 import { useAgentConnection, useServerHealth } from '../lib/serverInfo';
 import { useWorkspace } from '../state/workspace';
 
-export interface AgentSeen {
-  name: string;
-  /** Tasks this agent has claimed that are in progress. */
-  working: number;
-  /** Open or blocked tasks assigned to it. */
-  waiting: number;
-  /** The latest time it did something recorded in the workspace. */
-  lastSeen: string | null;
-}
-
-/**
- * The agents named in the workspace (assigned, claiming, creating or commenting on tasks), with
- * what they hold now and when they last did something. The owner and people are left out.
- */
-export function agentsInWorkspace(data: WorkspaceData): AgentSeen[] {
-  const byKey = new Map<string, AgentSeen>();
-  const touch = (name: string | undefined, at: string | undefined, add?: 'working' | 'waiting') => {
-    if (!name) return;
-    const kind = personKind(name);
-    if (kind === 'owner' || kind === 'person' || name.trim().toLowerCase() === 'all') return;
-    const key = name.trim().toLowerCase();
-    const seen = byKey.get(key) ?? { name: name.trim(), working: 0, waiting: 0, lastSeen: null };
-    if (add) seen[add] += 1;
-    if (at && (!seen.lastSeen || at > seen.lastSeen)) seen.lastSeen = at;
-    byKey.set(key, seen);
-  };
-  const isOpen = (s: ItemStatus) => s === 'open' || s === 'blocked';
-  for (const item of data.items) {
-    touch(item.claimedBy, item.claimedAt, item.status === 'in_progress' ? 'working' : undefined);
-    touch(item.assignee, undefined, isOpen(item.status) ? 'waiting' : undefined);
-    touch(item.createdBy, item.createdAt);
-    for (const c of item.comments ?? []) touch(c.author, c.createdAt);
-  }
-  return [...byKey.values()].sort(
-    (a, b) => (b.lastSeen ?? '').localeCompare(a.lastSeen ?? '') || a.name.localeCompare(b.name),
-  );
-}
+export { agentsInWorkspace, type AgentSeen };
 
 /** Whether this Pharos is reachable, the last agent connection, and the agents at work in it. */
 export function AgentsPage() {
@@ -173,8 +137,12 @@ export function AgentsPage() {
                   >
                     {item.title}
                   </Link>
-                  <div className="truncate text-small" style={{ color: 'var(--mute)' }}>
-                    {item.claimedBy} · {projectName}
+                  <div
+                    className="truncate text-small"
+                    style={{ color: 'var(--mute)' }}
+                    title={item.claimedBy}
+                  >
+                    {formatAgentClaimLabel(item.claimedBy!)} · {projectName}
                   </div>
                 </div>
                 <span

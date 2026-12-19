@@ -1,4 +1,10 @@
-import type { AccentColor, Certainty, ProjectStatus } from '@pharos/schema';
+import {
+  formatAgentClaimLabel,
+  isOrchestratorAgentIdentity,
+  type AccentColor,
+  type Certainty,
+  type ProjectStatus,
+} from '@pharos/schema';
 
 /**
  * Projects carry no colour of their own: the icon keeps its shape and draws in grey, so
@@ -120,5 +126,6 @@ export function formatRelativeTime(iso: string, nowMs = Date.now()): string {
 }
 
 export function formatCommentAuthor(author: string): string {
-  return author === 'owner' ? 'You' : author;
+  if (author === 'owner') return 'You';
+  return isOrchestratorAgentIdentity(author) ? formatAgentClaimLabel(author) : author;
 }

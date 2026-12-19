@@ -165,7 +165,7 @@ export const PAUSE_AFTER_MS = 8000;
 /**
  * The connection sign's state, held steady: a short drop (the server restarting after an
  * update) shows nothing; only a drop that lasts PAUSE_AFTER_MS in a row shows "paused",
- * and a reconnect shows "live" again at once.
+ * and a reconnect clears the sign at once.
  */
 export function useConnectionState(
   mode: 'server' | 'offline',
@@ -186,8 +186,9 @@ export function useConnectionState(
   return down && longDrop ? 'paused' : 'live';
 }
 
-/** The dot beside the Pharos name: whether changes are saved and live. */
+/** Only paused updates and sample data need a visible sign. */
 export function ConnectionDot({ state }: { state: ConnectionState }) {
+  if (state === 'live') return null;
   return (
     <span
       role="img"
@@ -197,7 +198,7 @@ export function ConnectionDot({ state }: { state: ConnectionState }) {
       style={
         state === 'sample'
           ? { border: '1.5px solid var(--faint)' }
-          : { background: state === 'live' ? 'var(--ok)' : 'var(--danger)' }
+          : { background: 'var(--danger)' }
       }
     />
   );

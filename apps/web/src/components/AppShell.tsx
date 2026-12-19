@@ -499,9 +499,11 @@ export function AppShell() {
             style={{ color: 'var(--ink)' }}
           >
             <PharosMark className="h-5 w-5 shrink-0" />
-            <span className="absolute top-0 right-0 flex">
-              <ConnectionDot state={connection} />
-            </span>
+            {connection !== 'live' && (
+              <span className="absolute top-0 right-0 flex">
+                <ConnectionDot state={connection} />
+              </span>
+            )}
           </NavLink>
           <button
             ref={railToggleRef}

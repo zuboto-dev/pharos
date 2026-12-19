@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { AppShell } from './components/AppShell';
 import { PICK_TOGGLE_ATTR } from './components/ClipboardPicker';
+import { CONNECTION_WORD } from './components/Marks';
 import { INITIAL_WORKSPACE } from './data/fixtures';
 import { NARROW_QUERY, SIDEBAR_PINNED_KEY } from './lib/sidebar';
 import { NeedsYouPage } from './pages/NeedsYouPage';
@@ -34,9 +35,9 @@ function LocationProbe() {
   return <div data-testid="location">{loc.pathname}</div>;
 }
 
-function renderShell(path = '/') {
+function renderShell(path = '/', mode: 'offline' | 'server' = 'offline') {
   return render(
-    <WorkspaceProvider initialData={INITIAL_WORKSPACE}>
+    <WorkspaceProvider initialData={INITIAL_WORKSPACE} initialConnectionMode={mode}>
       <MemoryRouter initialEntries={[path]}>
         <Routes>
           <Route element={<AppShell />}>
@@ -71,6 +72,21 @@ const drawer = () => document.querySelector<HTMLElement>('[data-sidebar="drawer"
 const railNav = () => document.querySelector<HTMLElement>('[data-rail-nav]')!;
 
 describe('Collapsible sidebar: pinned full sidebar and slim icon rail', () => {
+  it.each([
+    ['server', null],
+    ['offline', CONNECTION_WORD.sample],
+  ] as const)('uses the same connection sign in the sidebar and rail in %s mode', (mode, label) => {
+    renderShell('/', mode);
+    const checkSign = (host: Element) => {
+      const dot = host.querySelector('[role="img"]');
+      if (label === null) expect(dot).toBeNull();
+      else expect(dot?.getAttribute('aria-label')).toBe(label);
+    };
+    checkSign(pinnedSidebar()!.querySelector('[data-sidebar-head]')!);
+    fireEvent.click(screen.getByRole('button', { name: 'Fold the sidebar to icons' }));
+    checkSign(within(rail()!).getByRole('link', { name: 'Pharos: Portfolio' }));
+  });
+
   it('is pinned by default, folds to the rail and back, and keeps the choice across reloads', () => {
     const first = renderShell();
     expect(pinnedSidebar()).toBeTruthy();

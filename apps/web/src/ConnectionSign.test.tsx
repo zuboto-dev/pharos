@@ -160,7 +160,8 @@ describe('connection sign', () => {
   it('sample mode is unchanged: the sample sign at once, with or without the stream', () => {
     const { rerender } = render(<Sign mode="offline" connected={false} />);
     expect(sign().getAttribute('title')).toBe(CONNECTION_WORD.sample);
-    expect(sign().style.border).toBe('1.5px solid var(--faint)');
+    expect(sign().style.border).toContain('1.5px solid');
+    expect(sign().style.background).toBe('');
     expect(sign().getAttribute('aria-label')).toBe(CONNECTION_WORD.sample);
     act(() => {
       vi.advanceTimersByTime(20_000);

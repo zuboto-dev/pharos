@@ -6,6 +6,7 @@ import {
   Inbox,
   Info,
   LayoutGrid,
+  LogOut,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -23,6 +24,7 @@ import { toastStackPositionClasses, useAlertPrefs } from '../lib/liveAlerts';
 import { currentSectionTitle } from '../lib/pickOnScreen';
 import { DECISION_TONE, waitingCounts, waitingTooltip } from '../lib/counts';
 import { useNarrowScreen, useSidebarPinned } from '../lib/sidebar';
+import { signOutOwner } from '../lib/serverInfo';
 import { useWorkspace } from '../state/workspace';
 import { PICK_TOGGLE_ATTR, usePickMode } from './ClipboardPicker';
 import { CopiedIcon, useCopiedTick } from './CopyReferenceButton';
@@ -74,6 +76,7 @@ export function AppShell() {
     theme,
     toggleTheme,
     resetDemo,
+    pushToast,
     toasts,
     connectionMode,
     hydrating,
@@ -230,6 +233,8 @@ export function AppShell() {
         version: buildMeta.getAttribute('data-version') || undefined,
         commitSha: buildMeta.getAttribute('data-commit') || undefined,
         envLabel: buildMeta.getAttribute('data-env') || undefined,
+        browserSignIn: buildMeta.getAttribute('data-browser-signin') === '1',
+        sessionCookie: buildMeta.getAttribute('data-session-cookie') === '1',
       }
     : undefined;
   const buildLabel = buildInfo?.commitSha ?? buildInfo?.version;
@@ -383,6 +388,23 @@ export function AppShell() {
               style={{ color: 'var(--mute)' }}
             >
               {samplesHidden ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+            </button>
+          )}
+          {buildInfo?.sessionCookie && connectionMode === 'server' && (
+            <button
+              type="button"
+              onClick={() => {
+                void signOutOwner().then((ok) => {
+                  if (!ok) pushToast('Could not sign out — check connection', 'info');
+                });
+              }}
+              title="Sign out"
+              aria-label="Sign out"
+              data-sidebar-sign-out=""
+              className={iconBtn}
+              style={{ color: 'var(--mute)' }}
+            >
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           )}
           <button

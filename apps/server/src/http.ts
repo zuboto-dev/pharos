@@ -42,6 +42,7 @@ import {
 import { ZodError } from 'zod';
 import {
   assertSafeNetworkBindConfig,
+  constantTimeTokenEquals,
   isAllowedHostHeader,
   isLoopbackHost,
   normalizeAllowedOrigin,
@@ -60,10 +61,39 @@ import {
   type PharosAuthScope,
 } from './auth.js';
 import {
+  acceptsHtmlNavigation,
+  AuthRateLimiter,
+  clearOwnerSessionCookies,
+  extractClientRateLimitKey,
+  isBrowserApiRequest,
+  isIframeRequest,
+  mintOwnerSessionCookie,
+  renderLoginPageHtml,
+  RevokedSessionStore,
+  sanitizeNextPath,
+  verifyOwnerSessionCookie,
+} from './session-auth.js';
+import {
   PharosStoreError,
+  type PasskeyRecord,
+  type PasskeySummary,
   type PharosStorePort,
   type StorageHealthSummary,
 } from './store-interface.js';
+import {
+  COSE_ALG_EDDSA,
+  COSE_ALG_ES256,
+  COSE_ALG_RS256,
+  MAX_REGISTERED_PASSKEYS,
+  WebAuthnChallengeStore,
+  WebAuthnError,
+  deriveOwnerPasskeyBindingTag,
+  deriveOwnerWebAuthnUserHandle,
+  normalizePasskeyLabel,
+  resolveWebAuthnContext,
+  verifyPasskeyAuthentication,
+  verifyPasskeyRegistration,
+} from './webauthn.js';
 import {
   LocalReportUploadStore,
   MAX_REPORT_UPLOAD_BYTES,
@@ -193,6 +223,12 @@ export interface PharosServerOptions {
   importRoots?: readonly string[];
   /** Explicit opt-in allowing non-loopback binds without full built-in auth (`PHAROS_ALLOW_UNAUTHENTICATED_LAN=1`). */
   allowUnauthenticatedLan?: boolean;
+  /** Explicit opt-in to read client IPs from X-Forwarded-For for auth rate limiting behind a trusted reverse proxy (`PHAROS_TRUST_PROXY=1`). */
+  trustProxy?: boolean;
+  /** Optional explicit WebAuthn Relying Party ID override (`PHAROS_WEBAUTHN_RP_ID`). */
+  webauthnRpId?: string;
+  /** Optional explicit WebAuthn Origin override (`PHAROS_WEBAUTHN_ORIGIN`). */
+  webauthnOrigin?: string;
   /** Optional custom deployment health probe implementation (defaults to SSRF-hardened HTTPS probe). */
   probeDeploymentHealth?: (
     healthUrl: string,
@@ -402,6 +438,10 @@ function sendError(res: ServerResponse, err: unknown, redactUnexpected = false):
     sendJson(res, err.statusCode, { error: msg });
     return;
   }
+  if (err instanceof WebAuthnError) {
+    sendJson(res, err.statusCode, { error: err.message });
+    return;
+  }
   if (err instanceof ZodError) {
     sendJson(res, 400, {
       error: 'Validation failed',
@@ -484,11 +524,12 @@ function isOriginMatchingRequestHost(req: IncomingMessage, origin: string): bool
     if (new URL(`http://${hostAuthority}`).origin === origin) {
       return true;
     }
+    const isTls = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
     const rawProto = Array.isArray(req.headers['x-forwarded-proto'])
       ? req.headers['x-forwarded-proto'][0]
       : req.headers['x-forwarded-proto'];
     const forwardedProto = rawProto?.split(',')[0]?.trim().toLowerCase();
-    if (forwardedProto === 'https' && new URL(`https://${hostAuthority}`).origin === origin) {
+    if ((isTls || forwardedProto === 'https') && new URL(`https://${hostAuthority}`).origin === origin) {
       return true;
     }
   } catch {
@@ -497,19 +538,84 @@ function isOriginMatchingRequestHost(req: IncomingMessage, origin: string): bool
   return false;
 }
 
-async function readJsonBody(
+const MAX_LOGIN_BODY_BYTES = 16 * 1024;
+
+function isFormUrlEncodedMediaType(header: string | string[] | undefined): boolean {
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (!raw) return false;
+  const mediaType = (raw.split(';')[0] ?? '').trim().toLowerCase();
+  return mediaType === 'application/x-www-form-urlencoded';
+}
+
+function wantsJsonResponse(req: IncomingMessage): boolean {
+  if (isJsonMediaType(req.headers['content-type'])) return true;
+  const rawAccept = Array.isArray(req.headers.accept) ? req.headers.accept[0] : req.headers.accept;
+  if (!rawAccept) return false;
+  const lower = rawAccept.toLowerCase();
+  return lower.includes('application/json') && !lower.includes('text/html');
+}
+
+async function readLoginBody(
   req: IncomingMessage,
-  opts?: { requireJsonContentType?: boolean },
-): Promise<unknown> {
-  if (opts?.requireJsonContentType !== false) {
-    assertJsonContentType(req);
+): Promise<{ accessKey: string; remember: boolean; next: string }> {
+  const isJson = isJsonMediaType(req.headers['content-type']);
+  const isForm = isFormUrlEncodedMediaType(req.headers['content-type']);
+  if (!isJson && !isForm) {
+    throw new PharosStoreError(
+      'Unsupported Media Type: expected application/x-www-form-urlencoded or application/json',
+      415,
+    );
   }
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer);
     total += buf.byteLength;
-    if (total > MAX_JSON_BODY_BYTES) {
+    if (total > MAX_LOGIN_BODY_BYTES) {
+      throw new PharosStoreError('Request payload too large', 413);
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf-8');
+  if (isJson) {
+    let parsed: unknown;
+    try {
+      parsed = raw.trim() ? JSON.parse(raw) : {};
+    } catch {
+      throw new PharosStoreError('Malformed JSON body', 400);
+    }
+    const obj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+    return {
+      accessKey: typeof obj['accessKey'] === 'string' ? obj['accessKey'] : '',
+      remember: obj['remember'] === undefined ? true : Boolean(obj['remember']),
+      next: typeof obj['next'] === 'string' ? obj['next'] : '/',
+    };
+  }
+  const params = new URLSearchParams(raw);
+  const rawRemember = params.get('remember');
+  return {
+    accessKey: params.get('accessKey') ?? '',
+    remember: rawRemember === '1' || rawRemember === 'true' || rawRemember === 'on',
+    next: params.get('next') ?? '/',
+  };
+}
+
+const MAX_PASSKEY_JSON_BODY_BYTES = 64 * 1024;
+
+async function readJsonBody(
+  req: IncomingMessage,
+  opts?: { requireJsonContentType?: boolean; maxBytes?: number },
+): Promise<unknown> {
+  if (opts?.requireJsonContentType !== false) {
+    assertJsonContentType(req);
+  }
+  const limit = opts?.maxBytes ?? MAX_JSON_BODY_BYTES;
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer);
+    total += buf.byteLength;
+    if (total > limit) {
       throw new PharosStoreError('Request payload too large', 413);
     }
     chunks.push(buf);
@@ -521,6 +627,17 @@ async function readJsonBody(
   } catch {
     throw new PharosStoreError('Malformed JSON body', 400);
   }
+}
+
+async function readJsonObjectBody(
+  req: IncomingMessage,
+  opts?: { requireJsonContentType?: boolean; maxBytes?: number },
+): Promise<Record<string, unknown>> {
+  const parsed = await readJsonBody(req, opts);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new PharosStoreError('Expected JSON object body', 400);
+  }
+  return parsed as Record<string, unknown>;
 }
 
 /** pharos-backup-YYYY-MM-DD-HHMM.db, in the server's local time. */
@@ -557,11 +674,17 @@ function escapeHtmlText(text: string): string {
 
 async function serveHtmlIndex(
   indexHtmlPath: string,
-  meta: { envLabel?: string; version?: string; commitSha?: string },
+  meta: {
+    envLabel?: string;
+    version?: string;
+    commitSha?: string;
+    browserSignIn?: boolean;
+    sessionCookie?: boolean;
+  },
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
-  const { envLabel, version, commitSha } = meta;
+  const { envLabel, version, commitSha, browserSignIn, sessionCookie } = meta;
   const headers = {
     'Content-Type': 'text/html; charset=utf-8',
     'Content-Security-Policy': "frame-src 'self'",
@@ -584,6 +707,8 @@ async function serveHtmlIndex(
   if (version) attrs.push(`data-version="${escapeHtmlText(version)}"`);
   if (commitSha) attrs.push(`data-commit="${escapeHtmlText(commitSha)}"`);
   if (envLabel) attrs.push(`data-env="${escapeHtmlText(envLabel)}"`);
+  if (browserSignIn) attrs.push('data-browser-signin="1"');
+  if (sessionCookie) attrs.push('data-session-cookie="1"');
   if (attrs.length > 0) {
     const tag = `    <meta name="pharos-build" ${attrs.join(' ')} />\n  </head>`;
     html = html.replace(/<\/head>/i, tag);
@@ -594,7 +719,13 @@ async function serveHtmlIndex(
 async function tryServeStatic(
   staticDir: string,
   pathname: string,
-  meta: { envLabel?: string; version?: string; commitSha?: string },
+  meta: {
+    envLabel?: string;
+    version?: string;
+    commitSha?: string;
+    browserSignIn?: boolean;
+    sessionCookie?: boolean;
+  },
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<boolean> {
@@ -1217,6 +1348,68 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     cloudMode,
   });
   const authEnabled = Boolean(normalizedAuthToken || normalizedMcpAuthToken || customAuth);
+  const builtInBrowserAuthEnabled = Boolean(
+    !customAuth && !cloudMode && authScope === 'all' && normalizedAuthToken,
+  );
+  const revokedSessions = new RevokedSessionStore();
+  const authRateLimiter = new AuthRateLimiter();
+  const passkeyOptionsLimiter = new AuthRateLimiter({ maxFailures: 30, windowMs: 5 * 60 * 1000 });
+  const webauthnChallenges = new WebAuthnChallengeStore();
+  const currentOwnerPasskeyTag = normalizedAuthToken
+    ? deriveOwnerPasskeyBindingTag(normalizedAuthToken)
+    : '';
+  const configuredWebAuthnRpId =
+    (options.webauthnRpId ?? process.env['PHAROS_WEBAUTHN_RP_ID'])?.trim() || undefined;
+  const configuredWebAuthnOrigin =
+    (options.webauthnOrigin ?? process.env['PHAROS_WEBAUTHN_ORIGIN'])?.trim() || undefined;
+  const passkeyStoreReady = Boolean(
+    builtInBrowserAuthEnabled &&
+      store.listPasskeys &&
+      store.getPasskeyByCredentialId &&
+      store.createPasskey &&
+      store.updatePasskeyUsage &&
+      store.renamePasskey &&
+      store.deletePasskey,
+  );
+
+  function isPasskeyBoundToCurrentOwnerKey(pk: PasskeyRecord): boolean {
+    if (!currentOwnerPasskeyTag || !pk.ownerKeyHash) return false;
+    return constantTimeTokenEquals(pk.ownerKeyHash, currentOwnerPasskeyTag);
+  }
+
+  async function listActivePasskeys(): Promise<PasskeyRecord[]> {
+    if (!passkeyStoreReady) return [];
+    const all = await store.listPasskeys!();
+    return all.filter(isPasskeyBoundToCurrentOwnerKey);
+  }
+
+  async function listActivePasskeysSafe(): Promise<PasskeyRecord[]> {
+    try {
+      return await listActivePasskeys();
+    } catch {
+      return [];
+    }
+  }
+
+  function toPasskeySummary(pk: PasskeyRecord): PasskeySummary {
+    return {
+      id: pk.id,
+      label: pk.label,
+      coseAlg: pk.coseAlg,
+      transports: pk.transports,
+      backedUp: pk.backedUp,
+      createdAt: pk.createdAt,
+      lastUsedAt: pk.lastUsedAt,
+    };
+  }
+
+  function resolveReqWebAuthn(req: IncomingMessage) {
+    return resolveWebAuthnContext(req, {
+      allowedHosts,
+      ...(configuredWebAuthnRpId ? { configuredRpId: configuredWebAuthnRpId } : {}),
+      ...(configuredWebAuthnOrigin ? { configuredOrigin: configuredWebAuthnOrigin } : {}),
+    });
+  }
   const probePublicOnly =
     options.probePublicOnly ??
     (cloudMode || parseBooleanEnv(process.env['PHAROS_PROBE_PUBLIC_ONLY']));
@@ -1273,6 +1466,8 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
   const allowNetworkSourcePath = cloudMode ? false : importRoots.length > 0;
   const allowUnauthenticatedLan =
     options.allowUnauthenticatedLan ?? process.env['PHAROS_ALLOW_UNAUTHENTICATED_LAN'] === '1';
+  const trustProxy =
+    options.trustProxy ?? parseBooleanEnv(process.env['PHAROS_TRUST_PROXY']);
   let boundHost = '127.0.0.1';
   let boundPort = 4310;
   const sseHub = new SseHub(store);
@@ -1462,17 +1657,99 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
   );
   let fallbackAgentConnection: AgentConnection = { lastConnectedAt: null, client: null };
 
+  function isSecureRequest(req: IncomingMessage): boolean {
+    const isTls = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+    if (isTls) return true;
+    const rawHost = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+    const parsedHost = parseHostHeader(rawHost);
+    const rawXfp = Array.isArray(req.headers['x-forwarded-proto'])
+      ? req.headers['x-forwarded-proto'][0]
+      : req.headers['x-forwarded-proto'];
+    const xfp = rawXfp?.split(',')[0]?.trim().toLowerCase();
+    return (
+      xfp === 'https' &&
+      (!parsedHost || !isLoopbackHost(parsedHost.hostname) || allowedHosts.length > 0)
+    );
+  }
+
+  function sendLoginHtml(
+    req: IncomingMessage,
+    res: ServerResponse,
+    statusCode: number,
+    opts: {
+      nextPath: string;
+      remember?: boolean;
+      error?: string;
+      notice?: string;
+      hasPasskeys: boolean;
+    },
+    extraHeaders?: Record<string, string>,
+  ): void {
+    const nonce = randomBytes(16).toString('base64url');
+    const html = renderLoginPageHtml({
+      ...(envLabel ? { envLabel } : {}),
+      nextPath: opts.nextPath,
+      ...(opts.remember !== undefined ? { remember: opts.remember } : {}),
+      ...(opts.error ? { error: opts.error } : {}),
+      ...(opts.notice ? { notice: opts.notice } : {}),
+      hasPasskeys: opts.hasPasskeys,
+      nonce,
+    });
+    const body = Buffer.from(html, 'utf8');
+    res.writeHead(statusCode, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': String(body.length),
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'same-origin',
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy':
+        `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+      ...extraHeaders,
+    });
+    if ((req.method ?? 'GET').toUpperCase() === 'HEAD') {
+      res.end();
+      return;
+    }
+    res.end(body);
+  }
+
+  async function isNonceRevoked(nonce: string, nowSec: number): Promise<boolean> {
+    if (revokedSessions.isRevoked(nonce, nowSec)) return true;
+    if (store.isSessionNonceRevoked) {
+      return Boolean(await store.isSessionNonceRevoked(nonce, nowSec));
+    }
+    return false;
+  }
+
+  async function persistRevokedNonce(nonce: string, expSec: number): Promise<void> {
+    if (store.revokeSessionNonce) {
+      await store.revokeSessionNonce(nonce, expSec);
+    }
+    revokedSessions.revoke(nonce, expSec);
+  }
+
   async function resolveRequestAuth(
     req: IncomingMessage,
     ctx: PharosAuthContext,
-  ): Promise<{ authorized: boolean; actorRole?: PharosActorRole }> {
+  ): Promise<{
+    authorized: boolean;
+    actorRole?: PharosActorRole;
+    authMethod?: 'cookie' | 'header' | 'custom' | 'none';
+    sessionNonce?: string;
+    sessionExpSec?: number;
+  }> {
     if (!authEnabled) {
-      return { authorized: true, actorRole: ctx.isMcp ? 'mcp' : 'owner' };
+      return { authorized: true, actorRole: ctx.isMcp ? 'mcp' : 'owner', authMethod: 'none' };
     }
     if (customAuth) {
       const raw = await customAuth(req, ctx);
       if (typeof raw === 'boolean') {
-        return { authorized: raw, actorRole: raw ? (ctx.isMcp ? 'mcp' : 'owner') : undefined };
+        return {
+          authorized: raw,
+          actorRole: raw ? (ctx.isMcp ? 'mcp' : 'owner') : undefined,
+          authMethod: raw ? 'custom' : undefined,
+        };
       }
       if (!raw || typeof raw !== 'object') {
         return { authorized: false };
@@ -1487,28 +1764,55 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       return {
         authorized: true,
         actorRole: raw.actorRole ?? (ctx.isMcp ? 'mcp' : 'owner'),
+        authMethod: 'custom',
       };
     }
     if (ctx.isMcp) {
+      // Never accept browser session cookies on /mcp; MCP remains strictly Bearer-only.
       const expectedMcpToken = normalizedMcpAuthToken ?? normalizedAuthToken;
-      if (!expectedMcpToken) return { authorized: true, actorRole: 'mcp' };
+      if (!expectedMcpToken) return { authorized: true, actorRole: 'mcp', authMethod: 'none' };
       const ok = verifyTokenAuth(req, expectedMcpToken, false);
-      return { authorized: ok, actorRole: ok ? 'mcp' : undefined };
+      return { authorized: ok, actorRole: ok ? 'mcp' : undefined, authMethod: ok ? 'header' : undefined };
     }
     if (normalizedMcpAuthToken && verifyTokenAuth(req, normalizedMcpAuthToken, true)) {
-      return { authorized: true, actorRole: 'mcp' };
+      return { authorized: true, actorRole: 'mcp', authMethod: 'header' };
     }
     if (authScope === 'mcp') {
-      return { authorized: true, actorRole: 'owner' };
+      return { authorized: true, actorRole: 'owner', authMethod: 'none' };
     }
     if (!normalizedAuthToken) {
       return { authorized: false };
     }
-    const ok = verifyTokenAuth(req, normalizedAuthToken, true);
-    return { authorized: ok, actorRole: ok ? 'owner' : undefined };
+    if (verifyTokenAuth(req, normalizedAuthToken, true)) {
+      return { authorized: true, actorRole: 'owner', authMethod: 'header' };
+    }
+    if (builtInBrowserAuthEnabled) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const session = verifyOwnerSessionCookie(req, normalizedAuthToken, {
+        secure: isSecureRequest(req),
+        nowSec,
+        revoked: revokedSessions,
+      });
+      if (session.valid && !(await isNonceRevoked(session.nonce, nowSec))) {
+        return {
+          authorized: true,
+          actorRole: 'owner',
+          authMethod: 'cookie',
+          sessionNonce: session.nonce,
+          sessionExpSec: session.expSec,
+        };
+      }
+    }
+    return { authorized: false };
   }
 
-  function sendUnauthorized(res: ServerResponse, pathname: string, isMcp: boolean): void {
+  function sendUnauthorized(
+    req: IncomingMessage,
+    res: ServerResponse,
+    pathname: string,
+    url: URL,
+    isMcp: boolean,
+  ): void {
     if (isMcp) {
       res.writeHead(401, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -1529,18 +1833,47 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       );
       return;
     }
-    const headers: Record<string, string> = {
-      'WWW-Authenticate': 'Basic realm="Pharos", charset="UTF-8"',
-      'Cache-Control': 'no-store',
-    };
-    if (pathname.startsWith('/api/')) {
-      headers['Content-Type'] = 'application/json; charset=utf-8';
-      res.writeHead(401, headers);
-      res.end(JSON.stringify({ error: 'Unauthorized' }));
+    const reqMethod = (req.method ?? 'GET').toUpperCase();
+    if (
+      builtInBrowserAuthEnabled &&
+      (reqMethod === 'GET' || reqMethod === 'HEAD') &&
+      acceptsHtmlNavigation(req, pathname)
+    ) {
+      const nextTarget = sanitizeNextPath(`${pathname}${url.search}`);
+      const location =
+        nextTarget === '/' ? '/auth/login' : `/auth/login?next=${encodeURIComponent(nextTarget)}`;
+      res.writeHead(302, {
+        Location: location,
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'same-origin',
+      });
+      res.end();
       return;
     }
-    headers['Content-Type'] = 'text/plain; charset=utf-8';
-    res.writeHead(401, headers);
+    if (pathname.startsWith('/api/')) {
+      const browserApi = builtInBrowserAuthEnabled && isBrowserApiRequest(req);
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        ...(browserApi ? {} : { 'WWW-Authenticate': 'Basic realm="Pharos", charset="UTF-8"' }),
+      };
+      res.writeHead(401, headers);
+      res.end(
+        JSON.stringify(
+          browserApi ? { error: 'Unauthorized', loginUrl: '/auth/login' } : { error: 'Unauthorized' },
+        ),
+      );
+      return;
+    }
+    const suppressBasicChallenge =
+      builtInBrowserAuthEnabled && (isIframeRequest(req) || isBrowserApiRequest(req));
+    res.writeHead(401, {
+      ...(suppressBasicChallenge
+        ? {}
+        : { 'WWW-Authenticate': 'Basic realm="Pharos", charset="UTF-8"' }),
+      'Cache-Control': 'no-store',
+      'Content-Type': 'text/plain; charset=utf-8',
+    });
     res.end('Unauthorized');
   }
 
@@ -1603,7 +1936,10 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     }
 
     // ── H2: CSRF Guard (Origin & Sec-Fetch-Site on state-changing routes) ───
-    if (isStateChangingMethod(method) && (isMcp || pathname.startsWith('/api/'))) {
+    if (
+      isStateChangingMethod(method) &&
+      (isMcp || pathname.startsWith('/api/') || pathname.startsWith('/auth/'))
+    ) {
       const rawOrigin = Array.isArray(req.headers.origin)
         ? req.headers.origin[0]
         : req.headers.origin;
@@ -1683,10 +2019,362 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         // Fail closed on expired, replayed, mismatched, or malformed ?ut= tokens so they never
         // fall through to authScope="mcp" or ambient proxy auth.
         if (!verifiedUploadGrant) {
-          sendUnauthorized(res, pathname, false);
+          sendUnauthorized(req, res, pathname, url, false);
           return;
         }
       }
+    }
+
+    // ── Built-in Owner Browser Sign-In & Sign-Out (/auth/login, /auth/logout) ─
+    if (pathname === '/auth/login') {
+      if (!authEnabled && method === 'GET') {
+        res.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (!builtInBrowserAuthEnabled || !normalizedAuthToken) {
+        sendJson(res, 404, { error: 'Built-in browser sign-in is not enabled on this server.' });
+        return;
+      }
+      const webauthnCtx = passkeyStoreReady ? resolveReqWebAuthn(req) : { supported: false as const, reason: '' };
+      const hasPasskeys =
+        passkeyStoreReady && webauthnCtx.supported
+          ? (await listActivePasskeysSafe()).length > 0
+          : false;
+      if (method === 'GET' || method === 'HEAD') {
+        const nextPath = sanitizeNextPath(url.searchParams.get('next'));
+        const existingAuth = await resolveRequestAuth(req, authCtx);
+        if (existingAuth.authorized && existingAuth.actorRole === 'owner') {
+          res.writeHead(302, { Location: nextPath, 'Cache-Control': 'no-store' });
+          res.end();
+          return;
+        }
+        const notice =
+          url.searchParams.get('signedOut') === '1' ? 'You have been signed out.' : undefined;
+        sendLoginHtml(req, res, 200, { nextPath, ...(notice ? { notice } : {}), hasPasskeys });
+        return;
+      }
+      if (method === 'POST') {
+        const payload = await readLoginBody(req);
+        const nextPath = sanitizeNextPath(payload.next);
+        const jsonMode = wantsJsonResponse(req);
+        const clientKey = extractClientRateLimitKey(req, trustProxy);
+        const limit = authRateLimiter.check(clientKey);
+        if (!limit.allowed) {
+          const msg = `Too many failed sign-in attempts. Wait ${limit.retryAfterSec} seconds and try again.`;
+          if (jsonMode) {
+            res.writeHead(429, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Retry-After': String(limit.retryAfterSec),
+              'Cache-Control': 'no-store',
+            });
+            res.end(JSON.stringify({ error: msg, retryAfterSec: limit.retryAfterSec }));
+            return;
+          }
+          sendLoginHtml(
+            req,
+            res,
+            429,
+            { nextPath, remember: payload.remember, error: msg, hasPasskeys },
+            { 'Retry-After': String(limit.retryAfterSec) },
+          );
+          return;
+        }
+        const candidate = payload.accessKey.trim();
+        if (!candidate || !constantTimeTokenEquals(candidate, normalizedAuthToken)) {
+          authRateLimiter.recordFailure(clientKey);
+          const msg = 'Invalid access key. Check your token and try again.';
+          if (jsonMode) {
+            sendJson(res, 401, { error: msg });
+            return;
+          }
+          sendLoginHtml(req, res, 401, {
+            nextPath,
+            remember: payload.remember,
+            error: msg,
+            hasPasskeys,
+          });
+          return;
+        }
+        authRateLimiter.reset(clientKey);
+        const minted = mintOwnerSessionCookie(normalizedAuthToken, {
+          remember: payload.remember,
+          secure: isSecureRequest(req),
+        });
+        if (jsonMode) {
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'Set-Cookie': minted.cookieHeader,
+          });
+          res.end(JSON.stringify({ ok: true, redirectTo: nextPath }));
+          return;
+        }
+        res.writeHead(303, {
+          Location: nextPath,
+          'Cache-Control': 'no-store',
+          'Set-Cookie': minted.cookieHeader,
+        });
+        res.end();
+        return;
+      }
+      res.writeHead(405, {
+        Allow: 'GET, POST',
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify({ error: 'Method not allowed; use GET or POST /auth/login' }));
+      return;
+    }
+
+    if (pathname === '/auth/logout') {
+      if (!builtInBrowserAuthEnabled || !normalizedAuthToken) {
+        sendJson(res, 404, { error: 'Built-in browser sign-in is not enabled on this server.' });
+        return;
+      }
+      if (method !== 'POST') {
+        res.writeHead(405, {
+          Allow: 'POST',
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify({ error: 'Method not allowed; use POST /auth/logout' }));
+        return;
+      }
+      const secure = isSecureRequest(req);
+      // Do not skip in-memory-revoked cookies here so retries after a transient persistence failure
+      // stay idempotent and complete durable revocation + SSE cleanup.
+      const existing = verifyOwnerSessionCookie(req, normalizedAuthToken, {
+        secure,
+      });
+      if (existing.valid) {
+        await persistRevokedNonce(existing.nonce, existing.expSec);
+        sseHub.disconnectSession(existing.nonce);
+      }
+      const clearCookies = clearOwnerSessionCookies(normalizedAuthToken, secure);
+      if (wantsJsonResponse(req)) {
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Set-Cookie': clearCookies,
+        });
+        res.end(JSON.stringify({ ok: true, redirectTo: '/auth/login?signedOut=1' }));
+        return;
+      }
+      res.writeHead(303, {
+        Location: '/auth/login?signedOut=1',
+        'Cache-Control': 'no-store',
+        'Set-Cookie': clearCookies,
+      });
+      res.end();
+      return;
+    }
+
+    // ── Public Pre-Login WebAuthn Passkey Assertion Routes ──────────────────
+    if (pathname === '/auth/passkey/options') {
+      if (!passkeyStoreReady || !normalizedAuthToken) {
+        sendJson(res, 404, { error: 'Passkey sign-in is not enabled on this server.' });
+        return;
+      }
+      if (method !== 'POST') {
+        res.writeHead(405, {
+          Allow: 'POST',
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify({ error: 'Method not allowed; use POST /auth/passkey/options' }));
+        return;
+      }
+      const clientKey = extractClientRateLimitKey(req, trustProxy);
+      const optLimit = passkeyOptionsLimiter.check(clientKey);
+      if (!optLimit.allowed) {
+        res.writeHead(429, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Retry-After': String(optLimit.retryAfterSec),
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          JSON.stringify({
+            error: `Too many passkey requests. Wait ${optLimit.retryAfterSec} seconds and try again.`,
+            retryAfterSec: optLimit.retryAfterSec,
+          }),
+        );
+        return;
+      }
+      const limit = authRateLimiter.check(clientKey);
+      if (!limit.allowed) {
+        res.writeHead(429, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Retry-After': String(limit.retryAfterSec),
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          JSON.stringify({
+            error: `Too many failed sign-in attempts. Wait ${limit.retryAfterSec} seconds and try again.`,
+            retryAfterSec: limit.retryAfterSec,
+          }),
+        );
+        return;
+      }
+      passkeyOptionsLimiter.recordFailure(clientKey);
+      await readJsonObjectBody(req, {
+        requireJsonContentType: false,
+        maxBytes: MAX_PASSKEY_JSON_BODY_BYTES,
+      });
+      const ctx = resolveReqWebAuthn(req);
+      if (!ctx.supported) {
+        sendJson(res, 400, { error: ctx.reason });
+        return;
+      }
+      const passkeys = await listActivePasskeys();
+      if (passkeys.length === 0) {
+        sendJson(res, 404, { error: 'No passkeys are registered for this workspace.' });
+        return;
+      }
+      const issued = webauthnChallenges.issue({
+        kind: 'login',
+        rpId: ctx.context.rpId,
+        expectedOrigin: ctx.context.origin,
+      });
+      sendJson(res, 200, {
+        challengeId: issued.challengeId,
+        options: {
+          challenge: issued.challenge,
+          rpId: ctx.context.rpId,
+          timeout: 60_000,
+          userVerification: 'preferred',
+          allowCredentials: passkeys.map((pk) => ({
+            type: 'public-key' as const,
+            id: pk.credentialId,
+            ...(pk.transports.length > 0 ? { transports: pk.transports } : {}),
+          })),
+        },
+      });
+      return;
+    }
+
+    if (pathname === '/auth/passkey/verify') {
+      if (!passkeyStoreReady || !normalizedAuthToken) {
+        sendJson(res, 404, { error: 'Passkey sign-in is not enabled on this server.' });
+        return;
+      }
+      if (method !== 'POST') {
+        res.writeHead(405, {
+          Allow: 'POST',
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify({ error: 'Method not allowed; use POST /auth/passkey/verify' }));
+        return;
+      }
+      const clientKey = extractClientRateLimitKey(req, trustProxy);
+      const limit = authRateLimiter.check(clientKey);
+      if (!limit.allowed) {
+        res.writeHead(429, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Retry-After': String(limit.retryAfterSec),
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          JSON.stringify({
+            error: `Too many failed sign-in attempts. Wait ${limit.retryAfterSec} seconds and try again.`,
+            retryAfterSec: limit.retryAfterSec,
+          }),
+        );
+        return;
+      }
+      let rawBody: Record<string, unknown>;
+      try {
+        rawBody = await readJsonObjectBody(req, { maxBytes: MAX_PASSKEY_JSON_BODY_BYTES });
+      } catch (err) {
+        authRateLimiter.recordFailure(clientKey);
+        throw err;
+      }
+      const challengeId = typeof rawBody['challengeId'] === 'string' ? rawBody['challengeId'] : '';
+      const remember = rawBody['remember'] === undefined ? true : Boolean(rawBody['remember']);
+      const nextPath = sanitizeNextPath(typeof rawBody['next'] === 'string' ? rawBody['next'] : '/');
+      const cred =
+        rawBody['credential'] && typeof rawBody['credential'] === 'object'
+          ? (rawBody['credential'] as Record<string, unknown>)
+          : null;
+      const resp =
+        cred?.['response'] && typeof cred['response'] === 'object'
+          ? (cred['response'] as Record<string, unknown>)
+          : null;
+
+      const consumed = webauthnChallenges.consume(challengeId, 'login');
+      if (!consumed) {
+        authRateLimiter.recordFailure(clientKey);
+        sendJson(res, 401, {
+          error: 'Passkey sign-in challenge expired or invalid. Please try again.',
+        });
+        return;
+      }
+
+      const rawId = typeof cred?.['rawId'] === 'string' ? cred['rawId'] : '';
+      const credId = rawId || (typeof cred?.['id'] === 'string' ? cred['id'] : '');
+      const clientDataJSON =
+        typeof resp?.['clientDataJSON'] === 'string' ? resp['clientDataJSON'] : '';
+      const authenticatorData =
+        typeof resp?.['authenticatorData'] === 'string' ? resp['authenticatorData'] : '';
+      const signature = typeof resp?.['signature'] === 'string' ? resp['signature'] : '';
+
+      if (!credId || !clientDataJSON || !authenticatorData || !signature) {
+        authRateLimiter.recordFailure(clientKey);
+        sendJson(res, 400, { error: 'Incomplete WebAuthn assertion payload.' });
+        return;
+      }
+
+      const stored = await store.getPasskeyByCredentialId!(credId);
+      if (!stored || !isPasskeyBoundToCurrentOwnerKey(stored)) {
+        authRateLimiter.recordFailure(clientKey);
+        sendJson(res, 401, { error: 'Passkey not recognized for this workspace.' });
+        return;
+      }
+
+      let verified;
+      try {
+        verified = verifyPasskeyAuthentication({
+          expectedChallenge: consumed.challenge,
+          expectedOrigin: consumed.expectedOrigin,
+          expectedRpId: consumed.rpId,
+          storedCredential: stored,
+          rawId: credId,
+          clientDataJSON,
+          authenticatorData,
+          signature,
+        });
+      } catch (err) {
+        authRateLimiter.recordFailure(clientKey);
+        if (err instanceof WebAuthnError) {
+          sendJson(res, err.statusCode, { error: err.message });
+          return;
+        }
+        throw err;
+      }
+
+      await store.updatePasskeyUsage!(
+        stored.id,
+        verified.newSignCount,
+        new Date().toISOString(),
+        verified.backedUp,
+      );
+      authRateLimiter.reset(clientKey);
+      passkeyOptionsLimiter.reset(clientKey);
+      const minted = mintOwnerSessionCookie(normalizedAuthToken, {
+        remember,
+        secure: isSecureRequest(req),
+      });
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Set-Cookie': minted.cookieHeader,
+      });
+      res.end(JSON.stringify({ ok: true, redirectTo: nextPath }));
+      return;
     }
 
     // ── Dedicated signed PUT route for staged large report HTML uploads ─────
@@ -1695,14 +2383,14 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const utValues = url.searchParams.getAll('ut');
       const rawUt = utValues.length === 1 ? utValues[0] : null;
       if (!rawUt) {
-        sendUnauthorized(res, pathname, false);
+        sendUnauthorized(req, res, pathname, url, false);
         return;
       }
       let uploadId: string;
       try {
         uploadId = decodeURIComponent(reportUploadRouteMatch[1]!);
       } catch {
-        sendUnauthorized(res, pathname, false);
+        sendUnauthorized(req, res, pathname, url, false);
         return;
       }
       const rawContentType = Array.isArray(req.headers['content-type'])
@@ -1766,10 +2454,13 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       }
     }
 
+    let authenticatedMethod: 'cookie' | 'header' | 'custom' | 'none' = 'none';
+    let authenticatedSessionNonce: string | undefined;
+    let authenticatedSessionExpSec: number | undefined;
     if (!isHealth && !verifiedMediaGrantFileId && !verifiedUploadGrant) {
       const authResult = await resolveRequestAuth(req, authCtx);
       if (!authResult.authorized) {
-        sendUnauthorized(res, pathname, isMcp);
+        sendUnauthorized(req, res, pathname, url, isMcp);
         return;
       }
       if (!isMcp && authResult.actorRole !== 'owner') {
@@ -1780,6 +2471,9 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         );
         return;
       }
+      authenticatedMethod = authResult.authMethod ?? 'none';
+      authenticatedSessionNonce = authResult.sessionNonce;
+      authenticatedSessionExpSec = authResult.sessionExpSec;
     }
 
     if (reportUploadRouteMatch) {
@@ -2023,6 +2717,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         ...(cloudMode ? { cloudMode: true } : {}),
         authRequired: authEnabled,
         ...(authEnabled && !customAuth ? { authScope } : {}),
+        ...(builtInBrowserAuthEnabled ? { browserSignIn: true } : {}),
         mcpEndpoint: '/mcp',
         toolCount: MCP_TOOL_NAMES.length,
       };
@@ -2081,6 +2776,210 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         tools: MCP_TOOL_NAMES,
         sseClients: sseHub.clientCount,
       });
+      return;
+    }
+
+    if (pathname === '/api/auth/session' && method === 'GET') {
+      const webauthnCtx = passkeyStoreReady ? resolveReqWebAuthn(req) : null;
+      const passkeyCount = passkeyStoreReady ? (await listActivePasskeysSafe()).length : 0;
+      sendJson(res, 200, {
+        authRequired: authEnabled,
+        browserSignIn: builtInBrowserAuthEnabled,
+        authenticatedVia: authenticatedMethod,
+        passkeysSupported: Boolean(passkeyStoreReady && webauthnCtx?.supported),
+        passkeyCount,
+      });
+      return;
+    }
+
+    // ── Owner-Authenticated Passkey Management (/api/auth/passkeys*) ────────
+    if (pathname === '/api/auth/passkeys' && method === 'GET') {
+      if (!passkeyStoreReady) {
+        sendJson(res, 404, { error: 'Passkeys are not enabled on this server.' });
+        return;
+      }
+      const ctx = resolveReqWebAuthn(req);
+      const passkeys = (await listActivePasskeys()).map(toPasskeySummary);
+      sendJson(res, 200, {
+        supported: ctx.supported,
+        ...(ctx.supported ? { rpId: ctx.context.rpId } : { reason: ctx.reason }),
+        passkeys,
+      });
+      return;
+    }
+
+    if (pathname === '/api/auth/passkeys/register/options' && method === 'POST') {
+      if (!passkeyStoreReady || !normalizedAuthToken) {
+        sendJson(res, 404, { error: 'Passkeys are not enabled on this server.' });
+        return;
+      }
+      const clientKey = extractClientRateLimitKey(req, trustProxy);
+      const limit = authRateLimiter.check(clientKey);
+      if (!limit.allowed) {
+        res.writeHead(429, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Retry-After': String(limit.retryAfterSec),
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          JSON.stringify({
+            error: `Too many failed attempts. Wait ${limit.retryAfterSec} seconds and try again.`,
+            retryAfterSec: limit.retryAfterSec,
+          }),
+        );
+        return;
+      }
+      const rawBody = await readJsonObjectBody(req, { maxBytes: MAX_PASSKEY_JSON_BODY_BYTES });
+      const suppliedKey = typeof rawBody['accessKey'] === 'string' ? rawBody['accessKey'].trim() : '';
+      if (!suppliedKey || !constantTimeTokenEquals(suppliedKey, normalizedAuthToken)) {
+        authRateLimiter.recordFailure(clientKey);
+        sendJson(res, 401, {
+          error: 'Confirm your workspace access key to register a new passkey.',
+        });
+        return;
+      }
+      authRateLimiter.reset(clientKey);
+      const ctx = resolveReqWebAuthn(req);
+      if (!ctx.supported) {
+        sendJson(res, 400, { error: ctx.reason });
+        return;
+      }
+      const existing = await listActivePasskeys();
+      if (existing.length >= MAX_REGISTERED_PASSKEYS) {
+        sendJson(res, 409, {
+          error: `Maximum of ${MAX_REGISTERED_PASSKEYS} passkeys reached. Remove an old passkey first.`,
+        });
+        return;
+      }
+      const issued = webauthnChallenges.issue({
+        kind: 'register',
+        rpId: ctx.context.rpId,
+        expectedOrigin: ctx.context.origin,
+      });
+      sendJson(res, 200, {
+        challengeId: issued.challengeId,
+        options: {
+          challenge: issued.challenge,
+          rp: { id: ctx.context.rpId, name: 'Pharos' },
+          user: {
+            id: deriveOwnerWebAuthnUserHandle(normalizedAuthToken),
+            name: 'owner',
+            displayName: 'Pharos Owner',
+          },
+          pubKeyCredParams: [
+            { type: 'public-key' as const, alg: COSE_ALG_ES256 },
+            { type: 'public-key' as const, alg: COSE_ALG_EDDSA },
+            { type: 'public-key' as const, alg: COSE_ALG_RS256 },
+          ],
+          timeout: 60_000,
+          attestation: 'none' as const,
+          authenticatorSelection: {
+            residentKey: 'preferred' as const,
+            userVerification: 'preferred' as const,
+          },
+          excludeCredentials: existing.map((pk) => ({
+            type: 'public-key' as const,
+            id: pk.credentialId,
+            ...(pk.transports.length > 0 ? { transports: pk.transports } : {}),
+          })),
+        },
+      });
+      return;
+    }
+
+    if (pathname === '/api/auth/passkeys/register/verify' && method === 'POST') {
+      if (!passkeyStoreReady || !normalizedAuthToken) {
+        sendJson(res, 404, { error: 'Passkeys are not enabled on this server.' });
+        return;
+      }
+      const rawBody = await readJsonObjectBody(req, { maxBytes: MAX_PASSKEY_JSON_BODY_BYTES });
+      const challengeId = typeof rawBody['challengeId'] === 'string' ? rawBody['challengeId'] : '';
+      const label = normalizePasskeyLabel(rawBody['label'], 'Passkey');
+      const cred =
+        rawBody['credential'] && typeof rawBody['credential'] === 'object'
+          ? (rawBody['credential'] as Record<string, unknown>)
+          : null;
+      const resp =
+        cred?.['response'] && typeof cred['response'] === 'object'
+          ? (cred['response'] as Record<string, unknown>)
+          : null;
+
+      const consumed = webauthnChallenges.consume(challengeId, 'register');
+      if (!consumed) {
+        sendJson(res, 400, {
+          error: 'Passkey registration challenge expired or invalid. Please try again.',
+        });
+        return;
+      }
+
+      const existing = await listActivePasskeys();
+      if (existing.length >= MAX_REGISTERED_PASSKEYS) {
+        sendJson(res, 409, {
+          error: `Maximum of ${MAX_REGISTERED_PASSKEYS} passkeys reached. Remove an old passkey first.`,
+        });
+        return;
+      }
+
+      const rawId = typeof cred?.['rawId'] === 'string' ? cred['rawId'] : undefined;
+      const clientDataJSON =
+        typeof resp?.['clientDataJSON'] === 'string' ? resp['clientDataJSON'] : '';
+      const attestationObject =
+        typeof resp?.['attestationObject'] === 'string' ? resp['attestationObject'] : '';
+      if (!clientDataJSON || !attestationObject) {
+        sendJson(res, 400, { error: 'Incomplete WebAuthn registration payload.' });
+        return;
+      }
+
+      const verified = verifyPasskeyRegistration({
+        expectedChallenge: consumed.challenge,
+        expectedOrigin: consumed.expectedOrigin,
+        expectedRpId: consumed.rpId,
+        ...(rawId ? { rawId } : {}),
+        clientDataJSON,
+        attestationObject,
+        transports: resp?.['transports'],
+      });
+      const created = await store.createPasskey!({
+        credentialId: verified.credentialId,
+        label,
+        publicKeySpki: verified.publicKeySpki,
+        coseAlg: verified.coseAlg,
+        signCount: verified.signCount,
+        transports: verified.transports,
+        aaguid: verified.aaguid,
+        backedUp: verified.backedUp,
+        ownerKeyHash: currentOwnerPasskeyTag,
+      });
+      sendJson(res, 201, { passkey: toPasskeySummary(created) });
+      return;
+    }
+
+    const passkeyIdMatch = pathname.match(/^\/api\/auth\/passkeys\/([^/]+)$/);
+    if (passkeyIdMatch && method === 'PATCH') {
+      if (!passkeyStoreReady) {
+        sendJson(res, 404, { error: 'Passkeys are not enabled on this server.' });
+        return;
+      }
+      const passkeyId = decodeURIComponent(passkeyIdMatch[1]!);
+      const rawBody = await readJsonObjectBody(req, { maxBytes: MAX_PASSKEY_JSON_BODY_BYTES });
+      const label = normalizePasskeyLabel(rawBody['label'], '');
+      if (!label) {
+        sendJson(res, 400, { error: 'Passkey label cannot be empty.' });
+        return;
+      }
+      const updated = await store.renamePasskey!(passkeyId, label);
+      sendJson(res, 200, { passkey: toPasskeySummary(updated) });
+      return;
+    }
+
+    if (passkeyIdMatch && method === 'DELETE') {
+      if (!passkeyStoreReady) {
+        sendJson(res, 404, { error: 'Passkeys are not enabled on this server.' });
+        return;
+      }
+      const passkeyId = decodeURIComponent(passkeyIdMatch[1]!);
+      const deleted = await store.deletePasskey!(passkeyId);
+      sendJson(res, 200, deleted);
       return;
     }
 
@@ -2173,7 +3072,12 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     }
 
     if (pathname === '/api/events' && method === 'GET') {
-      sseHub.attach(res);
+      sseHub.attach(res, {
+        ...(authenticatedSessionNonce ? { sessionNonce: authenticatedSessionNonce } : {}),
+        ...(authenticatedSessionExpSec !== undefined
+          ? { expiresAtSec: authenticatedSessionExpSec }
+          : {}),
+      });
       return;
     }
 
@@ -2901,7 +3805,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       }
       const fileId = decodeURIComponent(fileContentMatch[1]!);
       if (verifiedUploadGrant && verifiedUploadGrant.fileId !== fileId) {
-        sendUnauthorized(res, pathname, isMcp);
+        sendUnauthorized(req, res, pathname, url, isMcp);
         return;
       }
       const rawContentType =
@@ -2921,7 +3825,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     if (fileContentMatch && (method === 'GET' || method === 'HEAD')) {
       const fileId = decodeURIComponent(fileContentMatch[1]!);
       if (verifiedUploadGrant && verifiedUploadGrant.fileId !== fileId) {
-        sendUnauthorized(res, pathname, isMcp);
+        sendUnauthorized(req, res, pathname, url, isMcp);
         return;
       }
       const resolvedDesc: {
@@ -3402,7 +4306,21 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
 
     // ── Static Desktop Web App (Production) ─────────────────────────────────
     if (staticDir && (method === 'GET' || method === 'HEAD') && !pathname.startsWith('/api/')) {
-      if (await tryServeStatic(staticDir, pathname, { envLabel, version, commitSha }, req, res))
+      if (
+        await tryServeStatic(
+          staticDir,
+          pathname,
+          {
+            envLabel,
+            version,
+            commitSha,
+            browserSignIn: builtInBrowserAuthEnabled,
+            sessionCookie: builtInBrowserAuthEnabled && authenticatedMethod === 'cookie',
+          },
+          req,
+          res,
+        )
+      )
         return;
     }
 

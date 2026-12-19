@@ -165,7 +165,9 @@ import { readMentionGroups, writeMentionGroups } from './mention-groups.js';
 import {
   PharosStoreError,
   type AttachFileOptions,
+  type CreatePasskeyInput,
   type DeleteFileResult,
+  type DeletePasskeyResult,
   type DocumentRevisionHtmlResult,
   type DocumentTargetPrecondition,
   type ForceReleaseClaimOptions,
@@ -173,6 +175,7 @@ import {
   type GetDocumentRevisionDiffOptions,
   type GetWorkspaceOptions,
   type InboxNoteRow,
+  type PasskeyRecord,
   type PharosStorePort,
   type ProjectSummaryRow,
   type PublishTargetInspection,
@@ -843,6 +846,28 @@ export class PharosStore implements PharosStorePort {
         generation TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_files_project ON files(project_id, folder);
+
+      CREATE TABLE IF NOT EXISTS revoked_sessions (
+        nonce TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_revoked_sessions_exp ON revoked_sessions(expires_at);
+
+      CREATE TABLE IF NOT EXISTS passkeys (
+        id TEXT PRIMARY KEY,
+        credential_id TEXT NOT NULL UNIQUE,
+        label TEXT NOT NULL,
+        public_key_spki TEXT NOT NULL,
+        cose_alg INTEGER NOT NULL,
+        sign_count INTEGER NOT NULL DEFAULT 0,
+        transports_json TEXT NOT NULL DEFAULT '[]',
+        aaguid TEXT,
+        backed_up INTEGER NOT NULL DEFAULT 0,
+        owner_key_hash TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        last_used_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_passkeys_cred ON passkeys(credential_id);
     `);
     this.migrateSchema();
   }
@@ -912,6 +937,7 @@ export class PharosStore implements PharosStorePort {
     ensureColumn('documents', 'revision_number', 'INTEGER NOT NULL DEFAULT 1');
     ensureColumn('documents', 'last_viewed_revision', 'INTEGER');
     ensureColumn('documents', 'last_content_updated_at', 'TEXT');
+    ensureColumn('passkeys', 'owner_key_hash', "TEXT NOT NULL DEFAULT ''");
     this.db.exec(`
       UPDATE documents
       SET last_content_updated_at = updated_at
@@ -4519,6 +4545,230 @@ export class PharosStore implements PharosStorePort {
   }
 
   // ── Mention Groups & Inline @tag Recipient Resolution ────────────────────
+
+  revokeSessionNonce(nonce: string, expiresAtSec: number): void {
+    const nowSec = Math.floor(Date.now() / 1000);
+    this.db.prepare('DELETE FROM revoked_sessions WHERE expires_at <= ?').run(nowSec);
+    if (expiresAtSec <= nowSec) return;
+    this.db
+      .prepare('INSERT OR REPLACE INTO revoked_sessions (nonce, expires_at) VALUES (?, ?)')
+      .run(nonce, expiresAtSec);
+  }
+
+  isSessionNonceRevoked(nonce: string, nowSec = Math.floor(Date.now() / 1000)): boolean {
+    const row = this.db
+      .prepare('SELECT expires_at FROM revoked_sessions WHERE nonce = ?')
+      .get(nonce) as { expires_at: number } | undefined;
+    if (!row) return false;
+    if (row.expires_at <= nowSec) {
+      this.db.prepare('DELETE FROM revoked_sessions WHERE nonce = ?').run(nonce);
+      return false;
+    }
+    return true;
+  }
+
+  private mapPasskeyRow(row: {
+    id: string;
+    credential_id: string;
+    label: string;
+    public_key_spki: string;
+    cose_alg: number;
+    sign_count: number;
+    transports_json: string;
+    aaguid: string | null;
+    backed_up: number;
+    owner_key_hash: string;
+    created_at: string;
+    last_used_at: string | null;
+  }): PasskeyRecord {
+    let transports: string[] = [];
+    try {
+      const parsed = JSON.parse(row.transports_json) as unknown;
+      if (Array.isArray(parsed)) {
+        transports = parsed.filter((t): t is string => typeof t === 'string');
+      }
+    } catch {
+      transports = [];
+    }
+    return {
+      id: row.id,
+      credentialId: row.credential_id,
+      label: row.label,
+      publicKeySpki: row.public_key_spki,
+      coseAlg: row.cose_alg,
+      signCount: row.sign_count,
+      transports,
+      aaguid: row.aaguid ?? null,
+      backedUp: Boolean(row.backed_up),
+      ownerKeyHash: row.owner_key_hash ?? '',
+      createdAt: row.created_at,
+      lastUsedAt: row.last_used_at ?? null,
+    };
+  }
+
+  listPasskeys(): PasskeyRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, credential_id, label, public_key_spki, cose_alg, sign_count,
+                transports_json, aaguid, backed_up, owner_key_hash, created_at, last_used_at
+         FROM passkeys
+         ORDER BY created_at DESC, id ASC`,
+      )
+      .all() as Array<{
+      id: string;
+      credential_id: string;
+      label: string;
+      public_key_spki: string;
+      cose_alg: number;
+      sign_count: number;
+      transports_json: string;
+      aaguid: string | null;
+      backed_up: number;
+      owner_key_hash: string;
+      created_at: string;
+      last_used_at: string | null;
+    }>;
+    return rows.map((r) => this.mapPasskeyRow(r));
+  }
+
+  getPasskeyByCredentialId(credentialId: string): PasskeyRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, credential_id, label, public_key_spki, cose_alg, sign_count,
+                transports_json, aaguid, backed_up, owner_key_hash, created_at, last_used_at
+         FROM passkeys
+         WHERE credential_id = ?`,
+      )
+      .get(credentialId) as
+      | {
+          id: string;
+          credential_id: string;
+          label: string;
+          public_key_spki: string;
+          cose_alg: number;
+          sign_count: number;
+          transports_json: string;
+          aaguid: string | null;
+          backed_up: number;
+          owner_key_hash: string;
+          created_at: string;
+          last_used_at: string | null;
+        }
+      | undefined;
+    return row ? this.mapPasskeyRow(row) : null;
+  }
+
+  createPasskey(input: CreatePasskeyInput): PasskeyRecord {
+    const existing = this.getPasskeyByCredentialId(input.credentialId);
+    if (existing) {
+      throw new PharosStoreError('This passkey is already registered.', 409);
+    }
+    const id = makeId('pk');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO passkeys (
+           id, credential_id, label, public_key_spki, cose_alg, sign_count,
+           transports_json, aaguid, backed_up, owner_key_hash, created_at, last_used_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(
+        id,
+        input.credentialId,
+        input.label,
+        input.publicKeySpki,
+        input.coseAlg,
+        input.signCount,
+        JSON.stringify(input.transports),
+        input.aaguid,
+        input.backedUp ? 1 : 0,
+        input.ownerKeyHash,
+        now,
+      );
+    return {
+      id,
+      credentialId: input.credentialId,
+      label: input.label,
+      publicKeySpki: input.publicKeySpki,
+      coseAlg: input.coseAlg,
+      signCount: input.signCount,
+      transports: [...input.transports],
+      aaguid: input.aaguid,
+      backedUp: input.backedUp,
+      ownerKeyHash: input.ownerKeyHash,
+      createdAt: now,
+      lastUsedAt: null,
+    };
+  }
+
+  updatePasskeyUsage(id: string, signCount: number, lastUsedAt: string, backedUp?: boolean): void {
+    if (backedUp !== undefined) {
+      this.db
+        .prepare(
+          `UPDATE passkeys
+           SET sign_count = CASE WHEN ? > sign_count THEN ? ELSE sign_count END,
+               last_used_at = ?,
+               backed_up = ?
+           WHERE id = ?`,
+        )
+        .run(signCount, signCount, lastUsedAt, backedUp ? 1 : 0, id);
+      return;
+    }
+    this.db
+      .prepare(
+        `UPDATE passkeys
+         SET sign_count = CASE WHEN ? > sign_count THEN ? ELSE sign_count END,
+             last_used_at = ?
+         WHERE id = ?`,
+      )
+      .run(signCount, signCount, lastUsedAt, id);
+  }
+
+  renamePasskey(id: string, label: string): PasskeyRecord {
+    const clean = label.trim().slice(0, 60);
+    if (!clean) {
+      throw new PharosStoreError('Passkey label cannot be empty.', 400);
+    }
+    const result = this.db.prepare('UPDATE passkeys SET label = ? WHERE id = ?').run(clean, id);
+    if (!result.changes) {
+      throw new PharosStoreError(`Passkey not found: ${id}`, 404);
+    }
+    const row = this.db
+      .prepare(
+        `SELECT id, credential_id, label, public_key_spki, cose_alg, sign_count,
+                transports_json, aaguid, backed_up, owner_key_hash, created_at, last_used_at
+         FROM passkeys
+         WHERE id = ?`,
+      )
+      .get(id) as
+      | {
+          id: string;
+          credential_id: string;
+          label: string;
+          public_key_spki: string;
+          cose_alg: number;
+          sign_count: number;
+          transports_json: string;
+          aaguid: string | null;
+          backed_up: number;
+          owner_key_hash: string;
+          created_at: string;
+          last_used_at: string | null;
+        }
+      | undefined;
+    if (!row) {
+      throw new PharosStoreError(`Passkey not found: ${id}`, 404);
+    }
+    return this.mapPasskeyRow(row);
+  }
+
+  deletePasskey(id: string): DeletePasskeyResult {
+    const result = this.db.prepare('DELETE FROM passkeys WHERE id = ?').run(id);
+    if (!result.changes) {
+      throw new PharosStoreError(`Passkey not found: ${id}`, 404);
+    }
+    return { deleted: true, id };
+  }
 
   getMentionGroups(): MentionGroup[] {
     return readMentionGroups(this.paths.homeDir);

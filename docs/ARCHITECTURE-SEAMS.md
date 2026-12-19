@@ -63,6 +63,8 @@ Filesystem- and SQLite-specific capabilities are optional on `PharosStorePort` s
 | `readAgentConnection?()` & `recordAgentConnection?(client)` | Implement both together to persist MCP client connection metadata in your backend (e.g., database or cache).                | If either method is omitted, falls back to `<paths.homeDir>/agent-connection.json` when `paths` exists, or server-lifetime memory.       |
 | `recordFrictionEvent?(input)` & `getFrictionSummary?(days)` | Persist strictly zero-PII coarse UI navigation friction events (sidecar `<paths.homeDir>/friction.db` in SQLite adapter) for `POST /api/friction` and `GET /api/friction/summary`. | `POST /api/friction` returns `204 No Content` and `GET /api/friction/summary` returns `501 Not Implemented`. Never exposed on MCP. |
 | `supportsAtomicMcpDecisionPolicy?: boolean`                 | Declares that `askDecision(input, opts)` atomically enforces `forbidClosingOpenDecision` and `forbidModifyingResolvedDecision` inside a transaction (true on the default SQLite `PharosStore`). | MCP `ask_decision` refuses updates targeting an existing decision by `id` (`501`) while still allowing new decision cards. |
+| `revokeSessionNonce?(nonce, expiresAtSec)` & `isSessionNonceRevoked?(nonce, nowSec?)` | Persists signed-out browser session nonces across server restarts until expiry (`revoked_sessions` table in SQLite; HTTP-only, never MCP). | Falls back to bounded in-memory revocation for the lifetime of the server process. |
+| `listPasskeys?()`, `getPasskeyByCredentialId?(credentialId)`, `createPasskey?(input)`, `updatePasskeyUsage?(id, signCount, lastUsedAt)`, `renamePasskey?(id, label)`, `deletePasskey?(id)` | Persists FIDO2/WebAuthn owner passkeys (`passkeys` table in SQLite) for `/auth/passkey/*` and `/api/auth/passkeys*` (HTTP-only, never MCP; disabled in `cloudMode`). | Passkey routes return HTTP `404` and `/auth/login` shows Access Key sign-in only. |
 
 ### Validation & Error Mapping Contract
 
@@ -107,7 +109,9 @@ For self-hosted and hosted deployments using the default CLI (`apps/server/src/i
 
 - `PHAROS_AUTH_TOKEN`: enables constant-time SHA-256 token verification (`constantTimeTokenEquals`) for owner UI/API/report routes (and `/mcp` when `PHAROS_MCP_AUTH_TOKEN` is unset).
 - `PHAROS_MCP_AUTH_TOKEN`: optional distinct Bearer secret exclusively for `/mcp`. Rejected with HTTP `403` on owner UI and REST routes (and `/api/health` remains redacted). Required alongside `PHAROS_AUTH_TOKEN` with `PHAROS_AUTH_SCOPE=all` whenever built-in token auth is used in `PHAROS_CLOUD_MODE=1`.
-- `PHAROS_AUTH_SCOPE=all` _(default)_: protects `/mcp` (`Authorization: Bearer <token>` only — Basic is rejected on `/mcp`) plus UI, `/api/*`, and `/reports/*` (`Bearer` or browser HTTP Basic with password = token).
+- `PHAROS_AUTH_SCOPE=all` _(default)_: protects `/mcp` (`Authorization: Bearer <token>` only — Basic and cookies are rejected on `/mcp`) plus UI, `/api/*`, and `/reports/*` (`Bearer`, legacy HTTP Basic, or built-in Swiss `/auth/login` + 30-day `HttpOnly` HMAC cookie + optional WebAuthn passkeys when not in `cloudMode`).
+- `PHAROS_TRUST_PROXY=1`: optional opt-in when running behind a trusted reverse proxy so `/auth/login` and `/auth/passkey/*` rate limiting buckets by `X-Forwarded-For` client IP instead of the proxy socket address.
+- `PHAROS_WEBAUTHN_RP_ID` / `PHAROS_WEBAUTHN_ORIGIN`: optional explicit WebAuthn RP ID / origin overrides (defaulting to the validated `Host` and trusted protocol; raw IP hosts are rejected per WebAuthn rules).
 - `PHAROS_AUTH_SCOPE=mcp`: protects `/mcp` (`Bearer`) only, allowing an upstream SSO reverse proxy to handle browser routes.
 
 ### 2. Custom Auth Hook (`PharosAuthHook`)

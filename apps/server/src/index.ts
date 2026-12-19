@@ -43,6 +43,9 @@ export interface StartPharosServerOptions {
   allowedOrigins?: readonly string[];
   importRoots?: readonly string[];
   allowUnauthenticatedLan?: boolean;
+  trustProxy?: boolean;
+  webauthnRpId?: string;
+  webauthnOrigin?: string;
   registerSignalHandlers?: boolean;
   logger?: Pick<Console, 'log' | 'warn'>;
 }
@@ -96,6 +99,12 @@ export async function startPharosServer(
   const importRoots = options.importRoots ?? parseImportRoots(process.env['PHAROS_IMPORT_ROOTS']);
   const allowUnauthenticatedLan =
     options.allowUnauthenticatedLan ?? process.env['PHAROS_ALLOW_UNAUTHENTICATED_LAN'] === '1';
+  const trustProxy =
+    options.trustProxy ?? parseBooleanEnv(process.env['PHAROS_TRUST_PROXY']);
+  const webauthnRpId =
+    (options.webauthnRpId ?? process.env['PHAROS_WEBAUTHN_RP_ID'])?.trim() || undefined;
+  const webauthnOrigin =
+    (options.webauthnOrigin ?? process.env['PHAROS_WEBAUTHN_ORIGIN'])?.trim() || undefined;
 
   // Fail closed before opening storage or binding a non-loopback listener without safe auth.
   validateAuthTokenConfig({
@@ -141,6 +150,9 @@ export async function startPharosServer(
     ...(allowedOrigins.length > 0 ? { allowedOrigins } : {}),
     ...(importRoots.length > 0 ? { importRoots } : {}),
     allowUnauthenticatedLan,
+    trustProxy,
+    ...(webauthnRpId ? { webauthnRpId } : {}),
+    ...(webauthnOrigin ? { webauthnOrigin } : {}),
   });
 
   let info: { port: number; host: string; url: string };

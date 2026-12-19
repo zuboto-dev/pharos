@@ -108,6 +108,10 @@ export default defineConfig({
         target: serverTarget,
         changeOrigin: false,
       },
+      '/auth': {
+        target: serverTarget,
+        changeOrigin: false,
+      },
       '/reports': {
         target: serverTarget,
         changeOrigin: false,

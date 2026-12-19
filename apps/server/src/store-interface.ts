@@ -489,6 +489,48 @@ export interface BackupInfo {
  * Optional storage metadata returned by non-filesystem or custom storage adapters
  * for authenticated `/api/health` responses.
  */
+export interface PasskeyRecord {
+  id: string;
+  credentialId: string;
+  label: string;
+  publicKeySpki: string;
+  coseAlg: number;
+  signCount: number;
+  transports: string[];
+  aaguid: string | null;
+  backedUp: boolean;
+  ownerKeyHash: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface PasskeySummary {
+  id: string;
+  label: string;
+  coseAlg: number;
+  transports: string[];
+  backedUp: boolean;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface CreatePasskeyInput {
+  credentialId: string;
+  label: string;
+  publicKeySpki: string;
+  coseAlg: number;
+  signCount: number;
+  transports: string[];
+  aaguid: string | null;
+  backedUp: boolean;
+  ownerKeyHash: string;
+}
+
+export interface DeletePasskeyResult {
+  deleted: boolean;
+  id: string;
+}
+
 export interface StorageHealthSummary {
   backend?: string;
   homeDir?: string;
@@ -727,6 +769,28 @@ export interface PharosStorePort {
     docId: string,
     opts?: GetDocumentRevisionDiffOptions,
   ): MaybePromise<DocumentDiffResponse>;
+
+  /**
+   * Optional persistent browser session revocation seams (HTTP-only, never exposed on MCP).
+   * Persists logged-out session nonces across server restarts until their expiry timestamp.
+   */
+  revokeSessionNonce?(nonce: string, expiresAtSec: number): MaybePromise<void>;
+  isSessionNonceRevoked?(nonce: string, nowSec?: number): MaybePromise<boolean>;
+
+  /**
+   * Optional WebAuthn passkey persistence seams (HTTP-only, never exposed on MCP).
+   */
+  listPasskeys?(): MaybePromise<PasskeyRecord[]>;
+  getPasskeyByCredentialId?(credentialId: string): MaybePromise<PasskeyRecord | null>;
+  createPasskey?(input: CreatePasskeyInput): MaybePromise<PasskeyRecord>;
+  updatePasskeyUsage?(
+    id: string,
+    signCount: number,
+    lastUsedAt: string,
+    backedUp?: boolean,
+  ): MaybePromise<void>;
+  renamePasskey?(id: string, label: string): MaybePromise<PasskeyRecord>;
+  deletePasskey?(id: string): MaybePromise<DeletePasskeyResult>;
 
   /**
    * Optional deployment-environment upsert seam (merged by canonical stage key:

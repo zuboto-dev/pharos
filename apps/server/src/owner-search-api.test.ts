@@ -889,7 +889,7 @@ describe('Owner escape hatches, backup cleanup, auth enforcement & zero surface 
     });
   });
 
-  it('keeps strictly 7 MCP tools and 0 new SQLite tables', async () => {
+  it('keeps strictly 7 MCP tools and only documented SQLite tables', async () => {
     await withTestServer({ seedDemo: true }, async ({ url, store }) => {
       expect(MCP_TOOL_NAMES).toHaveLength(7);
 
@@ -921,8 +921,10 @@ describe('Owner escape hatches, backup cleanup, auth enforcement & zero surface 
           'files',
           'item_comments',
           'items',
+          'passkeys',
           'projects',
           'requests',
+          'revoked_sessions',
           'stages',
         ]);
       } finally {

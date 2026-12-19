@@ -47,7 +47,7 @@ export {
   type ProbeDeploymentHealthOptions,
   type ProbeIpPolicyOptions,
 } from './deployment-probe.js';
-export { SseHub, type WorkspaceEventPayload } from './events.js';
+export { SseHub, type SseClientSessionMeta, type WorkspaceEventPayload } from './events.js';
 export {
   backupFileName,
   createPharosHttpServer,
@@ -99,9 +99,11 @@ export {
   type AskDecisionOptions,
   type AttachFileOptions,
   type BackupInfo,
+  type CreatePasskeyInput,
   type DeleteDocumentResult,
   type DeleteFileResult,
   type DeleteItemResult,
+  type DeletePasskeyResult,
   type DeleteProjectResult,
   type DeleteSectionResult,
   type DocumentRevisionHtmlResult,
@@ -119,6 +121,8 @@ export {
   type MarkDocumentViewedResult,
   type MarkProjectViewedResult,
   type MaybePromise,
+  type PasskeyRecord,
+  type PasskeySummary,
   type PharosStorePort,
   type ProjectParentSummary,
   type ProjectSnapshot,

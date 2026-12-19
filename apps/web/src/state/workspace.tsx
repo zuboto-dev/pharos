@@ -39,6 +39,7 @@ import {
   recordOwnerReopenedDecision,
   type LiveAlert,
 } from '../lib/liveAlerts';
+import { isSigningOut, redirectIfLoginRequired } from '../lib/serverInfo';
 
 export type ThemeMode = 'light' | 'dark';
 export type ConnectionMode = 'server' | 'offline';
@@ -599,10 +600,14 @@ export function WorkspaceProvider({
   const refreshMentionGroups = useCallback(async (signal?: AbortSignal): Promise<void> => {
     try {
       const res = await fetch('/api/settings/mention-groups', {
-        headers: { Accept: 'application/json' },
+        headers: { Accept: 'application/json', 'X-Pharos-UI': '1' },
         cache: 'no-store',
         signal,
       });
+      if (res.status === 401) {
+        await redirectIfLoginRequired(res);
+        return;
+      }
       if (!res.ok) return;
       const json = (await res.json()) as { groups?: unknown };
       const parsed = UpdateMentionGroupsInputSchema.safeParse({ groups: json?.groups ?? [] });
@@ -620,10 +625,14 @@ export function WorkspaceProvider({
       const seq = ++refreshSeqRef.current;
       try {
         const res = await fetch('/api/workspace', {
-          headers: { Accept: 'application/json' },
+          headers: { Accept: 'application/json', 'X-Pharos-UI': '1' },
           cache: 'no-store',
           signal,
         });
+        if (res.status === 401) {
+          await redirectIfLoginRequired(res);
+          return false;
+        }
         if (!res.ok) return false;
         const json: unknown = await res.json();
         const parsed = WorkspaceDataSchema.safeParse(json);
@@ -866,6 +875,7 @@ export function WorkspaceProvider({
 
     const refreshAgentConnection = (signal?: AbortSignal) => {
       void fetch('/api/agent-connection', {
+        headers: { Accept: 'application/json', 'X-Pharos-UI': '1' },
         cache: 'no-store',
         ...(signal ? { signal } : {}),
       })
@@ -907,6 +917,7 @@ export function WorkspaceProvider({
     refreshAgentConnection(controller.signal);
 
     void fetch('/api/local-agents', {
+      headers: { Accept: 'application/json', 'X-Pharos-UI': '1' },
       cache: 'no-store',
       signal: controller.signal,
     })
@@ -959,6 +970,9 @@ export function WorkspaceProvider({
           if (!active) return;
           dropped = true;
           setSseConnected(false);
+          if (isSigningOut()) return;
+          // Probe workspace once on drop so an expired/revoked session redirects cleanly instead of retrying forever.
+          scheduleWorkspaceRefresh();
         },
       });
     });
@@ -1184,6 +1198,7 @@ export function WorkspaceProvider({
   const answerDecision = useCallback(
     (decisionId: string, optionId: string, note?: string) => {
       const now = new Date().toISOString();
+      const previousDecision = dataRef.current.decisions.find((d) => d.id === decisionId);
       setData((prev) => ({
         ...prev,
         decisions: prev.decisions.map((d): Decision =>
@@ -1199,19 +1214,47 @@ export function WorkspaceProvider({
             : d,
         ),
       }));
-      pushToast('Decision recorded');
+      const rollbackDecision = () => {
+        if (!previousDecision) return;
+        setData((prev) => ({
+          ...prev,
+          decisions: prev.decisions.map((d) => (d.id === decisionId ? previousDecision : d)),
+        }));
+      };
       if (modeRef.current === 'server') {
         track(
           `decision:${decisionId}`,
           fetch(`/api/decisions/${encodeURIComponent(decisionId)}/answer`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'X-Pharos-UI': '1' },
             body: JSON.stringify({
               chosenOptionId: optionId,
               ownerNote: note?.trim() || undefined,
             }),
-          }).then(() => refreshFromServer()),
+          })
+            .then(async (res) => {
+              if (res.status === 401) {
+                const redirected = await redirectIfLoginRequired(res);
+                if (redirected) return;
+                pushToast('Session expired — please sign in again', 'info');
+                if (!(await refreshFromServer())) rollbackDecision();
+                return;
+              }
+              if (res.ok) {
+                pushToast('Decision recorded');
+                await refreshFromServer();
+              } else {
+                pushToast('Could not save decision — check connection', 'info');
+                if (!(await refreshFromServer())) rollbackDecision();
+              }
+            })
+            .catch(async () => {
+              pushToast('Could not save decision — check connection', 'info');
+              if (!(await refreshFromServer())) rollbackDecision();
+            }),
         );
+      } else {
+        pushToast('Decision recorded');
       }
     },
     [pushToast, refreshFromServer, track],

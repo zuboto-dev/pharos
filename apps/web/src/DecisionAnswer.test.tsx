@@ -436,4 +436,74 @@ describe('Decision panel: one structure for the answer', () => {
       true,
     );
   });
+
+  it('does not auto-select a "Keep unchanged" option and defers unresolved @group tokens to server when groups are unloaded', async () => {
+    const data = answerData();
+    const rem = data.decisions.find((d) => d.id === 'dec_rem_1')!;
+    rem.options = [
+      { id: 'opt_ship', label: 'Ship now', summary: 'Proceed.' },
+      { id: 'opt_keep', label: 'Keep unchanged', summary: 'Do not modify.' },
+    ];
+    const payloads: Array<{ body?: string; to?: string }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('/comments') && init?.method === 'POST') {
+          payloads.push(JSON.parse(String(init.body)) as { body?: string; to?: string });
+          return new Response(
+            JSON.stringify({
+              comment: {
+                id: 'cmt_srv_1',
+                author: 'owner',
+                to: 'design-team',
+                body: 'Changes requested: @design-team check spacing',
+                createdAt: '2026-12-19T12:00:00Z',
+              },
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+    try {
+      const view = render(
+        <WorkspaceProvider
+          initialData={data}
+          initialConnectionMode="server"
+          initialMentionGroupsLoaded={false}
+        >
+          <MemoryRouter initialEntries={['/inbox?decision=dec_rem_1']}>
+            <Routes>
+              <Route element={<AppShell />}>
+                <Route path="/inbox" element={<NeedsYouPage />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </WorkspaceProvider>,
+      );
+      const panel = view.container.querySelector<HTMLElement>('[data-decision-details="dec_rem_1"]')!;
+      fireEvent.click(within(panel).getByRole('button', { name: 'Ask for changes' }));
+      // "Keep unchanged" must NOT be auto-selected as a change-request option
+      expect(
+        within(panel).getByRole('button', { name: 'Choose Keep unchanged' }).getAttribute('aria-pressed'),
+      ).toBe('false');
+      fireEvent.change(within(panel).getByRole('textbox', { name: 'What should change' }), {
+        target: { value: '@design-team check spacing' },
+      });
+      await act(async () => {
+        fireEvent.click(within(panel).getByRole('button', { name: 'Send change request' }));
+      });
+      expect(payloads).toHaveLength(1);
+      // Must omit `to` rather than broadcasting `to: 'all'` when custom groups aren't loaded yet
+      expect(payloads[0]!.to).toBeUndefined();
+      expect(panel.querySelector('[data-details-answer]')).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

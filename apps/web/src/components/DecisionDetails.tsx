@@ -389,6 +389,7 @@ export function DecisionDetailsBody({ decision, onClose, onOpenTask }: DecisionD
     declineDecision,
     reopenDecision,
     mentionGroups,
+    mentionGroupsLoaded,
     pushToast,
     isPending,
   } = useWorkspace();
@@ -477,7 +478,15 @@ export function DecisionDetailsBody({ decision, onClose, onOpenTask }: DecisionD
       knownTargets: projectKnownTargets,
       groups: mentionGroups,
     });
-    const recipient = resolved.to || 'all';
+    // If custom mention groups haven't finished loading yet on a live server and the draft has an
+    // unresolved @token (e.g. a custom @group), omit `to` so the server resolves it rather than
+    // broadcasting to `'all'`.
+    const deferToServerResolution =
+      connectionMode === 'server' &&
+      !mentionGroupsLoaded &&
+      !resolved.to &&
+      resolved.unresolvedTokens.length > 0;
+    const recipient = deferToServerResolution ? undefined : resolved.to || 'all';
     try {
       const saved = await addThreadComment(
         thread.target,

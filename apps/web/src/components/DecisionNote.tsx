@@ -6,7 +6,7 @@ import { Spinner } from './WorkingSign';
 
 /** An option that asks for changes ("Merge with changes", "Revise") takes a note with it. */
 export function asksForChanges(opt: Pick<DecisionOption, 'id' | 'label'>): boolean {
-  return /chang|revis|edit|amend|adjust/i.test(`${opt.id} ${opt.label}`);
+  return /(?:^|[\s_\-/])(?:chang|revis|edit|amend|adjust)/i.test(`${opt.id} ${opt.label}`);
 }
 
 /**

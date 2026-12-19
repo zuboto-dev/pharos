@@ -180,6 +180,27 @@ describe('Report reader: copy reference (no redundant copy-link button)', () => 
     expect(copyButton().getAttribute('data-copied')).toBeNull();
     expect(copyButton().getAttribute('title')).toContain('Copy reference');
   });
+
+  it('a delayed clipboard write from a previous report never marks the newly opened report as copied', async () => {
+    let resolveCopy!: () => void;
+    const writeText = vi.fn(() => new Promise<void>((r) => { resolveCopy = r; }));
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    renderAt('/projects/prj_permit/docs/doc_prm_escrow', uxData());
+
+    fireEvent.click(copyButton());
+    expect(writeText).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      goTo!('/projects/prj_permit/docs/doc_prm_capital');
+    });
+    expect(screen.getByTitle('Capital & Exhibit Readiness Brief')).toBeTruthy();
+
+    await act(async () => {
+      resolveCopy();
+    });
+    expect(copyButton().getAttribute('data-copied')).toBeNull();
+    expect(document.querySelector('[aria-live="polite"].sr-only')?.textContent).toBe('');
+  });
 });
 
 describe('Report reader: long Connected groups fold', () => {

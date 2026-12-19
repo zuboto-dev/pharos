@@ -85,10 +85,16 @@ export function CopyReferenceButton({
 }) {
   const { data } = useWorkspace();
   const [copied, flash, reset] = useCopiedTick();
+  const copySeqRef = useRef(0);
   useEffect(() => {
+    copySeqRef.current += 1;
     reset();
+    return () => {
+      copySeqRef.current += 1;
+    };
   }, [kind, id, reset]);
   const copy = async () => {
+    const seq = ++copySeqRef.current;
     const owner =
       kind === 'task'
         ? data.items.find((x) => x.id === id)
@@ -99,7 +105,7 @@ export function CopyReferenceButton({
             : data.files.find((x) => x.id === id);
     if (!owner) return;
     const text = referenceText(data, { kind, id, projectId: owner.projectId }, window.location.origin);
-    if (text && (await copyToClipboard(text))) flash();
+    if (text && (await copyToClipboard(text)) && copySeqRef.current === seq) flash();
   };
   return (
     <>

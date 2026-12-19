@@ -201,6 +201,9 @@ function isExecutableUserScriptTag(rawTag: string): boolean {
  * and preserving live `<script>` and `<style>` blocks verbatim.
  */
 export function stripCommentsAndInertHtml(html: string): string {
+  if (!/<!--|<\/?(?:template|pre|code|textarea|title)(?=[\s/>]|$)/i.test(html)) {
+    return html;
+  }
   const out: string[] = [];
   const len = html.length;
   let i = 0;
@@ -573,6 +576,9 @@ export function stripJsCommentsAndStrings(code: string): string {
  * `<pre>`, `<code>`, `<textarea>`, HTML `<title>`, nested `<template>`, and Pharos bridge/runtime scripts.
  */
 export function extractReportReferences(html: string): ExtractedReportReferences {
+  if (!/data-(?:file|item)-id|\/api\/files\/|data-pharos-(?:motion|chart)/i.test(html)) {
+    return { fileIds: [], itemIds: [] };
+  }
   const liveHtml = stripCommentsAndInertHtml(html);
   const motionFileIds = extractDeclarativeMotionFileIds(liveHtml);
   const fileIds: string[] = [];
@@ -631,14 +637,16 @@ export function extractReportReferences(html: string): ExtractedReportReferences
       }
       continue;
     }
-    for (const attr of parseHtmlTagAttributes(rawTag)) {
-      if (attr.name === 'data-file-id') {
-        addFile(attr.value.trim());
-      } else if (attr.name === 'data-item-id') {
-        addItem(attr.value.trim());
-      } else if (MEDIA_URL_ATTR_NAMES.has(attr.name) && attr.value.includes('/api/files/')) {
-        const fid = extractFileIdFromMediaUrl(attr.value);
-        if (fid) addFile(fid);
+    if (/data-(?:file|item)-id|\/api\/files\//i.test(rawTag)) {
+      for (const attr of parseHtmlTagAttributes(rawTag)) {
+        if (attr.name === 'data-file-id') {
+          addFile(attr.value.trim());
+        } else if (attr.name === 'data-item-id') {
+          addItem(attr.value.trim());
+        } else if (MEDIA_URL_ATTR_NAMES.has(attr.name) && attr.value.includes('/api/files/')) {
+          const fid = extractFileIdFromMediaUrl(attr.value);
+          if (fid) addFile(fid);
+        }
       }
     }
     i = tagEnd + 1;
@@ -656,6 +664,7 @@ export function extractReportReferences(html: string): ExtractedReportReferences
  * script types, and Pharos injected runtime scripts.
  */
 export function extractExecutableScriptBodies(html: string): string[] {
+  if (!/<script(?=[\s/>]|$)/i.test(html)) return [];
   const liveHtml = stripCommentsAndInertHtml(html);
   const bodies: string[] = [];
   const len = liveHtml.length;
@@ -700,6 +709,7 @@ export function extractExecutableScriptBodies(html: string): string[] {
  * `pharos.openFile(...)`.
  */
 export function hasLiveOnclickOpenFile(html: string): boolean {
+  if (!/\bonclick\b/i.test(html) || !/\bpharos\.openFile\s*\(/i.test(html)) return false;
   const liveHtml = stripCommentsAndInertHtml(html);
   const len = liveHtml.length;
   let i = 0;

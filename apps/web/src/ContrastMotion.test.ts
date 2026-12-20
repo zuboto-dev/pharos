@@ -135,7 +135,7 @@ const CONTRAST_PAIRS: readonly ContrastPair[] = [
 
   // OK / success text, chips & marks
   { id: '--ok on --bg', fg: '--ok', bg: '--bg', minRatio: 4.5, where: 'Answered decision icons on task/phase rows' },
-  { id: '--ok on --card', fg: '--ok', bg: '--card', minRatio: 4.5, where: 'Nothing waiting, chosen answer label, live ConnectionDot, saved check' },
+  { id: '--ok on --card', fg: '--ok', bg: '--card', minRatio: 4.5, where: 'Nothing waiting, chosen answer label, saved check' },
   { id: '--ok on --surface-2', fg: '--ok', bg: '--surface-2', minRatio: 4.5, where: 'Done TaskStatusMark on hovered rows' },
   { id: '--ok on --ok-soft', fg: '--ok', bg: '--ok-soft', minRatio: 4.5, where: 'On Track / Confirmed / Done / Decided chips, done PhaseMark' },
   { id: '--ok on --accent-soft', fg: '--ok', bg: '--accent-soft', minRatio: 3.0, where: 'Done TaskStatusMark icon on selected task row' },
@@ -143,14 +143,14 @@ const CONTRAST_PAIRS: readonly ContrastPair[] = [
 
   // Warning / orange text, waiting number & chips
   { id: '--warn on --bg', fg: '--warn', bg: '--bg', minRatio: 4.5, where: 'Inbox Decisions heading, open decision icons' },
-  { id: '--warn on --card', fg: '--warn', bg: '--card', minRatio: 4.5, where: 'Urgent cutoff text/countdown (22px & small), paused ConnectionDot, pinned icon' },
+  { id: '--warn on --card', fg: '--warn', bg: '--card', minRatio: 4.5, where: 'Urgent cutoff text/countdown (22px & small), pinned icon' },
   { id: '--warn on --surface-2', fg: '--warn', bg: '--surface-2', minRatio: 4.5, where: 'Urgent due dates & open decision icons on hovered/selected rows' },
   { id: '--warn on --warn-soft', fg: '--warn', bg: '--warn-soft', minRatio: 4.5, where: 'WaitingCount orange waiting number on fill, Answer/Attention/Draft chips' },
   { id: '--warn on --accent-soft', fg: '--warn', bg: '--accent-soft', minRatio: 4.5, where: 'Urgent DueDateText and stuck icon on selected task row' },
 
   // Danger / red text, chips & borders
   { id: '--danger on --bg', fg: '--danger', bg: '--bg', minRatio: 4.5, where: 'High priority value, blocked upstream status, error icon' },
-  { id: '--danger on --card', fg: '--danger', bg: '--card', minRatio: 4.5, where: 'Blocked counts, past due text, blocked card borders' },
+  { id: '--danger on --card', fg: '--danger', bg: '--card', minRatio: 4.5, where: 'Blocked counts, past due text, blocked card borders, paused ConnectionDot' },
   { id: '--danger on --surface-2', fg: '--danger', bg: '--surface-2', minRatio: 4.5, where: 'Past due text & blocked icons on hovered rows' },
   { id: '--danger on --danger-soft', fg: '--danger', bg: '--danger-soft', minRatio: 4.5, where: 'At Risk / Blocker / past-due DateChip badges, save error icon' },
   { id: '--danger on --accent-soft', fg: '--danger', bg: '--accent-soft', minRatio: 4.5, where: 'Past-due DueDateText on selected task row' },

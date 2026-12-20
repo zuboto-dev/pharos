@@ -29,27 +29,31 @@ afterEach(() => {
 });
 
 describe('connection sign', () => {
+  it('renders no element for a live connection', () => {
+    const { container } = render(<ConnectionDot state="live" />);
+    expect(container.firstChild).toBeNull();
+  });
+
   it('waits 8 seconds of a drop before it can show paused', () => {
     expect(PAUSE_AFTER_MS).toBe(8000);
   });
 
   it('a 3 second drop never shows paused', () => {
     const { rerender } = render(<Sign mode="server" connected />);
-    expect(sign().getAttribute('aria-label')).toBe(CONNECTION_WORD.live);
+    expect(screen.queryByRole('img')).toBeNull();
 
     rerender(<Sign mode="server" connected={false} />);
-    expect(sign().getAttribute('aria-label')).toBe(CONNECTION_WORD.live);
+    expect(screen.queryByRole('img')).toBeNull();
     act(() => {
       vi.advanceTimersByTime(3000);
     });
-    expect(sign().getAttribute('aria-label')).toBe(CONNECTION_WORD.live);
+    expect(screen.queryByRole('img')).toBeNull();
 
     rerender(<Sign mode="server" connected />);
     act(() => {
       vi.advanceTimersByTime(20_000);
     });
-    expect(sign().getAttribute('aria-label')).toBe(CONNECTION_WORD.live);
-    expect(sign().getAttribute('title')).toBe(CONNECTION_WORD.live);
+    expect(screen.queryByRole('img')).toBeNull();
   });
 
   it('two short drops in a row do not add up to paused', () => {
@@ -63,7 +67,7 @@ describe('connection sign', () => {
     act(() => {
       vi.advanceTimersByTime(5000);
     });
-    expect(sign().getAttribute('aria-label')).toBe(CONNECTION_WORD.live);
+    expect(screen.queryByRole('img')).toBeNull();
   });
 
   it('a 9 second drop shows paused, and reconnecting clears it at once', () => {
@@ -72,22 +76,23 @@ describe('connection sign', () => {
     act(() => {
       vi.advanceTimersByTime(7999);
     });
-    expect(sign().getAttribute('aria-label')).toBe(CONNECTION_WORD.live);
+    expect(screen.queryByRole('img')).toBeNull();
     act(() => {
       vi.advanceTimersByTime(1001);
     });
     expect(sign().getAttribute('aria-label')).toBe(CONNECTION_WORD.paused);
     expect(sign().getAttribute('title')).toBe(CONNECTION_WORD.paused);
+    expect(sign().style.background).toBe('var(--danger)');
 
     rerender(<Sign mode="server" connected />);
-    expect(sign().getAttribute('aria-label')).toBe(CONNECTION_WORD.live);
+    expect(screen.queryByRole('img')).toBeNull();
 
     // A later short drop starts counting from zero again.
     rerender(<Sign mode="server" connected={false} />);
     act(() => {
       vi.advanceTimersByTime(3000);
     });
-    expect(sign().getAttribute('aria-label')).toBe(CONNECTION_WORD.live);
+    expect(screen.queryByRole('img')).toBeNull();
   });
 
   it('a stream the browser gave up on (a 502 while the server restarts) is opened again', () => {
@@ -154,6 +159,9 @@ describe('connection sign', () => {
 
   it('sample mode is unchanged: the sample sign at once, with or without the stream', () => {
     const { rerender } = render(<Sign mode="offline" connected={false} />);
+    expect(sign().getAttribute('title')).toBe(CONNECTION_WORD.sample);
+    expect(sign().style.border).toContain('1.5px solid');
+    expect(sign().style.background).toBe('');
     expect(sign().getAttribute('aria-label')).toBe(CONNECTION_WORD.sample);
     act(() => {
       vi.advanceTimersByTime(20_000);

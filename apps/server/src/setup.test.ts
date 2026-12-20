@@ -1778,7 +1778,16 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
-    const priorPreVisualProofSkillMd = currentSkillMd
+    // The skill before the Solo review-mode step (step 10 of the fulfillment workflow) was added
+    const priorPreSoloReviewSkillMd = currentSkillMd.replace(
+      /\n10\. \*\*Solo Web-AI workspaces[^\n]*/,
+      '',
+    );
+    expect(priorPreSoloReviewSkillMd).not.toBe(currentSkillMd);
+    expect(createHash('sha256').update(priorPreSoloReviewSkillMd, 'utf8').digest('hex')).toBe(
+      'e359895d6757e3c5e0c947c681f2de68e489a804f05b3442312d4cabf34b905f',
+    );
+    const priorPreVisualProofSkillMd = priorPreSoloReviewSkillMd
       .replace(
         'write your clean report template under `scratch/` (e.g. `scratch/report.template.html`), run `pharos impulse embed --dir <out> --into scratch/report.template.html --out scratch/report.html --poster-file-id <posterId> --audio-file-id <audioId> --asset-file-id hero_ui=<imgId>` (merges `css`, `sectionHtml`, and `script` deterministically, validates locally, and prints only compact `{ outPath, byteLength, sha256 }` so you never pull the ~250 KB player bundle into chat), then on HTTP MCP servers publish via **staged HTML upload** instead of inline `html` or falling back to a rendered MP4: (a) call `publish_document` with `{ projectId, id?, prepareHtmlUpload: { byteLength, sha256 } }`, (b) run `curl --fail-with-body -sS -X PUT -H "Content-Type: text/html; charset=utf-8" --data-binary @scratch/report.html "<htmlUploadUrl>"`',
         'write your clean report template locally (e.g. `report.template.html`), run `pharos impulse embed --dir <out> --into report.template.html --out report.html --poster-file-id <posterId> --audio-file-id <audioId> --asset-file-id hero_ui=<imgId>` (merges `css`, `sectionHtml`, and `script` deterministically, validates locally, and prints only compact `{ outPath, byteLength, sha256 }` so you never pull the ~250 KB player bundle into chat), then on HTTP MCP servers publish via **staged HTML upload** instead of inline `html` or falling back to a rendered MP4: (a) call `publish_document` with `{ projectId, id?, prepareHtmlUpload: { byteLength, sha256 } }`, (b) run `curl --fail-with-body -sS -X PUT -H "Content-Type: text/html; charset=utf-8" --data-binary @report.html "<htmlUploadUrl>"`',

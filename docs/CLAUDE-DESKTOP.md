@@ -98,3 +98,16 @@ Omit the `"env"` block to use the default `~/.pharos-v2` workspace.
 - **Node version errors (`node:sqlite` missing):** Ensure `node -v` reports `22.13.0` or newer (`24.x` and `26+` are supported). If Claude Desktop's embedded Node runtime is older, configure `"command"` in `claude_desktop_config.json` with the absolute path to your Node `22.13+` binary.
 - **Different projects in Claude Desktop vs browser:** Run `pnpm pharos status` in a terminal to confirm the active workspace path, and verify Claude Desktop's **Pharos Workspace Directory** setting points to the same folder.
 - **Verify the 7 tools from a terminal:** Run `pnpm build:mcpb` — it runs an isolated stdio handshake test outside the repo's `node_modules` and confirms the exact 7-tool surface before writing the archive.
+
+## 5. Solo Web-AI Workspaces (Claude.ai / ChatGPT / Gemini)
+
+By default Pharos is **Strict · Peer required**: every new action task needs at least one independent agent or peer reviewer. Listing yourself as well is optional, and each task keeps its own review rule (any one reviewer, or all). If one assistant is the only agent in your workspace — Claude Desktop alone, or a browser assistant such as Claude.ai, ChatGPT, or Gemini — switch to **Solo · Owner allowed** so a task can list you as its only reviewer, with no second agent needed:
+
+1. Open Pharos in your browser, go to **Settings → Review policy**, and choose **Solo · Owner allowed**. Only you can change this, and only from Settings; no agent tool can.
+2. Ask your assistant to start your first project. It reads `workspaceReviewMode: "solo"` from `list_projects`, creates the project, a stage, and a task that lists `reviewers: ["owner"]`, and publishes its first visual report.
+3. Read the report, open the task, and click **Confirm review**. Until you do, the assistant cannot mark the task done (Pharos answers `REVIEW_GATE_BLOCKED`).
+4. The assistant marks the task done with its outcomes.
+
+Connecting a second agent never changes the mode by itself. Solo still accepts peer reviewers, so new tasks can list that agent right away. To require one on every new action task, switch back to **Strict · Peer required**: existing tasks stay as they are, and new or re-reviewed action tasks need a peer reviewer again.
+
+> Browser assistants cannot reach `localhost`; they need Pharos on a public HTTPS address. See [Self-Hosting Pharos](./SELF-HOSTING.md#7-solo-web-ai-workspaces-claudeai--chatgpt--gemini).

@@ -22,6 +22,7 @@ import {
   extractBoardBlockFromHtml,
   extractReportSectionTitles,
   DEFAULT_UI_PREFERENCES,
+  DEFAULT_WORKSPACE_REVIEW_MODE,
   FrictionEventInputSchema,
   getDeploymentStageDef,
   isProbeableDeploymentScope,
@@ -35,6 +36,7 @@ import {
   ReviewItemInputSchema,
   UpdateMentionGroupsInputSchema,
   UpdateUiPreferencesInputSchema,
+  UpdateWorkspaceReviewModeInputSchema,
   type CalendarEventKind,
   type DeploymentStageKey,
   type PharosDocument,
@@ -4203,6 +4205,55 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         persisted: saved.persisted,
         revision: saved.revision,
         epoch: saved.epoch ?? serverPreferencesEpoch,
+        changed: saved.changed,
+      });
+      return;
+    }
+
+    // ── Workspace review policy: strict | solo (owner-only, HTTP-only, never MCP) ──
+    // Same guards as PUT /api/settings/preferences: MCP credentials were refused above for every
+    // non-/mcp route, and the Origin / Sec-Fetch-Site check already ran for this state change.
+    if (pathname === '/api/settings/review-mode' && method === 'GET') {
+      const current = store.getWorkspaceReviewMode
+        ? await store.getWorkspaceReviewMode()
+        : { reviewMode: DEFAULT_WORKSPACE_REVIEW_MODE, updatedAt: null };
+      sendJson(res, 200, {
+        reviewMode: current.reviewMode,
+        writable: Boolean(store.getWorkspaceReviewMode && store.setWorkspaceReviewMode),
+        updatedAt: current.updatedAt,
+      });
+      return;
+    }
+    if (pathname === '/api/settings/review-mode' && method === 'PUT') {
+      // One more guard than preferences: this write loosens or tightens review for every task, so
+      // it must carry the header only the Pharos Settings page sends. An HTML form or another
+      // site's script cannot add a custom header without a preflight this server never grants.
+      const rawUiHeader = req.headers['x-pharos-ui'];
+      const uiHeader = Array.isArray(rawUiHeader) ? rawUiHeader[0] : rawUiHeader;
+      if (uiHeader?.trim() !== '1') {
+        sendJson(res, 403, {
+          error:
+            'Forbidden: the review policy can only be changed from Pharos Settings (missing X-Pharos-UI: 1 header).',
+        });
+        return;
+      }
+      if (!store.getWorkspaceReviewMode || !store.setWorkspaceReviewMode) {
+        sendJson(res, 501, {
+          error: 'Workspace review mode is not supported by this storage adapter',
+        });
+        return;
+      }
+      assertEmptyOrJsonContentType(req);
+      const body = await readJsonBody(req, { maxBytes: 16 * 1024 });
+      const parsed = UpdateWorkspaceReviewModeInputSchema.parse(body);
+      const saved = await store.setWorkspaceReviewMode(parsed.reviewMode);
+      if (saved.changed) {
+        sseHub.broadcast('review_mode_updated');
+      }
+      sendJson(res, 200, {
+        reviewMode: saved.reviewMode,
+        writable: true,
+        updatedAt: saved.updatedAt,
         changed: saved.changed,
       });
       return;

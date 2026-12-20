@@ -436,7 +436,7 @@ export const UpsertItemInputSchema = z.object({
     .nullable()
     .optional()
     .describe(
-      'Who checks it when done (required on action tasks: at least one independent agent/peer reviewer besides "owner", never matching assignee or active claimant; on non-action kinds, [] or null clears them)',
+      'Who checks it when done (required on action tasks: at least one independent agent/peer reviewer besides "owner", never matching assignee or active claimant; when list_projects reports workspaceReviewMode "solo", ["owner"] alone is accepted; on non-action kinds, [] or null clears them)',
     ),
   reviewer: z
     .string()

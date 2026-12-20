@@ -78,9 +78,12 @@ import {
   normalizeVisualReportHtml,
   parseRecipientTargets,
   DEFAULT_UI_PREFERENCES,
+  DEFAULT_WORKSPACE_REVIEW_MODE,
   mergeUiPreferences,
+  parseStoredWorkspaceReviewMode,
   recoverStoredUiPreferences,
   UpdateUiPreferencesInputSchema,
+  WorkspaceReviewModeSchema,
   agentMatchesClaimScope,
   agentMatchesIdentity,
   extractMentionTokens,
@@ -154,6 +157,7 @@ import {
   type UpsertProgressInput,
   type WorkspaceData,
   type WorkspaceDataInput,
+  type WorkspaceReviewMode,
 } from '@pharos/schema';
 import {
   ensurePharosDirs,
@@ -194,6 +198,7 @@ import {
   type UpdatedCommentResult,
   type ReviewItemResult,
   type ReviewTaskRow,
+  type SetWorkspaceReviewModeResult,
   type StoredFileContent,
   type StoredFileDescriptor,
   type UiPreferencesResult,
@@ -201,6 +206,7 @@ import {
   type UpdateUiPreferencesResult,
   type UpsertProjectDeploymentsOptions,
   type UpsertProjectDeploymentsResult,
+  type WorkspaceReviewModeResult,
 } from './store-interface.js';
 import {
   DocumentTextCache,
@@ -247,6 +253,7 @@ export {
   type ResolvedCommentResult,
   type UpdatedCommentResult,
   type SetArchivedResult,
+  type SetWorkspaceReviewModeResult,
   type StorageHealthSummary,
   type StoredFileContent,
   type UiPreferencesResult,
@@ -256,6 +263,7 @@ export {
   type UpsertProgressResult,
   type UpsertProjectDeploymentsOptions,
   type UpsertProjectDeploymentsResult,
+  type WorkspaceReviewModeResult,
 } from './store-interface.js';
 
 const MAX_ATTACH_FILE_BYTES = 25 * 1024 * 1024; // 25 MB cap for in-memory base64/text MCP payloads
@@ -546,6 +554,9 @@ function resolveItemAssignment(
 function reviewGateBlocked(message: string): PharosStoreError {
   return new PharosStoreError(message, 409, 'REVIEW_GATE_BLOCKED');
 }
+
+/** `workspace_settings` row holding the owner's review policy; kept apart from `ui_preferences`. */
+const WORKSPACE_REVIEW_MODE_KEY = 'workspace_review_mode';
 
 interface RawProjectRow {
   id: string;
@@ -3018,6 +3029,8 @@ export class PharosStore implements PharosStorePort {
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `);
       if (input.items) {
+        // Stored review policy, read inside this write transaction so one call sees one mode.
+        const soloReview = this.readWorkspaceReviewModeRow().reviewMode === 'solo';
         const upsertItemStmt = this.db.prepare(`
           INSERT INTO items (id, project_id, stage_id, title, kind, status, due_date, summary, done_when, outcomes_json, depends_on_json, related_docs_json, evidence_json, claimed_by, claimed_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -3202,9 +3215,19 @@ export class PharosStore implements PharosStorePort {
             );
           }
           const hasPeerReviewer = reviewers.some((r) => !isReservedOwnerIdentity(r));
-          if (isNewOrConvertedAction && !hasPeerReviewer) {
+          // Strict: an independent agent/peer reviewer besides "owner". Solo: any listed reviewer,
+          // so "owner" alone passes; an empty list never does. Rows already stored are not
+          // re-checked, so switching the mode leaves existing tasks as they are.
+          const hasRequiredReviewer = soloReview ? reviewers.length > 0 : hasPeerReviewer;
+          if (isNewOrConvertedAction && !hasRequiredReviewer) {
             throw new PharosStoreError(
-              `Action task "${item.title}" must include at least one independent agent/peer reviewer in reviewers (not empty and not only "owner").`,
+              soloReview
+                ? `Action task "${item.title}" must list at least one reviewer in reviewers (this workspace is in Solo review mode, so ["owner"] is accepted; reviewers cannot be empty).`
+                : `Action task "${item.title}" must include at least one independent agent/peer reviewer in reviewers (not empty and not only "owner").${
+                    reviewers.length > 0
+                      ? ' This workspace is in Strict review mode; only the owner can switch Review policy to Solo in Pharos Settings to accept owner-only review.'
+                      : ''
+                  }`,
               400,
             );
           }
@@ -3212,10 +3235,12 @@ export class PharosStore implements PharosStorePort {
             prevItem &&
             (item.kind === 'action' || prevItem.kind === 'action') &&
             sentReviewers !== undefined &&
-            !hasPeerReviewer
+            !hasRequiredReviewer
           ) {
             throw reviewGateBlocked(
-              `Action task "${item.title}" must keep at least one independent agent/peer reviewer (cannot clear reviewers or leave only "owner").`,
+              soloReview
+                ? `Action task "${item.title}" must keep at least one reviewer (this workspace is in Solo review mode, so ["owner"] is accepted; reviewers cannot be cleared).`
+                : `Action task "${item.title}" must keep at least one independent agent/peer reviewer (cannot clear reviewers or leave only "owner").`,
             );
           }
           const reviewerTouchedOrNew =
@@ -5005,6 +5030,67 @@ export class PharosStore implements PharosStorePort {
         epoch: this.instanceEpoch,
         changed: true,
       };
+    });
+  }
+
+  /**
+   * Reads the stored review policy. Only an exact stored `strict` or `solo` counts; no row,
+   * damaged JSON, or an unknown value all read as `strict`, so a bad row never loosens review.
+   */
+  private readWorkspaceReviewModeRow(): WorkspaceReviewModeResult & {
+    row: 'missing' | 'damaged' | 'valid';
+  } {
+    const row = this.db
+      .prepare('SELECT value_json, updated_at FROM workspace_settings WHERE key = ?')
+      .get(WORKSPACE_REVIEW_MODE_KEY) as { value_json?: unknown; updated_at?: unknown } | undefined;
+    if (!row) {
+      return { reviewMode: DEFAULT_WORKSPACE_REVIEW_MODE, updatedAt: null, row: 'missing' };
+    }
+    let stored: WorkspaceReviewMode | null = null;
+    if (typeof row.value_json === 'string') {
+      try {
+        stored = parseStoredWorkspaceReviewMode(JSON.parse(row.value_json) as unknown);
+      } catch {
+        stored = null;
+      }
+    }
+    if (!stored) {
+      return { reviewMode: DEFAULT_WORKSPACE_REVIEW_MODE, updatedAt: null, row: 'damaged' };
+    }
+    return {
+      reviewMode: stored,
+      updatedAt: typeof row.updated_at === 'string' && row.updated_at ? row.updated_at : null,
+      row: 'valid',
+    };
+  }
+
+  getWorkspaceReviewMode(): WorkspaceReviewModeResult {
+    const { reviewMode, updatedAt } = this.readWorkspaceReviewModeRow();
+    return { reviewMode, updatedAt };
+  }
+
+  /** Owner-only write (`PUT /api/settings/review-mode`); nothing else in the store calls this. */
+  setWorkspaceReviewMode(rawMode: WorkspaceReviewMode): SetWorkspaceReviewModeResult {
+    const next = WorkspaceReviewModeSchema.parse(rawMode);
+    return this.withTransaction(() => {
+      const current = this.readWorkspaceReviewModeRow();
+      const changed = current.reviewMode !== next;
+      // A workspace that never chose a mode stays untouched when the owner re-selects the default.
+      if (!changed && current.row !== 'damaged') {
+        return { reviewMode: current.reviewMode, updatedAt: current.updatedAt, changed: false };
+      }
+      const updatedAt = nowIso();
+      this.db
+        .prepare(
+          `INSERT INTO workspace_settings (key, value_json, revision, updated_at)
+           VALUES (?, ?, 1, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value_json = excluded.value_json,
+             revision = workspace_settings.revision + 1,
+             updated_at = excluded.updated_at`,
+        )
+        .run(WORKSPACE_REVIEW_MODE_KEY, JSON.stringify({ reviewMode: next }), updatedAt);
+      return { reviewMode: next, updatedAt, changed };
     });
   }
 

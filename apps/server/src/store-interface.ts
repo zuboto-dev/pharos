@@ -44,6 +44,7 @@ import type {
   UpdateCommentInput,
   UiPreferences,
   UpdateUiPreferencesInput,
+  WorkspaceReviewMode,
   SearchWorkspaceInput,
   SearchWorkspaceResponse,
   SetArchivedInput,
@@ -465,6 +466,18 @@ export interface UpdateUiPreferencesResult extends UiPreferencesResult {
   changed: boolean;
 }
 
+/** Stored workspace review policy for action tasks (`strict` unless the owner chose `solo`). */
+export interface WorkspaceReviewModeResult {
+  reviewMode: WorkspaceReviewMode;
+  /** When the owner last saved the mode; null when nothing valid is stored (default `strict`). */
+  updatedAt: string | null;
+}
+
+export interface SetWorkspaceReviewModeResult extends WorkspaceReviewModeResult {
+  /** False when the requested mode was already in effect and nothing was written. */
+  changed: boolean;
+}
+
 export interface DeleteFileResult {
   deletedFileId: string;
   projectId: string;
@@ -729,6 +742,19 @@ export interface PharosStorePort {
     rawInput: UpdateUiPreferencesInput,
     options?: UpdateUiPreferencesOptions,
   ): MaybePromise<UpdateUiPreferencesResult>;
+  /**
+   * Optional stored workspace review policy (`GET /api/settings/review-mode`; also read by MCP
+   * `list_projects` as read-only `workspaceReviewMode`). Missing, unknown, or damaged stored
+   * values must read as `strict`. Adapters that omit this method are always `strict`.
+   */
+  getWorkspaceReviewMode?(): MaybePromise<WorkspaceReviewModeResult>;
+  /**
+   * Optional owner-only write of the workspace review policy (`PUT /api/settings/review-mode`;
+   * HTTP-only, never MCP). Adapters that provide it must apply the stored mode inside
+   * `upsertProgress`: `solo` accepts `reviewers: ["owner"]` on action tasks, `strict` requires
+   * an independent agent/peer reviewer. No other code path may change the mode.
+   */
+  setWorkspaceReviewMode?(mode: WorkspaceReviewMode): MaybePromise<SetWorkspaceReviewModeResult>;
   /** Optional owner file cleanup (`DELETE /api/files/:id?confirm=1`; HTTP-only, never MCP). */
   deleteFile?(fileId: string): MaybePromise<DeleteFileResult>;
   setArchived(

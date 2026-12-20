@@ -28,6 +28,7 @@ import {
   Sun,
   Tag,
   Trash2,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react';
@@ -37,6 +38,7 @@ import {
   MentionGroupSchema,
   parseAgentIdentity,
   type MentionGroup,
+  type WorkspaceReviewMode,
 } from '@pharos/schema';
 import { agentName } from '../lib/askTargets';
 import { agentsInWorkspace, type AgentSeen } from '../lib/people';
@@ -62,6 +64,15 @@ import {
   suggestPasskeyLabel,
   type PasskeySummary,
 } from '../lib/passkeys';
+import {
+  REVIEW_MODES,
+  REVIEW_MODE_HINTS,
+  REVIEW_MODE_LABELS,
+  REVIEW_MODE_READ_ONLY_HINT,
+  refreshReviewMode,
+  saveReviewMode,
+  useReviewMode,
+} from '../lib/reviewMode';
 import { formatClaimTime, formatRelativeTime } from '../lib/theme';
 import { signOutOwner, useAuthSession, useServerHealth, type AuthSessionInfo } from '../lib/serverInfo';
 import { useWorkspace } from '../state/workspace';
@@ -882,6 +893,107 @@ function SecuritySignInSection({
   );
 }
 
+/**
+ * Who a new action task must list as reviewer: at least one independent agent or peer, with the
+ * owner optional (Strict), or the owner alone is enough, with peers still accepted (Solo, for a
+ * workspace with one assistant). The server stores the choice; this row shows the server's answer
+ * and goes back to it when a change does not go through.
+ */
+function ReviewPolicySection({
+  pushToast,
+}: {
+  pushToast: (text: string, tone?: 'ok' | 'info') => void;
+}) {
+  const review = useReviewMode();
+  useEffect(() => {
+    void refreshReviewMode();
+  }, []);
+
+  const ready = review.load === 'ready';
+  const locked = !ready || !review.writable || review.saving;
+
+  const choose = async (mode: WorkspaceReviewMode) => {
+    if (locked || review.reviewMode === mode) return;
+    const result = await saveReviewMode(mode);
+    if (!result.ok && result.message) pushToast(result.message, 'info');
+  };
+
+  const modeButton = (mode: WorkspaceReviewMode) => {
+    const on = ready && review.reviewMode === mode;
+    const label =
+      ready && !review.writable
+        ? `${REVIEW_MODE_LABELS[mode]} · ${REVIEW_MODE_READ_ONLY_HINT}`
+        : `${REVIEW_MODE_LABELS[mode]} · ${REVIEW_MODE_HINTS[mode]}`;
+    return (
+      <button
+        key={mode}
+        type="button"
+        title={label}
+        aria-label={label}
+        aria-pressed={on}
+        disabled={locked}
+        data-review-mode-choice={mode}
+        onClick={() => void choose(mode)}
+        className="ph-icon-btn"
+        style={
+          on
+            ? { borderColor: 'var(--line-strong)', color: 'var(--ink)', background: 'var(--surface-2)' }
+            : undefined
+        }
+      >
+        {mode === 'solo' ? (
+          <UserCheck className="h-3.5 w-3.5" aria-hidden="true" />
+        ) : (
+          <Users className="h-3.5 w-3.5" aria-hidden="true" />
+        )}
+      </button>
+    );
+  };
+
+  return (
+    <MoreSection
+      id="review-policy"
+      title="Review policy"
+      side={
+        <LoadSign
+          state={
+            review.load === 'error'
+              ? 'error'
+              : !ready || review.saving
+                ? 'loading'
+                : 'ready'
+          }
+        />
+      }
+    >
+      <MoreRow
+        icon={
+          ready && review.reviewMode === 'solo' ? (
+            <UserCheck className="h-4 w-4" aria-hidden="true" />
+          ) : (
+            <Users className="h-4 w-4" aria-hidden="true" />
+          )
+        }
+        label="Task review"
+        title={ready ? REVIEW_MODE_HINTS[review.reviewMode] : undefined}
+        value={
+          ready ? (
+            <span data-review-mode-value={review.reviewMode}>
+              {REVIEW_MODE_LABELS[review.reviewMode]}
+              {!review.writable && ' · Read-only'}
+            </span>
+          ) : undefined
+        }
+        dataAttrs={{
+          'data-setting': 'review-mode',
+          'data-review-mode-state': review.saving ? 'saving' : review.load,
+        }}
+        actions={<>{REVIEW_MODES.map((mode) => modeButton(mode))}</>}
+      />
+    </MoreSection>
+  );
+}
+
 /** Look, where the workspace lives on this computer, and how to connect an agent. */
 export function SettingsPage() {
   const {
@@ -1372,6 +1484,8 @@ export function SettingsPage() {
           <div className="min-h-11" />
         )}
       </MoreSection>
+
+      {connectionMode === 'server' && !demoSandbox && <ReviewPolicySection pushToast={pushToast} />}
 
       <MentionGroupsSection
         groups={mentionGroups}

@@ -141,6 +141,7 @@ export {
   type ReviewItemResult,
   type ReviewTaskRow,
   type SetArchivedResult,
+  type SetWorkspaceReviewModeResult,
   type StorageHealthSummary,
   type StoredFileContent,
   type StoredFileDescriptor,
@@ -152,4 +153,5 @@ export {
   type UpsertProgressResult,
   type UpsertProjectDeploymentsOptions,
   type UpsertProjectDeploymentsResult,
+  type WorkspaceReviewModeResult,
 } from './store-interface.js';

@@ -93,3 +93,18 @@ Configure MCP clients with your server's `/mcp` URL and Bearer token:
 *(When running with a single shared secret instead of a separate `PHAROS_MCP_AUTH_TOKEN`, pass `PHAROS_AUTH_TOKEN` here.)*
 
 **Important for remote `attach_file` calls:** Client-local file paths passed via `sourcePath` do not exist on a remote server or inside a container. Remote agents should pass `contentBase64` or `contentText` to upload a stored copy, and record the real external path or URL using `location` + `locationType` (`local`, `cloud`, `remote`, or `web`).
+
+## 7. Solo Web-AI Workspaces (Claude.ai / ChatGPT / Gemini)
+
+A browser assistant (Claude.ai, ChatGPT, Gemini) can only connect to a Pharos `/mcp` endpoint served over public HTTPS with the sign-in that assistant's connector requires; it cannot reach `localhost`. Once one assistant is connected and it is the only agent in the workspace, switch the review policy to **Solo · Owner allowed** so its tasks can list the owner as their only reviewer, with no second agent needed:
+
+1. **Enable Solo (only the owner can).** Sign in to Pharos in your browser, open **Settings → Review policy**, and choose **Solo · Owner allowed**. The page sends `PUT /api/settings/review-mode` with `{"reviewMode":"solo"}`. The server accepts it only from the owner (browser session or `PHAROS_AUTH_TOKEN`) with the `X-Pharos-UI: 1` header; a `PHAROS_MCP_AUTH_TOKEN` gets HTTP `403`, and no MCP tool can change it. `GET /api/settings/review-mode` returns `{ reviewMode, writable, updatedAt }`.
+2. **First report and task with one assistant.** The assistant calls `list_projects`, reads `workspaceReviewMode: "solo"`, creates a project, a stage, and an action task with `reviewers: ["owner"]`, publishes its first visual report, and claims the task.
+3. **Confirm in Pharos.** Open the task and click **Confirm review**. Before that, an attempt to mark it done fails with `409 REVIEW_GATE_BLOCKED`, and an agent cannot confirm as `owner`.
+4. **Done.** The assistant sets `status: "done"` with `outcomes`.
+
+Notes:
+
+- The default is **Strict · Peer required**: every new action task needs at least one independent agent or peer reviewer; `"owner"` can be listed as well but is never enough alone. **Solo · Owner allowed** also accepts `reviewers: ["owner"]`, and peer reviewers can still be listed. In both modes `reviewPolicy` (`"any"` or `"all"`) decides how many listed reviewers must confirm. A missing, unknown, or damaged stored value always reads as Strict.
+- The mode is stored in `pharos.db`, so it survives restarts and travels with `pharos backup` / `pharos restore`.
+- Connecting more agents never changes the mode. After switching back to Strict, existing owner-only tasks stay readable and can still be finished; new action tasks, and any update that sends `reviewers`, need a peer reviewer again.

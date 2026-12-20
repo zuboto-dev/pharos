@@ -81,6 +81,7 @@ import {
   setSidebarPinnedOverride,
 } from '../lib/sidebar';
 import { isSigningOut, redirectIfLoginRequired } from '../lib/serverInfo';
+import { syncReviewModeIfShown } from '../lib/reviewMode';
 
 export type ThemeMode = 'light' | 'dark';
 export type ConnectionMode = 'server' | 'offline';
@@ -4083,6 +4084,7 @@ export function WorkspaceProvider({
           if (dropped) {
             scheduleWorkspaceRefresh();
             void refreshMentionGroups();
+            syncReviewModeIfShown();
           }
           dropped = false;
         },
@@ -4101,9 +4103,16 @@ export function WorkspaceProvider({
             void refreshUiPreferences(undefined, true);
             return;
           }
+          if (reason === 'review_mode_updated' && !detail?.syncPreferences) {
+            syncReviewModeIfShown();
+            return;
+          }
           scheduleWorkspaceRefresh();
           if (reason === 'external_db_commit' || detail?.syncPreferences) {
             if (reason === 'external_db_commit') void refreshMentionGroups();
+            // Both cases mean another Pharos process wrote to the workspace: the review policy
+            // may be among what it changed, so a screen showing it reads the server again.
+            syncReviewModeIfShown();
             void refreshUiPreferences(undefined, true);
           }
         },

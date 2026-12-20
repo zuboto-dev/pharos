@@ -77,15 +77,16 @@ export class SseHub {
 
   broadcast(reason: string, meta?: { projectId?: string; entityId?: string }): void {
     // Events whose client handler refreshes only a narrow slice (agent connection, mention groups,
-    // UI preferences) must not advance the SQLite PRAGMA data_version baseline or they could mask
-    // concurrent external DB commits from a stdio MCP process.
+    // UI preferences, review mode) must not advance the SQLite PRAGMA data_version baseline or
+    // they could mask concurrent external DB commits from a stdio MCP process.
     // Conversely, when an ordinary broadcast advances past an external DB version tick (e.g. a
     // sibling server process saving preferences), flag `syncPreferences` so clients reconcile both.
     let syncPreferences = false;
     if (
       reason !== 'agent_connected' &&
       reason !== 'mention_groups_updated' &&
-      reason !== 'preferences_updated'
+      reason !== 'preferences_updated' &&
+      reason !== 'review_mode_updated'
     ) {
       const current = this.store.getDataVersion();
       if (current !== this.lastDataVersion) {

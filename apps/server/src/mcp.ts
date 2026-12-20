@@ -12,6 +12,7 @@ import {
   buildReportLintHints,
   evaluateReportVideoSuggestion,
   formatReportValidationError,
+  normalizeIdentityLabel,
   validateAndLintReport,
   type PublishDocumentInput,
 } from '@pharos/schema';
@@ -119,9 +120,13 @@ function errResult(err: unknown, cloudMode = false) {
   } else {
     message = err instanceof Error ? err.message : String(err);
   }
+  const coded = err instanceof PharosStoreError && err.code && (!cloudMode || err.statusCode < 500);
   return {
     isError: true as const,
-    content: [{ type: 'text' as const, text: message }],
+    content: [{ type: 'text' as const, text: coded ? `[${err.code}] ${message}` : message }],
+    ...(coded
+      ? { structuredContent: { code: err.code, error: message, statusCode: err.statusCode } }
+      : {}),
   };
 }
 
@@ -378,7 +383,8 @@ export function createPharosMcpServer(
     {
       title: 'Upsert Progress',
       description:
-        'Keep Pharos progress live proactively as substantive work starts, hits blockers, or finishes — do not wait to be reminded. Create or update a project (including optional 1-level parentProjectId), stages/phases, items (outcomes, dependencies, atomic claim/release, assignee, reviewers list, reviewPolicy "any"|"all", confirmReview/revokeReview, priority, createdBy), addressed comments on tasks (itemId), reports (documentId) or decisions (decisionId), and resolveComments. Tasks with listed reviewers can only move to status="done" after reviewer confirmation satisfies reviewPolicy ("any" by default = at least one listed reviewer confirms; "all" = every listed reviewer confirms); reviewers confirm via confirmReview (never self-approving as assignee or active claimant). Keep comments short and scannable (1–3 sentences, <= 280 chars) and use human-readable titles (never bare internal IDs like doc_… or file_… in visible prose) — for longer details, publish a visual report or attach a file and link it as [Report Title](doc_…), [File Name](file_…), or [label](url). Normal owner comments clear automatically like blue dots when opened; set requiresAck: true only when the owner must explicitly confirm reading a note. Address peer hand-offs to a specific agent via `to` (or inline `@claude`, `@codex`, `@reviewers`, `@assignee`, `@all` tags in `body`) rather than pinging everyone; comments without `to` or `@tags` stay quiet plain notes. Claim a task before working on it; send only the fields you mean to change.',
+        'Keep Pharos progress live proactively as substantive work starts, hits blockers, or finishes — do not wait to be reminded. Create or update a project (including optional 1-level parentProjectId), stages/phases, items (outcomes, dependencies, atomic claim/release, assignee, reviewers list, reviewPolicy "any"|"all", confirmReview/revokeReview, priority, createdBy), addressed comments on tasks (itemId), reports (documentId) or decisions (decisionId), and resolveComments. Tasks with listed reviewers can only move to status="done" after reviewer confirmation satisfies reviewPolicy ("any" by default = at least one listed reviewer confirms; "all" = every listed reviewer confirms); reviewers confirm via confirmReview (never self-approving as assignee or active claimant). Keep comments short and scannable (1–3 sentences, <= 280 chars) and use human-readable titles (never bare internal IDs like doc_… or file_… in visible prose) — for longer details, publish a visual report or attach a file and link it as [Report Title](doc_…), [File Name](file_…), or [label](url). Normal owner comments clear automatically like blue dots when opened; set requiresAck: true only when the owner must explicitly confirm reading a note. Address peer hand-offs to a specific agent via `to` (or inline `@claude`, `@codex`, `@reviewers`, `@assignee`, `@all` tags in `body`) rather than pinging everyone; comments without `to` or `@tags` stay quiet plain notes. Claim a task before working on it; send only the fields you mean to change. ' +
+        'Claim scope follows the stored assignee. Blank is open to anyone, direct agents and otopus runs are separate, and otopus:claude#7 can claim otopus or otopus:claude. ASSIGNEE_MISMATCH means the task is routed elsewhere. Use claim.takeover: true only for an intentional, logged reassignment from another agent. It cannot override a human or owner assignment, a different active claim, done or blocked status (CLAIM_CONFLICT), or independent review (REVIEW_GATE_BLOCKED).',
       inputSchema: UpsertProgressInputSchema,
       annotations: {
         readOnlyHint: false,
@@ -392,6 +398,12 @@ export function createPharosMcpServer(
         if (args.comments?.some((c) => isReservedOwnerIdentity(c.author))) {
           throw new PharosStoreError(
             'Agents cannot post comments with author="owner" over MCP; use your agent name instead.',
+            400,
+          );
+        }
+        if (args.comments?.some((c) => normalizeIdentityLabel(c.author) === 'pharos')) {
+          throw new PharosStoreError(
+            'The comment author "Pharos" is reserved for system audit notes. Use your agent name instead.',
             400,
           );
         }

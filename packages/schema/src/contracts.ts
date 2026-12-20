@@ -354,8 +354,15 @@ export const UpsertStageInputSchema = z.object({
     .describe('Optional release/version label for this stage (e.g. "v0.3", "v0.4", "v1.0"); null clears it'),
 });
 
+export type PharosErrorCode = 'CLAIM_CONFLICT' | 'ASSIGNEE_MISMATCH' | 'REVIEW_GATE_BLOCKED';
+
+const claimAgent = z.string().trim().min(1).max(120);
 export const ItemClaimInputSchema = z.object({
-  agent: z.string().trim().min(1).max(120),
+  agent: claimAgent,
+  takeover: z
+    .boolean()
+    .optional()
+    .describe('Explicitly take over another agent assignment. The change is recorded on the task.'),
 });
 export type ItemClaimInput = z.infer<typeof ItemClaimInputSchema>;
 
@@ -414,7 +421,7 @@ export const UpsertItemInputSchema = z.object({
   relatedDocumentIds: z.array(z.string().min(1)).optional(),
   evidenceFileIds: z.array(z.string().min(1)).optional(),
   claim: ItemClaimInputSchema.optional(),
-  release: ItemClaimInputSchema.optional(),
+  release: z.object({ agent: claimAgent }).optional(),
   assignee: z
     .string()
     .trim()

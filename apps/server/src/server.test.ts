@@ -2479,9 +2479,15 @@ describe('Task fields: who, priority and when', () => {
       expect(reopened.doneAt).toBeUndefined();
       expect(reopened.startedAt).toBe(started);
 
-      // A claim reopens a done task as in progress and clears its done time too
+      // A claim cannot reopen a done task. Reopen it explicitly before claiming.
       send({ status: 'done', confirmReview: { reviewer: 'Gemini' } });
-      expect(task(store, 'itm_new_3').doneAt).toBeTruthy();
+      const completedAt = task(store, 'itm_new_3').doneAt;
+      expect(completedAt).toBeTruthy();
+      expect(() => send({ status: 'open', claim: { agent: 'Codex' } })).toThrow(
+        expect.objectContaining({ statusCode: 409, code: 'CLAIM_CONFLICT' }),
+      );
+      expect(task(store, 'itm_new_3').doneAt).toBe(completedAt);
+      send({ status: 'open' });
       send({ status: 'open', claim: { agent: 'Codex' } });
       expect(task(store, 'itm_new_3').doneAt).toBeUndefined();
       expect(task(store, 'itm_new_3').status).toBe('in_progress');

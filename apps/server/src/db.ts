@@ -81,6 +81,7 @@ import {
   mergeUiPreferences,
   recoverStoredUiPreferences,
   UpdateUiPreferencesInputSchema,
+  agentMatchesClaimScope,
   agentMatchesIdentity,
   extractMentionTokens,
   isRecognizedAgentName,
@@ -480,6 +481,70 @@ function parseReviewConfirmations(
     parsed.push({ reviewer, confirmedAt, ...(note ? { note } : {}) });
   }
   return evaluateItemReviewGate({ reviewers, reviewConfirmations: parsed }).confirmations;
+}
+
+type ProgressItem = NonNullable<UpsertProgressInput['items']>[number];
+
+/** Validate against the locked row first. Only a displaced agent assignment needs an audit note. */
+function resolveItemAssignment(
+  itemId: string,
+  prevItem: RawItemRow | undefined,
+  { claim, assignee }: ProgressItem,
+): { assignee: string | null; takeoverFrom?: string } {
+  const stored = prevItem?.assignee ?? null;
+  if (!claim) {
+    // A separate update must not clear a human assignment before a later claim.
+    if (
+      stored?.trim() &&
+      assignee !== undefined &&
+      (assignee === null || assignee.trim().toLowerCase() !== stored.trim().toLowerCase()) &&
+      !isRecognizedAgentName(stored)
+    ) {
+      throw new PharosStoreError(
+        `Cannot change the assignee of item "${itemId}" via upsert_progress. It is assigned to "${stored}".`,
+        409,
+        'ASSIGNEE_MISMATCH',
+      );
+    }
+    return { assignee: assignee !== undefined ? assignee : stored };
+  }
+
+  if (prevItem?.status === 'done' || prevItem?.status === 'blocked') {
+    throw new PharosStoreError(
+      `Cannot claim item "${itemId}" while its status is "${prevItem.status}".`,
+      409,
+      'CLAIM_CONFLICT',
+    );
+  }
+  if (prevItem?.claimed_by && prevItem.claimed_by !== claim.agent) {
+    throw new PharosStoreError(
+      `Item "${itemId}" is already claimed by ${prevItem.claimed_by} since ${prevItem.claimed_at ?? 'unknown time'}`,
+      409,
+      'CLAIM_CONFLICT',
+    );
+  }
+
+  const mismatch = (assignee: string) =>
+    new PharosStoreError(
+      `Cannot claim item "${itemId}" as "${claim.agent}": assigned to "${assignee}".`,
+      409,
+      'ASSIGNEE_MISMATCH',
+    );
+  const displaced = stored && !agentMatchesClaimScope(stored, claim.agent);
+  if (displaced && (claim.takeover !== true || !isRecognizedAgentName(stored))) {
+    throw mismatch(stored);
+  }
+  // Also protect creates and newly supplied assignments. A client may echo the old route.
+  if (assignee && assignee !== stored && !agentMatchesClaimScope(assignee, claim.agent)) {
+    throw mismatch(assignee);
+  }
+  if (displaced) return { assignee: claim.agent, takeoverFrom: stored };
+  // Repeating an explicit takeover with assignee: null must not clear the new assignment.
+  return { assignee: claim.takeover ? (assignee ?? stored) : assignee === undefined ? stored : assignee };
+}
+
+function reviewGateBlocked(message: string): PharosStoreError {
+  return new PharosStoreError(message, 409, 'REVIEW_GATE_BLOCKED');
 }
 
 interface RawProjectRow {
@@ -2948,6 +3013,10 @@ export class PharosStore implements PharosStorePort {
 
       const upsertedItemIds: string[] = [];
       const findItem = this.db.prepare('SELECT * FROM items WHERE id = ?');
+      const insItemComment = this.db.prepare(`
+        INSERT INTO item_comments (id, item_id, author, recipient, body, requires_ack, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
       if (input.items) {
         const upsertItemStmt = this.db.prepare(`
           INSERT INTO items (id, project_id, stage_id, title, kind, status, due_date, summary, done_when, outcomes_json, depends_on_json, related_docs_json, evidence_json, claimed_by, claimed_at, updated_at)
@@ -3019,6 +3088,7 @@ export class PharosStore implements PharosStorePort {
             done_at = ?
           WHERE id = ?
         `);
+        const seenItems = new Map<string, ProgressItem>();
         for (const item of input.items) {
           if (item.claim && item.release) {
             throw new PharosStoreError(
@@ -3032,17 +3102,42 @@ export class PharosStore implements PharosStorePort {
               400,
             );
           }
-          if (item.claim && item.confirmReview) {
-            throw new PharosStoreError(
-              `Cannot claim item "${item.id ?? item.title}" and confirm its review in the same call`,
-              400,
-            );
-          }
-
           const itemId = item.id ?? makeId('itm');
           const prevItem = item.id ? (findItem.get(item.id) as RawItemRow | undefined) : undefined;
           if (prevItem && prevItem.project_id !== projectId) {
             throw new PharosStoreError(`Item "${itemId}" belongs to a different project`, 409);
+          }
+          // A second entry must not reopen, unassign or release the same row around a claim.
+          const earlier = seenItems.get(itemId);
+          if (earlier && (earlier.claim || item.claim)) {
+            throw new PharosStoreError(
+              `Cannot update item "${itemId}" twice in a batch that claims it.`,
+              409,
+              'CLAIM_CONFLICT',
+            );
+          }
+          seenItems.set(itemId, item);
+          const { assignee: finalAssignee, takeoverFrom } = resolveItemAssignment(itemId, prevItem, item);
+          if (item.claim && item.confirmReview) {
+            throw reviewGateBlocked(
+              `Cannot claim item "${item.id ?? item.title}" and confirm its review in the same call`,
+            );
+          }
+          if (item.release) {
+            if (!prevItem?.claimed_by) {
+              throw new PharosStoreError(
+                `Cannot release item "${itemId}": it is not currently claimed`,
+                409,
+                'CLAIM_CONFLICT',
+              );
+            }
+            if (prevItem.claimed_by !== item.release.agent) {
+              throw new PharosStoreError(
+                `Cannot release item "${itemId}": held by ${prevItem.claimed_by} since ${prevItem.claimed_at ?? 'unknown time'}`,
+                409,
+                'CLAIM_CONFLICT',
+              );
+            }
           }
           if (item.confirmReview && !prevItem) {
             throw new PharosStoreError(
@@ -3073,9 +3168,6 @@ export class PharosStore implements PharosStorePort {
               400,
             );
           }
-          const keep = <T>(sent: T | null | undefined, prev: T | null | undefined): T | null =>
-            sent !== undefined ? sent : (prev ?? null);
-          const finalAssignee = keep(item.assignee, prevItem?.assignee);
           const finalClaimedBy = item.claim
             ? item.claim.agent
             : item.release
@@ -3092,10 +3184,11 @@ export class PharosStore implements PharosStorePort {
                   ? null
                   : [item.reviewer]
                 : undefined;
+          const prevReviewers = prevItem
+            ? parseReviewers(prevItem.reviewers_json, prevItem.reviewer)
+            : [];
           const reviewers =
-            sentReviewers !== undefined
-              ? uniqueNames(sentReviewers ?? [])
-              : parseReviewers(prevItem?.reviewers_json ?? null, prevItem?.reviewer ?? null);
+            sentReviewers !== undefined ? uniqueNames(sentReviewers ?? []) : prevReviewers;
           if (reviewers.some((r) => isSpoofedOwnerLookalike(r))) {
             throw new PharosStoreError(
               `Task "${item.title}" cannot list a spoofed owner alias in reviewers; use the exact string "owner" to assign the owner as a reviewer.`,
@@ -3121,61 +3214,35 @@ export class PharosStore implements PharosStorePort {
             sentReviewers !== undefined &&
             !hasPeerReviewer
           ) {
-            throw new PharosStoreError(
+            throw reviewGateBlocked(
               `Action task "${item.title}" must keep at least one independent agent/peer reviewer (cannot clear reviewers or leave only "owner").`,
-              400,
             );
-          }
-          if (item.claim && prevItem?.claimed_by && prevItem.claimed_by !== item.claim.agent) {
-            throw new PharosStoreError(
-              `Item "${itemId}" is already claimed by ${prevItem.claimed_by} since ${prevItem.claimed_at ?? 'unknown time'}`,
-              409,
-            );
-          }
-          if (item.release) {
-            if (!prevItem || !prevItem.claimed_by) {
-              throw new PharosStoreError(
-                `Cannot release item "${itemId}": it is not currently claimed`,
-                409,
-              );
-            }
-            if (prevItem.claimed_by !== item.release.agent) {
-              throw new PharosStoreError(
-                `Cannot release item "${itemId}": held by ${prevItem.claimed_by} since ${prevItem.claimed_at ?? 'unknown time'}`,
-                409,
-              );
-            }
           }
           const reviewerTouchedOrNew =
             !prevItem ||
             sentReviewers !== undefined ||
             item.assignee !== undefined ||
             item.claim !== undefined;
-          if (reviewerTouchedOrNew && reviewers.length > 0) {
-            if (
-              finalAssignee &&
-              reviewers.some((r) => agentMatchesIdentity(r, finalAssignee))
-            ) {
-              throw new PharosStoreError(
-                `Task "${item.title}" cannot list assignee "${finalAssignee}" as a reviewer; choose an independent reviewer.`,
-                400,
-              );
-            }
+          if (reviewerTouchedOrNew) {
+            // Claimants cannot remove themselves from the review list in the same update.
             if (
               finalClaimedBy &&
-              reviewers.some((r) => agentMatchesIdentity(r, finalClaimedBy))
+              (reviewers.some((r) => agentMatchesIdentity(r, finalClaimedBy)) ||
+                (item.claim && sentReviewers !== undefined &&
+                  prevReviewers.some((r) => agentMatchesIdentity(r, finalClaimedBy))))
             ) {
-              throw new PharosStoreError(
+              throw reviewGateBlocked(
                 `Task "${item.title}" cannot list active claimant "${finalClaimedBy}" as a reviewer; choose an independent reviewer.`,
-                400,
+              );
+            }
+            if (finalAssignee && reviewers.some((r) => agentMatchesIdentity(r, finalAssignee))) {
+              throw reviewGateBlocked(
+                `Task "${item.title}" cannot list assignee "${finalAssignee}" as a reviewer; choose an independent reviewer.`,
               );
             }
           }
 
           const finalStatus = item.claim ? 'in_progress' : item.status;
-          const prevReviewers = prevItem
-            ? parseReviewers(prevItem.reviewers_json, prevItem.reviewer)
-            : [];
           const prevReviewPolicy = parseReviewPolicy(prevItem?.review_policy);
           const prevConfirmations = prevItem
             ? parseReviewConfirmations(prevItem.review_confirmations_json, prevReviewers)
@@ -3188,21 +3255,18 @@ export class PharosStore implements PharosStorePort {
             [...prevReviewerLowerSet].every((r) => nextReviewerLowerSet.has(r));
 
           if (item.confirmReview && !sameReviewerSet) {
-            throw new PharosStoreError(
+            throw reviewGateBlocked(
               `Cannot modify reviewers and confirm review in the same update for task "${item.title}".`,
-              400,
             );
           }
           if (prevReviewPolicy === 'all' && item.reviewPolicy === 'any') {
-            throw new PharosStoreError(
+            throw reviewGateBlocked(
               `Cannot relax reviewPolicy from "all" to "any" via agent upsert_progress on task "${item.title}"; only the owner can relax a review policy in the Pharos UI.`,
-              409,
             );
           }
           if (finalStatus === 'done' && !wasAlreadyDone && prevItem && !sameReviewerSet) {
-            throw new PharosStoreError(
+            throw reviewGateBlocked(
               `Cannot modify reviewers while marking task "${item.title}" done.`,
-              409,
             );
           }
           if (prevReviewers.length > 0 && !sameReviewerSet && prevItem) {
@@ -3216,9 +3280,8 @@ export class PharosStore implements PharosStorePort {
             });
             const effectivePrevReviewPolicy = prevReviewPolicy ?? 'any';
             if (effectivePrevReviewPolicy === 'all' && removedPending.length > 0) {
-              throw new PharosStoreError(
+              throw reviewGateBlocked(
                 `Cannot remove unconfirmed reviewer(s) (${removedPending.join(', ')}) from an "all"-reviewers task "${item.title}" via agent upsert_progress.`,
-                409,
               );
             }
             if (
@@ -3227,9 +3290,8 @@ export class PharosStore implements PharosStorePort {
               reviewers.length === 0 &&
               removedPending.length > 0
             ) {
-              throw new PharosStoreError(
+              throw reviewGateBlocked(
                 `Cannot clear unconfirmed reviewer(s) (${removedPending.join(', ')}) on in-progress task "${item.title}" via agent upsert_progress.`,
-                409,
               );
             }
           }
@@ -3257,33 +3319,29 @@ export class PharosStore implements PharosStorePort {
               (r) => r.trim().toLowerCase() === reviewerLower,
             );
             if (!canonicalReviewer) {
-              throw new PharosStoreError(
+              throw reviewGateBlocked(
                 `Reviewer "${reviewerInput}" is not listed in reviewers for task "${item.title}".`,
-                400,
               );
             }
             if (
               agentMatchesIdentity(finalAssignee, reviewerInput) ||
               agentMatchesIdentity(prevItem?.assignee, reviewerInput)
             ) {
-              throw new PharosStoreError(
+              throw reviewGateBlocked(
                 `Assignee "${finalAssignee ?? prevItem?.assignee}" cannot confirm their own review on task "${item.title}".`,
-                400,
               );
             }
             if (
               agentMatchesIdentity(finalClaimedBy, reviewerInput) ||
               agentMatchesIdentity(prevItem?.claimed_by, reviewerInput)
             ) {
-              throw new PharosStoreError(
+              throw reviewGateBlocked(
                 `Active claimant "${finalClaimedBy ?? prevItem?.claimed_by}" cannot confirm their own review on task "${item.title}".`,
-                400,
               );
             }
             if (item.release && agentMatchesIdentity(item.release.agent, reviewerInput)) {
-              throw new PharosStoreError(
+              throw reviewGateBlocked(
                 `Releasing worker "${item.release.agent}" cannot confirm their own review on task "${item.title}".`,
-                400,
               );
             }
             reviewConfirmations = [
@@ -3306,24 +3364,21 @@ export class PharosStore implements PharosStorePort {
               );
             }
             if (!reviewers.some((r) => r.trim().toLowerCase() === reviewerLower)) {
-              throw new PharosStoreError(
+              throw reviewGateBlocked(
                 `Reviewer "${reviewerInput}" is not listed in reviewers for task "${item.title}".`,
-                400,
               );
             }
             if (finalStatus === 'done') {
-              throw new PharosStoreError(
+              throw reviewGateBlocked(
                 `Cannot revoke review confirmation on done task "${item.title}"; reopen the task first.`,
-                409,
               );
             }
             const hadConfirmation = reviewConfirmations.some(
               (c) => c.reviewer.trim().toLowerCase() === reviewerLower,
             );
             if (!hadConfirmation) {
-              throw new PharosStoreError(
+              throw reviewGateBlocked(
                 `Reviewer "${reviewerInput}" has no recorded review confirmation to revoke on task "${item.title}".`,
-                409,
               );
             }
             reviewConfirmations = reviewConfirmations.filter(
@@ -3362,9 +3417,8 @@ export class PharosStore implements PharosStorePort {
               reviewGate.policy === 'all'
                 ? `requires all listed reviewers to confirm before marking done (confirmed: ${confirmedText}; pending: ${pendingText})`
                 : `requires at least one listed reviewer to confirm before marking done (reviewers: ${pendingText})`;
-            throw new PharosStoreError(
+            throw reviewGateBlocked(
               `Cannot mark task "${item.title}" done: ${requirement}. Record confirmation via confirmReview (or Confirm review in the Pharos UI for owner).`,
-              409,
             );
           }
           const outcomesJson =
@@ -3411,6 +3465,7 @@ export class PharosStore implements PharosStorePort {
                 throw new PharosStoreError(
                   `Item "${itemId}" is already claimed by ${current?.claimed_by ?? 'another agent'} since ${current?.claimed_at ?? 'unknown time'}`,
                   409,
+                  'CLAIM_CONFLICT',
                 );
               }
             } else {
@@ -3435,12 +3490,6 @@ export class PharosStore implements PharosStorePort {
             }
           } else if (item.release) {
             const agent = item.release.agent;
-            if (!prevItem || !prevItem.claimed_by) {
-              throw new PharosStoreError(
-                `Cannot release item "${itemId}": it is not currently claimed`,
-                409,
-              );
-            }
             const result = releaseExistingStmt.run(
               stageId,
               item.title,
@@ -3462,6 +3511,7 @@ export class PharosStore implements PharosStorePort {
               throw new PharosStoreError(
                 `Cannot release item "${itemId}": held by ${current?.claimed_by ?? 'another agent'} since ${current?.claimed_at ?? 'unknown time'}`,
                 409,
+                'CLAIM_CONFLICT',
               );
             }
           } else {
@@ -3504,6 +3554,18 @@ export class PharosStore implements PharosStorePort {
               : null,
             itemId,
           );
+          if (takeoverFrom && item.claim) {
+            // Never resolve mentions from actor labels in a system-generated audit note.
+            insItemComment.run(
+              makeId('cmt'),
+              itemId,
+              'Pharos',
+              null,
+              `Explicit claim takeover from "${takeoverFrom}" to "${item.claim.agent}".`,
+              0,
+              now,
+            );
+          }
           upsertedItemIds.push(itemId);
         }
       }
@@ -3511,10 +3573,6 @@ export class PharosStore implements PharosStorePort {
       const createdCommentIds: string[] = [];
       const commentWarnings: string[] = [];
       if (input.comments && input.comments.length > 0) {
-        const insItemComment = this.db.prepare(`
-          INSERT INTO item_comments (id, item_id, author, recipient, body, requires_ack, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `);
         const findDoc = this.db.prepare(
           'SELECT id, project_id, comments_json FROM documents WHERE id = ?',
         );
@@ -7068,6 +7126,7 @@ export class PharosStore implements PharosStorePort {
         throw new PharosStoreError(
           `Claim changed: item "${row.id}" is now held by ${row.claimed_by} since ${row.claimed_at ?? 'unknown time'}`,
           409,
+          'CLAIM_CONFLICT',
         );
       }
 
@@ -7115,18 +7174,16 @@ export class PharosStore implements PharosStorePort {
       if (input.action === 'confirm') {
         const ownerEntry = reviewers.find((r) => r.trim().toLowerCase() === 'owner');
         if (!ownerEntry) {
-          throw new PharosStoreError(
+          throw reviewGateBlocked(
             `Only listed reviewers can confirm review; "owner" is not listed in reviewers for task "${row.title}".`,
-            400,
           );
         }
         if (
           row.assignee?.trim().toLowerCase() === 'owner' ||
           row.claimed_by?.trim().toLowerCase() === 'owner'
         ) {
-          throw new PharosStoreError(
+          throw reviewGateBlocked(
             `Assignee or active worker cannot confirm their own review on task "${row.title}".`,
-            400,
           );
         }
         confirmations = [
@@ -7140,22 +7197,19 @@ export class PharosStore implements PharosStorePort {
       } else if (input.action === 'revoke') {
         const ownerEntry = reviewers.find((r) => r.trim().toLowerCase() === 'owner');
         if (!ownerEntry) {
-          throw new PharosStoreError(
+          throw reviewGateBlocked(
             `Only listed reviewers can withdraw review confirmation; "owner" is not listed in reviewers for task "${row.title}".`,
-            400,
           );
         }
         if (row.status === 'done') {
-          throw new PharosStoreError(
+          throw reviewGateBlocked(
             `Cannot withdraw review confirmation on done task "${row.title}"; reopen the task first.`,
-            409,
           );
         }
         const hadOwnerConf = confirmations.some((c) => c.reviewer.trim().toLowerCase() === 'owner');
         if (!hadOwnerConf) {
-          throw new PharosStoreError(
+          throw reviewGateBlocked(
             `No recorded owner review confirmation to withdraw on task "${row.title}".`,
-            409,
           );
         }
         confirmations = confirmations.filter((c) => c.reviewer.trim().toLowerCase() !== 'owner');
@@ -7169,16 +7223,14 @@ export class PharosStore implements PharosStorePort {
       });
 
       if (row.status === 'done' && input.reviewPolicy === 'all' && !gate.satisfied) {
-        throw new PharosStoreError(
+        throw reviewGateBlocked(
           `Cannot require all reviewers on already-done task "${row.title}" while ${gate.pendingReviewers.join(', ')} have not confirmed; reopen it first.`,
-          409,
         );
       }
 
       if (input.markDone && !gate.satisfied) {
-        throw new PharosStoreError(
+        throw reviewGateBlocked(
           `Cannot mark task "${row.title}" done yet: still waiting on ${gate.pendingReviewers.join(', ')}.`,
-          409,
         );
       }
 

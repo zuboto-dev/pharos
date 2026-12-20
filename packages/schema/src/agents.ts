@@ -48,6 +48,8 @@ const ORCHESTRATOR_HASH_RE = /^([a-zA-Z][a-zA-Z0-9_-]{1,31})#([a-zA-Z0-9._-]+)$/
 const VALID_MENTION_HANDLE_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 
 const RESERVED_NON_AGENT_HANDLES = new Set(['owner', 'you', 'all', 'everyone', 'pharos']);
+const INVISIBLE_IDENTITY_CHARS_RE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+const RESERVED_OWNER_IDENTITIES = new Set(['owner', 'you']);
 const KNOWN_NON_VENDOR_AGENT_HANDLES = new Set(['otopus', 'muno']);
 const GENERIC_AGENT_WORD_RE = /\b(?:agents?|bots?|orchestrator|runner|worker)\b/i;
 
@@ -311,6 +313,53 @@ export function agentMatchesIdentity(
     return true;
   }
   return false;
+}
+
+/** Normalize actor labels for reserved-name checks, including invisible Unicode characters. */
+export function normalizeIdentityLabel(raw: string): string {
+  return raw.normalize('NFKC').replace(INVISIBLE_IDENTITY_CHARS_RE, '').trim().toLowerCase();
+}
+
+/** True for reserved owner identities ("owner" or "you") and their normalized aliases. */
+export function isReservedOwnerIdentity(raw: string | null | undefined): boolean {
+  return typeof raw === 'string' && RESERVED_OWNER_IDENTITIES.has(normalizeIdentityLabel(raw));
+}
+
+/**
+ * True when a claimant fits an assignment's scope. Unlike review identity matching,
+ * direct vendors and orchestrator runners stay separate, and opaque scoped assignments
+ * require an exact identity. A bare recognized orchestrator covers its own scoped runs.
+ */
+export function agentMatchesClaimScope(
+  assignee: string | null | undefined,
+  claimant: string | null | undefined,
+): boolean {
+  const assigned = assignee?.trim() ?? '';
+  if (!assigned) return true;
+  if (isReservedOwnerIdentity(assigned) || isReservedOwnerIdentity(claimant)) return false;
+
+  const claimed = claimant?.trim() ?? '';
+  if (!claimed) return false;
+  if (assigned.toLowerCase() === claimed.toLowerCase()) return true;
+
+  const assignment = parseAgentIdentity(assigned);
+  const claim = parseAgentIdentity(claimed);
+  if (assignment.orchestrator) {
+    if (assignment.orchestrator !== claim.orchestrator || !assignment.runner || !claim.runner) {
+      return false;
+    }
+    const assignedVendor = canonicalAgentVendor(assignment.runner);
+    return Boolean(assignedVendor && assignedVendor === canonicalAgentVendor(claim.runner));
+  }
+
+  if (assignment.canonicalVendor) {
+    return !claim.orchestrator && assignment.canonicalVendor === claim.canonicalVendor;
+  }
+  return Boolean(
+    claim.orchestrator &&
+    isRecognizedAgentName(assigned) &&
+    assignment.baseHandle === claim.orchestrator,
+  );
 }
 
 /**

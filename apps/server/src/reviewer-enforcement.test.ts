@@ -248,7 +248,7 @@ describe('Independent agent/peer reviewer enforcement in upsert_progress', () =>
         }),
       ).toThrow(/cannot list active claimant "Claude" as a reviewer/);
 
-      // 3. Create unassigned task reviewed by Gemini -> Gemini cannot claim it without changing reviewers
+      // 3. Even an explicit takeover cannot turn a reviewer into the claimant.
       store.upsertProgress({
         project: { id: project.id },
         items: [
@@ -274,14 +274,14 @@ describe('Independent agent/peer reviewer enforcement in upsert_progress', () =>
               title: 'Reviewed By Gemini',
               kind: 'action',
               status: 'open',
-              claim: { agent: 'Gemini' },
+              claim: { agent: 'Gemini', takeover: true },
               summary: 'Reviewer tries to claim task',
             },
           ],
         }),
       ).toThrow(/cannot list active claimant "Gemini" as a reviewer/);
 
-      // 4. Claim conflict (409) wins over self-review (400) when another agent already holds the claim
+      // 4. An active claim wins over assignment and self-review conflicts.
       store.upsertProgress({
         project: { id: project.id },
         items: [
@@ -311,7 +311,7 @@ describe('Independent agent/peer reviewer enforcement in upsert_progress', () =>
         }),
       ).toThrow(/already claimed by Claude/);
 
-      // Release Claude, then atomic swap (assignee Claude -> Gemini AND reviewers Gemini -> Claude) succeeds in one call
+      // Release and swap roles atomically. The new worker can then claim the reassigned task.
       store.upsertProgress({
         project: { id: project.id },
         items: [
@@ -321,7 +321,9 @@ describe('Independent agent/peer reviewer enforcement in upsert_progress', () =>
             kind: 'action',
             status: 'open',
             release: { agent: 'Claude' },
-            summary: 'Claude releases before handoff',
+            assignee: 'Gemini',
+            reviewers: ['Claude', 'owner'],
+            summary: 'Roles swapped atomically',
           },
         ],
       });
@@ -333,10 +335,8 @@ describe('Independent agent/peer reviewer enforcement in upsert_progress', () =>
             title: 'Reviewed By Gemini',
             kind: 'action',
             status: 'in_progress',
-            assignee: 'Gemini',
             claim: { agent: 'Gemini' },
-            reviewers: ['Claude', 'owner'],
-            summary: 'Roles swapped atomically',
+            summary: 'Gemini claims after handoff',
           },
         ],
       });

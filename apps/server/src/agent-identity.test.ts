@@ -42,11 +42,12 @@ describe('workspace agent mentions, orchestrator claims, and inbox ownership', (
             status: 'open',
             summary: 'Background run',
             doneWhen: 'Tests pass',
-            assignee: 'Alex Rivera',
+            claim: { agent: 'otopus:wo_a1b2c3' },
             reviewers: ['codex'],
           },
         ],
       });
+      // A handoff can change the assignee while the original worker still holds its claim.
       store.upsertProgress({
         project: { id: 'prj_otopus' },
         items: [
@@ -56,7 +57,7 @@ describe('workspace agent mentions, orchestrator claims, and inbox ownership', (
             kind: 'action',
             status: 'in_progress',
             summary: 'Background run',
-            claim: { agent: 'otopus:wo_a1b2c3' },
+            assignee: 'Alex Rivera',
           },
         ],
         comments: [{ itemId: 'itm_o1', author: 'muno', to: 'owner', body: 'Merge brief is ready.' }],

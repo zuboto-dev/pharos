@@ -1,5 +1,8 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
+import { isReservedOwnerIdentity } from '@pharos/schema';
+
+export { isReservedOwnerIdentity };
 
 export type PharosAuthScope = 'all' | 'mcp';
 
@@ -44,24 +47,6 @@ export function parseMaxUploadBytes(
     );
   }
   return parsed;
-}
-
-const INVISIBLE_IDENTITY_CHARS_RE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
-
-const RESERVED_OWNER_IDENTITIES = new Set(['owner', 'you']);
-
-/**
- * Returns true when an actor label normalizes (NFKC + stripped control/format/default-ignorable
- * Unicode code points + trimmed lowercase) to a reserved owner identity ("owner" or "you").
- */
-export function isReservedOwnerIdentity(raw: string | undefined): boolean {
-  if (typeof raw !== 'string') return false;
-  const normalized = raw
-    .normalize('NFKC')
-    .replace(INVISIBLE_IDENTITY_CHARS_RE, '')
-    .trim()
-    .toLowerCase();
-  return RESERVED_OWNER_IDENTITIES.has(normalized);
 }
 
 /**

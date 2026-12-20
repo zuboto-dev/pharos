@@ -437,7 +437,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown, req?: Inco
 function sendError(res: ServerResponse, err: unknown, redactUnexpected = false): void {
   if (err instanceof PharosStoreError) {
     const msg = redactUnexpected && err.statusCode >= 500 ? 'Internal server error' : err.message;
-    sendJson(res, err.statusCode, { error: msg });
+    sendJson(res, err.statusCode, { error: msg, ...(err.code ? { code: err.code } : {}) });
     return;
   }
   if (err instanceof WebAuthnError) {

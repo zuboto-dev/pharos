@@ -27,6 +27,7 @@ import type {
   ItemComment,
   MentionGroup,
   PharosDocument,
+  PharosErrorCode,
   Project,
   ProjectProgressSummary,
   PublishDocumentInput,
@@ -75,11 +76,13 @@ export type MaybePromise<T> = T | Promise<T>;
  */
 export class PharosStoreError extends Error {
   readonly statusCode: number;
+  readonly code?: PharosErrorCode;
 
-  constructor(message: string, statusCode = 400) {
+  constructor(message: string, statusCode = 400, code?: PharosErrorCode) {
     super(message);
     this.name = 'PharosStoreError';
     this.statusCode = statusCode;
+    this.code = code;
   }
 }
 

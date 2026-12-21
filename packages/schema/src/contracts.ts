@@ -354,7 +354,12 @@ export const UpsertStageInputSchema = z.object({
     .describe('Optional release/version label for this stage (e.g. "v0.3", "v0.4", "v1.0"); null clears it'),
 });
 
-export type PharosErrorCode = 'CLAIM_CONFLICT' | 'ASSIGNEE_MISMATCH' | 'REVIEW_GATE_BLOCKED';
+export type PharosErrorCode =
+  | 'CLAIM_CONFLICT'
+  | 'ASSIGNEE_MISMATCH'
+  | 'REVIEW_GATE_BLOCKED'
+  /** An Edge-verified MCP grant tried to act under an agent name other than its own. */
+  | 'PROVENANCE_IDENTITY_MISMATCH';
 
 const claimAgent = z.string().trim().min(1).max(120);
 export const ItemClaimInputSchema = z.object({

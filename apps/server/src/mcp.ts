@@ -72,6 +72,58 @@ export interface CreatePharosMcpServerOptions {
   maxUploadBytes?: number;
   /** When true, rejects publish_document fieldValues writes over MCP (matching HTTP disableReportFields). */
   disableReportFields?: boolean;
+  /**
+   * Edge-verified grant behind this request (HTTP `/mcp` with provenance active). When present,
+   * every agent name in upsert_progress must equal `agentIdentity`, and the grant is recorded
+   * on tasks for cross-grant self-review checks.
+   */
+  provenance?: { grantId: string; agentIdentity: string };
+}
+
+/**
+ * Agent names a verified grant asserts in one upsert_progress call. Assignee and reviewers are
+ * routing targets, not the caller, and are not bound.
+ */
+function upsertProgressActorNames(args: {
+  items?: ReadonlyArray<{
+    claim?: { agent: string } | undefined;
+    release?: { agent: string } | undefined;
+    confirmReview?: { reviewer: string } | undefined;
+    revokeReview?: { reviewer: string } | undefined;
+    createdBy?: string | undefined;
+  }> | undefined;
+  comments?: ReadonlyArray<{ author: string }> | undefined;
+  resolveComments?: ReadonlyArray<{ resolvedBy: string }> | undefined;
+}): Array<{ field: string; name: string }> {
+  const out: Array<{ field: string; name: string }> = [];
+  for (const i of args.items ?? []) {
+    if (i.claim) out.push({ field: 'claim.agent', name: i.claim.agent });
+    if (i.release) out.push({ field: 'release.agent', name: i.release.agent });
+    if (i.confirmReview) out.push({ field: 'confirmReview.reviewer', name: i.confirmReview.reviewer });
+    if (i.revokeReview) out.push({ field: 'revokeReview.reviewer', name: i.revokeReview.reviewer });
+    if (i.createdBy !== undefined) out.push({ field: 'createdBy', name: i.createdBy });
+  }
+  for (const c of args.comments ?? []) out.push({ field: 'comments[].author', name: c.author });
+  for (const r of args.resolveComments ?? []) {
+    out.push({ field: 'resolveComments[].resolvedBy', name: r.resolvedBy });
+  }
+  return out;
+}
+
+function assertGrantBoundIdentity(
+  provenance: { agentIdentity: string } | undefined,
+  names: Array<{ field: string; name: string }>,
+): void {
+  if (!provenance) return;
+  const expected = normalizeIdentityLabel(provenance.agentIdentity);
+  const bad = names.find((n) => normalizeIdentityLabel(n.name) !== expected);
+  if (bad) {
+    throw new PharosStoreError(
+      `This connection is signed for agent "${provenance.agentIdentity}"; ${bad.field} "${bad.name}" does not match. Use "${provenance.agentIdentity}".`,
+      403,
+      'PROVENANCE_IDENTITY_MISMATCH',
+    );
+  }
 }
 
 function formatMcpUploadCap(maxUploadBytes: number | undefined): string {
@@ -401,6 +453,7 @@ export function createPharosMcpServer(
     },
     async (args) => {
       try {
+        assertGrantBoundIdentity(options?.provenance, upsertProgressActorNames(args));
         if (args.comments?.some((c) => isReservedOwnerIdentity(c.author))) {
           throw new PharosStoreError(
             'Agents cannot post comments with author="owner" over MCP; use your agent name instead.',
@@ -487,7 +540,9 @@ export function createPharosMcpServer(
                 })),
               }
             : args;
-        const res = await store.upsertProgress(normalizedArgs);
+        const res = options?.provenance
+          ? await store.upsertProgress(normalizedArgs, { grantId: options.provenance.grantId })
+          : await store.upsertProgress(normalizedArgs);
         notifyMutationBestEffort(onMutation, 'mcp:upsert_progress', { projectId: res.project.id });
         return okJson(res);
       } catch (err) {

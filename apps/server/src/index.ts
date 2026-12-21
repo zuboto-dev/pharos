@@ -15,8 +15,9 @@ import {
   validateAuthTokenConfig,
   type PharosAuthScope,
 } from './auth.js';
-import { PharosStore } from './db.js';
+import { PharosStore, parseInitialReviewMode } from './db.js';
 import { createPharosHttpServer, type PharosHttpServerHandle } from './http.js';
+import { parseProvenanceConfig, type ProvenanceEnvInput } from './provenance.js';
 import { isDirectExecution, parseImportRoots } from './paths.js';
 import { createDemoSeed } from './seed.js';
 
@@ -46,6 +47,10 @@ export interface StartPharosServerOptions {
   trustProxy?: boolean;
   webauthnRpId?: string;
   webauthnOrigin?: string;
+  /** `PHAROS_INITIAL_REVIEW_MODE`: 'solo' | 'strict' written only into a workspace with no stored review mode. */
+  initialReviewMode?: string;
+  /** Edge provenance key; defaults to `PHAROS_PROVENANCE_KEY_ID` / `PHAROS_PROVENANCE_SECRET`. */
+  provenance?: ProvenanceEnvInput;
   registerSignalHandlers?: boolean;
   logger?: Pick<Console, 'log' | 'warn'>;
 }
@@ -120,7 +125,20 @@ export async function startPharosServer(
     allowUnauthenticatedLan,
   });
 
-  const store = new PharosStore(options.homeDir);
+  // Validate before opening the database so a bad value never touches it (fail closed).
+  const initialReviewMode = parseInitialReviewMode(
+    options.initialReviewMode ?? process.env['PHAROS_INITIAL_REVIEW_MODE'],
+  );
+  const provenanceInput: ProvenanceEnvInput = options.provenance ?? {
+    keyId: process.env['PHAROS_PROVENANCE_KEY_ID'],
+    secret: process.env['PHAROS_PROVENANCE_SECRET'],
+  };
+  parseProvenanceConfig(provenanceInput);
+
+  const store = new PharosStore(
+    options.homeDir,
+    initialReviewMode ? { initialReviewMode } : undefined,
+  );
   if (shouldSeed) {
     const seed = createDemoSeed();
     const seeded = store.seedIfEmpty(seed.workspace, seed.starterFiles);
@@ -133,27 +151,34 @@ export async function startPharosServer(
     logger.log(`[pharos] backup saved: ${backupFile}`);
   }
 
-  const handle = createPharosHttpServer({
-    store,
-    staticDir: options.staticDir ?? process.env['PHAROS_STATIC_DIR'] ?? defaultStaticDir,
-    ...(authToken ? { authToken } : {}),
-    ...(mcpAuthToken ? { mcpAuthToken } : {}),
-    ...(authToken || mcpAuthToken ? { authScope } : {}),
-    cloudMode,
-    probePublicOnly,
-    ...(maxUploadBytes !== undefined ? { maxUploadBytes } : {}),
-    disableReportFields,
-    ...(envLabel ? { envLabel } : {}),
-    ...(commitSha ? { commitSha } : {}),
-    ...(reportFrameAncestors.length > 0 ? { reportFrameAncestors } : {}),
-    ...(allowedHosts.length > 0 ? { allowedHosts } : {}),
-    ...(allowedOrigins.length > 0 ? { allowedOrigins } : {}),
-    ...(importRoots.length > 0 ? { importRoots } : {}),
-    allowUnauthenticatedLan,
-    trustProxy,
-    ...(webauthnRpId ? { webauthnRpId } : {}),
-    ...(webauthnOrigin ? { webauthnOrigin } : {}),
-  });
+  let handle: PharosHttpServerHandle;
+  try {
+    handle = createPharosHttpServer({
+      store,
+      provenance: provenanceInput,
+      staticDir: options.staticDir ?? process.env['PHAROS_STATIC_DIR'] ?? defaultStaticDir,
+      ...(authToken ? { authToken } : {}),
+      ...(mcpAuthToken ? { mcpAuthToken } : {}),
+      ...(authToken || mcpAuthToken ? { authScope } : {}),
+      cloudMode,
+      probePublicOnly,
+      ...(maxUploadBytes !== undefined ? { maxUploadBytes } : {}),
+      disableReportFields,
+      ...(envLabel ? { envLabel } : {}),
+      ...(commitSha ? { commitSha } : {}),
+      ...(reportFrameAncestors.length > 0 ? { reportFrameAncestors } : {}),
+      ...(allowedHosts.length > 0 ? { allowedHosts } : {}),
+      ...(allowedOrigins.length > 0 ? { allowedOrigins } : {}),
+      ...(importRoots.length > 0 ? { importRoots } : {}),
+      allowUnauthenticatedLan,
+      trustProxy,
+      ...(webauthnRpId ? { webauthnRpId } : {}),
+      ...(webauthnOrigin ? { webauthnOrigin } : {}),
+    });
+  } catch (err) {
+    store.close();
+    throw err;
+  }
 
   let info: { port: number; host: string; url: string };
   try {

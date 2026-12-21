@@ -113,6 +113,22 @@ import {
 } from './agent-connection.js';
 import { createPharosMcpServer } from './mcp.js';
 import {
+  MAX_PROVENANCE_MCP_BODY_BYTES,
+  PROVENANCE_NONCE_TTL_SEC,
+  checkProvenanceHeaders,
+  checkProvenanceTimestampWindow,
+  parseProvenanceConfig,
+  provenanceBodyTooLargeFailure,
+  provenanceErrorBody,
+  provenanceReplayFailure,
+  readProvenanceConfigFromEnv,
+  verifyProvenanceBody,
+  type ProvenanceConfig,
+  type ProvenanceEnvInput,
+  type ProvenanceFailure,
+  type VerifiedProvenance,
+} from './provenance.js';
+import {
   capProbeNote,
   probeDeploymentHealthUrl,
   type DeploymentProbeOutcome,
@@ -240,6 +256,14 @@ export interface PharosServerOptions {
   ) => Promise<Omit<DeploymentProbeOutcome, 'key'>>;
   /** Optional custom ephemeral staging store for large report HTML uploads (defaults to LocalReportUploadStore). */
   reportUploadStore?: ReportUploadStore;
+  /**
+   * Edge provenance key (`PHAROS_PROVENANCE_KEY_ID` + base64 `PHAROS_PROVENANCE_SECRET`). When
+   * omitted, read from the environment; `null` disables it explicitly. Both unset = inactive
+   * (local mode); one set or malformed = server creation throws.
+   */
+  provenance?: ProvenanceEnvInput | null;
+  /** Clock override (Unix seconds) for provenance timestamp checks; tests only. */
+  provenanceNowSec?: () => number;
 }
 
 export interface PharosHttpServerHandle {
@@ -1344,6 +1368,18 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
   const authScope: PharosAuthScope = options.authScope ?? 'all';
   const customAuth = options.authenticate;
   const cloudMode = options.cloudMode ?? parseBooleanEnv(process.env['PHAROS_CLOUD_MODE']);
+  const provenanceConfig: ProvenanceConfig | null =
+    options.provenance === null
+      ? null
+      : options.provenance !== undefined
+        ? parseProvenanceConfig(options.provenance)
+        : readProvenanceConfigFromEnv(process.env);
+  if (provenanceConfig && typeof store.consumeProvenanceNonce !== 'function') {
+    throw new Error(
+      'Edge provenance is configured but this storage adapter cannot record nonces (consumeProvenanceNonce); refusing to start.',
+    );
+  }
+  const provenanceNowSec = options.provenanceNowSec ?? (() => Math.floor(Date.now() / 1000));
   validateAuthTokenConfig({
     authToken: normalizedAuthToken,
     mcpAuthToken: normalizedMcpAuthToken,
@@ -1910,6 +1946,76 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       }
     });
   });
+
+  function sendProvenanceFailure(res: ServerResponse, failure: ProvenanceFailure): void {
+    res.writeHead(failure.status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...(failure.status === 413 ? { Connection: 'close' } : {}),
+    });
+    res.end(JSON.stringify(provenanceErrorBody(failure)));
+  }
+
+  /**
+   * Reads the raw `/mcp` body (<= 256 KiB) and verifies Edge provenance in order: header formats,
+   * key id, timestamp window, body size and digest, HMAC signature, then single-use nonce.
+   */
+  async function readProvenanceVerifiedMcpBody(
+    req: IncomingMessage,
+    method: string,
+    pathAndSearch: string,
+  ): Promise<
+    { ok: true; body: unknown; provenance: VerifiedProvenance } | ProvenanceFailure
+  > {
+    const config = provenanceConfig!;
+    const nowSec = provenanceNowSec();
+    const headerCheck = checkProvenanceHeaders(config, req.headers, nowSec);
+    if (!headerCheck.ok) return headerCheck;
+
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > MAX_PROVENANCE_MCP_BODY_BYTES) {
+      return provenanceBodyTooLargeFailure();
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of req) {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer);
+      total += buf.byteLength;
+      if (total > MAX_PROVENANCE_MCP_BODY_BYTES) return provenanceBodyTooLargeFailure();
+      chunks.push(buf);
+    }
+    const raw = Buffer.concat(chunks);
+
+    const verified = verifyProvenanceBody(config, headerCheck.headers, {
+      method,
+      pathAndSearch,
+      body: raw,
+    });
+    if (!verified.ok) return verified;
+
+    // Re-check the window with a fresh clock: a slow body stream must not outlast it.
+    const consumeNowSec = provenanceNowSec();
+    const staleFailure = checkProvenanceTimestampWindow(verified.verified.timestamp, consumeNowSec);
+    if (staleFailure) return staleFailure;
+    const consumed = await store.consumeProvenanceNonce!(
+      verified.verified.nonce,
+      verified.verified.timestamp + PROVENANCE_NONCE_TTL_SEC,
+      consumeNowSec,
+    );
+    if (!consumed) return provenanceReplayFailure();
+
+    const text = raw.toString('utf-8').trim();
+    let body: unknown = {};
+    if (text) {
+      try {
+        body = JSON.parse(text);
+      } catch {
+        throw new PharosStoreError('Malformed JSON body', 400);
+      }
+    }
+    return { ok: true, body, provenance: verified.verified };
+  }
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
@@ -2517,7 +2623,20 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         return;
       }
 
-      const body = await readJsonBody(req, { requireJsonContentType: false });
+      let body: unknown;
+      let verifiedProvenance: VerifiedProvenance | undefined;
+      if (provenanceConfig) {
+        // Verify the Edge signature over the exact raw bytes before anything reads the body.
+        const verified = await readProvenanceVerifiedMcpBody(req, method, `${url.pathname}${url.search}`);
+        if (!verified.ok) {
+          sendProvenanceFailure(res, verified);
+          return;
+        }
+        body = verified.body;
+        verifiedProvenance = verified.provenance;
+      } else {
+        body = await readJsonBody(req, { requireJsonContentType: false });
+      }
       assertJsonContentType(req);
       const connectingClient = initializeClientName(body);
       if (connectingClient !== undefined) {
@@ -2549,6 +2668,14 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
           cloudMode,
           maxUploadBytes: maxBinaryUploadBytes,
           disableReportFields,
+          ...(verifiedProvenance
+            ? {
+                provenance: {
+                  grantId: verifiedProvenance.grantId,
+                  agentIdentity: verifiedProvenance.agentIdentity,
+                },
+              }
+            : {}),
           ...(store.writeStoredFileContent
             ? {
                 mintFileUploadUrl: ({ id, projectId }) => {

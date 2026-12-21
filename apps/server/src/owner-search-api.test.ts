@@ -923,6 +923,7 @@ describe('Owner escape hatches, backup cleanup, auth enforcement & zero surface 
           'items',
           'passkeys',
           'projects',
+          'provenance_nonces',
           'requests',
           'revoked_sessions',
           'stages',

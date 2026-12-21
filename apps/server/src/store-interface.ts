@@ -642,7 +642,15 @@ export interface PharosStorePort {
 
   // ── MCP & Shared Mutations ────────────────────────────────────────────────
 
-  upsertProgress(rawInput: UpsertProgressInput): MaybePromise<UpsertProgressResult>;
+  /**
+   * `context.grantId` is the Edge-verified MCP grant behind the call (HTTP `/mcp` with provenance
+   * active); it is never part of the tool input. Adapters that honor it record the claiming and
+   * last-mutating grant per task and refuse `confirmReview` from either grant.
+   */
+  upsertProgress(
+    rawInput: UpsertProgressInput,
+    context?: { grantId?: string },
+  ): MaybePromise<UpsertProgressResult>;
   publishDocument(rawInput: PublishDocumentInput): MaybePromise<PublishDocumentResult>;
   /**
    * Optional paired staged-publication capability: inspect target existence & edit fingerprint at
@@ -767,6 +775,17 @@ export interface PharosStorePort {
    * an independent agent/peer reviewer. No other code path may change the mode.
    */
   setWorkspaceReviewMode?(mode: WorkspaceReviewMode): MaybePromise<SetWorkspaceReviewModeResult>;
+  /**
+   * Optional atomic single-use consumption of an Edge provenance nonce. Returns `true` when the
+   * nonce was unused (or its previous record had expired before `nowSec`) and is now recorded
+   * until `expiresAtSec`; `false` when it is a replay. Must persist across restarts and prune
+   * expired rows. Required when `PHAROS_PROVENANCE_KEY_ID` / `PHAROS_PROVENANCE_SECRET` are set.
+   */
+  consumeProvenanceNonce?(
+    nonce: string,
+    expiresAtSec: number,
+    nowSec: number,
+  ): MaybePromise<boolean>;
   /** Optional owner file cleanup (`DELETE /api/files/:id?confirm=1`; HTTP-only, never MCP). */
   deleteFile?(fileId: string): MaybePromise<DeleteFileResult>;
   setArchived(

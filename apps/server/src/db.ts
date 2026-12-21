@@ -493,6 +493,60 @@ function parseReviewConfirmations(
   return evaluateItemReviewGate({ reviewers, reviewConfirmations: parsed }).confirmations;
 }
 
+/**
+ * Server-only metadata kept beside each stored review confirmation in `review_confirmations_json`:
+ * the Edge-verified grant that confirmed (when any) and the task spec version it confirmed.
+ * Public reads (`parseReviewConfirmations`) drop these fields.
+ */
+interface ReviewConfirmationMeta {
+  grantId?: string;
+  specVersion?: number;
+}
+
+function parseReviewConfirmationMeta(
+  json: string | null | undefined,
+): Map<string, ReviewConfirmationMeta> {
+  const meta = new Map<string, ReviewConfirmationMeta>();
+  if (!json) return meta;
+  const rawList = safeJsonParse<unknown>(json, null);
+  if (!Array.isArray(rawList)) return meta;
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const reviewer = typeof rec.reviewer === 'string' ? rec.reviewer.trim().toLowerCase() : '';
+    if (!reviewer) continue;
+    const grantId = typeof rec.grantId === 'string' && rec.grantId ? rec.grantId : undefined;
+    const specVersion =
+      typeof rec.specVersion === 'number' && Number.isSafeInteger(rec.specVersion)
+        ? rec.specVersion
+        : undefined;
+    meta.set(reviewer, {
+      ...(grantId ? { grantId } : {}),
+      ...(specVersion !== undefined ? { specVersion } : {}),
+    });
+  }
+  return meta;
+}
+
+/** Confirmations without a recorded version predate revision binding and count as version 1. */
+function confirmationSpecVersion(meta: ReviewConfirmationMeta | undefined): number {
+  return meta?.specVersion ?? 1;
+}
+
+function serializeReviewConfirmations(
+  confirmations: readonly ReviewConfirmation[],
+  meta: ReadonlyMap<string, ReviewConfirmationMeta>,
+): string | null {
+  if (confirmations.length === 0) return null;
+  return JSON.stringify(
+    confirmations.map((c) => ({ ...c, ...meta.get(c.reviewer.trim().toLowerCase()) })),
+  );
+}
+
+function normalizeSpecVersion(raw: unknown): number {
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1 ? raw : 1;
+}
+
 type ProgressItem = NonNullable<UpsertProgressInput['items']>[number];
 
 /** Validate against the locked row first. Only a displaced agent assignment needs an audit note. */
@@ -560,6 +614,27 @@ function reviewGateBlocked(message: string): PharosStoreError {
 /** `workspace_settings` row holding the owner's review policy; kept apart from `ui_preferences`. */
 const WORKSPACE_REVIEW_MODE_KEY = 'workspace_review_mode';
 
+export interface PharosStoreOptions {
+  /**
+   * `PHAROS_INITIAL_REVIEW_MODE`: review policy written once into a workspace that has no stored
+   * review mode yet. Never overwrites a stored row. Empty or undefined means no seed.
+   */
+  initialReviewMode?: string | undefined;
+}
+
+/** Validates `PHAROS_INITIAL_REVIEW_MODE`: '' / undefined → none; 'solo' | 'strict' → that mode. */
+export function parseInitialReviewMode(raw: string | undefined): WorkspaceReviewMode | undefined {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) return undefined;
+  const parsed = WorkspaceReviewModeSchema.safeParse(trimmed);
+  if (!parsed.success) {
+    throw new Error(
+      `Invalid PHAROS_INITIAL_REVIEW_MODE "${trimmed}": expected "solo" or "strict".`,
+    );
+  }
+  return parsed.data;
+}
+
 interface RawProjectRow {
   id: string;
   name: string;
@@ -614,6 +689,12 @@ interface RawItemRow {
   reviewers_json: string | null;
   review_policy?: string | null;
   review_confirmations_json?: string | null;
+  /** Edge-verified grant of the most recent claim made with provenance (sticky across release). */
+  claimed_by_grant_id?: string | null;
+  /** Edge-verified grant of the most recent non-review upsert of this task. */
+  last_mutated_by_grant_id?: string | null;
+  /** Bumped whenever summary/doneWhen change or the task is reopened from done. */
+  review_spec_version?: number | null;
   priority: string | null;
   created_by: string | null;
   created_at: string | null;
@@ -751,11 +832,50 @@ export class PharosStore implements PharosStorePort {
   private readonly instanceEpoch = randomBytes(8).toString('hex');
   private closed = false;
 
-  constructor(homeOverride?: string) {
+  private lastNoncePruneSec = 0;
+
+  constructor(homeOverride?: string, options?: PharosStoreOptions) {
+    const initialReviewMode = parseInitialReviewMode(options?.initialReviewMode);
     this.paths = resolvePharosPaths(homeOverride);
     ensurePharosDirs(this.paths);
     this.db = new DatabaseSync(this.paths.dbPath);
     this.initSchema();
+    if (initialReviewMode) this.seedInitialReviewMode(initialReviewMode);
+  }
+
+  /**
+   * Seeds `workspace_review_mode` only when no row exists yet. An owner-saved (or previously
+   * seeded) row is never overwritten, so restarting with a different value changes nothing.
+   */
+  private seedInitialReviewMode(mode: WorkspaceReviewMode): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO workspace_settings (key, value_json, revision, updated_at)
+         VALUES (?, ?, 1, ?)`,
+      )
+      .run(WORKSPACE_REVIEW_MODE_KEY, JSON.stringify({ reviewMode: mode }), nowIso());
+  }
+
+  /**
+   * Atomically records a verified Edge provenance nonce. Returns false for a replay of a nonce
+   * whose record has not expired. Expired rows are pruned at most every 30 seconds.
+   */
+  consumeProvenanceNonce(nonce: string, expiresAtSec: number, nowSec: number): boolean {
+    const key = nonce.trim().toLowerCase();
+    if (!key) return false;
+    if (nowSec - this.lastNoncePruneSec >= 30 || nowSec < this.lastNoncePruneSec) {
+      this.db.prepare('DELETE FROM provenance_nonces WHERE expires_at_sec < ?').run(nowSec);
+      this.lastNoncePruneSec = nowSec;
+    }
+    // One statement: insert, or reclaim a row that expired but was not pruned yet.
+    const result = this.db
+      .prepare(
+        `INSERT INTO provenance_nonces (nonce, expires_at_sec) VALUES (?, ?)
+         ON CONFLICT(nonce) DO UPDATE SET expires_at_sec = excluded.expires_at_sec
+         WHERE provenance_nonces.expires_at_sec < ?`,
+      )
+      .run(key, Math.trunc(expiresAtSec), nowSec);
+    return Number(result.changes) === 1;
   }
 
   private initSchema(): void {
@@ -969,6 +1089,12 @@ export class PharosStore implements PharosStorePort {
         revision INTEGER NOT NULL DEFAULT 1,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS provenance_nonces (
+        nonce TEXT PRIMARY KEY,
+        expires_at_sec INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_provenance_nonces_expiry ON provenance_nonces(expires_at_sec);
     `);
     this.migrateSchema();
   }
@@ -1014,6 +1140,9 @@ export class PharosStore implements PharosStorePort {
     ensureColumn('items', 'reviewers_json', 'TEXT');
     ensureColumn('items', 'review_policy', 'TEXT');
     ensureColumn('items', 'review_confirmations_json', 'TEXT');
+    ensureColumn('items', 'claimed_by_grant_id', 'TEXT');
+    ensureColumn('items', 'last_mutated_by_grant_id', 'TEXT');
+    ensureColumn('items', 'review_spec_version', 'INTEGER NOT NULL DEFAULT 1');
     this.db.exec(
       `UPDATE items SET reviewers_json = json_array(reviewer)
        WHERE reviewers_json IS NULL AND reviewer IS NOT NULL AND reviewer <> ''`,
@@ -2876,9 +3005,10 @@ export class PharosStore implements PharosStorePort {
     return parentRow.id;
   }
 
-  upsertProgress(rawInput: UpsertProgressInput) {
+  upsertProgress(rawInput: UpsertProgressInput, context?: { grantId?: string }) {
     const input = UpsertProgressInputSchema.parse(rawInput);
     const now = nowIso();
+    const callerGrantId = context?.grantId?.trim() || null;
 
     return this.withTransaction(() => {
       const existing = input.project.id
@@ -3103,6 +3233,15 @@ export class PharosStore implements PharosStorePort {
             done_at = ?
           WHERE id = ?
         `);
+        // Grant provenance and review spec version are written apart from the larger statements.
+        const setGrantFieldsStmt = this.db.prepare(`
+          UPDATE items SET
+            claimed_by_grant_id = ?,
+            last_mutated_by_grant_id = ?,
+            review_spec_version = ?,
+            review_confirmations_json = ?
+          WHERE id = ?
+        `);
         const seenItems = new Map<string, ProgressItem>();
         for (const item of input.items) {
           if (item.claim && item.release) {
@@ -3122,13 +3261,19 @@ export class PharosStore implements PharosStorePort {
           if (prevItem && prevItem.project_id !== projectId) {
             throw new PharosStoreError(`Item "${itemId}" belongs to a different project`, 409);
           }
-          // A second entry must not reopen, unassign or release the same row around a claim.
+          // A second entry must not reopen, unassign or release the same row around a claim
+          // or combine a review confirmation with any other update for the same task.
           const earlier = seenItems.get(itemId);
           if (earlier && (earlier.claim || item.claim)) {
             throw new PharosStoreError(
               `Cannot update item "${itemId}" twice in a batch that claims it.`,
               409,
               'CLAIM_CONFLICT',
+            );
+          }
+          if (earlier && (earlier.confirmReview || item.confirmReview)) {
+            throw reviewGateBlocked(
+              `Cannot update item "${itemId}" twice in a batch that confirms its review.`,
             );
           }
           seenItems.set(itemId, item);
@@ -3329,9 +3474,66 @@ export class PharosStore implements PharosStorePort {
               : undefined;
           // Reopening a completed task clears prior approvals so reworked output receives fresh confirmation
           const reopenedFromDone = wasAlreadyDone && finalStatus !== 'done';
-          let reviewConfirmations = reopenedFromDone
-            ? []
-            : parseReviewConfirmations(prevItem?.review_confirmations_json, reviewers);
+          // Revision binding: a confirmation covers one version of the task's acceptance text.
+          // Changing summary or doneWhen (or reopening) bumps the version and clears approvals.
+          const prevSpecVersion = normalizeSpecVersion(prevItem?.review_spec_version);
+          const staysDone = wasAlreadyDone && finalStatus === 'done';
+          const doneWhenChanged =
+            prevItem !== undefined &&
+            (doneWhen?.trim() || null) !== (prevItem.done_when?.trim() || null);
+          const titleChanged =
+            prevItem !== undefined && item.title.trim() !== (prevItem.title ?? '').trim();
+          const outcomesChanged =
+            prevItem !== undefined &&
+            item.outcomes !== undefined &&
+            JSON.stringify(item.outcomes) !==
+              JSON.stringify(safeJsonParse<unknown>(prevItem.outcomes_json ?? '[]', []));
+          // A reviewer approves the task as it stands: no spec/content edit rides along with it.
+          if (
+            item.confirmReview &&
+            (doneWhenChanged || outcomesChanged || titleChanged || item.claim || reopenedFromDone)
+          ) {
+            throw reviewGateBlocked(
+              'Cannot modify task acceptance criteria, title, outcomes, or claim in the same call as confirmReview; update the task first, then ask an independent reviewer to confirm.',
+            );
+          }
+          // Review-only: confirm/revoke with no claim, release, content edit or reopen. Its required
+          // `summary` is not a spec edit and the stored summary is kept as it was.
+          const isReviewOnlyCall =
+            Boolean(item.confirmReview || item.revokeReview) &&
+            !item.claim &&
+            !item.release &&
+            !doneWhenChanged &&
+            !outcomesChanged &&
+            !titleChanged &&
+            !reopenedFromDone;
+          const effectiveSummary =
+            isReviewOnlyCall && prevItem ? (prevItem.summary ?? item.summary) : item.summary;
+          // `summary` is required on every write and doubles as the progress/outcome note, so it
+          // only counts while the task stays open; the call that marks the task done may reword
+          // it freely. `doneWhen` counts on every call, including edits to a task that stays done,
+          // so acceptance text cannot be rewritten under an earlier approval.
+          const summaryChanged =
+            prevItem !== undefined &&
+            !isReviewOnlyCall &&
+            effectiveSummary.trim() !== (prevItem.summary ?? '').trim();
+          const specChanged =
+            doneWhenChanged || (!staysDone && summaryChanged && finalStatus !== 'done');
+          const nextSpecVersion =
+            prevItem && (specChanged || reopenedFromDone) ? prevSpecVersion + 1 : prevSpecVersion;
+          const confirmationMeta =
+            reopenedFromDone || specChanged
+              ? new Map<string, ReviewConfirmationMeta>()
+              : parseReviewConfirmationMeta(prevItem?.review_confirmations_json);
+          let reviewConfirmations =
+            reopenedFromDone || specChanged
+              ? []
+              : parseReviewConfirmations(prevItem?.review_confirmations_json, reviewers).filter(
+                  (c) =>
+                    confirmationSpecVersion(
+                      confirmationMeta.get(c.reviewer.trim().toLowerCase()),
+                    ) >= prevSpecVersion,
+                );
 
           if (item.confirmReview) {
             const reviewerInput = item.confirmReview.reviewer.trim();
@@ -3371,6 +3573,36 @@ export class PharosStore implements PharosStorePort {
                 `Releasing worker "${item.release.agent}" cannot confirm their own review on task "${item.title}".`,
               );
             }
+            // Cross-grant self-review: the same Edge grant cannot work on a task and then approve it
+            // under a different agent name.
+            if (
+              callerGrantId &&
+              (callerGrantId === prevItem?.claimed_by_grant_id ||
+                callerGrantId === prevItem?.last_mutated_by_grant_id)
+            ) {
+              throw reviewGateBlocked(
+                `The grant that claimed or last changed task "${item.title}" cannot confirm its review, even under another agent name; ask an independent reviewer.`,
+              );
+            }
+            // One grant fills at most one reviewer slot: renaming a grant cannot count it twice.
+            if (callerGrantId) {
+              const sharedSlot = reviewConfirmations.find((c) => {
+                const otherReviewer = c.reviewer.trim().toLowerCase();
+                return (
+                  otherReviewer !== reviewerLower &&
+                  confirmationMeta.get(otherReviewer)?.grantId === callerGrantId
+                );
+              });
+              if (sharedSlot) {
+                throw reviewGateBlocked(
+                  "This connection grant has already confirmed another reviewer slot on this task; reviewPolicy 'all' requires distinct independent reviewer grants.",
+                );
+              }
+            }
+            confirmationMeta.set(reviewerLower, {
+              ...(callerGrantId ? { grantId: callerGrantId } : {}),
+              specVersion: nextSpecVersion,
+            });
             reviewConfirmations = [
               ...reviewConfirmations.filter(
                 (c) => c.reviewer.trim().toLowerCase() !== reviewerLower,
@@ -3411,6 +3643,7 @@ export class PharosStore implements PharosStorePort {
             reviewConfirmations = reviewConfirmations.filter(
               (c) => c.reviewer.trim().toLowerCase() !== reviewerLower,
             );
+            confirmationMeta.delete(reviewerLower);
           }
 
           const reviewGate = evaluateItemReviewGate({
@@ -3429,6 +3662,17 @@ export class PharosStore implements PharosStorePort {
             sameReviewerSet &&
             item.reviewPolicy === undefined &&
             !item.revokeReview;
+          if (
+            staysDone &&
+            doneWhenChanged &&
+            prevConfirmations.length > 0 &&
+            reviewGate.required &&
+            !isLegacyDoneMetadataEdit
+          ) {
+            throw reviewGateBlocked(
+              `Cannot change doneWhen on done task "${item.title}" under its earlier review approval; reopen the task, update doneWhen, and ask reviewers to confirm again.`,
+            );
+          }
           if (
             finalStatus === 'done' &&
             reviewGate.required &&
@@ -3475,7 +3719,7 @@ export class PharosStore implements PharosStorePort {
                 item.title,
                 item.kind,
                 dueDate,
-                item.summary,
+                effectiveSummary,
                 doneWhen,
                 outcomesJson,
                 dependsJson,
@@ -3504,7 +3748,7 @@ export class PharosStore implements PharosStorePort {
                 item.kind,
                 'in_progress',
                 dueDate,
-                item.summary,
+                effectiveSummary,
                 doneWhen,
                 outcomesJson,
                 dependsJson,
@@ -3523,7 +3767,7 @@ export class PharosStore implements PharosStorePort {
               item.kind,
               item.status,
               dueDate,
-              item.summary,
+              effectiveSummary,
               doneWhen,
               outcomesJson,
               dependsJson,
@@ -3552,7 +3796,7 @@ export class PharosStore implements PharosStorePort {
               item.kind,
               item.status,
               dueDate,
-              item.summary,
+              effectiveSummary,
               doneWhen,
               outcomesJson,
               dependsJson,
@@ -3568,7 +3812,7 @@ export class PharosStore implements PharosStorePort {
             reviewers[0] ?? null,
             reviewers.length > 0 ? JSON.stringify(reviewers) : null,
             reviewers.length > 0 ? (finalReviewPolicy ?? null) : null,
-            reviewGate.confirmations.length > 0 ? JSON.stringify(reviewGate.confirmations) : null,
+            serializeReviewConfirmations(reviewGate.confirmations, confirmationMeta),
             item.priority ?? prevItem?.priority ?? (prevItem ? null : 'normal'),
             prevItem?.created_by ??
               item.createdBy ??
@@ -3579,6 +3823,23 @@ export class PharosStore implements PharosStorePort {
               ? (item.doneAt ??
                   (prevItem?.status === 'done' && prevItem.done_at ? prevItem.done_at : now))
               : null,
+            itemId,
+          );
+          // claimed_by_grant_id: the grant of the latest claim (null when claimed without one);
+          // kept after release/done so the former worker's grant still cannot approve the work.
+          const nextClaimedByGrantId = item.claim
+            ? callerGrantId
+            : (prevItem?.claimed_by_grant_id ?? null);
+          // Review-only calls (see isReviewOnlyCall above) do not count as work on the task.
+          const nextLastMutatedByGrantId =
+            callerGrantId && !isReviewOnlyCall
+              ? callerGrantId
+              : (prevItem?.last_mutated_by_grant_id ?? null);
+          setGrantFieldsStmt.run(
+            nextClaimedByGrantId,
+            nextLastMutatedByGrantId,
+            nextSpecVersion,
+            serializeReviewConfirmations(reviewGate.confirmations, confirmationMeta),
             itemId,
           );
           if (takeoverFrom && item.claim) {
@@ -7282,7 +7543,13 @@ export class PharosStore implements PharosStorePort {
 
       const reviewers = parseReviewers(row.reviewers_json, row.reviewer);
       const prevPolicy = parseReviewPolicy(row.review_policy);
-      let confirmations = parseReviewConfirmations(row.review_confirmations_json, reviewers);
+      const specVersion = normalizeSpecVersion(row.review_spec_version);
+      const confirmationMeta = parseReviewConfirmationMeta(row.review_confirmations_json);
+      let confirmations = parseReviewConfirmations(row.review_confirmations_json, reviewers).filter(
+        (c) =>
+          confirmationSpecVersion(confirmationMeta.get(c.reviewer.trim().toLowerCase())) >=
+          specVersion,
+      );
 
       if (input.reviewPolicy !== undefined && reviewers.length === 0) {
         throw new PharosStoreError(
@@ -7306,6 +7573,7 @@ export class PharosStore implements PharosStorePort {
             `Assignee or active worker cannot confirm their own review on task "${row.title}".`,
           );
         }
+        confirmationMeta.set('owner', { specVersion });
         confirmations = [
           ...confirmations.filter((c) => c.reviewer.trim().toLowerCase() !== 'owner'),
           {
@@ -7374,7 +7642,7 @@ export class PharosStore implements PharosStorePort {
         )
         .run(
           reviewers.length > 0 ? (nextPolicy ?? null) : null,
-          gate.confirmations.length > 0 ? JSON.stringify(gate.confirmations) : null,
+          serializeReviewConfirmations(gate.confirmations, confirmationMeta),
           nextStatus,
           nextClaimedBy,
           nextClaimedAt,

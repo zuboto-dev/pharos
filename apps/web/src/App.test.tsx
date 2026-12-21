@@ -1549,7 +1549,10 @@ describe('Decision details panel', () => {
     const { container } = inboxAt(data);
     expect(container.querySelector('[data-decision-details]')).toBeNull();
     const row = container.querySelector<HTMLElement>(`[data-decision-row="${dec.id}"]`)!;
-    fireEvent.click(within(row).getByRole('link', { name: dec.title }));
+    // The row's one link names the project first, for screen readers
+    fireEvent.click(
+      within(row).getByRole('link', { name: (n) => n.endsWith(`: ${dec.title}`) }),
+    );
     const panel = container.querySelector<HTMLElement>(`[data-decision-details="${dec.id}"]`)!;
     expect(panel).toBeTruthy();
     expectFullPanel(panel, dec);

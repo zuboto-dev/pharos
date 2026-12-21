@@ -3685,6 +3685,23 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       return;
     }
 
+    // Owner "Mark unread": DELETE the seen state so the report shows as never opened again.
+    if (docSeenMatch && method === 'DELETE') {
+      assertEmptyOrJsonContentType(req);
+      if (!store.markDocumentUnread) {
+        sendJson(res, 501, { error: 'Mark unread is not supported by this storage adapter' });
+        return;
+      }
+      const docId = decodeURIComponent(docSeenMatch[1]!);
+      const result = await store.markDocumentUnread(docId);
+      sseHub.broadcast('document_read_state_updated', {
+        projectId: result.projectId,
+        entityId: result.documentId,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
     // ── Document Form Field Values ──────────────────────────────────────────
     const docFieldsMatch = pathname.match(/^\/api\/documents\/([^/]+)\/fields$/);
     if (docFieldsMatch && method === 'PUT') {

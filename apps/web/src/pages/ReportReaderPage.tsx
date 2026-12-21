@@ -6,6 +6,7 @@ import {
   CircleHelp,
   History,
   List,
+  Mail,
   Pin,
   FolderOpen,
   Tag,
@@ -192,6 +193,8 @@ export function ReportReaderPage() {
     getDocument,
     togglePinDocument,
     markDocumentViewed,
+    markDocumentUnread,
+    subscribeDocumentUnread,
     isPending,
     connectionMode,
     demoSandbox,
@@ -840,9 +843,13 @@ export function ReportReaderPage() {
   // Record lastViewedAt & acknowledged displayed revision when leaving or closing the tab.
   // Versioned server documents require the live iframe to actually finish loading first so
   // an unloaded revision is never marked read.
+  // After the owner chose "Mark unread", leaving the page must not mark it read again.
+  const keptUnreadDocRef = useRef<string | null>(null);
   useEffect(() => {
     if (!activeDocId) return;
+    if (keptUnreadDocRef.current !== activeDocId) keptUnreadDocRef.current = null;
     const acknowledgeViewed = () => {
+      if (keptUnreadDocRef.current === activeDocId) return;
       const displayedRev = displayedLiveRevisionRef.current;
       if (hasExplicitRevisionRef.current) {
         if (displayedRev !== null) {
@@ -858,6 +865,30 @@ export function ReportReaderPage() {
       acknowledgeViewed();
     };
   }, [activeDocId, markDocumentViewed]);
+
+  // Marked unread elsewhere (another tab, or a live update from the server) while this page is
+  // open: suppress pagehide/unmount auto-acknowledgement synchronously on SSE (even before the
+  // debounced workspace refresh completes and even if this tab opened the report unread), and
+  // also guard via read->unread state transition for non-SSE refreshes.
+  useEffect(() => {
+    if (!activeDocId) return;
+    return subscribeDocumentUnread(activeDocId, () => {
+      keptUnreadDocRef.current = activeDocId;
+    });
+  }, [activeDocId, subscribeDocumentUnread]);
+
+  const docWasReadRef = useRef<{ id: string; read: boolean } | null>(null);
+  const docIsRead = doc ? doc.lastViewedAt != null || doc.lastViewedRevision != null : false;
+  useEffect(() => {
+    if (!activeDocId || !doc || doc.id !== activeDocId) return;
+    const seen = docWasReadRef.current;
+    if (!seen || seen.id !== activeDocId) {
+      docWasReadRef.current = { id: activeDocId, read: docIsRead };
+      return;
+    }
+    if (seen.read && !docIsRead) keptUnreadDocRef.current = activeDocId;
+    docWasReadRef.current = { id: activeDocId, read: docIsRead };
+  }, [activeDocId, doc, docIsRead]);
 
   if (!project || !doc) {
     return (
@@ -1082,6 +1113,22 @@ export function ReportReaderPage() {
               id={doc.id}
               className="ph-icon-btn hidden w-ctl-sm px-0 sm:inline-grid"
             />
+            <button
+              type="button"
+              data-mark-unread={doc.id}
+              onClick={() => {
+                keptUnreadDocRef.current = doc.id;
+                markDocumentUnread(doc.id);
+                // Leave for the project's Library, where the row shows the blue mark again. A fixed
+                // place, not history back: drawers opened in the reader add their own entries.
+                navigate(`/projects/${project.id}/docs`);
+              }}
+              title="Mark unread"
+              aria-label="Mark unread"
+              className="ph-icon-btn w-ctl-sm px-0"
+            >
+              <Mail className="h-3.5 w-3.5" />
+            </button>
             <button
               type="button"
               onClick={() => togglePinDocument(doc.id)}

@@ -4,7 +4,12 @@ import { ChevronDown, ChevronRight, CircleHelp, CornerDownRight, FileText, Messa
 import { DecisionDetailsPanel } from '../components/DecisionDetails';
 import { EmptyLine } from '../components/EmptyLine';
 import { DecisionRow } from '../components/DecisionRow';
-import { COMMENT_TONE, CommentRow } from '../components/InboxRows';
+import {
+  COMMENT_TONE,
+  CommentRow,
+  InboxProjectTag,
+  ProjectNameForReaders,
+} from '../components/InboxRows';
 import { ShowMoreBar, useProgressiveList } from '../components/ListScaleControls';
 import { UnreadMark } from '../components/Marks';
 import { Picker } from '../components/Picker';
@@ -381,20 +386,19 @@ export function NeedsYouPage() {
                           <div
                             key={doc.id}
                             data-new-report-row={doc.id}
-                            className="relative flex items-center gap-3 px-2 py-3 transition hover:bg-[var(--surface-2)]"
+                            className="relative flex items-center gap-2 px-2 py-3 transition hover:bg-[var(--surface-2)] sm:gap-3"
                           >
-                            <UnreadMark title="Not opened yet" />
-                            {docProject && (
-                              <span title={docProject.name} className="inline-flex shrink-0">
-                                <ProjectIcon project={docProject} size="sm" />
-                              </span>
-                            )}
+                            <InboxProjectTag
+                              project={docProject}
+                              to={`/projects/${doc.projectId}/docs/${doc.id}`}
+                            />
                             <div className="min-w-0 flex-1">
                               <div className="flex items-baseline gap-2">
                                 <Link
                                   to={`/projects/${doc.projectId}/docs/${doc.id}`}
                                   className="truncate text-body font-semibold text-inherit no-underline after:absolute after:inset-0 hover:text-[var(--accent)]"
                                 >
+                                  <ProjectNameForReaders project={docProject} />
                                   {doc.title}
                                 </Link>
                                 <span
@@ -419,6 +423,8 @@ export function NeedsYouPage() {
                             >
                               {formatShortDate(doc.updatedAt)}
                             </span>
+                            {/* After the date, as on comment rows: the project slot starts every row */}
+                            <UnreadMark title="Not opened yet" />
                           </div>
                         );
                       })}

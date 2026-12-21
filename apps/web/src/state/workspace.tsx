@@ -244,6 +244,10 @@ interface WorkspaceContextValue {
   reopenDecision: (decisionId: string) => void;
   markProjectViewed: (projectId: string) => void;
   markDocumentViewed: (docId: string, revisionNumber?: number) => void;
+  /** Owner "Mark unread": the report shows as never opened again, here and on the server. */
+  markDocumentUnread: (docId: string) => void;
+  /** Subscribe to live remote unread notifications for one report (fires synchronously on SSE). */
+  subscribeDocumentUnread: (docId: string, listener: () => void) => () => void;
   saveDocumentFields: (docId: string, values: DocumentFieldValuesInput) => Promise<boolean>;
   updateProjectAppearance: (
     projectId: string,
@@ -3999,6 +4003,64 @@ export function WorkspaceProvider({
     [setCachedDocHtml],
   );
 
+  const readStateQueueRef = useRef(
+    new Map<
+      string,
+      {
+        seq: number;
+        /** Every request not yet answered, in the order made. */
+        pending: Set<Promise<void>>;
+        /** Mark unread requests not yet answered. */
+        unread: number;
+        /** "Opened" requests waiting behind a Mark unread, not sent yet. */
+        waiting: Set<AbortController>;
+        /** Original read state captured before the first optimistic clear, preserved across retries. */
+        rollbackSnapshot?: { at?: string; rev?: number };
+      }
+    >(),
+  );
+  const documentUnreadListenersRef = useRef(new Map<string, Set<() => void>>());
+
+  const getReadStateQueue = useCallback((docId: string) => {
+    const queues = readStateQueueRef.current;
+    let entry = queues.get(docId);
+    if (!entry) {
+      entry = { seq: 0, pending: new Set(), unread: 0, waiting: new Set() };
+      queues.set(docId, entry);
+    }
+    return entry;
+  }, []);
+
+  const subscribeDocumentUnread = useCallback((docId: string, listener: () => void) => {
+    const map = documentUnreadListenersRef.current;
+    let set = map.get(docId);
+    if (!set) {
+      set = new Set();
+      map.set(docId, set);
+    }
+    set.add(listener);
+    return () => {
+      set?.delete(listener);
+      if (set && set.size === 0) map.delete(docId);
+    };
+  }, []);
+
+  const handleRemoteDocumentUnread = useCallback(
+    (docId: string) => {
+      const q = getReadStateQueue(docId);
+      // Supersede any in-flight local DELETE rollback or queued POST /seen for this report.
+      q.seq += 1;
+      q.rollbackSnapshot = undefined;
+      for (const c of q.waiting) c.abort();
+      q.waiting.clear();
+      const listeners = documentUnreadListenersRef.current.get(docId);
+      if (listeners) {
+        for (const fn of [...listeners]) fn();
+      }
+    },
+    [getReadStateQueue],
+  );
+
   // Connect to live local M2 server & SSE stream when available (skipped in unit test mode)
   useEffect(() => {
     if (isTest) return;
@@ -4107,6 +4169,9 @@ export function WorkspaceProvider({
             syncReviewModeIfShown();
             return;
           }
+          if (reason === 'document_read_state_updated' && detail?.entityId) {
+            handleRemoteDocumentUnread(detail.entityId);
+          }
           scheduleWorkspaceRefresh();
           if (reason === 'external_db_commit' || detail?.syncPreferences) {
             if (reason === 'external_db_commit') void refreshMentionGroups();
@@ -4132,7 +4197,7 @@ export function WorkspaceProvider({
       controller.abort();
       closeStream();
     };
-  }, [isTest, refreshFromServer, refreshMentionGroups, refreshUiPreferences]);
+  }, [handleRemoteDocumentUnread, isTest, refreshFromServer, refreshMentionGroups, refreshUiPreferences]);
 
   // Keep starter examples tucked away on a blank workspace locally without writing an
   // unsolicited server preference row (HIDE_SAMPLES_AUTO_KEY prevents migrating this auto value).
@@ -4561,6 +4626,108 @@ export function WorkspaceProvider({
     }
   }, []);
 
+  // Read-state requests for one report are kept in order where order matters: "Mark unread"
+  // (DELETE /seen) waits until every "opened" request (POST /seen) already on its way has been
+  // answered, so a slow POST can never land on the server after it. An "opened" request made
+  // while a Mark unread is pending waits behind it, and one still waiting is cancelled by a newer
+  // Mark unread. Otherwise an "opened" request leaves at once (it may be the tab closing).
+  // Each request gets a sequence number; only the newest may roll the screen back on failure.
+  const enqueueReadState = useCallback(
+    (docId: string, kind: 'seen' | 'unread', send: (signal: AbortSignal) => Promise<void>) => {
+      const q = getReadStateQueue(docId);
+      const seq = ++q.seq;
+      if (kind === 'unread') {
+        // Cancelling cannot take back a request the server already has, so only unsent ones
+        for (const c of q.waiting) c.abort();
+        q.waiting.clear();
+      } else {
+        q.rollbackSnapshot = undefined;
+      }
+      const controller = new AbortController();
+      const run = async () => {
+        q.waiting.delete(controller);
+        if (controller.signal.aborted) return;
+        try {
+          await send(controller.signal);
+        } catch {
+          // Failures are handled inside `send`; later requests still go
+        }
+      };
+      const before = [...q.pending];
+      const mustWait = kind === 'unread' ? before.length > 0 : q.unread > 0;
+      if (kind === 'unread') q.unread += 1;
+      let task: Promise<void>;
+      if (!mustWait) {
+        // Sent in this same call, so a request made on pagehide still leaves before unload
+        task = run();
+      } else {
+        if (kind === 'seen') q.waiting.add(controller);
+        task = Promise.allSettled(before).then(run);
+      }
+      const done = task.finally(() => {
+        q.pending.delete(done);
+        if (kind === 'unread') q.unread -= 1;
+      });
+      q.pending.add(done);
+      return { seq, isLatest: () => readStateQueueRef.current.get(docId)?.seq === seq };
+    },
+    [getReadStateQueue],
+  );
+
+  const markDocumentUnread = useCallback(
+    (docId: string) => {
+      const q = getReadStateQueue(docId);
+      setData((prev) => ({
+        ...prev,
+        documents: prev.documents.map((d) => {
+          if (d.id !== docId) return d;
+          if (q.rollbackSnapshot === undefined && (d.lastViewedAt !== undefined || d.lastViewedRevision !== undefined)) {
+            q.rollbackSnapshot = { at: d.lastViewedAt, rev: d.lastViewedRevision };
+          }
+          const { lastViewedAt: _at, lastViewedRevision: _rev, ...rest } = d;
+          return rest;
+        }),
+      }));
+      if (modeRef.current !== 'server' || demoSandboxRef.current) return;
+      const ticket = enqueueReadState(docId, 'unread', async () => {
+        let ok = false;
+        try {
+          const res = await fetch(`/api/documents/${encodeURIComponent(docId)}/seen`, {
+            method: 'DELETE',
+            keepalive: true,
+          });
+          ok = res.ok;
+        } catch {
+          ok = false;
+        }
+        if (ok) {
+          q.rollbackSnapshot = undefined;
+          return;
+        }
+        if (!ticket.isLatest()) return;
+        // Failed and nothing newer since: put the report back as read, as the server still has it
+        const restore = q.rollbackSnapshot;
+        q.rollbackSnapshot = undefined;
+        if (restore?.at !== undefined || restore?.rev !== undefined) {
+          setData((prev) => ({
+            ...prev,
+            documents: prev.documents.map((d) =>
+              d.id === docId && d.lastViewedAt === undefined && d.lastViewedRevision === undefined
+                ? {
+                    ...d,
+                    ...(restore.at !== undefined ? { lastViewedAt: restore.at } : {}),
+                    ...(restore.rev !== undefined ? { lastViewedRevision: restore.rev } : {}),
+                  }
+                : d,
+            ),
+          }));
+        }
+        pushToast('Could not mark unread — check connection', 'info');
+      });
+    },
+    [enqueueReadState, getReadStateQueue, pushToast],
+  );
+
   const markDocumentViewed = useCallback((docId: string, revisionNumber?: number) => {
     const now = new Date().toISOString();
     setData((prev) => ({
@@ -4587,18 +4754,21 @@ export function WorkspaceProvider({
     if (modeRef.current === 'server' && !demoSandboxRef.current) {
       const hasRev =
         revisionNumber !== undefined && Number.isInteger(revisionNumber) && revisionNumber >= 1;
-      void fetch(`/api/documents/${encodeURIComponent(docId)}/seen`, {
-        method: 'POST',
-        ...(hasRev
-          ? {
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ revisionNumber }),
-            }
-          : {}),
-        keepalive: true,
-      }).catch(() => {});
+      enqueueReadState(docId, 'seen', async (signal) => {
+        await fetch(`/api/documents/${encodeURIComponent(docId)}/seen`, {
+          method: 'POST',
+          ...(hasRev
+            ? {
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ revisionNumber }),
+              }
+            : {}),
+          keepalive: true,
+          signal,
+        });
+      });
     }
-  }, []);
+  }, [enqueueReadState]);
 
   const saveDocumentFields = useCallback(
     async (docId: string, values: DocumentFieldValuesInput): Promise<boolean> => {
@@ -5245,6 +5415,8 @@ export function WorkspaceProvider({
       reopenDecision,
       markProjectViewed,
       markDocumentViewed,
+      markDocumentUnread,
+      subscribeDocumentUnread,
       saveDocumentFields,
       updateProjectAppearance,
       addItemComment,
@@ -5309,6 +5481,8 @@ export function WorkspaceProvider({
       reopenDecision,
       markProjectViewed,
       markDocumentViewed,
+      markDocumentUnread,
+      subscribeDocumentUnread,
       saveDocumentFields,
       updateProjectAppearance,
       addItemComment,

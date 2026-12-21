@@ -4,7 +4,7 @@ import { DECISION_TONE } from '../lib/counts';
 import { useDecisionParam } from '../lib/decisionDetails';
 import { useWorkspace } from '../state/workspace';
 import { DateChip } from './DateChip';
-import { ProjectIcon } from './ProjectIcon';
+import { InboxProjectTag, ProjectNameForReaders } from './InboxRows';
 
 export type DecisionStateKey = 'open' | 'decided' | 'deferred' | 'declined';
 
@@ -65,34 +65,37 @@ export function DecisionRow({
       data-decision-row={decision.id}
       data-decision-status={state.key}
       data-selected={selected ? 'true' : undefined}
-      className="relative flex min-h-[44px] items-center gap-3 px-2 py-2 transition hover:bg-[var(--surface-2)]"
+      className="relative flex min-h-[44px] items-center gap-2 px-2 py-2 transition hover:bg-[var(--surface-2)] sm:gap-3"
       style={
         selected
           ? { background: 'var(--surface-2)', boxShadow: 'inset 3px 0 0 var(--accent)' }
           : undefined
       }
     >
-      {project && (
-        <span title={project.name} className="inline-flex shrink-0">
-          <ProjectIcon project={project} size="sm" />
-        </span>
+      {showProject && (
+        <InboxProjectTag project={project} to={href ?? details.hrefFor(decision.id)} />
       )}
       <Link
         to={href ?? details.hrefFor(decision.id)}
         title="See all details"
         aria-current={selected ? 'true' : undefined}
-        className="min-w-0 flex-1 truncate text-body font-semibold text-inherit no-underline after:absolute after:inset-0 hover:text-[var(--accent)]"
+        data-decision-row-title=""
+        className="min-w-0 flex-1 truncate text-body font-semibold text-inherit no-underline after:absolute after:inset-0 hover:text-[var(--accent)] sm:min-w-40"
       >
+        {showProject && <ProjectNameForReaders project={project} />}
         {decision.title}
       </Link>
-      <DateChip date={date} today={today} kind={dateKind} />
+      <span className="hidden shrink-0 sm:inline-flex">
+        <DateChip date={date} today={today} kind={dateKind} />
+      </span>
       <span
         data-decision-state={state.key}
         data-decision-row-outcome
         title={state.label}
         aria-label={state.label}
-        className={`max-w-[40%] shrink-0 truncate text-small ${
-          state.key === 'open' ? 'ph-status' : 'font-normal'
+        // A long answered outcome gives way to the title on small screens; "Answer" never shrinks
+        className={`max-w-[30%] truncate text-small sm:max-w-[40%] ${
+          state.key === 'open' ? 'ph-status shrink-0' : 'min-w-0 shrink font-normal'
         }`}
         style={OUTCOME_STYLE[state.key]}
       >

@@ -353,6 +353,16 @@ export interface MarkDocumentViewedResult {
   lastViewedRevision?: number | null;
 }
 
+/** Result of `markDocumentUnread`: both read-state fields are cleared back to "never opened". */
+export interface MarkDocumentUnreadResult {
+  documentId: string;
+  projectId: string;
+  previousLastViewedAt: string | null;
+  previousLastViewedRevision: number | null;
+  lastViewedAt: null;
+  lastViewedRevision: null;
+}
+
 export interface DocumentRevisionHtmlResult {
   documentId: string;
   revisionNumber: number;
@@ -695,6 +705,8 @@ export interface PharosStorePort {
 
   markProjectViewed(idOrSlug: string): MaybePromise<MarkProjectViewedResult>;
   markDocumentViewed(docId: string, viewedRevision?: number): MaybePromise<MarkDocumentViewedResult>;
+  /** Owner "Mark unread": clears last-viewed time and revision so the report shows as never opened. */
+  markDocumentUnread?(docId: string): MaybePromise<MarkDocumentUnreadResult>;
   updateDocumentFields(
     docId: string,
     rawInput: UpdateDocumentFieldsInput,

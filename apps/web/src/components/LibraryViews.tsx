@@ -226,13 +226,22 @@ function FillSlot({ doc }: { doc: PharosDocument }) {
 }
 
 function PinSlot({ doc }: { doc: PharosDocument }) {
+  const { markDocumentUnread } = useWorkspace();
+  const opened = libraryReportMark(doc) !== 'unread';
   return (
     <>
       <Slot name="pin" className="w-ctl-sm justify-center">
         <PinButton doc={doc} />
       </Slot>
       <Slot name="more" className="w-ctl-sm justify-center focus-within:z-30">
-        <OwnerMenu kind="report" id={doc.id} title={doc.title} archived={Boolean(doc.archivedAt)} hoverOnly />
+        <OwnerMenu
+          kind="report"
+          id={doc.id}
+          title={doc.title}
+          archived={Boolean(doc.archivedAt)}
+          hoverOnly
+          {...(opened ? { onMarkUnread: () => markDocumentUnread(doc.id) } : {})}
+        />
       </Slot>
     </>
   );

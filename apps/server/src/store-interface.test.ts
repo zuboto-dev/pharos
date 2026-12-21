@@ -812,6 +812,7 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
           path: '/api/files/file_any/content',
           init: { method: 'PUT', headers: { 'Content-Type': 'text/plain' }, body: 'hello' },
         },
+        { label: 'DELETE /api/documents/:id/seen', path: '/api/documents/doc_mem_1/seen', init: { method: 'DELETE' } },
         { label: 'GET /api/search', path: '/api/search?q=adapter' },
         { label: 'GET /api/documents/:id/revisions', path: '/api/documents/doc_mem_1/revisions' },
         { label: 'GET /api/documents/:id/diff', path: '/api/documents/doc_mem_1/diff' },

@@ -189,6 +189,7 @@ import {
   type GetDocumentRevisionDiffOptions,
   type GetWorkspaceOptions,
   type InboxNoteRow,
+  type MarkDocumentUnreadResult,
   type PasskeyRecord,
   type PharosStorePort,
   type ProjectSummaryRow,
@@ -236,6 +237,7 @@ export {
   type ListInboxOptions,
   type ListProjectsSummaryFilter,
   type MarkDocumentViewedResult,
+  type MarkDocumentUnreadResult,
   type MarkProjectViewedResult,
   type MaybePromise,
   type PharosStorePort,
@@ -6463,6 +6465,38 @@ export class PharosStore implements PharosStorePort {
         lastViewedAt: nextLastViewedAt,
         previousLastViewedRevision,
         lastViewedRevision: nextLastViewedRevision,
+      };
+    });
+  }
+
+  /**
+   * Owner "Mark unread": clears both read-state columns so the report counts as never opened
+   * again (Library, Map and Inbox "New reports" show the blue unread mark). Revisions are kept.
+   */
+  markDocumentUnread(docId: string): MarkDocumentUnreadResult {
+    return this.withTransaction(() => {
+      const row = this.db
+        .prepare('SELECT id, project_id, last_viewed_at, last_viewed_revision FROM documents WHERE id = ?')
+        .get(docId) as
+        | {
+            id: string;
+            project_id: string;
+            last_viewed_at: string | null;
+            last_viewed_revision: number | null;
+          }
+        | undefined;
+      if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
+      this.db
+        .prepare('UPDATE documents SET last_viewed_at = NULL, last_viewed_revision = NULL WHERE id = ?')
+        .run(docId);
+      return {
+        documentId: docId,
+        projectId: row.project_id,
+        previousLastViewedAt: row.last_viewed_at ?? null,
+        previousLastViewedRevision:
+          row.last_viewed_revision != null ? Number(row.last_viewed_revision) : null,
+        lastViewedAt: null,
+        lastViewedRevision: null,
       };
     });
   }

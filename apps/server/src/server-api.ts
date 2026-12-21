@@ -119,6 +119,7 @@ export {
   type ListInboxOptions,
   type ListProjectsSummaryFilter,
   type MarkDocumentViewedResult,
+  type MarkDocumentUnreadResult,
   type MarkProjectViewedResult,
   type MaybePromise,
   type PasskeyRecord,

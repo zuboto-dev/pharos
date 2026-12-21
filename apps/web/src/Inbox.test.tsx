@@ -83,7 +83,10 @@ describe('Inbox: one list of what waits on the owner', () => {
     expect(within(row).queryByRole('button', { name: /^Choose / })).toBeNull();
     expect(container.querySelector('[data-decision-details]')).toBeNull();
 
-    fireEvent.click(within(row).getByRole('link', { name: dec.title }));
+    // The row's one link names the project first, for screen readers
+    fireEvent.click(
+      within(row).getByRole('link', { name: (n) => n.endsWith(`: ${dec.title}`) }),
+    );
     const panel = container.querySelector<HTMLElement>(`[data-decision-details="${dec.id}"]`)!;
     expect(panel).toBeTruthy();
     expect(row.getAttribute('data-selected')).toBe('true');

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Archive, ArchiveRestore, Ellipsis, PencilLine, Trash2, X } from 'lucide-react';
+import { Archive, ArchiveRestore, Ellipsis, Mail, PencilLine, Trash2, X } from 'lucide-react';
 import { useOwnerActions, type OwnerThing } from '../state/ownerActions';
 import { SidebarMenu } from './SidebarMenu';
 
@@ -204,6 +204,7 @@ export function OwnerMenu({
   buttonClassName,
   hoverOnly = false,
   onDeleted,
+  onMarkUnread,
 }: {
   kind: OwnerThing;
   id: string;
@@ -216,6 +217,8 @@ export function OwnerMenu({
   hoverOnly?: boolean;
   /** Runs after the delete was confirmed, e.g. to leave a page that showed it. */
   onDeleted?: () => void;
+  /** A report that was opened before: the menu offers Mark unread first. */
+  onMarkUnread?: () => void;
 }) {
   const { rename, remove, setArchived } = useOwnerActions();
   const [asking, setAsking] = useState<null | 'rename' | 'delete'>(null);
@@ -237,6 +240,16 @@ export function OwnerMenu({
           ...(buttonClassName ? { className: buttonClassName } : {}),
         }}
         entries={[
+          ...(onMarkUnread
+            ? [
+                {
+                  key: 'unread',
+                  label: 'Mark unread',
+                  icon: <Mail className="h-3.5 w-3.5" />,
+                  onSelect: onMarkUnread,
+                },
+              ]
+            : []),
           {
             key: 'rename',
             label: 'Rename',

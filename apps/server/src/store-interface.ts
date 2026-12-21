@@ -25,6 +25,7 @@ import type {
   FrictionSummary,
   Item,
   ItemComment,
+  ListInboxInput,
   MentionGroup,
   PharosDocument,
   PharosErrorCode,
@@ -223,11 +224,7 @@ export interface ProjectSnapshot {
   decisions: Decision[];
 }
 
-export interface ListInboxOptions {
-  projectId?: string;
-  forAgent?: string;
-  includeResolved?: boolean;
-}
+export type ListInboxOptions = ListInboxInput;
 
 export type InboxRequestRow = ReportRequest & { projectName: string };
 export type InboxDecisionRow = Decision & { projectName: string };
@@ -238,6 +235,7 @@ export interface ReadyTaskRow {
   projectName?: string;
   title: string;
   stageId: string | null;
+  inActiveStage: boolean;
   kind?: Item['kind'];
   priority?: Item['priority'];
   assignee?: string;
@@ -284,6 +282,8 @@ export interface InboxNoteRow {
   body: string;
   claimedBy?: string;
   relatedItemId?: string;
+  /** Present only on document notes with exactly one open decision in the same project. */
+  decisionId?: string;
   resolvedAt?: string;
   resolvedBy?: string;
   createdAt: string;

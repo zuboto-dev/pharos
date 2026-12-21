@@ -410,7 +410,9 @@ export function createPharosMcpServer(
     {
       title: 'List Inbox',
       description:
-        'Call at session start to catch owner decisions, open report requests, ready unclaimed tasks, peer-review queues (needsReview), and addressed notes/handoffs across tasks, reports, and decisions without waiting to be asked (pass forAgent to filter notes and needsReview for a specific recipient such as "claude", "gemini", "codex", "otopus", or "owner"; notes include claimedBy/relatedItemId when the target or linked task is actively claimed so interactive sessions avoid colliding with orchestrator or peer claims).',
+        'Call at session start to catch owner decisions, open report requests, ready unclaimed tasks, peer-review queues (needsReview), and addressed notes across tasks, reports, and decisions. Pass forAgent to filter notes and needsReview. ' +
+        'By default (readyScope="all"), ready includes every assignment. Use readyScope="claimable" with forAgent to see only unassigned tasks and assignments matching the upsert_progress claim scope. For example, otopus:claude#7 can claim otopus or otopus:claude assignments but cannot claim direct claude work. Each ready row includes inActiveStage for the project’s current stage. ' +
+        'Notes include claimedBy/relatedItemId for active claims when unambiguous. Document notes include decisionId only when exactly one open decision in the same project references the document.',
       inputSchema: ListInboxInputSchema,
       annotations: {
         readOnlyHint: true,
@@ -422,11 +424,7 @@ export function createPharosMcpServer(
     async (args) => {
       try {
         return okJson(
-          await store.listInbox({
-            ...(args.projectId ? { projectId: args.projectId } : {}),
-            ...(args.forAgent ? { forAgent: args.forAgent } : {}),
-            includeResolved: args.includeResolved ?? false,
-          }),
+          await store.listInbox({ ...args, includeResolved: args.includeResolved ?? false }),
         );
       } catch (err) {
         return errResult(err, cloudMode);

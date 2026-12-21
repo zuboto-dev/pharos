@@ -316,24 +316,35 @@ export const ProjectSnapshotInputSchema = z.object({
 });
 export type ProjectSnapshotInput = z.infer<typeof ProjectSnapshotInputSchema>;
 
-export const ListInboxInputSchema = z.object({
-  projectId: z.string().min(1).optional().describe('Optional filter by project ID or slug'),
-  forAgent: z
-    .string()
-    .trim()
-    .min(1)
-    .max(120)
-    .optional()
-    .describe(
-      'Filter addressed notes/handoffs for a specific recipient (e.g. "claude", "gemini", "codex", "owner"); matches notes addressed to that recipient or "all" (case-insensitive)',
-    ),
-  includeResolved: z
-    .boolean()
-    .optional()
-    .describe(
-      'Include recently fulfilled requests, decided/deferred decisions, and resolved notes',
-    ),
-});
+export const ListInboxInputSchema = z
+  .object({
+    projectId: z.string().min(1).optional().describe('Optional filter by project ID or slug'),
+    forAgent: z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .optional()
+      .describe(
+        'Filter review requests and notes by recipient, including notes addressed to "all" (case-insensitive). For readyScope="claimable", supply the full claim identity (e.g. "claude" or "otopus:claude#7").',
+      ),
+    readyScope: z
+      .enum(['all', 'claimable'])
+      .optional()
+      .describe(
+        'Only filters ready tasks. "all" (default) includes every assignment. "claimable" requires forAgent and includes unassigned work and assignments matching its claim scope.',
+      ),
+    includeResolved: z
+      .boolean()
+      .optional()
+      .describe(
+        'Include recently fulfilled requests, decided/deferred decisions, and resolved notes',
+      ),
+  })
+  .refine((input) => input.readyScope !== 'claimable' || Boolean(input.forAgent), {
+    path: ['forAgent'],
+    message: 'forAgent is required when readyScope is "claimable".',
+  });
 export type ListInboxInput = z.infer<typeof ListInboxInputSchema>;
 
 // Note: optional fields omit `.default(...)` so partial updates preserve existing SQLite values (gap_20).

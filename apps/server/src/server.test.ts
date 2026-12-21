@@ -1291,6 +1291,10 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
 
       const allInbox = store.listInbox();
       expect(allInbox.ready).toHaveLength(4);
+      expect(allInbox.ready.map((row) => row.inActiveStage)).toEqual([true, true, true, false]);
+      expect(store.listInbox({ readyScope: 'claimable', forAgent: 'codex' }).ready).toEqual(
+        allInbox.ready,
+      );
       expect(allInbox.ready).toMatchObject([
         { id: 'itm_a_ready', projectId: 'prj_a', title: 'Alpha Ready Task', stageId: 'stg_a0' },
         { id: 'itm_b_ready_1', projectId: 'prj_b', title: 'Ready Early A', stageId: 'stg_b0' },
@@ -1314,6 +1318,14 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
         'itm_b_ready_2',
         'itm_b_ready_late',
       ]);
+      // The project's explicit selection wins even when the stage statuses haven't changed.
+      store.upsertProgress({ project: { id: 'prj_b', currentStageId: 'stg_b1' } });
+      const beta = store.listInbox({
+        projectId: 'beta',
+        readyScope: 'claimable',
+        forAgent: 'claude',
+      });
+      expect(beta.ready.map((row) => row.inActiveStage)).toEqual([false, false, true]);
     } finally {
       store.close();
     }

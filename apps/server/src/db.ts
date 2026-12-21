@@ -37,6 +37,7 @@ import {
   DeferDecisionInputSchema,
   areCommitShasEquivalent,
   DeploymentEnvironmentSchema,
+  ListInboxInputSchema,
   MAX_DOCUMENT_FIELD_KEYS,
   PatchProjectDeploymentsInputSchema,
   PublishDocumentInputSchema,
@@ -189,6 +190,7 @@ import {
   type GetDocumentRevisionDiffOptions,
   type GetWorkspaceOptions,
   type InboxNoteRow,
+  type ListInboxOptions,
   type MarkDocumentUnreadResult,
   type PasskeyRecord,
   type PharosStorePort,
@@ -2309,28 +2311,26 @@ export class PharosStore implements PharosStorePort {
     };
   }
 
-  listInbox(opts?: { projectId?: string; forAgent?: string; includeResolved?: boolean }) {
+  listInbox(rawOptions: ListInboxOptions = {}) {
+    const opts = ListInboxInputSchema.parse(rawOptions);
     // Archived reports and tasks stay out; a task still waits on (or is freed by) an archived one
     const all = this.getWorkspace({ slim: true, includeMeta: false });
     const ws = this.withoutArchived(all);
-    let filterProjectId: string | undefined;
-    if (opts?.projectId) {
-      filterProjectId = this.resolveProject(opts.projectId).id;
-    }
-
-    const projectNameById = new Map(ws.projects.map((p) => [p.id, p.name]));
-    const includeResolved = Boolean(opts?.includeResolved);
-    const targetAgent = opts?.forAgent?.trim().toLowerCase() || undefined;
+    const filterProjectId = opts.projectId ? this.resolveProject(opts.projectId).id : undefined;
+    const projectById = new Map(ws.projects.map((p) => [p.id, p]));
+    const projectName = (id: string) => projectById.get(id)?.name ?? id;
+    const includeResolved = opts.includeResolved ?? false;
+    const targetAgent = opts.forAgent?.toLowerCase();
 
     const requests = ws.requests
       .filter((r) => !filterProjectId || r.projectId === filterProjectId)
       .filter((r) => (includeResolved ? true : r.status === 'open'))
-      .map((r) => ({ ...r, projectName: projectNameById.get(r.projectId) ?? r.projectId }));
+      .map((r) => ({ ...r, projectName: projectName(r.projectId) }));
 
     const decisions = ws.decisions
       .filter((d) => !filterProjectId || d.projectId === filterProjectId)
       .filter((d) => (includeResolved ? true : d.status === 'open'))
-      .map((d) => ({ ...d, projectName: projectNameById.get(d.projectId) ?? d.projectId }));
+      .map((d) => ({ ...d, projectName: projectName(d.projectId) }));
 
     const itemById = new Map(all.items.map((i) => [i.id, i]));
     const stageOrderById = new Map(ws.stages.map((s) => [s.id, s.order]));
@@ -2340,6 +2340,10 @@ export class PharosStore implements PharosStorePort {
       .filter((item) => !filterProjectId || item.projectId === filterProjectId)
       .filter((item) => item.status === 'open')
       .filter((item) => !item.claimedBy)
+      .filter(
+        (item) =>
+          opts.readyScope !== 'claimable' || agentMatchesClaimScope(item.assignee, opts.forAgent),
+      )
       .filter((item) =>
         item.dependsOnItemIds.every((depId) => itemById.get(depId)?.status === 'done'),
       )
@@ -2358,9 +2362,11 @@ export class PharosStore implements PharosStorePort {
       .map((item) => ({
         id: item.id,
         projectId: item.projectId,
-        projectName: projectNameById.get(item.projectId) ?? item.projectId,
+        projectName: projectName(item.projectId),
         title: item.title,
         stageId: item.stageId ?? null,
+        inActiveStage:
+          !!item.stageId && item.stageId === projectById.get(item.projectId)?.currentStageId,
         kind: item.kind,
         ...(item.priority ? { priority: item.priority } : {}),
         ...(item.assignee ? { assignee: item.assignee } : {}),
@@ -2482,7 +2488,7 @@ export class PharosStore implements PharosStorePort {
       needsReview.push({
         id: item.id,
         projectId: item.projectId,
-        projectName: projectNameById.get(item.projectId) ?? item.projectId,
+        projectName: projectName(item.projectId),
         title: item.title,
         stageId: item.stageId ?? null,
         kind: item.kind,
@@ -2539,6 +2545,18 @@ export class PharosStore implements PharosStorePort {
       return {};
     };
 
+    // A null entry stays ambiguous even if a third open decision references the document.
+    const openDecisionByProject = new Map<string, Map<string, string | null>>();
+    for (const { projectId, documentId, status, id } of decisions) {
+      if (status !== 'open' || !documentId) continue;
+      let byDocument = openDecisionByProject.get(projectId);
+      if (!byDocument) {
+        byDocument = new Map();
+        openDecisionByProject.set(projectId, byDocument);
+      }
+      byDocument.set(documentId, byDocument.has(documentId) ? null : id);
+    }
+
     const allNotes: InboxNoteRow[] = [];
     for (const item of ws.items) {
       if (filterProjectId && item.projectId !== filterProjectId) continue;
@@ -2546,7 +2564,7 @@ export class PharosStore implements PharosStorePort {
         allNotes.push({
           id: c.id,
           projectId: item.projectId,
-          projectName: projectNameById.get(item.projectId) ?? item.projectId,
+          projectName: projectName(item.projectId),
           targetKind: 'item',
           targetId: item.id,
           targetTitle: item.title,
@@ -2563,11 +2581,12 @@ export class PharosStore implements PharosStorePort {
     for (const doc of ws.documents) {
       if (filterProjectId && doc.projectId !== filterProjectId) continue;
       const linkedClaim = resolveLinkedDocClaim(doc.id);
+      const decisionId = openDecisionByProject.get(doc.projectId)?.get(doc.id);
       for (const c of doc.comments ?? []) {
         allNotes.push({
           id: c.id,
           projectId: doc.projectId,
-          projectName: projectNameById.get(doc.projectId) ?? doc.projectId,
+          projectName: projectName(doc.projectId),
           targetKind: 'document',
           targetId: doc.id,
           targetTitle: doc.title,
@@ -2575,6 +2594,7 @@ export class PharosStore implements PharosStorePort {
           ...(c.to ? { to: c.to } : {}),
           body: c.body,
           ...linkedClaim,
+          ...(decisionId ? { decisionId } : {}),
           ...(c.resolvedAt ? { resolvedAt: c.resolvedAt } : {}),
           ...(c.resolvedBy ? { resolvedBy: c.resolvedBy } : {}),
           createdAt: c.createdAt,
@@ -2589,7 +2609,7 @@ export class PharosStore implements PharosStorePort {
         allNotes.push({
           id: c.id,
           projectId: dec.projectId,
-          projectName: projectNameById.get(dec.projectId) ?? dec.projectId,
+          projectName: projectName(dec.projectId),
           targetKind: 'decision',
           targetId: dec.id,
           targetTitle: dec.title,

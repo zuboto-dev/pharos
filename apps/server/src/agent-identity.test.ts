@@ -138,7 +138,7 @@ describe('workspace agent mentions, orchestrator claims, and inbox ownership', (
     }
   });
 
-  it('attaches claimedBy and relatedItemId to list_inbox notes across tasks, linked merge briefs, and decisions', () => {
+  it('preserves linked claims and adds a decisionId only to unambiguous document notes', () => {
     const store = createTempStore();
     try {
       store.upsertProgress({
@@ -176,19 +176,28 @@ describe('workspace agent mentions, orchestrator claims, and inbox ownership', (
         html: '<main class="page pharos-editorial"><h1>Branch ready</h1><p class="lead">Summary.</p><div class="kpis"><div class="kpi"><div class="val">1</div><div class="lab">Files</div></div></div></main>',
         relatedItemIds: ['itm_run'],
       });
-      const decision = store.askDecision({
-        projectId: 'prj_comm',
-        documentId: document.id,
-        title: 'Merge branch?',
-        context: 'Approve merge?',
-        options: [
-          { id: 'yes', label: 'Merge', summary: 'Merge now', recommended: true },
-          { id: 'no', label: 'Hold', summary: 'Wait' },
-        ],
-      });
+      const ask = (title: string) =>
+        store.askDecision({
+          projectId: 'prj_comm',
+          documentId: document.id,
+          title,
+          context: 'Approve merge?',
+          options: [
+            { id: 'yes', label: 'Merge', summary: 'Merge now', recommended: true },
+            { id: 'no', label: 'Hold', summary: 'Wait' },
+          ],
+        });
 
       const cTask = store.addItemComment('itm_run', { body: '@claude tweak copy' });
       const cDoc = store.addDocumentComment(document.id, { body: '@claude fix mobile SVG' });
+      const documentNote = () => {
+        const { notes } = store.listInbox({ forAgent: 'claude', includeResolved: true });
+        const matches = notes.filter((note) => note.id === cDoc.comment.id);
+        expect(matches).toHaveLength(1);
+        return matches[0]!;
+      };
+      expect(documentNote()).not.toHaveProperty('decisionId');
+      const decision = ask('Merge branch?');
       const cDec = store.addDecisionComment(decision.id, { body: '@claude wait on chart fix' });
 
       const claudeInbox = store.listInbox({ forAgent: 'claude' });
@@ -200,6 +209,8 @@ describe('workspace agent mentions, orchestrator claims, and inbox ownership', (
       });
       expect(byId.get(cDoc.comment.id)).toMatchObject({
         targetKind: 'document',
+        targetId: document.id,
+        decisionId: decision.id,
         claimedBy: 'otopus:claude#7',
         relatedItemId: 'itm_run',
       });
@@ -208,6 +219,20 @@ describe('workspace agent mentions, orchestrator claims, and inbox ownership', (
         claimedBy: 'otopus:claude#7',
         relatedItemId: 'itm_run',
       });
+      expect(claudeInbox.openNoteCount).toBe(3);
+      expect(store.listInbox({ forAgent: 'claude', readyScope: 'claimable' })).toEqual(claudeInbox);
+      expect(byId.get(cTask.comment.id)).not.toHaveProperty('decisionId');
+      expect(byId.get(cDec.comment.id)).not.toHaveProperty('decisionId');
+
+      const second = ask('Publish release?');
+      expect(documentNote()).not.toHaveProperty('decisionId');
+      const third = ask('Announce change?');
+      expect(documentNote()).not.toHaveProperty('decisionId');
+      store.deferDecision(second.id, {});
+      store.answerDecision(decision.id, { chosenOptionId: 'yes' });
+      expect(documentNote().decisionId).toBe(third.id);
+      store.declineDecision(third.id, {});
+      expect(documentNote()).not.toHaveProperty('decisionId');
     } finally {
       store.close();
     }

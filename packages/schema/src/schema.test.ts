@@ -5,6 +5,7 @@ import {
   CreateProjectInputSchema,
   DocumentFieldValuesInputSchema,
   FrictionEventInputSchema,
+  ListInboxInputSchema,
   MCP_TOOL_NAMES,
   PHAROS_EDITORIAL_BASE,
   PHAROS_FRAME_STYLE,
@@ -270,6 +271,30 @@ describe('@pharos/schema', () => {
       files: [],
     });
     expect(parsed.projects).toEqual([]);
+  });
+
+  it('keeps readyScope optional and requires a full, nonblank identity only for claimable', () => {
+    expect(ListInboxInputSchema.parse({})).toEqual({});
+    expect(ListInboxInputSchema.parse({ readyScope: 'all' })).toEqual({ readyScope: 'all' });
+    for (const forAgent of ['claude', 'owner', 'otopus:claude#7']) {
+      expect(ListInboxInputSchema.parse({ forAgent })).toEqual({ forAgent });
+      expect(
+        ListInboxInputSchema.parse({ readyScope: 'claimable', forAgent: ` ${forAgent} ` }),
+      ).toEqual({ readyScope: 'claimable', forAgent });
+    }
+    expect(
+      ListInboxInputSchema.safeParse({ readyScope: 'mine', forAgent: 'claude' }).success,
+    ).toBe(false);
+  });
+
+  it.each([undefined, '', '   '])('rejects claimable with forAgent=%j', (forAgent) => {
+    const parsed = ListInboxInputSchema.safeParse({ readyScope: 'claimable', forAgent });
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.issues).toContainEqual(
+        expect.objectContaining({ path: ['forAgent'], message: expect.stringMatching(/claimable/) }),
+      );
+    }
   });
 
   it('locks MCP surface to exactly 7 charter tools', () => {

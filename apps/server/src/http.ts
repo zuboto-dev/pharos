@@ -28,6 +28,7 @@ import {
   isProbeableDeploymentScope,
   hashReportHtml,
   isValidIanaTimeZone,
+  ListInboxInputSchema,
   MCP_TOOL_NAMES,
   areCommitShasEquivalent,
   PatchProjectDeploymentsInputSchema,
@@ -3411,10 +3412,13 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
 
     // ── Inbox Query (requests, decisions, ready tasks, addressed notes) ─────
     if (pathname === '/api/inbox' && method === 'GET') {
-      const projectId = url.searchParams.get('projectId') || undefined;
-      const forAgent = url.searchParams.get('forAgent') || undefined;
-      const includeResolved = url.searchParams.get('includeResolved') === 'true';
-      await sendJson(res, 200, await store.listInbox({ projectId, forAgent, includeResolved }), req);
+      const options = ListInboxInputSchema.parse({
+        projectId: url.searchParams.get('projectId') || undefined,
+        forAgent: url.searchParams.get('forAgent') || undefined,
+        readyScope: url.searchParams.get('readyScope') ?? undefined,
+        includeResolved: url.searchParams.get('includeResolved') === 'true',
+      });
+      await sendJson(res, 200, await store.listInbox(options), req);
       return;
     }
 

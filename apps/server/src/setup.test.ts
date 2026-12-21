@@ -1778,12 +1778,22 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
+    // Restore the inbox table row and workflow from before opt-in assignment filtering.
+    const priorInboxSkillMd = currentSkillMd
+      .replace(
+        /^\| `list_inbox` .*$/m,
+        '| `list_inbox`       | Cross-project owner requests, decisions, unclaimed ready tasks, and addressed notes/handoffs (`forAgent`: `"claude"` \\| `"gemini"` \\| `"codex"` \\| `"owner"`).                                                                                                           |',
+      )
+      .replace(/\n   - Omitting `readyScope`[^\n]*(?:\n   - [^\n]*){2}/, '');
+    expect(createHash('sha256').update(priorInboxSkillMd, 'utf8').digest('hex')).toBe(
+      'a5c91e7b8bb86d95cbf6774307321cd079bc0fad132128c6d79360a3375084c8',
+    );
     // The skill before the Solo review-mode step (step 10 of the fulfillment workflow) was added
-    const priorPreSoloReviewSkillMd = currentSkillMd.replace(
+    const priorPreSoloReviewSkillMd = priorInboxSkillMd.replace(
       /\n10\. \*\*Solo Web-AI workspaces[^\n]*/,
       '',
     );
-    expect(priorPreSoloReviewSkillMd).not.toBe(currentSkillMd);
+    expect(priorPreSoloReviewSkillMd).not.toBe(priorInboxSkillMd);
     expect(createHash('sha256').update(priorPreSoloReviewSkillMd, 'utf8').digest('hex')).toBe(
       'e359895d6757e3c5e0c947c681f2de68e489a804f05b3442312d4cabf34b905f',
     );

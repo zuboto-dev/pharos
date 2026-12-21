@@ -53,6 +53,47 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()!();
 });
 
+describe('ready task claim scope', () => {
+  it.each([
+    ['claude', ['blank', 'direct']],
+    ['otopus:claude#7', ['blank', 'orchestrator', 'run', 'vendor']],
+    ['otopus:wo_1', ['blank', 'opaque', 'orchestrator']],
+  ] as const)('shows exactly the stored assignments %s can claim', (agent, expected) => {
+    const { store, write } = setup(
+      task('blank', { assignee: null }),
+      task('direct', { assignee: 'claude' }),
+      task('other', { assignee: 'codex' }),
+      task('owner', { assignee: 'owner' }),
+      task('orchestrator', { assignee: 'otopus' }),
+      task('vendor', { assignee: 'otopus:claude' }),
+      task('run', { assignee: 'otopus:claude#7' }),
+      task('opaque', { assignee: 'otopus:wo_1' }),
+      task('sibling', { assignee: 'otopus:codex#7' }),
+    );
+    const original = store.listInbox().ready;
+    expect(original).toHaveLength(9);
+    expect(original.every((row) => row.inActiveStage === false)).toBe(true);
+    expect(store.listInbox({ forAgent: agent }).ready).toEqual(original);
+    expect(store.listInbox({ forAgent: agent, readyScope: 'all' }).ready).toEqual(original);
+
+    const options = { forAgent: agent, readyScope: 'claimable' } as const;
+    const ids = store.listInbox(options).ready.map((row) => row.id);
+    expect(ids).toEqual(expected);
+    for (const { id } of original) {
+      const claim = () => write(task(id, { claim: { agent } }));
+      if (ids.includes(id)) claim();
+      else expect(claim).toThrow(conflict('ASSIGNEE_MISMATCH'));
+    }
+    expect(store.listInbox(options).ready).toEqual([]);
+  });
+
+  it('rejects a missing identity before reading claimable tasks', () => {
+    const { store } = setup(task('blank'));
+    expect(() => store.listInbox({ readyScope: 'claimable' })).toThrow(/forAgent/);
+    expect(() => store.listInbox({ readyScope: 'claimable', forAgent: '  ' })).toThrow(/forAgent/);
+  });
+});
+
 describe('transactional claim scope', () => {
   it('accepts bare and vendor-routed Otopus tasks, direct aliases and unassigned work', () => {
     const routes = [

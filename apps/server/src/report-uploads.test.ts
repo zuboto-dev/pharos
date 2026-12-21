@@ -187,6 +187,109 @@ describe('Staged report HTML upload & authenticated MCP finalization', () => {
     expect(props.prepareHtmlUpload).toBeDefined();
     expect(props.htmlUploadId).toBeDefined();
     expect(props.html).toBeDefined();
+    expect(props.parentDocumentId).toBeDefined();
+    expect(props.sortOrder).toBeDefined();
+    expect(props.supersededBy).toBeDefined();
+  });
+
+  it('propagates wiki metadata through staged uploads and distinguishes omitted fields from null on retries', async () => {
+    const { store, baseUrl, token } = await startAuthServer();
+    store.upsertProgress({
+      project: {
+        id: 'prj_wiki_upload',
+        name: 'Uploaded Handbook',
+        summary: 'Staged wiki metadata',
+      },
+    });
+    const html =
+      '<main class="page pharos-editorial"><h1>Release checklist</h1><p>Review the delivery checks before releasing a change.</p></main>';
+    const metadata = {
+      projectId: 'prj_wiki_upload',
+      topic: 'Delivery',
+      title: 'Release checklist',
+      summary: 'The release checklist and its replacement.',
+      takeaway: 'Review the checklist before releasing a change.',
+    };
+    for (const id of ['doc_upload_parent', 'doc_upload_replacement']) {
+      const published = await callMcpTool(baseUrl, token, 'publish_document', {
+        ...metadata,
+        id,
+        title: id === 'doc_upload_parent' ? 'Release handbook' : 'Current release guidance',
+        html,
+      });
+      expect(published.isError, published.text).toBe(false);
+    }
+
+    const publishStaged = async (fields: Record<string, unknown>, id?: string) => {
+      const prepared = await callMcpTool(baseUrl, token, 'publish_document', {
+        projectId: metadata.projectId,
+        ...(id ? { id } : {}),
+        prepareHtmlUpload: { byteLength: Buffer.byteLength(html), sha256: sha256Hex(html) },
+      });
+      expect(prepared.isError, prepared.text).toBe(false);
+      const put = await fetch(String(prepared.json?.htmlUploadUrl), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        body: html,
+      });
+      expect(put.status).toBe(200);
+      const args = {
+        ...metadata,
+        id: String(prepared.json?.documentId),
+        htmlUploadId: String(prepared.json?.htmlUploadId),
+        ...fields,
+      };
+      const published = await callMcpTool(baseUrl, token, 'publish_document', args);
+      expect(published.isError, published.text).toBe(false);
+      return { args, document: published.json?.document as Record<string, unknown> };
+    };
+
+    const links = {
+      parentDocumentId: 'doc_upload_parent',
+      supersededBy: 'doc_upload_replacement',
+      sortOrder: 8,
+    };
+    const created = await publishStaged(links);
+    expect(created.document).toMatchObject(links);
+    const updated = await publishStaged({}, String(created.document.id));
+    expect(updated.document).toMatchObject(links);
+    const retry = await callMcpTool(baseUrl, token, 'publish_document', updated.args);
+    expect(retry.isError, retry.text).toBe(false);
+    expect(retry.json?.document).toMatchObject(links);
+
+    for (const changed of [
+      { parentDocumentId: null },
+      { supersededBy: null },
+      { sortOrder: null },
+    ]) {
+      const conflict = await callMcpTool(baseUrl, token, 'publish_document', {
+        ...updated.args,
+        ...changed,
+      });
+      expect(conflict.isError, JSON.stringify(changed)).toBe(true);
+      expect(conflict.text).toMatch(/already finalized/i);
+    }
+
+    const cleared = await publishStaged(
+      {
+        parentDocumentId: null,
+        supersededBy: null,
+        sortOrder: null,
+      },
+      String(created.document.id),
+    );
+    expect(cleared.document).toMatchObject({
+      parentDocumentId: null,
+      supersededBy: null,
+      sortOrder: 0,
+    });
+    const response = await fetch(`${baseUrl}/api/documents/${String(created.document.id)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(response.status).toBe(200);
+    expect(
+      ((await response.json()) as { document: Record<string, unknown> }).document,
+    ).toMatchObject({ parentDocumentId: null, supersededBy: null, sortOrder: 0 });
   });
 
   it('publishes and updates a ~260 KB Impulse report via 3-step staged upload without shell auth token and surfaces Impulse diffs', async () => {

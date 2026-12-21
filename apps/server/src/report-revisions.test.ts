@@ -227,6 +227,7 @@ describe('Report revision history, bounded pruning & structural diff', () => {
     const store = new PharosStore(home);
     try {
       const migrated = store.getDocument('doc_leg');
+      expect(migrated).toMatchObject({ parentDocumentId: null, sortOrder: 0, supersededBy: null });
       expect(migrated.revisionNumber).toBe(1);
       // Because last_viewed_at >= updated_at, owner is recorded as having viewed v1
       expect(migrated.lastViewedRevision).toBe(1);
@@ -250,6 +251,26 @@ describe('Report revision history, bounded pruning & structural diff', () => {
       expect(diffRes.diff.sections[0]!.changedBlockFingerprints).toContain(
         `${hashNormalizedBlockText('Fresh v2 copy.')}#0`,
       );
+
+      // The additive migration must install real self-references on a populated table.
+      const child = store.publishDocument({
+        projectId: migrated.projectId,
+        topic: migrated.folder,
+        title: 'Legacy appendix',
+        summary: migrated.summary,
+        takeaway: migrated.takeaway,
+        html: migrated.html,
+        parentDocumentId: migrated.id,
+        sortOrder: 3,
+        supersededBy: migrated.id,
+      }).document;
+      expect(child).toMatchObject({ parentDocumentId: migrated.id, supersededBy: migrated.id });
+      store.deleteDocument(migrated.id);
+      expect(store.getDocument(child.id)).toMatchObject({
+        parentDocumentId: null,
+        sortOrder: 3,
+        supersededBy: null,
+      });
     } finally {
       store.close();
     }

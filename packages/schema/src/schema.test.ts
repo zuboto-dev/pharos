@@ -4,6 +4,7 @@ import {
   CreateItemCommentInputSchema,
   CreateProjectInputSchema,
   DocumentFieldValuesInputSchema,
+  DocumentSchema,
   FrictionEventInputSchema,
   ListInboxInputSchema,
   MCP_TOOL_NAMES,
@@ -2086,6 +2087,57 @@ describe('@pharos/schema', () => {
     expect(joined).not.toMatch(/\[data-pharos-(?:block-)?change[^\n]*border-left:/);
     expect(joined).not.toMatch(/\[data-pharos-(?:block-)?change[^\n]*padding(?:-left)?:/);
     expect(PHAROS_FRAME_STYLE_LIGHT_ONLY).not.toContain('transparent');
+  });
+
+  it('preserves document wiki fields, explicit nulls and omission across both publish contracts', () => {
+    const input = {
+      projectId: 'project',
+      topic: 'Architecture',
+      title: 'Data flow',
+      summary: 'Flow summary',
+      takeaway: 'Main takeaway',
+      html: '<main>Data flow</main>',
+    };
+    const links = { parentDocumentId: 'root', supersededBy: 'revision', sortOrder: -2 };
+    const clear = { parentDocumentId: null, supersededBy: null, sortOrder: null };
+    for (const schema of [PublishDocumentInputSchema, PublishDocumentMcpInputSchema]) {
+      expect(schema.parse(input)).toEqual(input);
+      expect(schema.parse({ ...input, ...links })).toMatchObject(links);
+      expect(schema.parse({ ...input, ...clear })).toMatchObject(clear);
+      expect(schema.safeParse({ ...input, sortOrder: 1.5 }).success).toBe(false);
+      expect(schema.safeParse({ ...input, parentDocumentId: ' ' }).success).toBe(false);
+      expect(schema.safeParse({ ...input, supersededBy: '' }).success).toBe(false);
+    }
+
+    const record = {
+      ...input,
+      id: 'page',
+      folder: 'Architecture',
+      kind: 'report',
+      certainty: 'sourced',
+      updatedAt: '2026-12-21',
+    };
+    expect(DocumentSchema.safeParse(record).success).toBe(true);
+    expect(DocumentSchema.parse({ ...record, ...links })).toMatchObject(links);
+    expect(DocumentSchema.parse({ ...record, ...clear, sortOrder: 0 })).toMatchObject({
+      ...clear,
+      sortOrder: 0,
+    });
+    expect(DocumentSchema.safeParse({ ...record, sortOrder: null }).success).toBe(false);
+    expect(DocumentSchema.safeParse({ ...record, sortOrder: 1.5 }).success).toBe(false);
+  });
+
+  it('only accepts wiki metadata when publishing or finalizing a staged upload', () => {
+    for (const key of ['parentDocumentId', 'sortOrder', 'supersededBy']) {
+      const prepare = { byteLength: 123, sha256: 'a'.repeat(64) };
+      expect(
+        PublishDocumentMcpInputSchema.safeParse({
+          projectId: 'project',
+          prepareHtmlUpload: prepare,
+          [key]: null,
+        }).success,
+      ).toBe(false);
+    }
   });
 
   it('validates all three mutually exclusive PublishDocumentMcpInputSchema modes cleanly', () => {

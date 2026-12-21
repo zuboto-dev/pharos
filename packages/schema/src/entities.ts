@@ -402,6 +402,9 @@ export const DocumentSchema = z.object({
   projectId: z.string().min(1),
   folder: z.string().min(1),
   topic: z.string().min(1).optional(),
+  parentDocumentId: z.string().min(1).nullable().optional(),
+  sortOrder: z.number().int().optional(),
+  supersededBy: z.string().min(1).nullable().optional(),
   title: z.string().min(1),
   kind: DocumentKindSchema,
   summary: z.string().min(1),
@@ -434,7 +437,9 @@ export const DocumentSchema = z.object({
   comments: z.array(DocumentCommentSchema).optional(),
   updatedAt: z.string().min(1),
 });
-export type PharosDocument = z.infer<typeof DocumentSchema>;
+export type DocumentRecord = z.infer<typeof DocumentSchema>;
+export type DocumentMeta = Omit<DocumentRecord, 'html'>;
+export type PharosDocument = DocumentRecord;
 
 export const RequestKindSchema = z.enum(['new_report', 'update_report', 'question']);
 export type RequestKind = z.infer<typeof RequestKindSchema>;

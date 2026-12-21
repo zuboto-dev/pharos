@@ -553,10 +553,40 @@ export const UpsertProgressInputSchema = z.object({
 });
 export type UpsertProgressInput = z.infer<typeof UpsertProgressInputSchema>;
 
+// No defaults here. An omitted field preserves the stored value on re-publish.
+const documentWikiFields = {
+  parentDocumentId: z
+    .string()
+    .trim()
+    .min(1)
+    .nullish()
+    .describe(
+      'ID of an active root in this project. One child level only. Pass null to make this document a root.',
+    ),
+  sortOrder: z.number().int().nullish().describe('Integer sibling order. Pass null to reset to 0.'),
+  supersededBy: z
+    .string()
+    .trim()
+    .min(1)
+    .nullish()
+    .describe(
+      'ID of the replacement in this project. Cycles are invalid. Pass null to clear the link.',
+    ),
+};
+
+/** Owner PATCH can update wiki metadata without re-publishing report HTML. */
+export const UpdateDocumentMetadataInputSchema = RenameTitleInputSchema.partial()
+  .extend(documentWikiFields)
+  .refine((input) => Object.values(input).some((value) => value !== undefined), {
+    message: 'Provide a title, parentDocumentId, sortOrder or supersededBy.',
+  });
+export type UpdateDocumentMetadataInput = z.infer<typeof UpdateDocumentMetadataInputSchema>;
+
 export const PublishDocumentInputSchema = z
   .object({
     id: z.string().min(1).optional(),
     projectId: z.string().min(1),
+    ...documentWikiFields,
     folder: z.string().trim().min(1).optional(),
     topic: z
       .string()
@@ -628,6 +658,7 @@ export const PublishDocumentMcpInputSchema = z
   .object({
     id: z.string().trim().min(1).optional(),
     projectId: z.string().min(1),
+    ...documentWikiFields,
     folder: z.string().trim().min(1).optional(),
     topic: z
       .string()
@@ -708,6 +739,9 @@ export const PublishDocumentMcpInputSchema = z
         [
           'folder',
           'topic',
+          'parentDocumentId',
+          'sortOrder',
+          'supersededBy',
           'title',
           'kind',
           'summary',

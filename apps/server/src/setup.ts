@@ -112,6 +112,7 @@ const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> =
     'ea9f66d0fa980206ff85360638ac4f8d57e3d0a057dd8a181c1f06644b95e5e4',
     'e359895d6757e3c5e0c947c681f2de68e489a804f05b3442312d4cabf34b905f',
     'a5c91e7b8bb86d95cbf6774307321cd079bc0fad132128c6d79360a3375084c8',
+    'c084985372171f2185a24b85cbc6d94e21480f8a991b45cc6a814620c4f86a7d',
   ],
   'examples/01-capital-readiness-report.html': [
     'f8592e110f9cd03d83297d53c84d26202f1dc813a2a8ef59c279ee74c902daa1',

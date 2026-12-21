@@ -17,6 +17,8 @@ import type {
   DocumentComment,
   DocumentDiffResponse,
   DocumentFieldValuesMap,
+  DocumentMeta,
+  DocumentRecord,
   DocumentRevisionsResponse,
   FileLocationType,
   FolderSummary,
@@ -27,7 +29,6 @@ import type {
   ItemComment,
   ListInboxInput,
   MentionGroup,
-  PharosDocument,
   PharosErrorCode,
   Project,
   ProjectProgressSummary,
@@ -53,6 +54,7 @@ import type {
   Stage,
   SubprojectRollup,
   UpdateDocumentFieldsInput,
+  UpdateDocumentMetadataInput,
   UpdateFileLocationInput,
   UpdateMentionGroupsInput,
   UpdateProjectAppearanceInput,
@@ -64,6 +66,8 @@ import type {
 } from '@pharos/schema';
 import type { AgentConnection } from './agent-connection.js';
 import type { PharosPaths } from './paths.js';
+
+export type { DocumentMeta, DocumentRecord };
 
 /**
  * Storage port return helper allowing both synchronous backends (such as the default
@@ -188,7 +192,7 @@ export interface ListProjectsSummaryFilter {
 
 export type ProjectParentSummary = Pick<Project, 'id' | 'name' | 'slug' | 'category' | 'status'>;
 
-export type ProjectSnapshotDocument = Omit<PharosDocument, 'html'> & {
+export type ProjectSnapshotDocument = DocumentMeta & {
   reportUrl: string;
 };
 
@@ -312,7 +316,7 @@ export interface UpsertProgressResult {
 }
 
 export interface PublishDocumentResult {
-  document: PharosDocument;
+  document: DocumentRecord;
   qualityWarnings: string[];
   fulfilledRequestId?: string;
   linkedItemIds: string[];
@@ -628,7 +632,7 @@ export interface PharosStorePort {
   ): MaybePromise<ProjectSnapshot>;
   listInbox(opts?: ListInboxOptions): MaybePromise<InboxResult>;
   /** Optional single-document fetch returning full HTML and metadata for on-demand hydration. */
-  getDocument?(docId: string): MaybePromise<PharosDocument>;
+  getDocument?(docId: string): MaybePromise<DocumentRecord>;
   getDocumentHtml(docId: string): MaybePromise<{ title: string; html: string; projectId?: string }>;
   getStoredFileContent(fileId: string): MaybePromise<StoredFileContent>;
   /** Optional zero-buffer descriptor for streaming reads and HTTP 206 byte-range requests. */
@@ -720,7 +724,7 @@ export interface PharosStorePort {
     rawInput: UpdateDocumentFieldsInput,
     updatedBy?: string,
   ): MaybePromise<UpdateDocumentFieldsResult>;
-  togglePinDocument(docId: string, pinned?: boolean): MaybePromise<PharosDocument>;
+  togglePinDocument(docId: string, pinned?: boolean): MaybePromise<DocumentRecord>;
 
   createProject(rawInput: CreateProjectInput): MaybePromise<Project>;
   updateProject(idOrSlug: string, rawInput: UpdateProjectInput): MaybePromise<Project>;
@@ -740,7 +744,13 @@ export interface PharosStorePort {
 
   // ── Owner Controls (HTTP-only, never exposed as MCP tools) ────────────────
 
-  renameDocument(docId: string, rawInput: RenameTitleInput): MaybePromise<RenamedEntityResult>;
+  /** Owner PATCH accepts a title, wiki metadata, or both in a single edit. */
+  renameDocument(
+    docId: string,
+    rawInput: UpdateDocumentMetadataInput,
+  ): MaybePromise<
+    RenamedEntityResult & Pick<DocumentMeta, 'parentDocumentId' | 'sortOrder' | 'supersededBy'>
+  >;
   deleteDocument(docId: string): MaybePromise<DeleteDocumentResult>;
   renameItem(itemId: string, rawInput: RenameTitleInput): MaybePromise<RenamedEntityResult>;
   deleteItem(itemId: string): MaybePromise<DeleteItemResult>;

@@ -52,6 +52,7 @@ import {
   ResolveCommentInputSchema,
   UpdateCommentInputSchema,
   UpdateDocumentFieldsInputSchema,
+  UpdateDocumentMetadataInputSchema,
   UpdateFileLocationInputSchema,
   UpdateProjectAppearanceInputSchema,
   UpdateProjectInputSchema,
@@ -148,6 +149,7 @@ import {
   type Stage,
   type SubprojectRollup,
   type UpdateDocumentFieldsInput,
+  type UpdateDocumentMetadataInput,
   type UpdateFileLocationInput,
   type UpdateMentionGroupsInput,
   type UpdateProjectAppearanceInput,
@@ -232,6 +234,8 @@ export {
   type DeleteItemResult,
   type DeleteProjectResult,
   type DeleteSectionResult,
+  type DocumentMeta,
+  type DocumentRecord,
   type InboxDecisionRow,
   type InboxNoteRow,
   type InboxRequestRow,
@@ -397,28 +401,23 @@ function makeId(prefix: string): string {
   return `${prefix}_${randomBytes(4).toString('hex')}`;
 }
 
+// Compare whole labels, leaving punctuation and word order intact. Only match
+// regular plurals in either direction, never arbitrary prefixes or substrings.
+function normalizedTopic(label: string): string {
+  return label.toLowerCase().replace(/\s+/g, '');
+}
+
+function pluralTopic(label: string): string {
+  if (/[^aeiou]y$/.test(label)) return label.slice(0, -1) + 'ies';
+  return label + (/(?:s|x|z|ch|sh)$/.test(label) ? 'es' : 's');
+}
+
 /**
  * Computes a canonical edit-state fingerprint over a document's content and metadata
  * (intentionally excluding owner read-state `last_viewed_at` / `last_viewed_revision`
  * so simply opening a report never invalidates an in-flight staged upload).
  */
-function computeDocumentStateFingerprint(row: {
-  id: string;
-  project_id: string;
-  folder: string;
-  title: string;
-  kind: string;
-  summary: string;
-  takeaway: string;
-  certainty: string;
-  pinned: number;
-  archived_at: string | null;
-  revision_number: number | null;
-  updated_at: string;
-  last_content_updated_at: string | null;
-  sources_json: string;
-  html: string;
-}): string {
+function computeDocumentStateFingerprint(row: PublishTargetRow): string {
   const htmlSha = createHash('sha256').update(row.html, 'utf8').digest('hex');
   return createHash('sha256')
     .update(
@@ -426,6 +425,9 @@ function computeDocumentStateFingerprint(row: {
         row.id,
         row.project_id,
         row.folder,
+        row.parent_document_id,
+        row.sort_order,
+        row.superseded_by,
         row.title,
         row.kind,
         row.summary,
@@ -725,6 +727,9 @@ interface RawDocumentRow {
   id: string;
   project_id: string;
   folder: string;
+  parent_document_id: string | null;
+  sort_order: number;
+  superseded_by: string | null;
   title: string;
   kind: string;
   summary: string;
@@ -741,6 +746,19 @@ interface RawDocumentRow {
   last_content_updated_at?: string | null;
   archived_at?: string | null;
   updated_at: string;
+}
+
+type PublishTargetRow = Omit<RawDocumentRow, 'warnings_json' | 'comments_json' | 'last_viewed_at'>;
+type DocumentWikiRow = Pick<RawDocumentRow, 'parent_document_id' | 'sort_order' | 'superseded_by'>;
+
+function mergeDocumentWikiFields(input: UpdateDocumentMetadataInput, existing?: DocumentWikiRow) {
+  // Destructuring defaults apply only to omitted fields. Explicit null clears a link.
+  const {
+    parentDocumentId = existing?.parent_document_id ?? null,
+    sortOrder = existing?.sort_order ?? 0,
+    supersededBy = existing?.superseded_by ?? null,
+  } = input;
+  return { parentDocumentId, sortOrder: sortOrder ?? 0, supersededBy };
 }
 
 interface RawDocumentRevisionRow {
@@ -968,6 +986,9 @@ export class PharosStore implements PharosStorePort {
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         folder TEXT NOT NULL,
+        parent_document_id TEXT REFERENCES documents(id) ON DELETE SET NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        superseded_by TEXT REFERENCES documents(id) ON DELETE SET NULL,
         title TEXT NOT NULL,
         kind TEXT NOT NULL,
         summary TEXT NOT NULL,
@@ -1157,6 +1178,18 @@ export class PharosStore implements PharosStorePort {
     ensureColumn('documents', 'warnings_json', "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn('documents', 'comments_json', "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn('documents', 'last_viewed_at', 'TEXT');
+    // Nullable references have an implicit NULL default, so SQLite can add the
+    // foreign keys with enforcement enabled even on a populated documents table.
+    ensureColumn(
+      'documents',
+      'parent_document_id',
+      'TEXT REFERENCES documents(id) ON DELETE SET NULL',
+    );
+    ensureColumn('documents', 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn('documents', 'superseded_by', 'TEXT REFERENCES documents(id) ON DELETE SET NULL');
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_documents_parent ON documents(project_id, parent_document_id)',
+    );
     ensureColumn('decisions', 'decided_by', 'TEXT');
     ensureColumn('decisions', 'comments_json', "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn('files', 'location_type', 'TEXT');
@@ -1504,6 +1537,9 @@ export class PharosStore implements PharosStorePort {
       projectId: row.project_id,
       folder: row.folder,
       topic: row.folder,
+      parentDocumentId: row.parent_document_id,
+      sortOrder: row.sort_order,
+      supersededBy: row.superseded_by,
       title: row.title,
       kind: row.kind as PharosDocument['kind'],
       summary: row.summary,
@@ -1708,6 +1744,7 @@ export class PharosStore implements PharosStorePort {
       const slimRows = this.db
         .prepare(
           `SELECT id, project_id, folder, title, kind, summary, takeaway, certainty,
+                  parent_document_id, sort_order, superseded_by,
                   '' AS html, sources_json, warnings_json, comments_json, pinned,
                   last_viewed_at, revision_number, last_viewed_revision, last_content_updated_at,
                   archived_at, updated_at
@@ -1723,6 +1760,7 @@ export class PharosStore implements PharosStorePort {
       const slimRows = this.db
         .prepare(
           `SELECT id, project_id, folder, title, kind, summary, takeaway, certainty,
+                  parent_document_id, sort_order, superseded_by,
                   sources_json, warnings_json, comments_json, pinned,
                   last_viewed_at, revision_number, last_viewed_revision, last_content_updated_at,
                   archived_at, updated_at, octet_length(html) AS html_bytes
@@ -1967,8 +2005,10 @@ export class PharosStore implements PharosStorePort {
       }
 
       const insDoc = this.db.prepare(`
-        INSERT INTO documents (id, project_id, folder, title, kind, summary, takeaway, certainty, html, sources_json, warnings_json, comments_json, pinned, last_viewed_at, revision_number, last_viewed_revision, last_content_updated_at, archived_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO documents (id, project_id, folder, sort_order, title, kind, summary, takeaway,
+          certainty, html, sources_json, warnings_json, comments_json, pinned, last_viewed_at,
+          revision_number, last_viewed_revision, last_content_updated_at, archived_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const insDocRev = this.db.prepare(`
         INSERT OR REPLACE INTO document_revisions (document_id, revision_number, title, summary, takeaway, html, html_hash, created_at)
@@ -1993,6 +2033,7 @@ export class PharosStore implements PharosStorePort {
           d.id,
           d.projectId,
           d.folder,
+          d.sortOrder ?? 0,
           d.title,
           d.kind,
           d.summary,
@@ -2031,6 +2072,17 @@ export class PharosStore implements PharosStorePort {
             );
           }
         }
+      }
+
+      // A full export may list children and older reports before their targets.
+      // Install links only after all rows exist, checking each edge in the transaction.
+      const linkDoc = this.db.prepare(
+        'UPDATE documents SET parent_document_id = ?, superseded_by = ? WHERE id = ?',
+      );
+      for (const d of data.documents) {
+        if (!d.parentDocumentId && !d.supersededBy) continue;
+        this.validateDocumentLinksInTx(d.projectId, d.id, d, { restoring: true });
+        linkDoc.run(d.parentDocumentId ?? null, d.supersededBy ?? null, d.id);
       }
 
       const insReq = this.db.prepare(`
@@ -4030,37 +4082,98 @@ export class PharosStore implements PharosStorePort {
     });
   }
 
+  private validateDocumentLinksInTx(
+    projectId: string,
+    docId: string,
+    { parentDocumentId, supersededBy }: Pick<PharosDocument, 'parentDocumentId' | 'supersededBy'>,
+    options?: { restoring?: boolean; existingParentDocumentId?: string | null },
+  ): void {
+    if (!parentDocumentId && !supersededBy) return;
+    const lookup = this.db.prepare(
+      'SELECT project_id, parent_document_id, superseded_by, archived_at FROM documents WHERE id = ?',
+    );
+    const target = (id: string, label: string) => {
+      const row = lookup.get(id) as
+        | Pick<RawDocumentRow, 'project_id' | 'parent_document_id' | 'superseded_by' | 'archived_at'>
+        | undefined;
+      if (!row) throw new PharosStoreError(`${label} document not found: ${id}`, 404);
+      if (row.project_id !== projectId) {
+        throw new PharosStoreError(`${label} document "${id}" belongs to a different project`, 409);
+      }
+      return row;
+    };
+
+    if (parentDocumentId) {
+      if (parentDocumentId === docId) {
+        throw new PharosStoreError('A document cannot be its own parent', 400);
+      }
+      const parent = target(parentDocumentId, 'Parent');
+      // A backup or an unchanged re-save may repeat a parent that was archived after linking.
+      const unchangedParent = parentDocumentId === options?.existingParentDocumentId;
+      if (parent.archived_at && !options?.restoring && !unchangedParent) {
+        throw new PharosStoreError('An archived document cannot be a new parent', 400);
+      }
+      if (parent.parent_document_id) {
+        throw new PharosStoreError('A parent must be a root document (max depth is 1)', 400);
+      }
+      const child = this.db
+        .prepare('SELECT 1 FROM documents WHERE project_id = ? AND parent_document_id = ? LIMIT 1')
+        .get(projectId, docId);
+      if (child) {
+        throw new PharosStoreError('A document with children must remain a root (max depth is 1)', 400);
+      }
+    }
+
+    if (supersededBy) {
+      if (supersededBy === docId) {
+        throw new PharosStoreError('A document cannot supersede itself', 400);
+      }
+      const visited = new Set([docId]);
+      let next: string | null = supersededBy;
+      while (next) {
+        if (visited.has(next)) {
+          throw new PharosStoreError('The supersededBy link would create a cycle', 400);
+        }
+        visited.add(next);
+        next = target(next, 'Superseding').superseded_by;
+      }
+    }
+  }
+
+  private similarTopicInTx(projectId: string, docId: string, topic: string): string | undefined {
+    // Match the active library shown by project_snapshot, including file-only topics.
+    const topics = this.db
+      .prepare(
+        `SELECT folder FROM documents WHERE project_id = ? AND archived_at IS NULL AND id <> ?
+         UNION SELECT folder FROM files WHERE project_id = ?`,
+      )
+      .all(projectId, docId, projectId) as { folder: string }[];
+    if (topics.some(({ folder }) => folder === topic)) return;
+    const name = normalizedTopic(topic);
+    const plural = pluralTopic(name);
+    return topics.find(({ folder }) => {
+      const other = normalizedTopic(folder);
+      return name === other || plural === other || name === pluralTopic(other);
+    })?.folder;
+  }
+
+  private getPublishTargetRow(documentId: string): PublishTargetRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT id, project_id, folder, parent_document_id, sort_order, superseded_by,
+                pinned, kind, certainty, sources_json, title, summary, takeaway, html,
+                archived_at, updated_at, revision_number, last_viewed_revision, last_content_updated_at
+         FROM documents WHERE id = ?`,
+      )
+      .get(documentId) as PublishTargetRow | undefined;
+  }
+
   inspectPublishTarget(projectIdOrSlug: string, documentId?: string): PublishTargetInspection {
     const project = this.resolveProject(projectIdOrSlug);
     if (!documentId) {
       return { projectId: project.id, exists: false, fingerprint: null };
     }
-    const row = this.db
-      .prepare(
-        `SELECT id, project_id, folder, pinned, kind, certainty, sources_json,
-                title, summary, takeaway, html, archived_at, updated_at,
-                revision_number, last_content_updated_at
-         FROM documents WHERE id = ?`,
-      )
-      .get(documentId) as
-      | {
-          id: string;
-          project_id: string;
-          folder: string;
-          pinned: number;
-          kind: string;
-          certainty: string;
-          sources_json: string;
-          title: string;
-          summary: string;
-          takeaway: string;
-          html: string;
-          archived_at: string | null;
-          updated_at: string;
-          revision_number: number | null;
-          last_content_updated_at: string | null;
-        }
-      | undefined;
+    const row = this.getPublishTargetRow(documentId);
     if (!row) {
       return { projectId: project.id, exists: false, fingerprint: null };
     }
@@ -4135,39 +4248,10 @@ export class PharosStore implements PharosStorePort {
     const now = nowIso();
 
     const published = this.withTransaction(() => {
-      const existingAny = input.id
-        ? (this.db
-            .prepare(
-              `SELECT id, project_id, folder, pinned, kind, certainty, sources_json,
-                      title, summary, takeaway, html, archived_at, updated_at,
-                      revision_number, last_viewed_revision, last_content_updated_at
-               FROM documents WHERE id = ?`,
-            )
-            .get(input.id) as
-            | {
-                id: string;
-                project_id: string;
-                folder: string;
-                pinned: number;
-                kind: string;
-                certainty: string;
-                sources_json: string;
-                title: string;
-                summary: string;
-                takeaway: string;
-                html: string;
-                archived_at: string | null;
-                updated_at: string;
-                revision_number: number | null;
-                last_viewed_revision: number | null;
-                last_content_updated_at: string | null;
-              }
-            | undefined)
-        : undefined;
-      if (existingAny && existingAny.project_id !== project.id) {
+      const existing = input.id ? this.getPublishTargetRow(input.id) : undefined;
+      if (existing && existing.project_id !== project.id) {
         throw new PharosStoreError(`Document "${input.id}" belongs to a different project`, 409);
       }
-      const existing = existingAny;
       if (precondition) {
         if (precondition.mode === 'create' && existing) {
           throw new PharosStoreError(
@@ -4216,6 +4300,11 @@ export class PharosStore implements PharosStorePort {
       );
 
       const docId = existing?.id ?? input.id ?? makeId('doc');
+      this.validateDocumentLinksInTx(project.id, docId, input, {
+        existingParentDocumentId: existing?.parent_document_id ?? null,
+      });
+      const { parentDocumentId, sortOrder, supersededBy } = mergeDocumentWikiFields(input, existing);
+      const topic = input.topic ?? input.folder!;
       const kind = input.kind ?? (existing?.kind as PharosDocument['kind'] | undefined) ?? 'report';
       const certainty =
         input.certainty ??
@@ -4251,6 +4340,14 @@ export class PharosStore implements PharosStorePort {
         takeaway: input.takeaway,
         sourceFileIds,
       });
+      if (topic !== existing?.folder) {
+        const similar = this.similarTopicInTx(project.id, docId, topic);
+        if (similar) {
+          lint.warnings.push(
+            `Near-duplicate topic "${topic}". Reuse "${similar}" if you meant the existing topic.`,
+          );
+        }
+      }
 
       const nextHtmlHash = hashReportHtml(storedHtml);
       let nextRevisionNumber = 1;
@@ -4299,10 +4396,15 @@ export class PharosStore implements PharosStorePort {
 
       this.db
         .prepare(
-          `INSERT INTO documents (id, project_id, folder, title, kind, summary, takeaway, certainty, html, sources_json, warnings_json, pinned, revision_number, last_content_updated_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO documents (id, project_id, folder, parent_document_id, sort_order, superseded_by,
+              title, kind, summary, takeaway, certainty, html, sources_json, warnings_json, pinned,
+              revision_number, last_content_updated_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              folder = excluded.folder,
+             parent_document_id = excluded.parent_document_id,
+             sort_order = excluded.sort_order,
+             superseded_by = excluded.superseded_by,
              title = excluded.title,
              kind = excluded.kind,
              summary = excluded.summary,
@@ -4319,7 +4421,10 @@ export class PharosStore implements PharosStorePort {
         .run(
           docId,
           project.id,
-          input.topic ?? input.folder!,
+          topic,
+          parentDocumentId,
+          sortOrder,
+          supersededBy,
           input.title,
           kind,
           input.summary,
@@ -7438,31 +7543,48 @@ export class PharosStore implements PharosStorePort {
     }
   }
 
-  // ── Owner rename & delete of reports and tasks (web app only, no agent tool) ──
+  // ── Owner edits and deletion of reports and tasks (HTTP only) ──
 
-  /** Renames a report. The date stays, so the owner's own rename shows no "changed" mark. */
-  renameDocument(docId: string, rawInput: RenameTitleInput): { id: string; projectId: string; title: string } {
-    const input = RenameTitleInputSchema.parse(rawInput);
+  /** Owner edits keep the date and revision, so they do not show a new "changed" mark. */
+  renameDocument(docId: string, rawInput: UpdateDocumentMetadataInput) {
+    const input = UpdateDocumentMetadataInputSchema.parse(rawInput);
     return this.withTransaction(() => {
       const row = this.db
-        .prepare('SELECT id, project_id, revision_number FROM documents WHERE id = ?')
-        .get(docId) as { id: string; project_id: string; revision_number: number | null } | undefined;
+        .prepare(
+          `SELECT project_id, title, revision_number, parent_document_id, sort_order, superseded_by
+           FROM documents WHERE id = ?`,
+        )
+        .get(docId) as
+        | (DocumentWikiRow & Pick<RawDocumentRow, 'project_id' | 'title' | 'revision_number'>)
+        | undefined;
       if (!row) throw new PharosStoreError(`Document not found: ${docId}`, 404);
-      const currentRevision = Math.max(1, Number(row.revision_number ?? 1));
-      this.db.prepare('UPDATE documents SET title = ? WHERE id = ?').run(input.title, docId);
-      // Keep the current revision snapshot title synchronized so subsequent republishes diff accurately
+      this.validateDocumentLinksInTx(row.project_id, docId, input, {
+        existingParentDocumentId: row.parent_document_id,
+      });
+      const wiki = mergeDocumentWikiFields(input, row);
+      const title = input.title ?? row.title;
       this.db
         .prepare(
-          'UPDATE document_revisions SET title = ? WHERE document_id = ? AND revision_number = ?',
+          `UPDATE documents SET title = ?, parent_document_id = ?, sort_order = ?, superseded_by = ?
+           WHERE id = ?`,
         )
-        .run(input.title, docId, currentRevision);
-      return { id: row.id, projectId: row.project_id, title: input.title };
+        .run(title, wiki.parentDocumentId, wiki.sortOrder, wiki.supersededBy, docId);
+      if (input.title !== undefined) {
+        // Keep the current revision snapshot in sync for subsequent diffs.
+        this.db
+          .prepare(
+            'UPDATE document_revisions SET title = ? WHERE document_id = ? AND revision_number = ?',
+          )
+          .run(title, docId, Math.max(1, Number(row.revision_number ?? 1)));
+      }
+      return { id: docId, projectId: row.project_id, title, ...wiki };
     });
   }
 
   /**
    * Deletes a report for good. Its comments and form answers go with it (cascade); decisions and
    * requests that named it keep their own rows with the link cleared; tasks stop listing it.
+   * ON DELETE SET NULL promotes children and clears supersededBy in this same transaction.
    */
   deleteDocument(docId: string): { deletedDocumentId: string; projectId: string } {
     const deleted = this.withTransaction(() => {

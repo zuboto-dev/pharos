@@ -106,6 +106,8 @@ export {
   type DeletePasskeyResult,
   type DeleteProjectResult,
   type DeleteSectionResult,
+  type DocumentMeta,
+  type DocumentRecord,
   type DocumentRevisionHtmlResult,
   type DocumentTargetPrecondition,
   type ForceReleaseClaimOptions,

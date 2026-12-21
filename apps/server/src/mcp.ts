@@ -15,7 +15,7 @@ import {
   formatReportValidationError,
   normalizeIdentityLabel,
   validateAndLintReport,
-  type PublishDocumentInput,
+  type PublishDocumentMcpInput,
 } from '@pharos/schema';
 import type { ReportUploadStore } from './report-uploads.js';
 import { isReservedOwnerIdentity, isSpoofedOwnerLookalike } from './auth.js';
@@ -208,21 +208,7 @@ function stableJson(value: unknown): string {
 
 function computeFinalizeRequestFingerprint(
   canonicalProjectId: string,
-  args: {
-    folder?: string;
-    topic?: string;
-    title?: string;
-    kind?: string;
-    summary?: string;
-    takeaway?: string;
-    certainty?: string;
-    sourceFileIds?: readonly string[];
-    relatedItemIds?: readonly string[];
-    pinned?: boolean;
-    fieldValues?: Record<string, unknown>;
-    agent?: string;
-    requestId?: string;
-  },
+  args: PublishDocumentMcpInput,
 ): string {
   // Omit optional caller `id` here because `claimForPublish` binds and validates the immutable
   // document ID per uploadId, so retries with or without the reserved `id` match identically.
@@ -231,6 +217,10 @@ function computeFinalizeRequestFingerprint(
       stableJson({
         projectId: canonicalProjectId,
         folder: args.topic ?? args.folder ?? null,
+        // stableJson drops undefined but keeps null, so clearing and preserving differ.
+        parentDocumentId: args.parentDocumentId,
+        sortOrder: args.sortOrder,
+        supersededBy: args.supersededBy,
         title: args.title ?? null,
         kind: args.kind ?? null,
         summary: args.summary ?? null,
@@ -264,10 +254,11 @@ function notifyMutationBestEffort(
 
 async function runValidatedPublishDocument(
   store: PharosStorePort,
-  input: PublishDocumentInput,
+  input: PublishDocumentMcpInput,
   onMutation?: MutationNotifier,
   opts?: { precondition?: DocumentTargetPrecondition; stagedHtmlUploadSupported?: boolean },
 ): Promise<Record<string, unknown>> {
+  // Both modes use the same metadata contract. Parsing strips upload-only fields.
   const parsed = PublishDocumentInputSchema.parse(input);
   validateMaterializedReportHtml(parsed.html);
   const res = opts?.precondition
@@ -567,7 +558,7 @@ export function createPharosMcpServer(
     {
       title: 'Publish Visual Report',
       description:
-        `Proactively publish owner-facing research, audits, plans, scorecards, and milestone recaps here rather than leaving deliverables only in chat or local Markdown. Publishes a self-contained interactive HTML/CSS/SVG editorial visual report under a project topic (or folder; validated for CSP safety; rejects raw Markdown). ${publishTransferNote}First-pass 0-warning checklist: (1) write a reader-first executive brief (conclusions, impact, risks, and trade-offs — never a "What I did" / "Files changed" activity log; apply installed writing skills and WRITING-CRAFT.md, and keep file/commit lists in task outcomes or <details>); (2) wrap in <main class="page pharos-editorial"> and put .kpis or first visual within <=90 words; (3) for long reports (>= 700 words, or >= 4 sections and >= 450 words; excluding map boards and short interactive fill-in checklists), proactively load the impulse-pharos-video skill when installed (or verify \`pharos impulse status\` resolves a local source != "npx") and ${publishImpulseHint}; (4) cite attached sourceFileIds with <button data-file-id="..."> (group 2+ refs inside <div class="refs">); (5) use html.dark tokens only (never [data-theme="dark"] or fixed white diagram fills); (6) use readable claim-based data-section titles and short data-explain (<60 chars) with details in data-tip; (7) never print raw internal Pharos IDs in visible prose/takeaway or repeat KPI ratios in <h1>. Build on Pharos's Swiss Base Kit (.lead, .kpis/.kpi with .val/.lab/.delta, section.sec, .sec-grid, aside.side, .refs/.refs-label, open table with .num, .st/.dot, details, button[data-file-id]); avoid card soup, thick left-stripe boxes, eyebrows above <h1>, spaced capitals, rounded boxes above 4 px, more than 2 accent colours, pill walls, rainbow chart palettes, and step-circle cards. If the response includes revisionNeeded: true, apply every item in fixHints/qualityWarnings and re-call publish_document with the same id (at most 2 revision rounds, then report any remaining notes to the owner). If the response includes videoSuggestion.recommended: true and impulse-pharos-video is available, generate and embed the narrated Impulse walkthrough and re-publish with the same id. Pass requestId to fulfill an open request, or fieldValues to prefill/update data-field inputs; re-publishing with the same id preserves saved field values and comments. To draw a board on the project map, publish with kind "board" (topic "Boards") and put the board in the HTML as <script type="application/pharos-board+json">{"title":"…","nodes":[{"id":"a","ref":"task:<id>"},{"id":"g","label":"Goal","kind":"goal"}],"edges":[{"from":"a","to":"g","label":"…"}]}</script>; ref is task:, decision:, report: or file: plus an id in this project; x/y are optional (laid out by itself); at most 60 nodes; Pharos shows the live state of each ref. Draw only what no map view already shows.`,
+        `Proactively publish owner-facing research, audits, plans, scorecards, and milestone recaps here rather than leaving deliverables only in chat or local Markdown. Publishes a self-contained interactive HTML/CSS/SVG editorial visual report under a project topic (or folder; validated for CSP safety; rejects raw Markdown). ${publishTransferNote}For a two-level wiki, set parentDocumentId to an active root in this project, sortOrder to an integer, and supersededBy to the replacement document in this project. Omit fields to preserve them on update. Pass null to clear a link or reset order to zero. Reuse exact topic names. First-pass 0-warning checklist: (1) write a reader-first executive brief (conclusions, impact, risks, and trade-offs — never a "What I did" / "Files changed" activity log; apply installed writing skills and WRITING-CRAFT.md, and keep file/commit lists in task outcomes or <details>); (2) wrap in <main class="page pharos-editorial"> and put .kpis or first visual within <=90 words; (3) for long reports (>= 700 words, or >= 4 sections and >= 450 words; excluding map boards and short interactive fill-in checklists), proactively load the impulse-pharos-video skill when installed (or verify \`pharos impulse status\` resolves a local source != "npx") and ${publishImpulseHint}; (4) cite attached sourceFileIds with <button data-file-id="..."> (group 2+ refs inside <div class="refs">); (5) use html.dark tokens only (never [data-theme="dark"] or fixed white diagram fills); (6) use readable claim-based data-section titles and short data-explain (<60 chars) with details in data-tip; (7) never print raw internal Pharos IDs in visible prose/takeaway or repeat KPI ratios in <h1>. Build on Pharos's Swiss Base Kit (.lead, .kpis/.kpi with .val/.lab/.delta, section.sec, .sec-grid, aside.side, .refs/.refs-label, open table with .num, .st/.dot, details, button[data-file-id]); avoid card soup, thick left-stripe boxes, eyebrows above <h1>, spaced capitals, rounded boxes above 4 px, more than 2 accent colours, pill walls, rainbow chart palettes, and step-circle cards. If the response includes revisionNeeded: true, apply every item in fixHints/qualityWarnings and re-call publish_document with the same id (at most 2 revision rounds, then report any remaining notes to the owner). If the response includes videoSuggestion.recommended: true and impulse-pharos-video is available, generate and embed the narrated Impulse walkthrough and re-publish with the same id. Pass requestId to fulfill an open request, or fieldValues to prefill/update data-field inputs; re-publishing with the same id preserves saved field values and comments. To draw a board on the project map, publish with kind "board" (topic "Boards") and put the board in the HTML as <script type="application/pharos-board+json">{"title":"…","nodes":[{"id":"a","ref":"task:<id>"},{"id":"g","label":"Goal","kind":"goal"}],"edges":[{"from":"a","to":"g","label":"…"}]}</script>; ref is task:, decision:, report: or file: plus an id in this project; x/y are optional (laid out by itself); at most 60 nodes; Pharos shows the live state of each ref. Draw only what no map view already shows.`,
       inputSchema: PublishDocumentMcpInputSchema,
       annotations: {
         readOnlyHint: false,
@@ -669,23 +660,11 @@ export function createPharosMcpServer(
             return okJson(claimed.response);
           }
 
-          const materializedInput: PublishDocumentInput = {
+          const materializedInput = {
+            ...args,
             id: claimed.documentId,
             projectId: claimed.projectId,
-            ...(args.folder !== undefined ? { folder: args.folder } : {}),
-            ...(args.topic !== undefined ? { topic: args.topic } : {}),
-            title: args.title!,
-            ...(args.kind !== undefined ? { kind: args.kind } : {}),
-            summary: args.summary!,
-            takeaway: args.takeaway!,
-            ...(args.certainty !== undefined ? { certainty: args.certainty } : {}),
             html: claimed.html,
-            ...(args.sourceFileIds !== undefined ? { sourceFileIds: args.sourceFileIds } : {}),
-            ...(args.relatedItemIds !== undefined ? { relatedItemIds: args.relatedItemIds } : {}),
-            ...(args.pinned !== undefined ? { pinned: args.pinned } : {}),
-            ...(args.fieldValues !== undefined ? { fieldValues: args.fieldValues } : {}),
-            ...(args.agent !== undefined ? { agent: args.agent } : {}),
-            ...(args.requestId !== undefined ? { requestId: args.requestId } : {}),
           };
 
           let payload: Record<string, unknown>;
@@ -730,24 +709,7 @@ export function createPharosMcpServer(
         }
 
         // Mode 1: Existing inline HTML publication
-        const inlineInput: PublishDocumentInput = {
-          ...(normalizedDocId !== undefined ? { id: normalizedDocId } : {}),
-          projectId: args.projectId,
-          ...(args.folder !== undefined ? { folder: args.folder } : {}),
-          ...(args.topic !== undefined ? { topic: args.topic } : {}),
-          title: args.title!,
-          ...(args.kind !== undefined ? { kind: args.kind } : {}),
-          summary: args.summary!,
-          takeaway: args.takeaway!,
-          ...(args.certainty !== undefined ? { certainty: args.certainty } : {}),
-          html: args.html!,
-          ...(args.sourceFileIds !== undefined ? { sourceFileIds: args.sourceFileIds } : {}),
-          ...(args.relatedItemIds !== undefined ? { relatedItemIds: args.relatedItemIds } : {}),
-          ...(args.pinned !== undefined ? { pinned: args.pinned } : {}),
-          ...(args.fieldValues !== undefined ? { fieldValues: args.fieldValues } : {}),
-          ...(args.agent !== undefined ? { agent: args.agent } : {}),
-          ...(args.requestId !== undefined ? { requestId: args.requestId } : {}),
-        };
+        const inlineInput = { ...args, id: normalizedDocId };
         const payload = await runValidatedPublishDocument(store, inlineInput, onMutation, {
           stagedHtmlUploadSupported: stagedUploadsEnabled,
         });

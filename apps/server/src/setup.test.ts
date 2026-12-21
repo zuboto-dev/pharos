@@ -1778,8 +1778,16 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
+    const priorPreDocumentHierarchySkillMd = currentSkillMd.replace(
+      /\n   - \*\*Optional wiki fields\*\*[^\n]*/,
+      '',
+    );
+    expect(priorPreDocumentHierarchySkillMd).not.toBe(currentSkillMd);
+    expect(createHash('sha256').update(priorPreDocumentHierarchySkillMd, 'utf8').digest('hex')).toBe(
+      'c084985372171f2185a24b85cbc6d94e21480f8a991b45cc6a814620c4f86a7d',
+    );
     // Restore the inbox table row and workflow from before opt-in assignment filtering.
-    const priorInboxSkillMd = currentSkillMd
+    const priorInboxSkillMd = priorPreDocumentHierarchySkillMd
       .replace(
         /^\| `list_inbox` .*$/m,
         '| `list_inbox`       | Cross-project owner requests, decisions, unclaimed ready tasks, and addressed notes/handoffs (`forAgent`: `"claude"` \\| `"gemini"` \\| `"codex"` \\| `"owner"`).                                                                                                           |',

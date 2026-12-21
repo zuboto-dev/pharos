@@ -943,7 +943,9 @@ export function buildReportLintHints(
   const hints: string[] = [];
   for (const w of warnings) {
     const low = w.toLowerCase();
-    if (low.includes('no visual element')) {
+    if (low.startsWith('near-duplicate topic ')) {
+      hints.push('Use the exact topic from project_snapshot if this report belongs to that topic.');
+    } else if (low.includes('no visual element')) {
       hints.push(
         'Add a .kpis strip (<div class="kpis"><div class="kpi">...</div></div>), a declarative <figure data-pharos-diagram="flow"> / <figure data-pharos-chart="..."> block, an Impulse narrated video, a <figure class="video-brief"> video embed, or a structured <table>.',
       );

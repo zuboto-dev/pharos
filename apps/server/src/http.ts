@@ -35,6 +35,7 @@ import {
   prepareReportForDisplay,
   ProbeProjectDeploymentsInputSchema,
   ReviewItemInputSchema,
+  UpdateDocumentMetadataInputSchema,
   UpdateMentionGroupsInputSchema,
   UpdateUiPreferencesInputSchema,
   UpdateWorkspaceReviewModeInputSchema,
@@ -3523,6 +3524,17 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
     }
 
     const projectIdMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+    if (projectIdMatch && method === 'GET') {
+      let projectId: string;
+      try {
+        projectId = decodeURIComponent(projectIdMatch[1]!);
+      } catch {
+        throw new PharosStoreError('Invalid percent-encoding in project ID', 400);
+      }
+      const snapshot = await store.getProjectSnapshot(projectId);
+      await sendJson(res, 200, snapshot, req);
+      return;
+    }
     if (projectIdMatch && method === 'PATCH') {
       const projectId = decodeURIComponent(projectIdMatch[1]!);
       const body = await readJsonBody(req);
@@ -4124,7 +4136,7 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       }
     }
 
-    // ── Owner rename & delete of reports and tasks (HTTP only, never an agent tool) ──
+    // ── Owner edits and deletion of reports and tasks (HTTP only) ──
     // A delete runs only with ?confirm=1: the web app sends it after the owner said yes.
     const ownerDocMatch = pathname.match(/^\/api\/documents\/([^/]+)$/);
     const ownerItemMatch = pathname.match(/^\/api\/items\/([^/]+)$/);
@@ -4133,14 +4145,17 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
       const isDoc = Boolean(ownerDocMatch);
       if (method === 'PATCH') {
         const body = await readJsonBody(req);
-        const renamed = isDoc
-          ? await store.renameDocument(id, body as never)
+        const patch = isDoc ? UpdateDocumentMetadataInputSchema.parse(body) : undefined;
+        const updated = patch
+          ? await store.renameDocument(id, patch)
           : await store.renameItem(id, body as never);
-        sseHub.broadcast(isDoc ? 'document_renamed' : 'item_renamed', {
-          projectId: renamed.projectId,
-          entityId: renamed.id,
-        });
-        sendJson(res, 200, renamed);
+        const reason = !patch
+          ? 'item_renamed'
+          : patch.title
+            ? 'document_renamed'
+            : 'document_metadata_updated';
+        sseHub.broadcast(reason, { projectId: updated.projectId, entityId: updated.id });
+        sendJson(res, 200, updated);
         return;
       }
       if (url.searchParams.get('confirm') !== '1') {

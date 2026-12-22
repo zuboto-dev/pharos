@@ -41,6 +41,10 @@ export interface CommentTarget {
 /** One comment as every thread shows it (task, report and decision comments share this shape). */
 export interface ThreadEntry {
   id: string;
+  /** Present when a comment stored on a decision is merged into a shared report/decision thread. */
+  decisionId?: string;
+  /** Optional muted context label shown in the comment header (e.g. linked decision title on a report page). */
+  contextLabel?: string;
   author: string;
   to?: string;
   body: string;
@@ -921,9 +925,19 @@ export function CommentThread({
                       )}
                     </span>
                   )}
+                  {c.contextLabel && (
+                    <span
+                      data-comment-context={c.decisionId ?? ''}
+                      title={`On decision: ${c.contextLabel}`}
+                      className="min-w-0 truncate"
+                      style={{ color: 'var(--faint)' }}
+                    >
+                      · {c.contextLabel}
+                    </span>
+                  )}
                   <span className="flex-1" />
                   <span
-                    className="tabular"
+                    className="tabular shrink-0"
                     title={timeTooltip}
                     style={{ color: 'var(--faint)' }}
                   >

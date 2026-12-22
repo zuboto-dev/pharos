@@ -25,6 +25,7 @@ import { CommentThread } from '../components/CommentThread';
 import { ConnectedStrip } from '../components/ConnectedStrip';
 import { CopyReferenceButton } from '../components/CopyReferenceButton';
 import { DecisionDetailsDrawer } from '../components/DecisionDetails';
+import { mergeThreadComments } from '../components/DecisionNote';
 import { DecisionRow } from '../components/DecisionRow';
 import { useOpenFile } from '../components/FilePreviewDrawer';
 import {
@@ -839,6 +840,17 @@ export function ReportReaderPage() {
     () => computeConnections(data, { kind: 'report', id: activeDocId ?? '' }),
     [data, activeDocId],
   );
+  // Shared thread for the report and any comments stored directly on its linked decisions
+  const reportComments = useMemo(
+    () =>
+      mergeThreadComments(
+        doc?.comments,
+        ...connections.decisions.map((d) =>
+          (d.comments ?? []).map((c) => ({ ...c, contextLabel: d.title })),
+        ),
+      ),
+    [doc?.comments, connections.decisions],
+  );
 
   // Record lastViewedAt & acknowledged displayed revision when leaving or closing the tab.
   // Versioned server documents require the live iframe to actually finish loading first so
@@ -1279,7 +1291,7 @@ export function ReportReaderPage() {
                 <div className="max-w-[760px]">
                   <CommentThread
                     target={{ kind: 'document', id: doc.id }}
-                    comments={doc.comments ?? []}
+                    comments={reportComments}
                   />
                 </div>
               </div>

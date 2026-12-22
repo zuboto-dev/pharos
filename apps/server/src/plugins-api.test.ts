@@ -39,8 +39,8 @@ async function withServer(
 }
 
 describe('Plugins API: Bookmarks CRUD over /api/files and Calendar .ics export', () => {
-  it('keeps the strict 7-tool MCP cap unchanged', () => {
-    expect(MCP_TOOL_NAMES).toHaveLength(7);
+  it('keeps the strict 8-tool MCP cap unchanged', () => {
+    expect(MCP_TOOL_NAMES).toHaveLength(8);
   });
 
   it('creates, edits (including name, url, topic, summary), validates, and deletes bookmarks via /api/files', async () => {

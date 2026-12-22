@@ -16,7 +16,8 @@ import { ensurePharosDirs, resolvePharosPaths } from '@pharos/server/paths';
 
 export const DEFAULT_PHAROS_PORT = 4310;
 export const LOOPBACK_HOST = '127.0.0.1';
-export const EXPECTED_MCP_TOOL_COUNT = 7;
+/** Oldest MCP surface this app can attach to. Tools are only added, so newer servers stay compatible. */
+export const MIN_MCP_TOOL_COUNT = 7;
 export const EXPECTED_MCP_ENDPOINT = '/mcp';
 export const MIN_NODE_VERSION = '22.13.0';
 export const MIN_ELECTRON_MAJOR = 35;
@@ -586,7 +587,8 @@ function isValidHealthPayload(body: unknown): body is PharosHealthPayload {
   const obj = body as Record<string, unknown>;
   return (
     obj['ok'] === true &&
-    obj['toolCount'] === EXPECTED_MCP_TOOL_COUNT &&
+    typeof obj['toolCount'] === 'number' &&
+    obj['toolCount'] >= MIN_MCP_TOOL_COUNT &&
     obj['mcpEndpoint'] === EXPECTED_MCP_ENDPOINT &&
     typeof obj['version'] === 'string' &&
     obj['version'].trim().length > 0
@@ -643,7 +645,7 @@ export async function probeLocalPharosHealth(
       reachable: true,
       compatible: false,
       status: res.status,
-      reason: `Service at ${baseUrl} is not a compatible 7-tool Pharos server`,
+      reason: `Service at ${baseUrl} is not a compatible Pharos server`,
     };
   }
 

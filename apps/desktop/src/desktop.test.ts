@@ -709,7 +709,7 @@ describe('loopback server bootstrap, bounded shutdown, attach/embed lifecycle & 
     const health = await checkDesktopHealth(session);
     expect(health.healthy).toBe(true);
     expect(health.mode).toBe('embedded');
-    expect(health.toolCount).toBe(7);
+    expect(health.toolCount).toBe(8);
 
     const backup = await createDesktopBackup(session);
     expect(existsSync(backup.backupFile)).toBe(true);
@@ -842,7 +842,7 @@ describe('loopback server bootstrap, bounded shutdown, attach/embed lifecycle & 
 
     const health = await checkDesktopHealth(session);
     expect(health.healthy).toBe(true);
-    expect(health.toolCount).toBe(7);
+    expect(health.toolCount).toBe(8);
   });
 
   it('does not attach to an auth-gated or mismatched-workspace local server and starts an isolated embedded server instead', async () => {
@@ -1579,7 +1579,7 @@ describe('packaging config, privacy invariants, and staging verification', () =>
       );
       expect(JSON.parse(smokeOut.trim())).toEqual({
         ok: true,
-        tools: 7,
+        tools: 8,
         hasRoot: true,
         localAgentsAvailable: true,
         skillResolvedInStage: true,

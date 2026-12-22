@@ -298,7 +298,7 @@ describe('@pharos/schema', () => {
     }
   });
 
-  it('locks MCP surface to exactly 7 charter tools', () => {
+  it('locks MCP surface to exactly 8 charter tools', () => {
     expect(MCP_TOOL_NAMES).toEqual([
       'list_projects',
       'project_snapshot',
@@ -307,8 +307,9 @@ describe('@pharos/schema', () => {
       'publish_document',
       'attach_file',
       'ask_decision',
+      'read_document',
     ]);
-    expect(MCP_TOOL_NAMES).toHaveLength(7);
+    expect(MCP_TOOL_NAMES).toHaveLength(8);
   });
 
   it('validates bespoke HTML/SVG visual reports and rejects raw Markdown or unsafe scripts', () => {

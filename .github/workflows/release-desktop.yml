@@ -517,7 +517,7 @@ jobs:
           cat <<EOF > release-notes.md
           ## Pharos ${TAG}
 
-          Standalone native installers for **Pharos Desktop** (bundled with the local SQLite viewer, REST API, live SSE stream, sandboxed report reader, 7-tool Streamable HTTP MCP server, opt-in update checks, and 1-click in-app local AI agent setup — zero Node.js setup required) plus the one-click **Claude Desktop \`.mcpb\`** bundle.
+          Standalone native installers for **Pharos Desktop** (bundled with the local SQLite viewer, REST API, live SSE stream, sandboxed report reader, 8-tool Streamable HTTP MCP server, opt-in update checks, and 1-click in-app local AI agent setup — zero Node.js setup required) plus the one-click **Claude Desktop \`.mcpb\`** bundle.
 
           ### Downloads
 

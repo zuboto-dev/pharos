@@ -224,7 +224,7 @@ describe('list_inbox transport contract', () => {
   it('advertises the optional scope enum and actionable hints without adding tools', async () => {
     await withInbox(async ({ client }) => {
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(7);
+      expect(tools).toHaveLength(8);
       expect(tools.map((tool) => tool.name)).toEqual([...MCP_TOOL_NAMES]);
       const inbox = tools.find((tool) => tool.name === 'list_inbox')!;
       const properties = inbox.inputSchema.properties as Record<string, Record<string, unknown>>;

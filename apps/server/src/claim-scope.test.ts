@@ -328,14 +328,14 @@ describe('claim and review error contracts', () => {
     });
   });
 
-  it('advertises seven tools, accepts takeover and returns each code through the MCP SDK', async () => {
+  it('advertises eight tools, accepts takeover and returns each code through the MCP SDK', async () => {
     const { store, read } = setup(
       task('work', { assignee: 'codex', reviewers: ['gemini'] }),
       task('owner', { assignee: 'owner' }),
     );
     await withMcpClient(store, async (client) => {
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(7);
+      expect(tools).toHaveLength(8);
       const tool = tools.find((t) => t.name === 'upsert_progress')!;
       expect(tool.description).toContain('claim.takeover: true');
       const call = (item: Update) =>

@@ -1,0 +1,517 @@
+import {
+  decodeHtmlEntities,
+  findRawTextClose,
+  parseOpenTag,
+  type ParsedOpenTag,
+} from '@pharos/schema';
+import { extractVisibleTextFromHtml } from './search.js';
+
+/**
+ * Turns stored report HTML and text files into compact readable text for agents.
+ * Pure functions only: no storage, transport or MCP types, so any surface can reuse them.
+ */
+
+export interface TextSection {
+  /** Null for content that comes before the first titled section. */
+  title: string | null;
+  text: string;
+}
+
+export type SavedFieldValues = Readonly<Record<string, { value: string | boolean }>>;
+
+const BLOCK_TAGS = new Set([
+  'address',
+  'article',
+  'aside',
+  'blockquote',
+  'body',
+  'caption',
+  'dd',
+  'details',
+  'div',
+  'dl',
+  'dt',
+  'fieldset',
+  'figcaption',
+  'figure',
+  'footer',
+  'form',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'header',
+  'hr',
+  'legend',
+  'li',
+  'main',
+  'ol',
+  'p',
+  'pre',
+  'section',
+  'summary',
+  'table',
+  'tbody',
+  'tfoot',
+  'thead',
+  'tr',
+  'ul',
+]);
+
+const TABLE_TAGS = new Set(['caption', 'table', 'tbody', 'tfoot', 'thead', 'tr']);
+
+/** Elements whose content is never shown to a reader. */
+const SKIPPED_TAGS = new Set(['head', 'nav', 'noscript', 'template']);
+
+const HEADING_PREFIX: Record<string, string> = {
+  h1: '# ',
+  h2: '## ',
+  h3: '### ',
+  h4: '#### ',
+  h5: '##### ',
+  h6: '###### ',
+};
+
+const DATA_FIGURE_ATTRS = [
+  'data-pharos-chart',
+  'data-pharos-diagram',
+  'data-pharos-motion',
+] as const;
+
+const MAX_GRAPHIC_LABEL_CHARS = 600;
+/** Malformed tags each cost a scan to the end of the file, so stop parsing after this many. */
+const MAX_MALFORMED_TAGS = 64;
+const MAX_UNCLOSED_PER_TAG = 3;
+/** Total skip-ahead work allowed, as a multiple of the document length. Keeps extraction linear. */
+const SKIP_BUDGET_FACTOR = 4;
+
+function isHidden(attrs: Map<string, string>): boolean {
+  if (attrs.has('hidden')) return true;
+  if (attrs.get('aria-hidden')?.trim().toLowerCase() === 'true') return true;
+  const style = attrs.get('style');
+  return Boolean(
+    style && /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(style),
+  );
+}
+
+function squash(raw: string): string {
+  return decodeHtmlEntities(raw).replace(/\s+/g, ' ').trim();
+}
+
+/** Compares headings, ignoring a leading section number such as "01" or "2.". */
+function sameTitle(a: string, b: string): boolean {
+  const key = (t: string) =>
+    t
+      .trim()
+      .toLowerCase()
+      .replace(/^\d{1,2}[.)]?\s+(?=\S)/, '');
+  return key(a) === key(b);
+}
+
+/** Keeps only link targets an agent can follow: web links and Pharos document or file IDs. */
+function linkTarget(href: string | undefined): string | null {
+  const target = decodeHtmlEntities(href ?? '').trim();
+  return /^(?:https?:\/\/|doc_|file_)\S+$/i.test(target) ? target : null;
+}
+
+function isDataScript(attrs: Map<string, string>): boolean {
+  return /^application\/(?:[\w.-]+\+)?json$/i.test(attrs.get('type')?.trim() ?? '');
+}
+
+function compactJson(raw: string): string {
+  try {
+    return JSON.stringify(JSON.parse(raw));
+  } catch {
+    return raw.replace(/\s+/g, ' ').trim();
+  }
+}
+
+/** Index just past the matching close tag, or null when the element is never closed. */
+function findElementEnd(
+  html: string,
+  fromIdx: number,
+  tagName: string,
+  limit: number,
+): { contentEnd: number; closeEnd: number } | null {
+  let depth = 1;
+  let malformed = 0;
+  let i = fromIdx;
+  while (i < limit) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1 || lt >= limit) return null;
+    if (html.startsWith('<!--', lt)) {
+      const end = html.indexOf('-->', lt + 4);
+      if (end === -1) return null;
+      i = end + 3;
+      continue;
+    }
+    if (html.charCodeAt(lt + 1) === 47 /* '/' */) {
+      const gt = html.indexOf('>', lt + 2);
+      if (gt === -1) return null;
+      if (
+        html
+          .slice(lt + 2, gt)
+          .trim()
+          .toLowerCase() === tagName
+      ) {
+        depth--;
+        if (depth === 0) return { contentEnd: lt, closeEnd: gt + 1 };
+      }
+      i = gt + 1;
+      continue;
+    }
+    const tag = parseOpenTag(html, lt);
+    if (!tag) {
+      i = lt + 1;
+      if (/[a-z]/i.test(html[i] ?? '') && ++malformed > MAX_MALFORMED_TAGS) return null;
+      continue;
+    }
+    i = tag.endIndex;
+    if (tag.tagName === 'script' || tag.tagName === 'style') {
+      if (!tag.selfClosing) i = findRawTextClose(html, i, tag.tagName).closeEnd;
+    } else if (tag.tagName === tagName && !tag.selfClosing) {
+      depth++;
+    }
+  }
+  return null;
+}
+
+function renderInput(attrs: Map<string, string>, fields: SavedFieldValues): string {
+  const name = attrs.get('data-field');
+  if (!name) return '';
+  const saved = fields[name]?.value;
+  const type = attrs.get('type')?.toLowerCase();
+  if (type === 'checkbox') {
+    const on = saved === undefined ? attrs.has('checked') : saved === true || saved === 'true';
+    return `[${on ? 'x' : ' '}] {${name}} `;
+  }
+  if (type === 'radio') {
+    const option = decodeHtmlEntities(attrs.get('value') ?? 'on');
+    const on = saved === undefined ? attrs.has('checked') : String(saved) === option;
+    return `(${on ? 'x' : ' '}) {${name}=${option}} `;
+  }
+  return renderValue(name, saved ?? decodeHtmlEntities(attrs.get('value') ?? ''));
+}
+
+function renderValue(name: string, value: string | boolean): string {
+  const text = String(value).trim();
+  return ` {${name}: ${text === '' ? '(empty)' : text}} `;
+}
+
+/**
+ * Single-pass, DOM-free conversion of a visual report into titled text sections.
+ *
+ * Kept: headings, lists, tables, saved form values, links, cited file IDs, chart and diagram data,
+ * and labels inside graphics. Dropped: styles, scripts, navigation and hidden elements.
+ */
+export function extractReportSections(html: string, fields: SavedFieldValues = {}): TextSection[] {
+  const len = html.length;
+  const sections: TextSection[] = [];
+  const splitByAttr = /\sdata-section="?'?[^"'>]/i.test(html);
+
+  let title: string | null = null;
+  let lines: string[] = [];
+  let inline: string[] = [];
+  let prefix = '';
+  let preDepth = 0;
+  /** Inside a table cell, blocks and line breaks stay on the row's single line. */
+  let inCell = false;
+  let figureKind: string | null = null;
+  const listCounters: Array<number | null> = [];
+  const anchors: Array<string | null> = [];
+  let malformed = 0;
+  let skipBudget = len * SKIP_BUDGET_FACTOR;
+  const unclosed = new Map<string, number>();
+
+  const closeSection = () => {
+    flush();
+    const text = lines.join('\n').trim();
+    if (text || title) sections.push({ title, text });
+    lines = [];
+  };
+  const flush = () => {
+    const raw = inline.join('');
+    inline = [];
+    const text = preDepth > 0 ? raw.replace(/\s+$/, '') : raw.replace(/\s+/g, ' ').trim();
+    if (!text || text === '|') return;
+    // The section title usually repeats as its first heading; print it once.
+    if (prefix.startsWith('#') && title && lines.length === 0 && sameTitle(text, title)) return;
+    lines.push(preDepth > 0 ? text : prefix + text.replace(/\s*\|$/, ''));
+    prefix = '';
+  };
+  const block = (text: string) => {
+    flush();
+    lines.push(text);
+  };
+  const skip = (tag: ParsedOpenTag): { contentEnd: number; closeEnd: number } | null => {
+    if (tag.selfClosing || skipBudget <= 0) return null;
+    // One unclosed element means its later siblings are almost surely unclosed too.
+    if ((unclosed.get(tag.tagName) ?? 0) >= MAX_UNCLOSED_PER_TAG) return null;
+    const limit = Math.min(len, tag.endIndex + skipBudget);
+    const end = findElementEnd(html, tag.endIndex, tag.tagName, limit);
+    skipBudget -= (end?.closeEnd ?? limit) - tag.endIndex;
+    if (!end) unclosed.set(tag.tagName, (unclosed.get(tag.tagName) ?? 0) + 1);
+    return end;
+  };
+
+  let i = 0;
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      inline.push(decodeHtmlEntities(html.slice(i)));
+      break;
+    }
+    if (lt > i) inline.push(decodeHtmlEntities(html.slice(i, lt)));
+
+    if (html.startsWith('<!--', lt)) {
+      const end = html.indexOf('-->', lt + 4);
+      i = end === -1 ? len : end + 3;
+      continue;
+    }
+    const next = html.charCodeAt(lt + 1);
+    if (next === 33 /* '!' */ || next === 63 /* '?' */) {
+      const gt = html.indexOf('>', lt + 2);
+      i = gt === -1 ? len : gt + 1;
+      continue;
+    }
+
+    if (next === 47 /* '/' */) {
+      const gt = html.indexOf('>', lt + 2);
+      const name = html
+        .slice(lt + 2, gt === -1 ? len : gt)
+        .trim()
+        .toLowerCase();
+      i = gt === -1 ? len : gt + 1;
+      if (name === 'td' || name === 'th') {
+        inCell = false;
+        inline.push(' | ');
+      } else if (name === 'span' && prefix.startsWith('#')) {
+        // Number badges sit right against the heading text.
+        inline.push(' ');
+      } else if (name === 'a') {
+        const href = anchors.pop();
+        if (href) inline.push(`](${href})`);
+      } else if (inCell && !TABLE_TAGS.has(name) && BLOCK_TAGS.has(name)) {
+        inline.push(' ');
+      } else if (BLOCK_TAGS.has(name)) {
+        inCell = false;
+        flush();
+        prefix = '';
+        if (name === 'pre' && preDepth > 0) {
+          preDepth--;
+          lines.push('```');
+        }
+        if (name === 'ul' || name === 'ol') listCounters.pop();
+        if (name === 'figure') figureKind = null;
+      }
+      continue;
+    }
+
+    const tag = parseOpenTag(html, lt);
+    if (!tag) {
+      if (/[a-z]/i.test(html[lt + 1] ?? '') && ++malformed > MAX_MALFORMED_TAGS) {
+        inline.push(html.slice(lt));
+        break;
+      }
+      inline.push('<');
+      i = lt + 1;
+      continue;
+    }
+    i = tag.endIndex;
+    const { tagName, attrs } = tag;
+
+    if (tagName === 'script' || tagName === 'style') {
+      const end = tag.selfClosing
+        ? { contentEnd: i, closeEnd: i }
+        : findRawTextClose(html, i, tagName);
+      const isBoard = /pharos-board/i.test(`${attrs.get('type') ?? ''} ${attrs.get('id') ?? ''}`);
+      if (tagName === 'script' && isDataScript(attrs) && (figureKind || isBoard)) {
+        block(`[${figureKind ?? 'board'} data] ${compactJson(html.slice(i, end.contentEnd))}`);
+        figureKind = null;
+      }
+      i = end.closeEnd;
+      continue;
+    }
+
+    if (attrs.has('data-pharos-impulse')) {
+      const end = skip(tag);
+      block('[video walkthrough, not included]');
+      if (end) i = end.closeEnd;
+      continue;
+    }
+    const isFilterButton =
+      tagName === 'button' && !attrs.has('data-file-id') && !attrs.has('data-item-id');
+    if (SKIPPED_TAGS.has(tagName) || isHidden(attrs) || isFilterButton) {
+      const end = skip(tag);
+      if (end) i = end.closeEnd;
+      continue;
+    }
+
+    if (splitByAttr && squash(attrs.get('data-section') ?? '')) {
+      closeSection();
+      title = squash(attrs.get('data-section')!);
+    } else if (!splitByAttr && tagName === 'h2') {
+      const end = skip(tag);
+      if (end) {
+        closeSection();
+        title = squash(extractVisibleTextFromHtml(html.slice(i, end.contentEnd))) || null;
+        i = end.closeEnd;
+        continue;
+      }
+    }
+
+    for (const attr of DATA_FIGURE_ATTRS) {
+      const kind = attrs.get(attr);
+      if (kind !== undefined)
+        figureKind = `${attr.slice('data-pharos-'.length)}${kind ? ` (${kind})` : ''}`;
+    }
+
+    switch (tagName) {
+      case 'br':
+        if (preDepth > 0) inline.push('\n');
+        else if (inCell) inline.push(' ');
+        else {
+          const keep = prefix;
+          flush();
+          prefix = keep.startsWith('#') ? keep : '';
+        }
+        continue;
+      case 'svg': {
+        const end = skip(tag);
+        const inner = end ? html.slice(i, end.contentEnd) : '';
+        const label = squash(attrs.get('aria-label') ?? '');
+        const words = squash(extractVisibleTextFromHtml(inner));
+        const all = [label, words === label ? '' : words].filter(Boolean).join(': ');
+        if (all) {
+          const cut = all.length > MAX_GRAPHIC_LABEL_CHARS;
+          block(`[graphic] ${cut ? `${all.slice(0, MAX_GRAPHIC_LABEL_CHARS)}…` : all}`);
+        }
+        if (end) i = end.closeEnd;
+        continue;
+      }
+      case 'img': {
+        const alt = squash(attrs.get('alt') ?? '');
+        if (alt) inline.push(` [image: ${alt}] `);
+        continue;
+      }
+      case 'video':
+      case 'audio':
+      case 'iframe': {
+        const label = squash(attrs.get('aria-label') ?? attrs.get('title') ?? '');
+        inline.push(` [${tagName}${label ? `: ${label}` : ''}] `);
+        const end = skip(tag);
+        if (end) i = end.closeEnd;
+        continue;
+      }
+      case 'input':
+        inline.push(renderInput(attrs, fields));
+        continue;
+      case 'textarea': {
+        const end = findRawTextClose(html, i, 'textarea');
+        const name = attrs.get('data-field');
+        const initial = decodeHtmlEntities(html.slice(i, end.contentEnd));
+        if (name) inline.push(renderValue(name, fields[name]?.value ?? initial));
+        i = end.closeEnd;
+        continue;
+      }
+      case 'select': {
+        const end = skip(tag);
+        const name = attrs.get('data-field');
+        if (name) inline.push(renderValue(name, fields[name]?.value ?? ''));
+        if (end) i = end.closeEnd;
+        continue;
+      }
+      case 'a': {
+        if (tag.selfClosing) continue;
+        const href = linkTarget(attrs.get('href'));
+        anchors.push(href);
+        if (href) inline.push('[');
+        continue;
+      }
+      case 'button': {
+        const ref = attrs.get('data-file-id') ?? attrs.get('data-item-id');
+        const end = skip(tag);
+        const label = end ? squash(extractVisibleTextFromHtml(html.slice(i, end.contentEnd))) : '';
+        inline.push(` [${label || 'source'}](${ref}) `);
+        if (end) i = end.closeEnd;
+        continue;
+      }
+      default:
+        break;
+    }
+
+    if (tagName === 'td' || tagName === 'th') inCell = !tag.selfClosing;
+    if (!BLOCK_TAGS.has(tagName)) continue;
+    if (inCell && !TABLE_TAGS.has(tagName)) {
+      inline.push(' ');
+      continue;
+    }
+    inCell = false;
+    flush();
+    if (tagName === 'pre' && !tag.selfClosing) {
+      lines.push('```');
+      preDepth++;
+    } else if (tagName === 'ul' || tagName === 'ol') {
+      listCounters.push(tagName === 'ol' ? 0 : null);
+    } else if (tagName === 'li') {
+      const depth = Math.max(0, listCounters.length - 1);
+      const count = listCounters[depth];
+      if (typeof count === 'number') listCounters[depth] = count + 1;
+      prefix = `${'  '.repeat(depth)}${typeof count === 'number' ? `${count + 1}.` : '-'} `;
+    } else if (HEADING_PREFIX[tagName]) {
+      prefix = HEADING_PREFIX[tagName];
+    }
+  }
+  closeSection();
+  return sections;
+}
+
+/** Splits Markdown at level 1 and 2 headings, ignoring `#` lines inside code fences. */
+export function splitMarkdownSections(text: string): TextSection[] {
+  const sections: TextSection[] = [];
+  let title: string | null = null;
+  let lines: string[] = [];
+  let fence: string | null = null;
+  const close = () => {
+    const body = lines.join('\n').trim();
+    if (body || title) sections.push({ title, text: body });
+    lines = [];
+  };
+  for (const line of text.split('\n')) {
+    const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (mark) {
+      if (!fence) fence = mark;
+      else if (mark[0] === fence[0] && mark.length >= fence.length) fence = null;
+    }
+    const heading = fence ? null : /^#{1,2}[ \t]+(\S.*)$/.exec(line);
+    if (heading) {
+      close();
+      title = heading[1]!.replace(/[ \t]+#+[ \t]*$/, '').trim();
+    } else {
+      lines.push(line);
+    }
+  }
+  close();
+  return sections;
+}
+
+export function renderSection(section: TextSection): string {
+  if (!section.title) return section.text;
+  return section.text ? `## ${section.title}\n${section.text}` : `## ${section.title}`;
+}
+
+/**
+ * Picks a page end at or before `start + maxChars`, preferring a line break and never splitting
+ * a surrogate pair. Always advances by at least one character.
+ */
+export function findPageEnd(text: string, start: number, maxChars: number): number {
+  const hardEnd = start + maxChars;
+  if (hardEnd >= text.length) return text.length;
+  const newline = text.lastIndexOf('\n', hardEnd - 1);
+  if (newline >= start + Math.floor(maxChars * 0.7)) return newline + 1;
+  const code = text.charCodeAt(hardEnd - 1);
+  const splitsPair = code >= 0xd800 && code <= 0xdbff;
+  return splitsPair && hardEnd - 1 > start ? hardEnd - 1 : hardEnd;
+}

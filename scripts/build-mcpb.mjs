@@ -30,6 +30,7 @@ export const EXPECTED_MCP_TOOLS = [
   'publish_document',
   'attach_file',
   'ask_decision',
+  'read_document',
 ];
 
 const STDIO_SERVER_FILES = [
@@ -41,6 +42,8 @@ const STDIO_SERVER_FILES = [
   'mcp.js',
   'mention-groups.js',
   'paths.js',
+  'document-text.js',
+  'read-document.js',
   'search.js',
   'store-interface.js',
 ];
@@ -569,7 +572,7 @@ export async function verifyStagedMcpbBundle(stageDir, expectedTools = EXPECTED_
 }
 
 /**
- * Stages a self-contained Claude Desktop .mcpb bundle, verifies stdio 7-tool launch,
+ * Stages a self-contained Claude Desktop .mcpb bundle, verifies stdio 8-tool launch,
  * and writes the deterministic .mcpb ZIP archive.
  */
 export async function buildMcpbBundle(options = {}) {
@@ -717,7 +720,7 @@ if (isDirectExecution()) {
         'Options:',
         '  --out <path>        Output .mcpb archive path (default: dist/mcpb/pharos-<version>.mcpb)',
         '  --stage-dir <path>  Staging directory (default: dist/mcpb/stage)',
-        '  --no-verify         Skip stdio 7-tool verification of the staged bundle',
+        '  --no-verify         Skip stdio 8-tool verification of the staged bundle',
       ].join('\n'),
     );
     process.exit(0);

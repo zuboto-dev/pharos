@@ -218,7 +218,7 @@ export async function startPharosServer(
   }
   logger.log(`[pharos] sqlite db: ${store.paths.dbPath}`);
   logger.log(`[pharos] files dir: ${store.paths.filesDir}`);
-  logger.log(`[pharos] mcp http:  ${info.url}/mcp (7 tools)`);
+  logger.log(`[pharos] mcp http:  ${info.url}/mcp (8 tools)`);
   logger.log(
     '[pharos] connect:   pnpm pharos setup (Antigravity, Claude Code, Codex, Cursor)',
   );

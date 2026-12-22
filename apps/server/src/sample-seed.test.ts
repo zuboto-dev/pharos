@@ -113,6 +113,6 @@ describe('Starter seed: plain words and two example reports', () => {
       store.close();
     }
     // The agent tools stay at exactly seven
-    expect(MCP_TOOL_NAMES).toHaveLength(7);
+    expect(MCP_TOOL_NAMES).toHaveLength(8);
   });
 });

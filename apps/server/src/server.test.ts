@@ -115,7 +115,7 @@ async function openSseCollector(url: string) {
   };
 }
 
-describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)', () => {
+describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (8-Tool MCP)', () => {
   it('persists workspace data, outcomes, stage decisions, and local files across SQLite reopen', () => {
     const home = makeTempHome();
     const seed = createDemoSeed();
@@ -519,7 +519,7 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
     }
   });
 
-  it('serves REST API, strict CSP /reports/:docId, local files, live SSE, and exact 7-tool Streamable HTTP MCP', async () => {
+  it('serves REST API, strict CSP /reports/:docId, local files, live SSE, and exact 8-tool Streamable HTTP MCP', async () => {
     const home = makeTempHome();
     const store = new PharosStore(home);
     const seed = createDemoSeed();
@@ -539,7 +539,7 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
         tools: string[];
       };
       expect(health.ok).toBe(true);
-      expect(health.toolCount).toBe(7);
+      expect(health.toolCount).toBe(8);
       expect(health.tools).toEqual([...MCP_TOOL_NAMES]);
       // Settings reads where the workspace lives and its saved copies from here
       const where = health as unknown as Record<string, unknown>;
@@ -577,10 +577,10 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
       const transport = new StreamableHTTPClientTransport(new URL(`${url}/mcp`));
       await client.connect(transport);
 
-      // Hard cap assertion: EXACTLY 7 MCP tools
+      // Hard cap assertion: EXACTLY 8 MCP tools
       const { tools } = await client.listTools();
       expect(tools.map((t) => t.name)).toEqual([...MCP_TOOL_NAMES]);
-      expect(tools).toHaveLength(7);
+      expect(tools).toHaveLength(8);
 
       // The report kit is no longer paused: publish_document names the Swiss Base Kit as the base
       const publishDescription = tools.find((t) => t.name === 'publish_document')!.description!;
@@ -1495,10 +1495,10 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
       // Migrated old row has no icon yet
       expect(store.resolveProject('prj_old_icon').icon).toBeUndefined();
 
-      // Still exactly 7 MCP tools
+      // Still exactly 8 MCP tools
       await client.connect(new StreamableHTTPClientTransport(new URL(`${url}/mcp`)));
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(7);
+      expect(tools).toHaveLength(8);
 
       // Set icon via MCP upsert_progress
       const setRes = await client.callTool({
@@ -1622,9 +1622,9 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
       // Connect-time initialize result carries exact instructions text
       expect(client.getInstructions()).toBe(PHAROS_MCP_INSTRUCTIONS);
 
-      // Still exactly 7 tools; upsert_progress advertises guidance sentence and no defaults
+      // Still exactly 8 tools; upsert_progress advertises guidance sentence and no defaults
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(7);
+      expect(tools).toHaveLength(8);
       expect(tools.map((t) => t.name)).toEqual([...MCP_TOOL_NAMES]);
 
       const upsertTool = tools.find((t) => t.name === 'upsert_progress')!;
@@ -1731,9 +1731,9 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
     try {
       await client.connect(new StreamableHTTPClientTransport(new URL(`${url}/mcp`)));
 
-      // Hard cap: still exactly 7 MCP tools
+      // Hard cap: still exactly 8 MCP tools
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(7);
+      expect(tools).toHaveLength(8);
       expect(tools.map((t) => t.name)).toEqual([...MCP_TOOL_NAMES]);
 
       // 2. publish_document with fieldValues + agent prefills values stamped with the agent's name
@@ -2000,10 +2000,10 @@ describe('Pharos v2 M2 (SQLite, File Store, CSP Reports, SSE) & M3 (7-Tool MCP)'
       await geminiClient.connect(new StreamableHTTPClientTransport(new URL(`${url}/mcp`)));
       await claudeClient.connect(new StreamableHTTPClientTransport(new URL(`${url}/mcp`)));
 
-      // Hard cap still locked at 7 MCP tools
+      // Hard cap still locked at 8 MCP tools
       const { tools } = await geminiClient.listTools();
       expect(tools.map((t) => t.name)).toEqual([...MCP_TOOL_NAMES]);
-      expect(tools).toHaveLength(7);
+      expect(tools).toHaveLength(8);
 
       // 1. Gemini leaves an addressed review note on a REPORT + a task note + a broadcast without resending project name/summary
       const noteRes = await geminiClient.callTool({
@@ -3063,7 +3063,7 @@ describe('Ask an agent: an owner comment addressed to one agent', () => {
     try {
       await codex.connect(new StreamableHTTPClientTransport(new URL(`${url}/mcp`)));
       const { tools } = await codex.listTools();
-      expect(tools).toHaveLength(7);
+      expect(tools).toHaveLength(8);
 
       const ws = store.getWorkspace();
       const task = ws.items[0]!;
@@ -3880,7 +3880,7 @@ describe('Source Map & Topics (itm_arch_sourcemap_api) and 1-level Subprojects (
 });
 
 describe("The owner's read state stays out of agent tools", () => {
-  it('no tool result carries when the owner last opened a project or report, and there are still 7 tools', async () => {
+  it('no tool result carries when the owner last opened a project or report, and there are still 8 tools', async () => {
     const home = makeTempHome();
     const store = new PharosStore(home);
     const seed = createDemoSeed();
@@ -3903,7 +3903,7 @@ describe("The owner's read state stays out of agent tools", () => {
       await client.connect(new StreamableHTTPClientTransport(new URL(`${url}/mcp`)));
       const { tools } = await client.listTools();
       expect(tools.map((t) => t.name)).toEqual([...MCP_TOOL_NAMES]);
-      expect(tools).toHaveLength(7);
+      expect(tools).toHaveLength(8);
 
       const texts: string[] = [];
       for (const call of [
@@ -4340,9 +4340,9 @@ describe("The owner's read state stays out of agent tools", () => {
       expect(() => store.getStoredFileContent(attached.id)).toThrow();
       expect(existsSync(diskFilePath)).toBe(false);
 
-      // Still exactly 7 MCP tools
+      // Still exactly 8 MCP tools
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(7);
+      expect(tools).toHaveLength(8);
     } finally {
       await client.close();
       await handle.close();

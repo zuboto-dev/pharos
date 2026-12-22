@@ -1,6 +1,6 @@
 # Self-Hosting Pharos
 
-Pharos runs as a single Node.js `22.13+`, `24.x`, or `26+` process serving the web UI, REST API, live SSE stream (`/api/events`), sandboxed visual reports (`/reports/:docId`), and the 7-tool Streamable HTTP MCP endpoint (`/mcp`) from one SQLite WAL database (`pharos.db`) and attachment folder (`files/`).
+Pharos runs as a single Node.js `22.13+`, `24.x`, or `26+` process serving the web UI, REST API, live SSE stream (`/api/events`), sandboxed visual reports (`/reports/:docId`), and the 8-tool Streamable HTTP MCP endpoint (`/mcp`) from one SQLite WAL database (`pharos.db`) and attachment folder (`files/`).
 
 ## 1. Environment Variables
 

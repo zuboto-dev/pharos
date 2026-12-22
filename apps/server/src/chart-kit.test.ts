@@ -25,8 +25,8 @@ afterEach(() => {
 
 describe('Report Chart Kit server validation and serve-time compilation', () => {
   it('rejects malformed declarative charts with crisp 400 errors and serves compiled SVGs from /reports/:docId', async () => {
-    // Hard Charter invariant: strictly 7 MCP tools
-    expect(MCP_TOOL_NAMES).toHaveLength(7);
+    // Hard Charter invariant: strictly 8 MCP tools
+    expect(MCP_TOOL_NAMES).toHaveLength(8);
 
     const home = makeTempDir('pharos-chart-kit-');
     const staticDir = join(home, 'static');
@@ -163,7 +163,7 @@ describe('Report Chart Kit server validation and serve-time compilation', () => 
       expect(servedHtml).toContain('FIG. 1 · Quarterly ARR bridge ($k)');
       expect(servedHtml).toContain('toggleChartFocus');
 
-      // 5. MCP publish_document rejects invalid declarative chart fast (and preserves exact 7 tools)
+      // 5. MCP publish_document rejects invalid declarative chart fast (and preserves exact 8 tools)
       const client = new Client({ name: 'pharos-chart-test', version: '1.0.0' });
       const transport = new StreamableHTTPClientTransport(
         new URL(`http://127.0.0.1:${addr.port}/mcp`),
@@ -172,7 +172,7 @@ describe('Report Chart Kit server validation and serve-time compilation', () => 
       try {
         const { tools } = await client.listTools();
         expect(tools.map((t) => t.name)).toEqual([...MCP_TOOL_NAMES]);
-        expect(tools).toHaveLength(7);
+        expect(tools).toHaveLength(8);
 
         const badMcpRes = await client.callTool({
           name: 'publish_document',

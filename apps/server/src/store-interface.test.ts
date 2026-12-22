@@ -428,7 +428,7 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as Record<string, unknown>;
       expect(health['ok']).toBe(true);
-      expect(health['toolCount']).toBe(7);
+      expect(health['toolCount']).toBe(8);
       expect(health['tools']).toEqual([...MCP_TOOL_NAMES]);
       expect(health['homeDir']).toBeUndefined();
       expect(health['dbPath']).toBeUndefined();
@@ -488,9 +488,9 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
         expect(afterInitConn.client).toBe('port-test-agent');
         expect(typeof afterInitConn.lastConnectedAt).toBe('string');
 
-        // Exact 7 tools per Charter §4
+        // Exact 8 tools per Charter §4
         const { tools } = await client.listTools();
-        expect(tools).toHaveLength(7);
+        expect(tools).toHaveLength(8);
         expect(tools.map((t) => t.name)).toEqual([...MCP_TOOL_NAMES]);
 
         // list_projects works over async store and strips owner read-state keys

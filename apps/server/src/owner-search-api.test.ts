@@ -889,16 +889,16 @@ describe('Owner escape hatches, backup cleanup, auth enforcement & zero surface 
     });
   });
 
-  it('keeps strictly 7 MCP tools and only documented SQLite tables', async () => {
+  it('keeps strictly 8 MCP tools and only documented SQLite tables', async () => {
     await withTestServer({ seedDemo: true }, async ({ url, store }) => {
-      expect(MCP_TOOL_NAMES).toHaveLength(7);
+      expect(MCP_TOOL_NAMES).toHaveLength(8);
 
       const client = new Client({ name: 'surface-check-agent', version: '1.0.0' });
       const transport = new StreamableHTTPClientTransport(new URL(`${url}/mcp`));
       await client.connect(transport);
       try {
         const { tools } = await client.listTools();
-        expect(tools).toHaveLength(7);
+        expect(tools).toHaveLength(8);
         expect(tools.map((t) => t.name)).toEqual([...MCP_TOOL_NAMES]);
       } finally {
         await client.close();

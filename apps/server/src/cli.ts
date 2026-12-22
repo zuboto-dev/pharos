@@ -494,14 +494,14 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
 
 export function formatCliHelp(version = readServerPackageVersion()): string {
   return [
-    `Pharos v${version} — Local-first progress board, visual reports, and 7-tool MCP server`,
+    `Pharos v${version} — Local-first progress board, visual reports, and 8-tool MCP server`,
     '',
     'Usage:',
     '  pharos [start] [options]        Start the local web viewer, API, SSE, and /mcp server',
     '  pharos setup [options]          Install Pharos rules, pharos-reporter skill & MCP config for AI agents',
     '  pharos check <report.html>      Validate report HTML, diagrams, charts, Swiss quality lint & video bar (no DB)',
     '  pharos impulse <cmd> [args]     Run live Impulse video CLI (status, sync-skill, embed, formats, build, ...)',
-    '  pharos mcp [--home <dir>]       Start the 7-tool stdio MCP server (for Claude Desktop & IDEs)',
+    '  pharos mcp [--home <dir>]       Start the 8-tool stdio MCP server (for Claude Desktop & IDEs)',
     '  pharos status [--home <dir>]    Show workspace paths, database size, and counts',
     '  pharos backup [--home <dir>]    Create a safe SQLite snapshot via VACUUM INTO',
     '  pharos backups [--home <dir>]   List available local snapshots',

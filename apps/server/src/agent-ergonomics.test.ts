@@ -26,7 +26,7 @@ afterEach(() => {
 
 describe('Multi-agent review inbox, stale-claim release, and zero-side-file status', () => {
   it('surfaces needsReview in list_inbox({ forAgent }) and enriches ready rows without adding MCP tools', () => {
-    expect(MCP_TOOL_NAMES).toHaveLength(7);
+    expect(MCP_TOOL_NAMES).toHaveLength(8);
 
     const store = new PharosStore(makeTempHome('pharos-review-inbox-'));
     try {

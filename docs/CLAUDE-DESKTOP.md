@@ -20,7 +20,7 @@ node apps/server/dist/cli.js
 # Customize port, bind address, workspace directory, or skip demo seeding
 pnpm pharos start --port 4310 --host 127.0.0.1 --home ~/.pharos-v2 --no-seed
 
-# Launch the 7-tool stdio MCP server (for Claude Desktop, IDEs, and CLI agents)
+# Launch the 8-tool stdio MCP server (for Claude Desktop, IDEs, and CLI agents)
 node apps/server/dist/cli.js mcp --home ~/.pharos-v2
 
 # Inspect workspace location, DB size, project/report/task counts, and backup count
@@ -52,7 +52,7 @@ pnpm build
 pnpm build:mcpb
 ```
 
-The build script stages a self-contained bundle under `dist/mcpb/stage/`, verifies that `server/mcp-stdio.js` launches cleanly in an isolated temporary directory and advertises all 7 MCP tools over stdio, and writes:
+The build script stages a self-contained bundle under `dist/mcpb/stage/`, verifies that `server/mcp-stdio.js` launches cleanly in an isolated temporary directory and advertises all 8 MCP tools over stdio, and writes:
 
 ```text
 dist/mcpb/pharos-0.4.0.mcpb
@@ -61,7 +61,7 @@ dist/mcpb/pharos-0.4.0.mcpb
 ### Install into Claude Desktop
 
 1. Double-click `dist/mcpb/pharos-0.4.0.mcpb` (or drag it into Claude Desktop under **Settings → Extensions**).
-2. Review the 7 declared tools (`list_projects`, `project_snapshot`, `list_inbox`, `upsert_progress`, `publish_document`, `attach_file`, `ask_decision`) and click **Install**.
+2. Review the 8 declared tools (`list_projects`, `project_snapshot`, `list_inbox`, `upsert_progress`, `publish_document`, `attach_file`, `ask_decision`, `read_document`) and click **Install**.
 3. _(Optional)_ In the extension settings, set **Pharos Workspace Directory** (`PHAROS_HOME`) if you keep your workspace outside the default `~/.pharos-v2` folder. Leave the default to share the same local database as `pnpm pharos`.
 
 > **Runtime check:** Pharos uses Node's built-in `node:sqlite` (`Node >= 22.13.0`). If your Claude Desktop build runs Node bundles under an embedded Node runtime older than `22.13.0`, use Option 3 below so Claude Desktop invokes your system Node `22.13+` binary directly.
@@ -97,7 +97,7 @@ Omit the `"env"` block to use the default `~/.pharos-v2` workspace.
 
 - **Node version errors (`node:sqlite` missing):** Ensure `node -v` reports `22.13.0` or newer (`24.x` and `26+` are supported). If Claude Desktop's embedded Node runtime is older, configure `"command"` in `claude_desktop_config.json` with the absolute path to your Node `22.13+` binary.
 - **Different projects in Claude Desktop vs browser:** Run `pnpm pharos status` in a terminal to confirm the active workspace path, and verify Claude Desktop's **Pharos Workspace Directory** setting points to the same folder.
-- **Verify the 7 tools from a terminal:** Run `pnpm build:mcpb` — it runs an isolated stdio handshake test outside the repo's `node_modules` and confirms the exact 7-tool surface before writing the archive.
+- **Verify the 8 tools from a terminal:** Run `pnpm build:mcpb` — it runs an isolated stdio handshake test outside the repo's `node_modules` and confirms the exact 8-tool surface before writing the archive.
 
 ## 5. Solo Web-AI Workspaces (Claude.ai / ChatGPT / Gemini)
 

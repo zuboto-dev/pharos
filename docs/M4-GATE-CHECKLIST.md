@@ -53,4 +53,4 @@ Record one row per real check-in session (at least 5 days across 3–5 real proj
 ## Gate Decision Rule
 
 - **PASS → Unlock M4:** At least **80% of timed check-ins** answer Q1–Q5 in `<= 30s`, and all 5 Core Loop Health Checks are ticked. You may now design optional M4 automation (only for repetitive friction recorded in the log above).
-- **STOP / FIX FIRST:** If any single question repeatedly fails (> 30s or forced you back into terminal/chat logs), **do not add runners, schedulers, or new MCP tools**. Fix that clarity or workflow bottleneck in the existing viewer, reporter skill, or 7-tool MCP contract first, then restart the 7-day log.
+- **STOP / FIX FIRST:** If any single question repeatedly fails (> 30s or forced you back into terminal/chat logs), **do not add runners, schedulers, or new MCP tools**. Fix that clarity or workflow bottleneck in the existing viewer, reporter skill, or 8-tool MCP contract first, then restart the 7-day log.

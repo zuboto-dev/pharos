@@ -139,7 +139,7 @@ describe('LocalFrictionLedger (zero-PII local SQLite sidecar)', () => {
         db.close();
       }
 
-      // MCP surface remains strictly 7 tools AND publish_document returns actionable fixHints on warnings
+      // MCP surface remains strictly 8 tools AND publish_document returns actionable fixHints on warnings
       const client = new Client({ name: 'friction-cap-check', version: '1.0.0' });
       const transport = new StreamableHTTPClientTransport(new URL(`${url}/mcp`));
       await client.connect(transport);

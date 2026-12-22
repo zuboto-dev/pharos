@@ -598,11 +598,11 @@ describe('first project with one web assistant, unaided', () => {
     const chosen = await ownerSends('PUT', REVIEW_MODE, { reviewMode: 'solo' });
     expect(await chosen.json()).toMatchObject({ reviewMode: 'solo', changed: true });
 
-    // 2. One web assistant connects. All it has is the seven tools and what they tell it.
+    // 2. One web assistant connects. All it has is the eight tools and what they tell it.
     const client = await connect(url, 'claude-web', MCP_TOKEN);
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).sort()).toEqual([...MCP_TOOL_NAMES].sort());
-    expect(tools).toHaveLength(7);
+    expect(tools).toHaveLength(8);
     expect(client.getInstructions()).toContain(
       "when list_projects returns workspaceReviewMode 'solo'",
     );

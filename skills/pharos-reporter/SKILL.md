@@ -1,11 +1,11 @@
 ---
 name: pharos-reporter
-description: Proactively orient sessions, track project milestones and blockers, publish calm visual HTML/SVG reports, attach reference files, and surface owner decisions in Pharos via its 7-tool MCP server. Use automatically once Pharos is connected whenever doing substantive multi-step work, completing research/audits/plans/milestones, or facing a choice that needs owner input.
+description: Proactively orient sessions, track project milestones and blockers, publish calm visual HTML/SVG reports, attach reference files, and surface owner decisions in Pharos via its 8-tool MCP server. Use automatically once Pharos is connected whenever doing substantive multi-step work, completing research/audits/plans/milestones, or facing a choice that needs owner input.
 ---
 
 # Pharos v2 Reporter Skill
 
-Pharos v2 is a calm, desktop-first progress viewer and organized report library for non-technical builders. Agents communicate with Pharos **exclusively** through its local 7-tool MCP server — never via rendered Markdown walls or developer jargon.
+Pharos v2 is a calm, desktop-first progress viewer and organized report library for non-technical builders. Agents communicate with Pharos **exclusively** through its local 8-tool MCP server — never via rendered Markdown walls or developer jargon.
 
 ## 0. Proactive Session Rhythm & Pharos-First Delivery (Once Connected)
 
@@ -27,7 +27,7 @@ Pharos stores everything locally under `~/.pharos-v2/` (`pharos.db` + `files/`).
   - Command: `node /path/to/pharos/apps/server/dist/mcp-stdio.js`
   - Optional env: `PHAROS_HOME=~/.pharos-v2`
 
-## 2. The 7-Tool Surface (Hard Cap)
+## 2. The 8-Tool Surface (Hard Cap)
 
 | Tool               | Role                                                                                                                                                                                                                                                                     |
 | :----------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -38,6 +38,7 @@ Pharos stores everything locally under `~/.pharos-v2/` (`pharos.db` + `files/`).
 | `publish_document` | Publish a bespoke self-contained **HTML/CSS/SVG** visual report under a `topic` (or `folder`; returns non-blocking `qualityWarnings`; pass `requestId` to fulfill an open request).                                                                                      |
 | `attach_file`      | Map a real file location (`locationType`: `local` \| `cloud` \| `remote` \| `web` + `location`) under a `topic`, and/or store an optional frozen local proof copy in `~/.pharos-v2/files/` (`sourcePath`, `contentBase64`, `contentText`).                               |
 | `ask_decision`     | Post a structured decision card (2+ options, trade-offs, recommendation, `decidedBy` provenance, linked evidence, optional `documentId` & `stageId`).                                                                                                                    |
+| `read_document`    | Read one report (`documentId`) or stored text file (`fileId`) as compact text. Read a `section` from the outline before paging with `cursor`; skip it when the `takeaway` already answers the question.                                                                  |
 
 ## 3. Standard Fulfillment & Multi-Agent Handoff Workflow
 

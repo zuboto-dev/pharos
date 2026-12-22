@@ -35,6 +35,8 @@ const REQUIRED_SERVER_DIST_FILES = [
   'mcp.js',
   'paths.js',
   'report-uploads.js',
+  'document-text.js',
+  'read-document.js',
   'search.js',
   'seed-example-reports.js',
   'seed.js',
@@ -501,7 +503,7 @@ export function buildStagedPackageJson(version, dependencies) {
     productName: 'Pharos',
     version,
     description:
-      'Calm, local-first progress board, visual report library, and 7-tool MCP workspace',
+      'Calm, local-first progress board, visual report library, and 8-tool MCP workspace',
     private: true,
     type: 'module',
     main: 'dist/main.js',

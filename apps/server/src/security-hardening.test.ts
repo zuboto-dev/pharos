@@ -1663,7 +1663,7 @@ describe('v0.4.2 Cloud security seams — actor authority, honest MCP annotation
     }
   });
 
-  it('declares honest 4-hint annotations on all 7 MCP tools and blocks ownerNote, open-decision closure, and owner spoofing over MCP', async () => {
+  it('declares honest 4-hint annotations on all 8 MCP tools and blocks ownerNote, open-decision closure, and owner spoofing over MCP', async () => {
     const home = makeTempDir('pharos-v042-mcp-guards-');
     const store = new PharosStore(home);
     try {
@@ -1699,7 +1699,7 @@ describe('v0.4.2 Cloud security seams — actor authority, honest MCP annotation
       const bound = await srv.listen(0, '127.0.0.1');
       cleanups.push(() => srv.close());
 
-      // 1. Exact 4-hint annotations on all 7 tools
+      // 1. Exact 4-hint annotations on all 8 tools
       const listRes = await callMcpJsonRpc(bound.url, { method: 'tools/list', params: {} });
       expect(listRes.status).toBe(200);
       const tools = (
@@ -1715,13 +1715,14 @@ describe('v0.4.2 Cloud security seams — actor authority, honest MCP annotation
           }>;
         }
       ).tools;
-      expect(tools).toHaveLength(7);
+      expect(tools).toHaveLength(8);
       const expectedAnnotations: Record<
         string,
         { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean }
       > = {
         list_projects: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         project_snapshot: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        read_document: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         list_inbox: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         upsert_progress: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
         publish_document: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },

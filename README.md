@@ -18,7 +18,7 @@
   </a>
 </p>
 
-Pharos runs in one Node.js process backed by a single local SQLite database (`~/.pharos-v2/pharos.db`). AI agents publish progress, self-contained HTML/SVG visual reports, mapped source files, and structured decision cards through an exact **7-tool MCP surface** — so you can review every project in 30 seconds without walls of Markdown or chat clutter.
+Pharos runs in one Node.js process backed by a single local SQLite database (`~/.pharos-v2/pharos.db`). AI agents publish progress, self-contained HTML/SVG visual reports, mapped source files, and structured decision cards through an exact **8-tool MCP surface** — so you can review every project in 30 seconds without walls of Markdown or chat clutter.
 
 > **Status:** `v0.4.0` — active daily-use open-source release (Apache-2.0). Prebuilt installers for macOS, Windows, Linux, and Claude Desktop `.mcpb` are available on [GitHub Releases (`v0.4.0`)](https://github.com/zuboto-dev/pharos/releases/tag/v0.4.0).
 
@@ -143,9 +143,9 @@ See [docs/SELF-HOSTING.md](./docs/SELF-HOSTING.md) for `PHAROS_AUTH_TOKEN`, `PHA
 
 ---
 
-## The 7-Tool MCP Surface
+## The 8-Tool MCP Surface
 
-Pharos enforces a hard **7-tool MCP cap** so agents stay predictable and context-efficient:
+Pharos enforces a hard **8-tool MCP cap** so agents stay predictable and context-efficient:
 
 | Tool               | Purpose                                                                                                                               |
 | :----------------- | :------------------------------------------------------------------------------------------------------------------------------------ |
@@ -156,6 +156,7 @@ Pharos enforces a hard **7-tool MCP cap** so agents stay predictable and context
 | `publish_document` | Publish a self-contained CSP-safe HTML/SVG visual report (or map board) with automated anti-slop checks and auto-linked citations.    |
 | `attach_file`      | Map a source file location (`local`, `cloud`, `remote`, or `web`) under a topic and optionally store a frozen local proof copy.       |
 | `ask_decision`     | Post a structured decision card (2+ options, trade-offs, recommendation, `decidedBy` provenance, and linked report/evidence).         |
+| `read_document`    | Read one report or stored text file back as compact text, by section or page, including saved checklist answers.                      |
 
 For agent authoring instructions, see the [Pharos Reporter Skill](./skills/pharos-reporter/SKILL.md), the [Visual Report Style Guide](./skills/pharos-reporter/references/VISUAL-REPORT-STYLE-GUIDE.md), and [gold-standard HTML/SVG examples](./skills/pharos-reporter/examples/).
 
@@ -212,7 +213,7 @@ Agents — including smaller or local models — can embed structured diagrams a
 Pharos is a pnpm monorepo with four workspace packages:
 
 - `packages/schema` — Shared Zod entity & input schemas, CSP HTML validator, Swiss Base Kit, 8-type declarative Diagram Kit & 6-type declarative Chart Kit compilers, plain-language anti-slop linter, and sandboxed report bridge script
-- `apps/server` — Local SQLite WAL store (`node:sqlite`), local file store, strict CSP `/reports/:docId` route, live SSE hub, CLI (`pharos`), and 7-tool MCP server (Streamable HTTP + `stdio`)
+- `apps/server` — Local SQLite WAL store (`node:sqlite`), local file store, strict CSP `/reports/:docId` route, live SSE hub, CLI (`pharos`), and 8-tool MCP server (Streamable HTTP + `stdio`)
 - `apps/web` — Desktop React + Tailwind viewer (`Portfolio`, `Roadmap`, `Library`, `Report Reader`, `Inbox`)
 - `apps/desktop` — Open-source Electron desktop wrapper (`.dmg`, `.exe`, `.AppImage`) with hardened `BrowserWindow` sandboxing and shared `~/.pharos-v2/` SQLite WAL sync
 
@@ -250,6 +251,6 @@ pnpm test
 
 ## Contributing, Security & License
 
-Contributions are welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md) for local setup, the 7-tool MCP cap guardrail, and isolated test rules, [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) for community expectations, and [SECURITY.md](./SECURITY.md) for private vulnerability reporting.
+Contributions are welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md) for local setup, the 8-tool MCP cap guardrail, and isolated test rules, [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) for community expectations, and [SECURITY.md](./SECURITY.md) for private vulnerability reporting.
 
 Licensed under the [Apache License, Version 2.0](./LICENSE).

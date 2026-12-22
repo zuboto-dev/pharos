@@ -1,6 +1,6 @@
 # Pharos Architecture Extension Seams
 
-Pharos ships as a single local-first Node.js server backed by SQLite, while exposing three narrow extension seams in `@pharos/server` and `@pharos/schema`. Custom deployments (self-hosted reverse proxies, embedded integrations, or multi-tenant cloud backends backed by PostgreSQL and object storage) can reuse the HTTP API, live SSE hub, sandboxed report viewer, and 7-tool Streamable HTTP MCP server without duplicating protocol logic or importing `node:sqlite`.
+Pharos ships as a single local-first Node.js server backed by SQLite, while exposing three narrow extension seams in `@pharos/server` and `@pharos/schema`. Custom deployments (self-hosted reverse proxies, embedded integrations, or multi-tenant cloud backends backed by PostgreSQL and object storage) can reuse the HTTP API, live SSE hub, sandboxed report viewer, and 8-tool Streamable HTTP MCP server without duplicating protocol logic or importing `node:sqlite`.
 
 ---
 
@@ -183,7 +183,7 @@ When the web UI and report sandbox are served from distinct origins (for example
 
 Regardless of which storage backend, auth hook, or CSP origins you configure:
 
-1. **Fixed 7-tool MCP surface:** `list_projects`, `project_snapshot`, `list_inbox`, `upsert_progress`, `publish_document`, `attach_file`, and `ask_decision` (zero `.default(...)` on published MCP input schemas).
+1. **Fixed 8-tool MCP surface:** `list_projects`, `project_snapshot`, `list_inbox`, `upsert_progress`, `publish_document`, `attach_file`, `ask_decision`, and `read_document` (zero `.default(...)` on published MCP input schemas).
 2. **Owner read-state privacy:** `lastViewedAt`, `previousLastViewedAt`, `lastViewedRevision`, and `previousLastViewedRevision` are stripped from all MCP tool responses (`OWNER_READ_STATE_KEYS`).
 3. **Owner-only destructive & coordination controls:** renaming, archiving, force-releasing stale claims (`POST /api/items/:id/release`), and deleting reports, tasks, or files remain HTTP-only routes (`DELETE` requires `?confirm=1`) and are never exposed as MCP tools.
 4. **Report safety:** the MCP `publish_document` handler validates every submitted report with `validateVisualReportHtml` before calling the store, and `GET /reports/:docId` normalizes via `normalizeVisualReportHtml`, wraps with `withPharosFrameStyle`, and sends `buildReportCspHeader` regardless of storage backend (custom adapters that also accept out-of-band report writes should run `validateVisualReportHtml` in `publishDocument` as well).

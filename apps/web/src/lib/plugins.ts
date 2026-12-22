@@ -26,7 +26,7 @@ function nextPluginRevToken(): string {
 
 /**
  * Built-in optional Pharos plugins. Plugins compose over existing Pharos data and REST
- * endpoints without adding MCP tools (preserving the 7-tool MCP cap) or extra DB tables.
+ * endpoints without adding MCP tools (preserving the 8-tool MCP cap) or extra DB tables.
  */
 export const PHAROS_PLUGINS: readonly PharosPluginDefinition[] = [
   {

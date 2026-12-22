@@ -293,6 +293,7 @@ export const MCP_TOOL_NAMES = [
   'publish_document',
   'attach_file',
   'ask_decision',
+  'read_document',
 ] as const;
 export type McpToolName = (typeof MCP_TOOL_NAMES)[number];
 
@@ -315,6 +316,42 @@ export const ProjectSnapshotInputSchema = z.object({
     .describe('Project ID or slug (e.g. "prj_permit" or "studio-permit-launch")'),
 });
 export type ProjectSnapshotInput = z.infer<typeof ProjectSnapshotInputSchema>;
+
+export const ReadDocumentInputSchema = z
+  .object({
+    documentId: z.string().trim().min(1).optional().describe('Report ID (doc_…)'),
+    fileId: z.string().trim().min(1).optional().describe('Stored text file ID (file_…)'),
+    section: z
+      .string()
+      .trim()
+      .min(1)
+      .max(300)
+      .optional()
+      .describe('Read one section: its title, a unique part of the title, or its outline number'),
+    cursor: z
+      .string()
+      .trim()
+      .min(1)
+      .max(60)
+      .optional()
+      .describe('nextCursor from the previous page; it already remembers the section'),
+    maxChars: z
+      .number()
+      .int()
+      .min(1_000)
+      .max(40_000)
+      .optional()
+      .describe('Page size in characters (default 12000, about 3000 tokens)'),
+  })
+  .superRefine((value, ctx) => {
+    if ((value.documentId === undefined) === (value.fileId === undefined)) {
+      ctx.addIssue({ code: 'custom', message: 'Pass exactly one of documentId or fileId.' });
+    }
+    if (value.cursor !== undefined && value.section !== undefined) {
+      ctx.addIssue({ code: 'custom', message: 'Pass section or cursor, not both.' });
+    }
+  });
+export type ReadDocumentInput = z.infer<typeof ReadDocumentInputSchema>;
 
 export const ListInboxInputSchema = z
   .object({

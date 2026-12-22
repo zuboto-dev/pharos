@@ -176,10 +176,10 @@ function makeLargeImpulseReport(versionTag: string, paddingBytes = 250_000): {
 }
 
 describe('Staged report HTML upload & authenticated MCP finalization', () => {
-  it('preserves exactly 7 MCP tools with an object inputSchema for publish_document', async () => {
+  it('preserves exactly 8 MCP tools with an object inputSchema for publish_document', async () => {
     const { baseUrl, token } = await startAuthServer();
     const tools = await listMcpTools(baseUrl, token);
-    expect(tools).toHaveLength(7);
+    expect(tools).toHaveLength(8);
     const pub = tools.find((t) => t.name === 'publish_document');
     expect(pub).toBeDefined();
     expect(pub!.inputSchema.type).toBe('object');

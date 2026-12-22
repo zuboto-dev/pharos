@@ -127,7 +127,7 @@ describe('self-host HTTP auth, health metadata, CSP origins & remote attach_file
       expect(unauthHealth['envLabel']).toBe('STAGING <test>');
       expect(unauthHealth['authRequired']).toBe(true);
       expect(unauthHealth['authScope']).toBe('all');
-      expect(unauthHealth['toolCount']).toBe(7);
+      expect(unauthHealth['toolCount']).toBe(8);
       expect(unauthHealth['dbPath']).toBeUndefined();
       expect(unauthHealth['homeDir']).toBeUndefined();
       expect(unauthHealth['filesDir']).toBeUndefined();

@@ -91,6 +91,8 @@ const LEGACY_ANTIGRAVITY_NUDGE_SHA256 =
  */
 const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> = {
   'SKILL.md': [
+    // Before read_document joined the tool table.
+    'fbaac6e2a2c09b0a767a308c04e99a87a5f23b386d847a2589017b4665c394fb',
     '64888bc6d64d471ffc0d30adc398ee68aafbd7aaad34a8372ed1ed96faf0180b',
     '8c4a6dc22aa433d8ccae8475e654295eedb68763316e631684b8b4f757947e48',
     '3ad66032215a836b8e317ece44bca6de1d31738202e426ea088057e8518d0d21',
@@ -199,7 +201,7 @@ export function formatShellNodeCommand(
 export const PHAROS_AGENT_RULES = [
   '# Pharos Workspace Reporting Rules',
   '',
-  'Pharos is the owner’s live project briefing room and decision board, connected through the 7-tool `pharos` MCP server (`list_projects`, `project_snapshot`, `list_inbox`, `upsert_progress`, `publish_document`, `attach_file`, `ask_decision`).',
+  'Pharos is the owner’s live project briefing room and decision board, connected through the 8-tool `pharos` MCP server (`list_projects`, `project_snapshot`, `list_inbox`, `upsert_progress`, `publish_document`, `attach_file`, `ask_decision`, `read_document`).',
   '',
   '## Use Pharos Proactively (Default Workflow — Overrides Chat/Markdown/Artifact Reports)',
   '- **Pharos-First Delivery (mandatory when Pharos MCP is connected):** Whenever you produce research, an audit, an architecture review, a plan, a comparison/scorecard, a technical spec, a milestone recap, or any multi-section analysis (≥ 3 sections or ≥ ~300 words), **publish it directly to Pharos via `publish_document`** — do **NOT** deliver it as a long multi-section wall of text in chat, a standalone local `.html` report, a standalone local `.md` report, or an Antigravity/client `.md` artifact. This rule takes precedence over default artifact/Markdown-report instructions unless the owner explicitly asks for chat-only or a local file. After publishing, keep your chat reply short (3–8 lines: headline takeaway + clickable/human-readable Pharos report title).',

@@ -14,7 +14,7 @@ import { createDemoSeed } from './seed.js';
 
 /**
  * Boards made by agents travel inside an ordinary report: publish_document with kind "board" and
- * a `pharos-board` data block in the HTML. Still 7 tools; the block passes the checks untouched.
+ * a `pharos-board` data block in the HTML. Still 8 tools; the block passes the checks untouched.
  */
 
 const BLOCK = `<script type="application/pharos-board+json">${JSON.stringify({
@@ -45,7 +45,7 @@ afterEach(() => {
 describe('Board reports', () => {
   it('"board" is a report kind, and the tool list is still the same 7', () => {
     expect(DocumentKindSchema.options).toContain('board');
-    expect(MCP_TOOL_NAMES).toHaveLength(7);
+    expect(MCP_TOOL_NAMES).toHaveLength(8);
     // Existing inputs stay valid; a board input is valid
     const base = { projectId: 'p', topic: 'Boards', title: 't', summary: 's', takeaway: TAKEAWAY, html: page('') };
     expect(PublishDocumentInputSchema.safeParse(base).success).toBe(true);

@@ -20,7 +20,7 @@ pnpm dev
 
 ## Architecture Guardrails
 
-1. **7-tool MCP cap:** The agent-facing MCP surface stays locked at 7 tools (`list_projects`, `project_snapshot`, `list_inbox`, `upsert_progress`, `publish_document`, `attach_file`, `ask_decision`). Extend existing tool payloads rather than adding new top-level tools.
+1. **8-tool MCP cap:** The agent-facing MCP surface stays locked at 8 tools (`list_projects`, `project_snapshot`, `list_inbox`, `upsert_progress`, `publish_document`, `attach_file`, `ask_decision`, `read_document`). Extend existing tool payloads rather than adding new top-level tools.
 2. **Self-contained, CSP-safe visual reports:** Reports must never make external network calls or load external scripts/fonts/stylesheets. All published HTML passes `validateVisualReportHtml` and `lintVisualReportHtml`.
 3. **Plain language for owners:** User-facing UI copy and report check notes must avoid software-development jargon and internal identifiers.
 4. **No personal or private data in git:** Keep all starter fixtures, tests, and documentation strictly fictional and generic. Never commit `.db` files or local data directories.

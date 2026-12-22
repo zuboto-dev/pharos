@@ -3,7 +3,7 @@
  *
  * Intentionally avoids importing `./db.js` or `node:sqlite` so custom storage
  * adapters (such as Postgres + object storage) can embed the HTTP, SSE, and
- * 7-tool MCP server engine without pulling in the local SQLite backend.
+ * 8-tool MCP server engine without pulling in the local SQLite backend.
  */
 export { buildReportCspHeader, REPORT_CSP_HEADER, REPORT_CSP_META } from '@pharos/schema';
 export {

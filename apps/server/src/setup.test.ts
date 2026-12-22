@@ -1778,11 +1778,19 @@ describe('runSetupCommand', () => {
     const mainSkillDir = join(mainPluginDir, 'skills', 'pharos-reporter');
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
-    const priorPreDocumentHierarchySkillMd = currentSkillMd.replace(
+    // The skill before read_document joined the tool table.
+    const priorPreReadDocumentSkillMd = currentSkillMd
+      .replace(/^\| `read_document` .*\n/m, '')
+      .replaceAll('8-tool', '7-tool')
+      .replaceAll('8-Tool', '7-Tool');
+    expect(createHash('sha256').update(priorPreReadDocumentSkillMd, 'utf8').digest('hex')).toBe(
+      'fbaac6e2a2c09b0a767a308c04e99a87a5f23b386d847a2589017b4665c394fb',
+    );
+    const priorPreDocumentHierarchySkillMd = priorPreReadDocumentSkillMd.replace(
       /\n   - \*\*Optional wiki fields\*\*[^\n]*/,
       '',
     );
-    expect(priorPreDocumentHierarchySkillMd).not.toBe(currentSkillMd);
+    expect(priorPreDocumentHierarchySkillMd).not.toBe(priorPreReadDocumentSkillMd);
     expect(createHash('sha256').update(priorPreDocumentHierarchySkillMd, 'utf8').digest('hex')).toBe(
       'c084985372171f2185a24b85cbc6d94e21480f8a991b45cc6a814620c4f86a7d',
     );

@@ -1,6 +1,6 @@
 # Pharos Desktop App (Open-Source Electron Wrapper)
 
-Pharos Desktop packages the local Pharos viewer, REST API, live SSE stream, sandboxed visual report reader, and 7-tool Streamable HTTP MCP server (`/mcp`) into a standalone native desktop app for macOS (`.dmg`), Windows (`.exe`), and Linux (`.AppImage`) — with zero manual Node.js setup required for end users.
+Pharos Desktop packages the local Pharos viewer, REST API, live SSE stream, sandboxed visual report reader, and 8-tool Streamable HTTP MCP server (`/mcp`) into a standalone native desktop app for macOS (`.dmg`), Windows (`.exe`), and Linux (`.AppImage`) — with zero manual Node.js setup required for end users.
 
 ## 1. End-User Installation (Prebuilt GitHub Releases)
 
@@ -11,7 +11,7 @@ Download the prebuilt installer for your platform from [GitHub Releases (`v0.4.0
 | **macOS** | `Pharos-<version>-mac-<arch>.dmg` (or `.zip`) | Apple Silicon (`arm64`) & Intel (`x64`) | Drag **Pharos.app** into `/Applications`. |
 | **Windows** | `Pharos-<version>-win-x64-setup.exe` | `x64` | NSIS per-user installer; preserves `~/.pharos-v2` on uninstall. |
 | **Linux** | `Pharos-<version>-linux-x86_64.AppImage` / `Pharos-<version>-linux-arm64.AppImage` | `x86_64` (`x64`) & `arm64` | Mark executable (`chmod +x Pharos-*.AppImage`) and run directly. |
-| **Claude Desktop** | `pharos-<version>.mcpb` | Cross-platform | Double-click to install the 7-tool MCP extension into Claude Desktop. |
+| **Claude Desktop** | `pharos-<version>.mcpb` | Cross-platform | Double-click to install the 8-tool MCP extension into Claude Desktop. |
 
 Every GitHub Release also includes `SHA256SUMS.txt` so you can verify downloads before opening (`shasum -a 256 -c SHA256SUMS.txt`).
 
@@ -33,7 +33,7 @@ Set `PHAROS_HOME=/custom/path` before launching Pharos Desktop if you want to po
 On startup, Pharos Desktop resolves its local backend cleanly on loopback (`127.0.0.1`):
 
 1. **Probe existing local Pharos (`http://127.0.0.1:4310/api/health`, or `PHAROS_PORT`):**
-   - If a compatible, unauthenticated 7-tool local Pharos server is already running (for example, you started `pnpm pharos` or `pnpm dev` in a terminal), Pharos Desktop **attaches to that running server's UI** without spawning a duplicate process or taking ownership of its lifecycle.
+   - If a compatible, unauthenticated 8-tool local Pharos server is already running (for example, you started `pnpm pharos` or `pnpm dev` in a terminal), Pharos Desktop **attaches to that running server's UI** without spawning a duplicate process or taking ownership of its lifecycle.
    - Closing or quitting Pharos Desktop **never stops** an external server it attached to.
 2. **Start embedded local server:**
    - If no local Pharos server is listening, Pharos Desktop starts an embedded loopback Pharos server serving the bundled web UI and `/mcp`, and shuts it down cleanly (flushing SQLite with a 3-second bounded drain so lingering MCP/SSE streams never stall quit) when you exit the app.

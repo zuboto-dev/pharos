@@ -337,7 +337,7 @@ describe('startPharosServer & pharos mcp stdio integration', () => {
         homeDir: string;
       };
       expect(body.ok).toBe(true);
-      expect(body.toolCount).toBe(7);
+      expect(body.toolCount).toBe(8);
       expect(body.envLabel).toBe('TEST');
       expect(body.homeDir).toBe(home);
       expect(logs.some((l) => l.includes('mcp http:'))).toBe(true);
@@ -350,7 +350,7 @@ describe('startPharosServer & pharos mcp stdio integration', () => {
     }
   });
 
-  it('runs `pharos mcp` over stdio with zero stdout pollution and exposes exact 7 tools', async () => {
+  it('runs `pharos mcp` over stdio with zero stdout pollution and exposes exact 8 tools', async () => {
     const home = makeTempDir();
     const seedStore = new PharosStore(home);
     const seed = createDemoSeed();
@@ -397,7 +397,7 @@ describe('startPharosServer & pharos mcp stdio integration', () => {
 });
 
 describe('Claude Desktop .mcpb manifest and packager', () => {
-  it('validates mcpb/manifest.json against the exact 7-tool Node 22.13+ schema', async () => {
+  it('validates mcpb/manifest.json against the exact 8-tool Node 22.13+ schema', async () => {
     const buildScriptPath = join(repoRoot, 'scripts', 'build-mcpb.mjs');
     const manifestPath = join(repoRoot, 'mcpb', 'manifest.json');
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
@@ -463,7 +463,7 @@ describe('Claude Desktop .mcpb manifest and packager', () => {
       },
     );
 
-    expect(stdout).toContain('stdio verified: 7 tools');
+    expect(stdout).toContain('stdio verified: 8 tools');
     expect(existsSync(outFile)).toBe(true);
     expect(existsSync(join(stageDir, 'manifest.json'))).toBe(true);
     expect(existsSync(join(stageDir, 'package.json'))).toBe(true);

@@ -195,8 +195,8 @@ describe('Workspace backup download', () => {
 });
 
 describe('Owner controls add no agent tool', () => {
-  it('there are still exactly 7 agent tools and none deletes, renames or backs up', () => {
-    expect(MCP_TOOL_NAMES).toHaveLength(7);
+  it('there are still exactly 8 agent tools and none deletes, renames or backs up', () => {
+    expect(MCP_TOOL_NAMES).toHaveLength(8);
     for (const name of MCP_TOOL_NAMES) expect(name).not.toMatch(/delete|remove|rename|archive|backup/i);
   });
 });

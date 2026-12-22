@@ -3,8 +3,8 @@
   "name": "pharos",
   "display_name": "Pharos",
   "version": "0.4.0",
-  "description": "Local-first progress board, visual report library, and 7-tool MCP workspace for AI agents.",
-  "long_description": "Connect Claude Desktop directly to your local Pharos SQLite workspace (~/.pharos-v2/pharos.db) over stdio. Track multi-phase projects and tasks, publish self-contained visual HTML/SVG reports, map source files, and capture structured owner decisions with an exact 7-tool MCP surface.",
+  "description": "Local-first progress board, visual report library, and 8-tool MCP workspace for AI agents.",
+  "long_description": "Connect Claude Desktop directly to your local Pharos SQLite workspace (~/.pharos-v2/pharos.db) over stdio. Track multi-phase projects and tasks, publish self-contained visual HTML/SVG reports, map source files, and capture structured owner decisions with an exact 8-tool MCP surface.",
   "author": {
     "name": "Pharos Contributors"
   },
@@ -71,6 +71,10 @@
     {
       "name": "ask_decision",
       "description": "Post a structured decision card with options, trade-offs, recommendation, and linked evidence or report."
+    },
+    {
+      "name": "read_document",
+      "description": "Read one published report or stored text file as compact plain text, by section or page, including saved checklist answers."
     }
   ]
 }

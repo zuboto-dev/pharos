@@ -248,7 +248,7 @@ describe('Persistent workspace UI preferences (/api/settings/preferences)', () =
         persisted: true,
         revision: 3,
       });
-      expect(MCP_TOOL_NAMES).toHaveLength(7);
+      expect(MCP_TOOL_NAMES).toHaveLength(8);
     } finally {
       reopened.close();
     }

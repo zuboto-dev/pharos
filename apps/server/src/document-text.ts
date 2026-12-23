@@ -330,7 +330,7 @@ function extractSections(
   let headingEnd = -1;
   let headingFields: string[] = [];
   let boardSeen = false;
-  /** The span being read is the kit's section number, such as <span class="sec-num">1</span>. */
+  /** The span being read is a section number, as the kit and the examples write it. */
   let badgeSpan = false;
 
   let title: string | null = null;
@@ -556,7 +556,7 @@ function extractSections(
       continue;
     }
 
-    if (tagName === 'span') badgeSpan = /\bsec-num\b/.test(attrs.get('class') ?? '');
+    if (tagName === 'span') badgeSpan = /(?:^|\s)(?:n|sec-num)(?:\s|$)/.test(attrs.get('class') ?? '');
     for (const attr of DATA_FIGURE_ATTRS) {
       const kind = attrs.get(attr);
       if (kind !== undefined)

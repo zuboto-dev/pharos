@@ -281,7 +281,8 @@ describe('agrees with the report viewer', () => {
     expect(plain(empty)).toBe('## Revenue\nGross\n[ ] {q}\nNet');
     expect(plain('<h2><button>Is <em>this</em>?</button></h2>a')).toBe('## Is this?\na');
     expect(plain('<h2><span>1</span>Costs</h2>a')).toBe('## 1 Costs\na');
-    expect(plain('<h2><span class="sec-num">1</span>15% are late</h2>a')).toBe('## 1 15% are late\na');
+    for (const c of ['sec-num', 'n'])
+      expect(plain(`<h2><span class="${c}">1</span>15% are late</h2>a`)).toBe('## 1 15% are late\na');
     expect(plain('<button data-file-id="f"><strong hidden>Draft</strong>Lease.pdf</button>')).toBe('[Lease.pdf](f)');
     expect(plain('<h2><span>30</span>-day retention</h2>a')).toBe('## 30-day retention\na');
     expect(plain('<button data-file-id="f"><strong>Lease</strong>.pdf</button>')).toBe('[Lease.pdf](f)');

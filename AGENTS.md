@@ -7,8 +7,8 @@
 - **Live Surface:** `https://pharos.int.zuboto.com` (Axion self-hosted) · local default `http://127.0.0.1:4310`
 
 ## Scope & Hard Boundaries
-1. This repository owns the open-source Pharos core: Node.js + SQLite (`node:sqlite`) server, 7-tool MCP server (`apps/server`), React/Vite web viewer (`apps/web`), Electron desktop shell (`apps/desktop`), CLI (`pharos`), Swiss Base Kit & declarative diagram/chart compilers, and the `pharos-reporter` skill (`skills/pharos-reporter/SKILL.md`).
-2. Keep the MCP surface strictly at **7 tools** (`list_projects`, `project_snapshot`, `list_inbox`, `upsert_progress`, `publish_document`, `attach_file`, `ask_decision`).
+1. This repository owns the open-source Pharos core: Node.js + SQLite (`node:sqlite`) server, 8-tool MCP server (`apps/server`), React/Vite web viewer (`apps/web`), Electron desktop shell (`apps/desktop`), CLI (`pharos`), Swiss Base Kit & declarative diagram/chart compilers, and the `pharos-reporter` skill (`skills/pharos-reporter/SKILL.md`).
+2. Keep the MCP surface strictly at **8 tools** (`list_projects`, `project_snapshot`, `read_document`, `list_inbox`, `upsert_progress`, `publish_document`, `attach_file`, `ask_decision`).
 3. Keep all SaaS/multi-tenant cloud code in `../pharos-cloud` and public marketing/waitlist pages in `../pharos-site` so core stays fork-free and Apache-2.0 clean.
 
 ## Quick Verification Commands

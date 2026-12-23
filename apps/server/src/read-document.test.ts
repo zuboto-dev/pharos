@@ -281,6 +281,8 @@ describe('agrees with the report viewer', () => {
     expect(plain(empty)).toBe('## Revenue\nGross\n[ ] {q}\nNet');
     expect(plain('<h2><button>Is <em>this</em>?</button></h2>a')).toBe('## Is this?\na');
     expect(plain('<h2><span>1</span>Costs</h2>a')).toBe('## 1 Costs\na');
+    expect(plain('<h2><span class="sec-num">1</span>15% are late</h2>a')).toBe('## 1 15% are late\na');
+    expect(plain('<button data-file-id="f"><strong hidden>Draft</strong>Lease.pdf</button>')).toBe('[Lease.pdf](f)');
     expect(plain('<h2><span>30</span>-day retention</h2>a')).toBe('## 30-day retention\na');
     expect(plain('<button data-file-id="f"><strong>Lease</strong>.pdf</button>')).toBe('[Lease.pdf](f)');
     expect(plain('<textarea data-field="q"></textarea>', { q: { value: 'A\tB' } })).toBe('{q: A\\tB}');
@@ -478,10 +480,11 @@ describe('read_document over MCP', () => {
       projectId: 'prj_r',
       name: 'n.md',
       summary: 'S',
-      contentText: '# Intro\na\n# 1\nb\n# 2025\nc',
+      contentText: '# Intro\na\n# 1\nb\n# 2025\nc\n# Log in\nd\n# Login\ne',
     });
     expect((await read({ fileId: md.id, section: '1' })).text).toBe('## Intro\na');
     expect((await read({ fileId: md.id, section: '2025' })).text).toBe('## 2025\nc');
+    expect((await read({ fileId: md.id, section: 'login' })).text).toBe('## Login\ne');
   });
 
   it('refuses a cursor after the content changed, and a made-up cursor', async () => {

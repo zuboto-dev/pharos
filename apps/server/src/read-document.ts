@@ -198,7 +198,9 @@ function resolveSection(sections: TextSection[], query: string): number {
   const names = sections.map((s) => sectionName(s).toLowerCase());
   // The viewer joins a number badge to its title ("1Costs"), so spaces do not decide a match.
   const bare = (t: string) => t.replace(/\s+/g, '');
-  const exact = names.flatMap((n, i) => (bare(n) === bare(wanted) ? [i + 1] : []));
+  const same = names.flatMap((n, i) => (n === wanted ? [i + 1] : []));
+  const exact =
+    same.length > 0 ? same : names.flatMap((n, i) => (bare(n) === bare(wanted) ? [i + 1] : []));
   if (exact.length === 1) return exact[0]!;
   const matches =
     exact.length > 1 ? exact : names.flatMap((n, i) => (n.includes(wanted) ? [i + 1] : []));

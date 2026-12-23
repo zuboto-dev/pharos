@@ -43,7 +43,7 @@ afterEach(() => {
 });
 
 describe('Board reports', () => {
-  it('"board" is a report kind, and the tool list is still the same 7', () => {
+  it('"board" is a report kind, and the tool list is still the same 8', () => {
     expect(DocumentKindSchema.options).toContain('board');
     expect(MCP_TOOL_NAMES).toHaveLength(8);
     // Existing inputs stay valid; a board input is valid

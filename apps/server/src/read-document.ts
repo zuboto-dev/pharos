@@ -18,10 +18,12 @@ export const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_LISTED_SECTIONS = 60;
 /** Titles are repeated outside the paged text, so long ones are cut to keep responses small. */
 const MAX_LISTED_TITLE_CHARS = 120;
+const MAX_META_TEXT_CHARS = 600;
+const MAX_LISTED_SOURCES = 20;
 
 export type ReadDocumentStore = Pick<
   PharosStorePort,
-  'getDocument' | 'getDocumentHtml' | 'getStoredFileContent' | 'getStoredFileDescriptor'
+  'getDocument' | 'getDocumentHtml' | 'getWorkspace' | 'getStoredFileContent' | 'getStoredFileDescriptor'
 >;
 
 export interface ReadDocumentResult {
@@ -61,12 +63,19 @@ function decodeCursor(raw: string): Cursor {
   return { section: Number(match[1]), offset: Number(match[2]), hash: match[3]! };
 }
 
+/** The header is sent on top of the paged text, so every free-text value in it is cut short. */
+function clip(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, findPageEnd(text, 0, max))}…` : text;
+}
+
 async function loadReport(store: ReadDocumentStore, documentId: string): Promise<LoadedSource> {
-  if (!store.getDocument) {
-    const { title, html } = await store.getDocumentHtml(documentId);
-    return { meta: { documentId, title }, intro: {}, sections: extractReportSections(html) };
-  }
-  const doc = await store.getDocument(documentId);
+  // Adapters without getDocument still have the record (archive state, saved answers) in the workspace.
+  const doc = store.getDocument
+    ? await store.getDocument(documentId)
+    : (await store.getWorkspace({ slim: true, includeMeta: false })).documents.find(
+        (d) => d.id === documentId,
+      );
+  if (!doc) throw new PharosStoreError(`Document not found: ${documentId}`, 404);
   if (doc.archivedAt) {
     throw new PharosStoreError(
       `"${doc.title}" is archived. The owner can restore it in Pharos.`,
@@ -77,7 +86,7 @@ async function loadReport(store: ReadDocumentStore, documentId: string): Promise
   return {
     meta: {
       documentId: doc.id,
-      title: doc.title,
+      title: clip(doc.title, MAX_LISTED_TITLE_CHARS),
       kind: doc.kind,
       updatedAt: doc.updatedAt,
       ...(doc.supersededBy ? { supersededBy: doc.supersededBy } : {}),
@@ -85,11 +94,16 @@ async function loadReport(store: ReadDocumentStore, documentId: string): Promise
     intro: {
       projectId: doc.projectId,
       certainty: doc.certainty,
-      takeaway: doc.takeaway,
-      ...(doc.sourceFileIds.length > 0 ? { sourceFileIds: doc.sourceFileIds } : {}),
+      takeaway: clip(doc.takeaway, MAX_META_TEXT_CHARS),
+      ...(doc.sourceFileIds.length > 0
+        ? { sourceFileIds: doc.sourceFileIds.slice(0, MAX_LISTED_SOURCES) }
+        : {}),
+      ...(doc.sourceFileIds.length > MAX_LISTED_SOURCES
+        ? { sourceFileCount: doc.sourceFileIds.length }
+        : {}),
     },
     sections: extractReportSections(
-      doc.html ?? (await store.getDocumentHtml(documentId)).html,
+      doc.html || (await store.getDocumentHtml(documentId)).html,
       fields,
     ),
   };
@@ -129,8 +143,8 @@ async function loadFile(store: ReadDocumentStore, fileId: string): Promise<Loade
   const isHtml = /^text\/html\b/i.test(rawMimeType ?? '') || ext === '.html' || ext === '.htm';
   const isMarkdown = ext === '.md' || ext === '.markdown' || /^text\/markdown\b/i.test(mimeType);
   return {
-    meta: { fileId: file.id, name: file.name, updatedAt: file.updatedAt },
-    intro: { projectId: file.projectId, summary: file.summary },
+    meta: { fileId: file.id, name: clip(file.name, MAX_LISTED_TITLE_CHARS), updatedAt: file.updatedAt },
+    intro: { projectId: file.projectId, summary: clip(file.summary, MAX_META_TEXT_CHARS) },
     sections: isHtml
       ? extractReportSections(text)
       : isMarkdown
@@ -140,14 +154,11 @@ async function loadFile(store: ReadDocumentStore, fileId: string): Promise<Loade
 }
 
 function sectionName(section: TextSection): string {
-  return section.title ?? '(start)';
+  return section.title ?? '(untitled)';
 }
 
 function sectionLabel(section: TextSection): string {
-  const name = sectionName(section);
-  return name.length > MAX_LISTED_TITLE_CHARS
-    ? `${name.slice(0, findPageEnd(name, 0, MAX_LISTED_TITLE_CHARS))}…`
-    : name;
+  return clip(sectionName(section), MAX_LISTED_TITLE_CHARS);
 }
 
 function listSections(sections: TextSection[]): string {
@@ -158,16 +169,16 @@ function listSections(sections: TextSection[]): string {
   return `${shown.join('; ')}${more > 0 ? `; and ${more} more` : ''}`;
 }
 
-/** Exact title, then outline number, then a partial title that matches one section only. */
+/** Outline number, then exact title, then a partial title that matches one section only. */
 function resolveSection(sections: TextSection[], query: string): number {
   const wanted = query.trim().toLowerCase();
+  // The outline shows these numbers, so a section titled "1" must not take over number 1.
+  if (/^\d{1,6}$/.test(wanted) && Number(wanted) >= 1 && Number(wanted) <= sections.length) {
+    return Number(wanted);
+  }
   const names = sections.map((s) => sectionName(s).toLowerCase());
   const exact = names.flatMap((n, i) => (n === wanted ? [i + 1] : []));
   if (exact.length === 1) return exact[0]!;
-  if (exact.length === 0 && /^\d{1,6}$/.test(wanted)) {
-    const n = Number(wanted);
-    if (n >= 1 && n <= sections.length) return n;
-  }
   const matches =
     exact.length > 1 ? exact : names.flatMap((n, i) => (n.includes(wanted) ? [i + 1] : []));
   if (matches.length === 1) return matches[0]!;

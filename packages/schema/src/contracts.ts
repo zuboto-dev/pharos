@@ -283,7 +283,7 @@ export const SearchWorkspaceResponseSchema = z.object({
 });
 export type SearchWorkspaceResponse = z.infer<typeof SearchWorkspaceResponseSchema>;
 
-// ── 7 MCP Tool Contracts (Hard Cap = 7 Tools per Charter §4) ─────────────────
+// ── 8 MCP Tool Contracts (Hard Cap = 8 Tools per Charter §4) ─────────────────
 
 export const MCP_TOOL_NAMES = [
   'list_projects',

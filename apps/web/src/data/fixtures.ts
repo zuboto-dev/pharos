@@ -948,7 +948,7 @@ const rawWorkspace: WorkspaceDataInput = {
           rows: [
             { label: 'Audience', value: 'Non-technical builders', badge: 'Locked' },
             { label: 'Reports', value: 'Bespoke HTML/SVG (sandboxed)' },
-            { label: 'Agent tools', value: '7 tools hard cap' },
+            { label: 'Agent tools', value: '8 tools hard cap' },
           ],
         },
       ],

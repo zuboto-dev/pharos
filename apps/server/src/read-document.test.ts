@@ -103,6 +103,10 @@ describe('report text extraction', () => {
       `<button>${'<a b="'.repeat(250_000)}</button>`,
       `<svg>${'<text a="'.repeat(160_000)}</svg>`,
       `<pre>${' '.repeat(1_400_000)}x</pre>`,
+      '<ul><li>a'.repeat(150_000),
+      '<div data-section="a">'.repeat(65_000),
+      `<h2>${'<span hidden>'.repeat(110_000)}</h2>`,
+      `<button data-file-id="f">${'<i hidden>'.repeat(140_000)}</button>`,
     ];
     for (const html of inputs) {
       const started = performance.now();
@@ -146,6 +150,76 @@ describe('text helpers', () => {
     expect(findPageEnd('a😀b', 0, 2)).toBe(1);
     expect(findPageEnd('😀b', 0, 1)).toBe(1);
     expect(findPageEnd('abc', 0, 10)).toBe(3);
+  });
+});
+
+describe('agrees with the report viewer', () => {
+  it('keeps text from growing faster than nested lists', () => {
+    const size = (n: number) => plain(`${'<ul><li>a'.repeat(n)}${'</li></ul>'.repeat(n)}`).length;
+    expect(size(2_000) / size(1_000)).toBeLessThan(2.1);
+  });
+
+  it('finds data-section however the attribute is written, and ignores it inside navigation', () => {
+    const titles = (html: string) => extractReportSections(html).map((s) => s.title);
+    expect(titles('<section data-section = "Revenue"><h2>Q4</h2>42</section>')).toEqual(['Revenue']);
+    expect(titles('<nav><a data-section="x">x</a></nav><h2>Costs</h2><p>9</p>')).toEqual(['Costs']);
+  });
+
+  it('keeps ticks in a heading out of the title, and hidden words out of both', () => {
+    const html =
+      '<h2><input type="checkbox" data-field="ok">Budget<span hidden> Draft</span></h2><p>9</p>';
+    expect(extractReportSections(html, { ok: { value: true } })).toEqual([
+      { title: 'Budget', text: '[x] {ok}\n9' },
+    ]);
+    expect(plain('<button data-file-id="f">Lease<span hidden> old</span></button>')).toBe(
+      '[Lease](f)',
+    );
+  });
+
+  it('ignores saved values of the wrong type and decodes field names', () => {
+    const box = '<input type="checkbox" data-field="go">';
+    expect(plain(box, { go: { value: 'true' } })).toBe('[ ] {go}');
+    expect(plain('<input data-field="t" value="def">', { t: { value: true } })).toBe('{t: def}');
+    expect(plain('<input type="checkbox" data-field="q&#49;">', { q1: { value: true } })).toBe(
+      '[x] {q1}',
+    );
+    expect(plain('<input data-field="constructor">')).toBe('{constructor: (empty)}');
+  });
+
+  it('keeps line breaks and spaces in answers, and pipes in text', () => {
+    const area = '<textarea data-field="note"></textarea>';
+    expect(plain(area, { note: { value: 'Sam\nLee  Jr' } })).toBe('{note: Sam\\nLee  Jr}');
+    expect(plain('<p>Use the pipe |</p><pre>|</pre>')).toBe('Use the pipe |\n```\n|\n```');
+    expect(plain('<table><tr><td>a</td><td>b</td></tr></table>')).toBe('a | b');
+  });
+
+  it('ends a section where its element ends, including nested ones', () => {
+    const html =
+      '<div data-section="Costs"><div><p>Fee</p></div><div data-section="Tax"><p>9%</p></div><p>Total</p></div><footer>Copyright</footer>';
+    expect(extractReportSections(html)).toEqual([
+      { title: 'Costs', text: 'Fee' },
+      { title: 'Tax', text: '9%' },
+      { title: 'Costs (continued)', text: 'Total' },
+      { title: null, text: 'Copyright' },
+    ]);
+    expect(plain('<h2 data-section="A">A</h2><p>one</p><h2 data-section="B">B</h2><p>two</p>')).toBe(
+      '## A\none\n## B\ntwo',
+    );
+  });
+
+  it('includes a board kept in the document head once', () => {
+    const board = '<script type="application/pharos-board+json">{"nodes": []}</script>';
+    const once = '[board data] {"nodes":[]}';
+    expect(plain(`<head>${board}</head><body><h1>Map</h1></body>`)).toBe(`${once}\n# Map`);
+    expect(plain(`<body><h1>Map</h1>${board}</body>`)).toBe(`# Map\n${once}`);
+  });
+
+  it('closes Markdown fences only on a bare fence line, and keeps a first indent', () => {
+    const md = '## Script\n~~~txt\n~~~ more\n# Not a heading\n~~~\n## Next\n    npm test\n    npm run x';
+    expect(splitMarkdownSections(md)).toEqual([
+      { title: 'Script', text: '~~~txt\n~~~ more\n# Not a heading\n~~~' },
+      { title: 'Next', text: '    npm test\n    npm run x' },
+    ]);
   });
 });
 
@@ -261,7 +335,15 @@ describe('read_document over MCP', () => {
       { length: 40 },
       (_, i) => `<section data-section="${i} ${'L'.repeat(5_000)}"><p>x</p></section>`,
     ).join('');
-    const store = { getDocumentHtml: async () => ({ title: 'T', html, projectId: 'p' }) };
+    const doc = {
+      id: 'd',
+      projectId: 'p',
+      title: 'T'.repeat(5_000),
+      html,
+      takeaway: 'W'.repeat(20_000),
+      sourceFileIds: Array.from({ length: 500 }, (_, i) => `file_${i}`),
+    };
+    const store = { getDocument: async () => doc };
     const read = (section?: string) =>
       readDocument(store as unknown as ReadDocumentStore, {
         documentId: 'd',
@@ -271,8 +353,31 @@ describe('read_document over MCP', () => {
     const { meta, text } = await read();
     expect(text.length).toBeLessThanOrEqual(1_000);
     expect(JSON.stringify(meta).length).toBeLessThan(8_000);
+    expect(meta).toMatchObject({ sourceFileCount: 500 });
     const error = await read('missing').catch((e: Error) => e);
     expect((error as Error).message.length).toBeLessThan(8_000);
+  });
+
+  it('uses saved answers and hides archived reports on adapters without getDocument', async () => {
+    publish('<main><input type="checkbox" data-field="go" checked></main>', { fieldValues: { go: false } });
+    const adapter = {
+      getWorkspace: (o: object) => store.getWorkspace(o),
+      getDocumentHtml: (id: string) => store.getDocumentHtml(id),
+    } as unknown as ReadDocumentStore;
+    expect((await readDocument(adapter, { documentId: 'doc_r' })).text).toBe('[ ] {go}');
+    store.setArchived('document', 'doc_r', { archived: true });
+    await expect(readDocument(adapter, { documentId: 'doc_r' })).rejects.toThrow('archived');
+  });
+
+  it('lets outline numbers win over a section titled with a number', async () => {
+    const md = store.attachFile({
+      projectId: 'prj_r',
+      name: 'n.md',
+      summary: 'S',
+      contentText: '# Intro\na\n# 1\nb\n# 2025\nc',
+    });
+    expect((await read({ fileId: md.id, section: '1' })).text).toBe('## Intro\na');
+    expect((await read({ fileId: md.id, section: '2025' })).text).toBe('## 2025\nc');
   });
 
   it('refuses a cursor after the content changed, and a made-up cursor', async () => {

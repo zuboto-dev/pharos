@@ -1,5 +1,6 @@
 import {
   decodeHtmlEntities,
+  extractBoardBlockFromHtml,
   findRawTextClose,
   parseOpenTag,
   type ParsedOpenTag,
@@ -79,6 +80,12 @@ const VOID_TAGS = new Set([
   'wbr',
 ]);
 
+/** A data-section on one of these holds the whole section; on a heading it only starts one. */
+const CONTAINER_TAGS = new Set([
+  ...['article', 'aside', 'blockquote', 'body', 'details', 'div', 'dl', 'fieldset', 'figure'],
+  ...['footer', 'form', 'header', 'li', 'main', 'ol', 'section', 'table', 'tbody', 'tr', 'ul'],
+]);
+
 /** Elements whose content is never shown to a reader. */
 const SKIPPED_TAGS = new Set(['head', 'nav', 'noscript', 'template']);
 
@@ -98,6 +105,11 @@ const DATA_FIGURE_ATTRS = [
 ] as const;
 
 const MAX_GRAPHIC_LABEL_CHARS = 600;
+/** Deeper list levels keep this indent, so output cannot outgrow the HTML it came from. */
+const MAX_LIST_INDENT = 8;
+/** Mark a cell border and a kept space until a line is written. Unicode noncharacters: never text. */
+const CELL = '\uFDD0';
+const KEPT_SPACE = '\uFDD1';
 /** Malformed tags each cost a scan to the end of the file, so stop parsing after this many. */
 const MAX_MALFORMED_TAGS = 64;
 const MAX_UNCLOSED_PER_TAG = 3;
@@ -125,6 +137,11 @@ function sameTitle(a: string, b: string): boolean {
       .toLowerCase()
       .replace(/^\d{1,2}[.)]?\s+(?=\S)/, '');
   return key(a) === key(b);
+}
+
+/** Names what follows a nested section, so it stays findable and never doubles its parent. */
+function continued(title: string | null): string | null {
+  return title === null || title.endsWith(' (continued)') ? title : `${title} (continued)`;
 }
 
 /** Keeps only link targets an agent can follow: web links and Pharos document or file IDs. */
@@ -195,25 +212,65 @@ function findElementEnd(
   return null;
 }
 
+/** Visible words of a small fragment, such as a button or a graphic, without its hidden parts. */
+function visibleText(fragment: string): string {
+  if (!/hidden|display\s*:/i.test(fragment)) return squash(extractVisibleTextFromHtml(fragment));
+  const kept: string[] = [];
+  let budget = fragment.length * SKIP_BUDGET_FACTOR;
+  let from = 0;
+  let i = 0;
+  while (budget > 0) {
+    const lt = fragment.indexOf('<', i);
+    if (lt === -1) break;
+    const tag = parseOpenTag(fragment, lt);
+    if (!tag) {
+      i = lt + 1;
+      continue;
+    }
+    i = tag.endIndex;
+    if (tag.selfClosing || VOID_TAGS.has(tag.tagName) || !isHidden(tag.attrs)) continue;
+    const end = findElementEnd(fragment, i, tag.tagName, fragment.length);
+    budget -= (end?.closeEnd ?? fragment.length) - i;
+    if (!end) continue;
+    kept.push(fragment.slice(from, lt));
+    from = i = end.closeEnd;
+  }
+  kept.push(fragment.slice(from));
+  return squash(extractVisibleTextFromHtml(kept.join(' ')));
+}
+
+function fieldName(attrs: Map<string, string>): string {
+  return decodeHtmlEntities(attrs.get('data-field') ?? '').trim();
+}
+
+function savedValue(fields: SavedFieldValues, name: string): string | boolean | undefined {
+  return Object.hasOwn(fields, name) ? fields[name]!.value : undefined;
+}
+
+/** Follows the report viewer: a saved value of the wrong type leaves the HTML default in place. */
 function renderInput(attrs: Map<string, string>, fields: SavedFieldValues): string {
-  const name = attrs.get('data-field');
+  const name = fieldName(attrs);
   if (!name) return '';
-  const saved = fields[name]?.value;
-  const type = attrs.get('type')?.toLowerCase();
+  const saved = savedValue(fields, name);
+  const type = attrs.get('type')?.trim().toLowerCase();
   if (type === 'checkbox') {
-    const on = saved === undefined ? attrs.has('checked') : saved === true || saved === 'true';
+    const on = typeof saved === 'boolean' ? saved : attrs.has('checked');
     return `[${on ? 'x' : ' '}] {${name}} `;
   }
   if (type === 'radio') {
     const option = decodeHtmlEntities(attrs.get('value') ?? 'on');
-    const on = saved === undefined ? attrs.has('checked') : String(saved) === option;
+    const on = typeof saved === 'string' ? saved === option : attrs.has('checked');
     return `(${on ? 'x' : ' '}) {${name}=${option}} `;
   }
-  return renderValue(name, saved ?? decodeHtmlEntities(attrs.get('value') ?? ''));
+  return renderValue(name, saved, decodeHtmlEntities(attrs.get('value') ?? ''));
 }
 
-function renderValue(name: string, value: string | boolean): string {
-  const text = String(value).trim();
+/** One line per answer: line breaks inside it are written as \n, and its spaces are kept. */
+function renderValue(name: string, saved: string | boolean | undefined, initial: string): string {
+  const text = (typeof saved === 'string' ? saved : initial)
+    .trim()
+    .replace(/\r\n?|\n/g, '\\n')
+    .replace(/\s/g, KEPT_SPACE);
   return ` {${name}: ${text === '' ? '(empty)' : text}} `;
 }
 
@@ -224,9 +281,25 @@ function renderValue(name: string, value: string | boolean): string {
  * and labels inside graphics. Dropped: styles, scripts, navigation and hidden elements.
  */
 export function extractReportSections(html: string, fields: SavedFieldValues = {}): TextSection[] {
+  // Reports are split at data-section elements a reader can see; without any, at their h2 headings.
+  return extractSections(html, fields, true) ?? extractSections(html, fields, false)!;
+}
+
+/** Null when `splitByAttr` is set and the report has no visible data-section element. */
+function extractSections(
+  html: string,
+  fields: SavedFieldValues,
+  splitByAttr: boolean,
+): TextSection[] | null {
   const len = html.length;
   const sections: TextSection[] = [];
-  const splitByAttr = /\sdata-section="?'?[^"'>]/i.test(html);
+  let sawSection = false;
+  /** Open data-section elements, so content after one closes is not counted as part of it. */
+  const open: Array<{ tagName: string; nested: number; outer: string | null }> = [];
+  /** Where the h2 being read as a section title ends, or -1. Its form fields go to the body. */
+  let headingEnd = -1;
+  let headingFields: string[] = [];
+  let boardSeen = false;
 
   let title: string | null = null;
   let lines: string[] = [];
@@ -245,20 +318,38 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
   const closeSection = () => {
     flush();
     const text = lines.join('\n').trim();
-    if (text || title) sections.push({ title, text });
+    if (text || (title && !title.endsWith(' (continued)'))) sections.push({ title, text });
     lines = [];
   };
   const flush = () => {
     const raw = inline.join('');
     inline = [];
-    const text = preDepth > 0 ? raw.trimEnd() : raw.replace(/\s+/g, ' ').trim();
-    if (!text || text === '|') return;
+    let text = preDepth > 0 ? raw.trimEnd() : raw.replace(/\s+/g, ' ').trim();
+    if (text.endsWith(CELL)) text = text.slice(0, -1).trimEnd();
+    if (!text) return;
+    text = text.replaceAll(CELL, '|').replaceAll(KEPT_SPACE, ' ');
     // The section title usually repeats as its first heading; print it once.
     if (prefix.startsWith('#') && title && lines.length === 0 && sameTitle(text, title)) return;
-    lines.push(preDepth > 0 ? text : prefix + text.replace(/\s*\|$/, ''));
+    lines.push(preDepth > 0 ? text : prefix + text);
     prefix = '';
   };
+  /** Content that is not plain words, such as a form field, never becomes part of a title. */
+  const put = (text: string) => {
+    if (headingEnd >= 0) headingFields.push(text);
+    else inline.push(text);
+  };
+  const endHeading = () => {
+    title = squash(inline.join('')) || null;
+    inline = headingFields;
+    headingFields = [];
+    headingEnd = -1;
+    flush();
+  };
   const block = (text: string) => {
+    if (headingEnd >= 0) {
+      put(` ${text} `);
+      return;
+    }
     flush();
     lines.push(text);
   };
@@ -275,6 +366,7 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
 
   let i = 0;
   while (i < len) {
+    if (headingEnd >= 0 && i >= headingEnd) endHeading();
     const lt = html.indexOf('<', i);
     if (lt === -1) {
       inline.push(decodeHtmlEntities(html.slice(i)));
@@ -303,14 +395,14 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
       i = gt === -1 ? len : gt + 1;
       if (name === 'td' || name === 'th') {
         inCell = false;
-        inline.push(' | ');
+        inline.push(` ${CELL} `);
       } else if (name === 'span' && prefix.startsWith('#')) {
         // Number badges sit right against the heading text.
         inline.push(' ');
       } else if (name === 'a') {
         const href = anchors.pop();
         if (href) inline.push(`](${href})`);
-      } else if (inCell && !TABLE_TAGS.has(name) && BLOCK_TAGS.has(name)) {
+      } else if (headingEnd >= 0 || (inCell && !TABLE_TAGS.has(name) && BLOCK_TAGS.has(name))) {
         inline.push(' ');
       } else if (BLOCK_TAGS.has(name)) {
         inCell = false;
@@ -322,6 +414,12 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
         }
         if (name === 'ul' || name === 'ol') listCounters.pop();
         if (name === 'figure') figureKind = null;
+      }
+      const at = open.findLastIndex((o) => o.tagName === name);
+      if (at >= 0 && open[at]!.nested-- === 0) {
+        closeSection();
+        title = open[at]!.outer;
+        open.length = at;
       }
       continue;
     }
@@ -344,7 +442,8 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
         ? { contentEnd: i, closeEnd: i }
         : findRawTextClose(html, i, tagName);
       const isBoard = /pharos-board/i.test(`${attrs.get('type') ?? ''} ${attrs.get('id') ?? ''}`);
-      if (tagName === 'script' && isDataScript(attrs) && (figureKind || isBoard)) {
+      if (tagName === 'script' && isDataScript(attrs) && (figureKind || (isBoard && !boardSeen))) {
+        if (!figureKind) boardSeen = true;
         block(`[${figureKind ?? 'board'} data] ${compactJson(html.slice(i, end.contentEnd))}`);
         figureKind = null;
       }
@@ -362,19 +461,35 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
       tagName === 'button' && !attrs.has('data-file-id') && !attrs.has('data-item-id');
     if (SKIPPED_TAGS.has(tagName) || isHidden(attrs) || isFilterButton) {
       const end = skip(tag);
+      if (end && tagName === 'head' && !boardSeen) {
+        const board = extractBoardBlockFromHtml(html.slice(i, end.contentEnd));
+        if (board) {
+          boardSeen = true;
+          block(`[board data] ${compactJson(board)}`);
+        }
+      }
       if (end) i = end.closeEnd;
       continue;
     }
 
-    if (splitByAttr && squash(attrs.get('data-section') ?? '')) {
+    const isSection = splitByAttr && Boolean(squash(attrs.get('data-section') ?? ''));
+    if (!tag.selfClosing && !(isSection && CONTAINER_TAGS.has(tagName))) {
+      const holder = open.findLast((o) => o.tagName === tagName);
+      if (holder) holder.nested++;
+    }
+    if (isSection) {
       closeSection();
+      sawSection = true;
+      if (CONTAINER_TAGS.has(tagName) && !tag.selfClosing) {
+        open.push({ tagName, nested: 0, outer: continued(title) });
+      }
       title = squash(attrs.get('data-section')!);
-    } else if (!splitByAttr && tagName === 'h2') {
+    } else if (!splitByAttr && tagName === 'h2' && headingEnd < 0) {
       const end = skip(tag);
       if (end) {
         closeSection();
-        title = squash(extractVisibleTextFromHtml(html.slice(i, end.contentEnd))) || null;
-        i = end.closeEnd;
+        title = null;
+        headingEnd = end.contentEnd;
         continue;
       }
     }
@@ -388,7 +503,7 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
     switch (tagName) {
       case 'br':
         if (preDepth > 0) inline.push('\n');
-        else if (inCell) inline.push(' ');
+        else if (inCell || headingEnd >= 0) inline.push(' ');
         else {
           const keep = prefix;
           flush();
@@ -399,7 +514,7 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
         const end = skip(tag);
         const inner = end ? html.slice(i, end.contentEnd) : '';
         const label = squash(attrs.get('aria-label') ?? '');
-        const words = squash(extractVisibleTextFromHtml(inner));
+        const words = visibleText(inner);
         const all = [label, words === label ? '' : words].filter(Boolean).join(': ');
         if (all) {
           const cut = all.length > MAX_GRAPHIC_LABEL_CHARS;
@@ -410,39 +525,39 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
       }
       case 'img': {
         const alt = squash(attrs.get('alt') ?? '');
-        if (alt) inline.push(` [image: ${alt}] `);
+        if (alt) put(` [image: ${alt}] `);
         continue;
       }
       case 'video':
       case 'audio':
       case 'iframe': {
         const label = squash(attrs.get('aria-label') ?? attrs.get('title') ?? '');
-        inline.push(` [${tagName}${label ? `: ${label}` : ''}] `);
+        put(` [${tagName}${label ? `: ${label}` : ''}] `);
         const end = skip(tag);
         if (end) i = end.closeEnd;
         continue;
       }
       case 'input':
-        inline.push(renderInput(attrs, fields));
+        put(renderInput(attrs, fields));
         continue;
       case 'textarea': {
         const end = findRawTextClose(html, i, 'textarea');
-        const name = attrs.get('data-field');
+        const name = fieldName(attrs);
         const initial = decodeHtmlEntities(html.slice(i, end.contentEnd));
-        if (name) inline.push(renderValue(name, fields[name]?.value ?? initial));
+        if (name) put(renderValue(name, savedValue(fields, name), initial));
         i = end.closeEnd;
         continue;
       }
       case 'select': {
         const end = skip(tag);
-        const name = attrs.get('data-field');
-        if (name) inline.push(renderValue(name, fields[name]?.value ?? ''));
+        const name = fieldName(attrs);
+        if (name) put(renderValue(name, savedValue(fields, name), ''));
         if (end) i = end.closeEnd;
         continue;
       }
       case 'a': {
         if (tag.selfClosing) continue;
-        const href = linkTarget(attrs.get('href'));
+        const href = headingEnd >= 0 ? null : linkTarget(attrs.get('href'));
         anchors.push(href);
         if (href) inline.push('[');
         continue;
@@ -450,8 +565,8 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
       case 'button': {
         const ref = attrs.get('data-file-id') ?? attrs.get('data-item-id');
         const end = skip(tag);
-        const label = end ? squash(extractVisibleTextFromHtml(html.slice(i, end.contentEnd))) : '';
-        inline.push(` [${label || 'source'}](${ref}) `);
+        const label = end ? visibleText(html.slice(i, end.contentEnd)) : '';
+        put(` [${label || 'source'}](${ref}) `);
         if (end) i = end.closeEnd;
         continue;
       }
@@ -461,7 +576,7 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
 
     if (tagName === 'td' || tagName === 'th') inCell = !tag.selfClosing;
     if (!BLOCK_TAGS.has(tagName)) continue;
-    if (inCell && !TABLE_TAGS.has(tagName)) {
+    if (headingEnd >= 0 || (inCell && !TABLE_TAGS.has(tagName))) {
       inline.push(' ');
       continue;
     }
@@ -476,13 +591,14 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
       const depth = Math.max(0, listCounters.length - 1);
       const count = listCounters[depth];
       if (typeof count === 'number') listCounters[depth] = count + 1;
-      prefix = `${'  '.repeat(depth)}${typeof count === 'number' ? `${count + 1}.` : '-'} `;
+      prefix = `${'  '.repeat(Math.min(depth, MAX_LIST_INDENT))}${typeof count === 'number' ? `${count + 1}.` : '-'} `;
     } else if (HEADING_PREFIX[tagName]) {
       prefix = HEADING_PREFIX[tagName];
     }
   }
+  if (headingEnd >= 0) endHeading();
   closeSection();
-  return sections;
+  return splitByAttr && !sawSection ? null : sections;
 }
 
 /** Drops a closing `##` run. Index-based: an end-anchored regex is quadratic on long blank runs. */
@@ -501,15 +617,21 @@ export function splitMarkdownSections(text: string): TextSection[] {
   let lines: string[] = [];
   let fence: string | null = null;
   const close = () => {
-    const body = lines.join('\n').trim();
+    // Blank lines go, but the first line keeps its indent: in Markdown that can mean code.
+    const body = lines
+      .join('\n')
+      .replace(/^(?:[ \t]*\n)+/, '')
+      .trimEnd();
     if (body || title) sections.push({ title, text: body });
     lines = [];
   };
   for (const line of text.split('\n')) {
-    const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    if (mark) {
-      if (!fence) fence = mark;
-      else if (mark[0] === fence[0] && mark.length >= fence.length) fence = null;
+    const found = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (found) {
+      const [, mark, rest] = found as unknown as [string, string, string];
+      // A closing fence stands alone; an opening ``` line cannot have another ` after it.
+      if (!fence) fence = mark[0] === '`' && rest.includes('`') ? null : mark;
+      else if (mark[0] === fence[0] && mark.length >= fence.length && !rest.trim()) fence = null;
     }
     const heading = fence ? null : /^#{1,2}[ \t]+(\S.*)$/.exec(line);
     if (heading) {

@@ -428,8 +428,9 @@ function extractSections(
         inCell = false;
         inline.push(` ${CELL} `);
       } else if (name === 'span' && (headingEnd >= 0 || prefix.startsWith('#'))) {
-        // Number badges sit right against the heading text.
-        if (/^\s*\d{1,3}[.)]?\s*$/.test(inline.at(-1) ?? '')) inline.push(' ');
+        // A number badge sits right against the first word; "30" in "30-day" is not one.
+        const badge = /^\s*\d{1,3}[.)]?\s*$/.test(inline.at(-1) ?? '');
+        if (badge && /\p{L}/u.test(html[i] ?? '')) inline.push(' ');
       } else if (name === 'a') {
         const href = anchors.pop();
         if (href) inline.push(`](${href})`);
@@ -618,7 +619,9 @@ function extractSections(
         if (!isSource) break;
         const ref = attrs.get('data-file-id') ?? attrs.get('data-item-id');
         const end = skip(tag);
-        const label = end ? visibleText(html.slice(i, end.contentEnd)) : '';
+        // Emphasis inside a word is not a word break: <b>Lease</b>.pdf
+        const inner = end ? html.slice(i, end.contentEnd) : '';
+        const label = visibleText(inner.replace(/<\/?(?:strong|em|b|i|code|mark)>/gi, ''));
         if (headingEnd >= 0) inline.push(label);
         put(` [${label || 'source'}](${ref}) `);
         if (end) i = end.contentEnd;

@@ -1902,6 +1902,13 @@ describe('@pharos/schema', () => {
       '<main class="page pharos-editorial"><h1>Check</h1><div class="refs"><span class="refs-label">References</span><button type="button" data-file-id="file_1">Terms.md</button></div></main>',
     );
     expect(wrapped).toContain('.pharos-editorial .refs');
+    // A plain list marked .refs stacks one item per line; the flex button row would overlap its bullets.
+    const rowRule = wrapped.indexOf(':where(.pharos-editorial .refs){display:flex');
+    const listRule = wrapped.indexOf(
+      ':where(.pharos-editorial ul.refs,.pharos-editorial ol.refs){display:block',
+    );
+    expect(rowRule).toBeGreaterThan(-1);
+    expect(listRule).toBeGreaterThan(rowRule);
     expect(wrapped).toContain('[data-pharos-ref-row="1"]');
     expect(wrapped).toContain('[data-pharos-player-skinned="1"]');
     expect(wrapped).toContain('[data-pharos-player-slot="cover"]');

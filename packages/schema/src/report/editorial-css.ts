@@ -129,6 +129,8 @@ export const PHAROS_EDITORIAL_BASE = `<style ${PHAROS_EDITORIAL_BASE_MARKER}>
 :where(.pharos-editorial button[data-file-id]:hover,.pharos-editorial button[data-item-id]:hover){border-color:var(--accent);background:var(--accent-soft)}
 :where(.pharos-editorial button[data-file-id]:focus-visible,.pharos-editorial button[data-item-id]:focus-visible){outline:2px solid var(--accent);outline-offset:1px}
 :where(.pharos-editorial .refs){display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:10px 0 14px;padding-top:8px;border-top:1px solid var(--rule)}
+:where(.pharos-editorial ul.refs,.pharos-editorial ol.refs){display:block;padding-left:20px;font-size:13px;line-height:1.55}
+:where(.pharos-editorial ul.refs>li,.pharos-editorial ol.refs>li){margin:0 0 4px}
 :where(.pharos-editorial .refs-label){font-size:12px;font-weight:600;color:var(--faint);margin-right:2px;white-space:nowrap}
 :where(.pharos-editorial .refs>button[data-file-id],.pharos-editorial .refs>button[data-item-id]){display:inline-block;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 :where(.pharos-editorial .video-brief){margin:18px 0 12px;border:1px solid var(--rule-strong);border-radius:2px;background:transparent;overflow:hidden}

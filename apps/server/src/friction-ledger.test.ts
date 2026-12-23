@@ -123,7 +123,7 @@ describe('LocalFrictionLedger (zero-PII local SQLite sidecar)', () => {
         expect(badDays.status).toBe(400);
       }
 
-      // Workspace pharos.db: workspace, auth and provenance-nonce tables only (friction lives in sidecar friction.db)
+      // Workspace pharos.db: workspace, auth, provenance-nonce and tidy-suggestion tables only (friction lives in sidecar friction.db)
       const db = new DatabaseSync(store.paths.dbPath, { readOnly: true });
       try {
         const tables = (
@@ -134,7 +134,7 @@ describe('LocalFrictionLedger (zero-PII local SQLite sidecar)', () => {
             .all() as Array<{ name: string }>
         ).map((t) => t.name);
         expect(tables).not.toContain('friction_events');
-        expect(tables).toHaveLength(14);
+        expect(tables).toHaveLength(15);
       } finally {
         db.close();
       }

@@ -91,6 +91,8 @@ const LEGACY_ANTIGRAVITY_NUDGE_SHA256 =
  */
 const LEGACY_BUNDLED_SKILL_SHA256: Readonly<Record<string, readonly string[]>> = {
   'SKILL.md': [
+    // Before tidying without republishing (placement updates and suggestTidy).
+    '865e31bbffce98e000fa282b884d436846d3ca615827c8e671ed987a70df38ac',
     // Before read_document joined the tool table.
     'fbaac6e2a2c09b0a767a308c04e99a87a5f23b386d847a2589017b4665c394fb',
     '64888bc6d64d471ffc0d30adc398ee68aafbd7aaad34a8372ed1ed96faf0180b',

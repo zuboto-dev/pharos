@@ -1779,7 +1779,14 @@ describe('runSetupCommand', () => {
     mkdirSync(mainSkillDir, { recursive: true });
     const currentSkillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
     // The skill before read_document joined the tool table.
-    const priorPreReadDocumentSkillMd = currentSkillMd
+    const priorPreTidySkillMd = currentSkillMd.replace(
+      /\n   - \*\*Tidy without republishing:\*\*[^\n]*/,
+      '',
+    );
+    expect(createHash('sha256').update(priorPreTidySkillMd, 'utf8').digest('hex')).toBe(
+      '865e31bbffce98e000fa282b884d436846d3ca615827c8e671ed987a70df38ac',
+    );
+    const priorPreReadDocumentSkillMd = priorPreTidySkillMd
       .replace(/^\| `read_document` .*\n/m, '')
       .replaceAll('8-tool', '7-tool')
       .replaceAll('8-Tool', '7-Tool');

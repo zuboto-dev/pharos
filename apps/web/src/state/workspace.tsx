@@ -990,6 +990,7 @@ export function withoutSamples(data: WorkspaceData): WorkspaceData {
     requests: keep(data.requests),
     decisions: keep(data.decisions),
     files: keep(data.files),
+    ...(data.tidySuggestions ? { tidySuggestions: keep(data.tidySuggestions) } : {}),
   };
 }
 

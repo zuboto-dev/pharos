@@ -453,6 +453,52 @@ export const ResolveCommentActionSchema = z.object({
 });
 export type ResolveCommentAction = z.infer<typeof ResolveCommentActionSchema>;
 
+export const MAX_TIDY_SUGGESTIONS = 50;
+
+export const TidySuggestionInputSchema = z
+  .object({
+    documentId: z.string().trim().min(1).optional().describe('Report to suggest archiving'),
+    decisionId: z.string().trim().min(1).optional().describe('Open decision card to suggest dismissing'),
+    suggestedBy: z.string().trim().min(1).max(120).describe('Your agent name'),
+    reason: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe('One plain sentence the owner reads beside the title. Required unless withdraw is true.'),
+    withdraw: z.boolean().optional().describe('Pass true to take an open suggestion back'),
+  })
+  .superRefine((val, ctx) => {
+    if (Boolean(val.documentId) === Boolean(val.decisionId)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provide exactly one of documentId or decisionId.',
+        path: ['documentId'],
+      });
+    }
+    if (!val.withdraw && !val.reason) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provide a short reason for the suggestion.',
+        path: ['reason'],
+      });
+    }
+  });
+export type TidySuggestionInput = z.infer<typeof TidySuggestionInputSchema>;
+
+/** Owner answer to open suggestions, or Undo of an earlier answer (HTTP only, never MCP). */
+export const ResolveTidySuggestionsInputSchema = z.discriminatedUnion('action', [
+  // The Inbox sends every suggestion it lists, so this only bounds a broken request.
+  z.object({
+    action: z.enum(['approve', 'keep']),
+    ids: z.array(z.string().min(1)).min(1).max(10_000),
+  }),
+  // Undo names one answer, not suggestions: a repeated Undo can never reach a newer answer.
+  z.object({ action: z.literal('undo'), resolutionId: z.string().min(1).max(120) }),
+]);
+export type ResolveTidySuggestionsInput = z.infer<typeof ResolveTidySuggestionsInputSchema>;
+
 export const UpsertItemInputSchema = z.object({
   id: z.string().min(1).optional(),
   stageId: z.string().optional(),
@@ -587,6 +633,13 @@ export const UpsertProgressInputSchema = z.object({
     ),
   comments: z.array(UpsertItemCommentInputSchema).optional(),
   resolveComments: z.array(ResolveCommentActionSchema).optional(),
+  suggestTidy: z
+    .array(TidySuggestionInputSchema)
+    .max(MAX_TIDY_SUGGESTIONS)
+    .optional()
+    .describe(
+      'Suggest archiving reports or dismissing open decision cards in this project. Nothing changes until the owner approves the list in the Pharos Inbox.',
+    ),
 });
 export type UpsertProgressInput = z.infer<typeof UpsertProgressInputSchema>;
 
@@ -618,6 +671,47 @@ export const UpdateDocumentMetadataInputSchema = RenameTitleInputSchema.partial(
     message: 'Provide a title, parentDocumentId, sortOrder or supersededBy.',
   });
 export type UpdateDocumentMetadataInput = z.infer<typeof UpdateDocumentMetadataInputSchema>;
+
+/** Agent update of where an existing report sits. Content, comments and answers are not touched. */
+export const UpdateDocumentPlacementInputSchema = z.object({
+  id: z.string().trim().min(1),
+  projectId: z.string().min(1),
+  ...documentWikiFields,
+  folder: z.string().trim().min(1).optional(),
+  topic: z.string().trim().min(1).optional(),
+});
+export type UpdateDocumentPlacementInput = z.infer<typeof UpdateDocumentPlacementInputSchema>;
+
+const PLACEMENT_KEYS = ['topic', 'folder', 'parentDocumentId', 'sortOrder', 'supersededBy'] as const;
+const CONTENT_KEYS = [
+  'title',
+  'kind',
+  'summary',
+  'takeaway',
+  'certainty',
+  'sourceFileIds',
+  'relatedItemIds',
+  'pinned',
+  'fieldValues',
+  'requestId',
+] as const;
+
+/** True for a publish_document call that only moves an existing report (Mode 4: no HTML at all). */
+export function isPlacementOnlyPublish(input: {
+  id?: string | undefined;
+  html?: unknown;
+  prepareHtmlUpload?: unknown;
+  htmlUploadId?: unknown;
+  [key: string]: unknown;
+}): boolean {
+  return (
+    Boolean(input.id?.trim()) &&
+    input.html === undefined &&
+    input.prepareHtmlUpload === undefined &&
+    input.htmlUploadId === undefined &&
+    PLACEMENT_KEYS.some((key) => input[key] !== undefined)
+  );
+}
 
 export const PublishDocumentInputSchema = z
   .object({
@@ -755,10 +849,23 @@ export const PublishDocumentMcpInputSchema = z
     const hasFinalize = val.htmlUploadId !== undefined;
     const modeCount = Number(hasInline) + Number(hasPrepare) + Number(hasFinalize);
 
+    if (isPlacementOnlyPublish(val)) {
+      const contentFields = CONTENT_KEYS.filter((key) => val[key] !== undefined);
+      if (contentFields.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Without html, only topic, parentDocumentId, sortOrder and supersededBy can change. Remove ${contentFields.join(', ')}, or send the full html.`,
+          path: [contentFields[0]!],
+        });
+      }
+      return;
+    }
+
     if (modeCount === 0) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: 'Provide exactly one of html (inline), prepareHtmlUpload (stage), or htmlUploadId (finalize).',
+        message:
+          'Provide exactly one of html (inline), prepareHtmlUpload (stage), or htmlUploadId (finalize). Without html, an existing report id plus topic, parentDocumentId, sortOrder or supersededBy only moves that report.',
         path: ['html'],
       });
       return;

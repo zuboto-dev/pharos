@@ -1,6 +1,6 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router';
-import { ChevronDown, ChevronRight, CircleHelp, CornerDownRight, FileText, MessageSquareText } from 'lucide-react';
+import { Archive, ChevronDown, ChevronRight, CircleHelp, CornerDownRight, FileText, MessageSquareText } from 'lucide-react';
 import { DecisionDetailsPanel } from '../components/DecisionDetails';
 import { EmptyLine } from '../components/EmptyLine';
 import { DecisionRow } from '../components/DecisionRow';
@@ -9,6 +9,7 @@ import {
   CommentRow,
   InboxProjectTag,
   ProjectNameForReaders,
+  TidyRow,
 } from '../components/InboxRows';
 import { ShowMoreBar, useProgressiveList } from '../components/ListScaleControls';
 import { UnreadMark } from '../components/Marks';
@@ -21,6 +22,7 @@ import { DECISION_TONE, ownerComments, waitingCounts, waitingTooltip } from '../
 import { useDecisionParam } from '../lib/decisionDetails';
 import { DEFAULT_ANSWERED_VISIBLE, DEFAULT_INBOX_VISIBLE } from '../lib/libraryPrefs';
 import { formatShortDate } from '../lib/theme';
+import { useOwnerActions } from '../state/ownerActions';
 import { useWorkspace } from '../state/workspace';
 
 type Show = 'all' | 'decisions' | 'comments' | 'reports';
@@ -34,6 +36,7 @@ function Section({
   collapseKey,
   collapsed,
   onToggleCollapse,
+  action,
   children,
 }: {
   label: string;
@@ -45,6 +48,8 @@ function Section({
   collapseKey?: string;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
+  /** One button for the whole section, at the end of its heading. */
+  action?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -73,6 +78,7 @@ function Section({
             {count}
           </span>
         </h2>
+        {action}
       </div>
       {!collapsed && children}
     </section>
@@ -152,6 +158,11 @@ export function NeedsYouPage() {
         ),
     [data.documents, projectId, liveProjectIds],
   );
+  // Optional tidying, so it is listed here but not counted as waiting on the owner
+  const tidy = (data.tidySuggestions ?? []).filter(
+    (s) => inProject(s) && (Boolean(projectId) || liveProjectIds.has(s.projectId)),
+  );
+  const { answerTidy } = useOwnerActions();
   const waiting = waitingCounts(data, projectId);
   const { openId, close } = useDecisionParam();
   const selected = openId ? data.decisions.find((d) => d.id === openId) : undefined;
@@ -193,6 +204,7 @@ export function NeedsYouPage() {
     openDecisions.length === 0 &&
     comments.length === 0 &&
     unreadReports.length === 0 &&
+    tidy.length === 0 &&
     resolvedDecisions.length === 0;
 
   return (
@@ -442,6 +454,38 @@ export function NeedsYouPage() {
                     />
                   </>
                 )}
+              </Section>
+            )}
+
+            {show === 'all' && tidy.length > 0 && (
+              <Section
+                label="Suggested tidying"
+                count={tidy.length}
+                countKey={countKey('tidy')}
+                action={
+                  <button
+                    type="button"
+                    data-tidy-all=""
+                    onClick={() => void answerTidy(tidy, true)}
+                    title="Archive the reports and dismiss the decisions listed here"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-ctl px-2.5 py-1 text-small font-semibold"
+                    style={{ background: 'var(--ink)', color: 'var(--bg)' }}
+                  >
+                    <Archive className="h-3 w-3" aria-hidden="true" />
+                    Tidy up ({tidy.length})
+                  </button>
+                }
+              >
+                {/* Every row shows: the button acts on all of them */}
+                <RowList>
+                  {tidy.map((s) => (
+                    <TidyRow
+                      key={s.id}
+                      suggestion={s}
+                      onKeep={() => void answerTidy([s], false)}
+                    />
+                  ))}
+                </RowList>
               </Section>
             )}
 

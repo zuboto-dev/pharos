@@ -48,6 +48,8 @@ import {
   SEARCH_RESULT_KINDS,
   SearchWorkspaceInputSchema,
   SetArchivedInputSchema,
+  ResolveTidySuggestionsInputSchema,
+  UpdateDocumentPlacementInputSchema,
   ReorderSidebarInputSchema,
   ResolveCommentInputSchema,
   UpdateCommentInputSchema,
@@ -74,6 +76,7 @@ import {
   findNextDeadline,
   hashReportHtml,
   inferFileLocationType,
+  isRecipientForOwner,
   isRecipientOwnerOnly,
   isValidDocumentFieldKey,
   lintVisualReportHtml,
@@ -135,6 +138,10 @@ import {
   type RenameTitleInput,
   type RenameTopicInput,
   type SetArchivedInput,
+  type ResolveTidySuggestionsInput,
+  type TidySuggestion,
+  type TidySuggestionInput,
+  type UpdateDocumentPlacementInput,
   type ReorderSidebarInput,
   type ReportRequest,
   type ResolveCommentInput,
@@ -203,6 +210,8 @@ import {
   type UpdatedCommentResult,
   type ReviewItemResult,
   type ReviewTaskRow,
+  type ResolveTidySuggestionsResult,
+  type UpdateDocumentPlacementResult,
   type SetWorkspaceReviewModeResult,
   type StoredFileContent,
   type StoredFileDescriptor,
@@ -261,6 +270,8 @@ export {
   type ResolvedCommentResult,
   type UpdatedCommentResult,
   type SetArchivedResult,
+  type ResolveTidySuggestionsResult,
+  type UpdateDocumentPlacementResult,
   type SetWorkspaceReviewModeResult,
   type StorageHealthSummary,
   type StoredFileContent,
@@ -761,6 +772,35 @@ function mergeDocumentWikiFields(input: UpdateDocumentMetadataInput, existing?: 
   return { parentDocumentId, sortOrder: sortOrder ?? 0, supersededBy };
 }
 
+interface RawTidySuggestionRow {
+  id: string;
+  project_id: string;
+  document_id: string | null;
+  decision_id: string | null;
+  reason: string;
+  suggested_by: string;
+  /** What the agent judged; when it differs from the current content, the suggestion is void. */
+  target_version: string;
+  created_at: string;
+  status: 'open' | 'approved' | 'kept';
+  resolved_at: string | null;
+  resolution_id: string | null;
+  undo_json: string | null;
+}
+
+interface TidyTarget {
+  projectId: string;
+  title: string;
+  active: boolean;
+  version: string;
+}
+
+/** What Undo needs to put a dismissed card back as it was. */
+interface TidyUndo {
+  updatedAt?: string;
+  resolvedCommentIds?: string[];
+}
+
 interface RawDocumentRevisionRow {
   document_id: string;
   revision_number: number;
@@ -1123,6 +1163,25 @@ export class PharosStore implements PharosStorePort {
   }
 
   private migrateSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS tidy_suggestions (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        document_id TEXT REFERENCES documents(id) ON DELETE CASCADE,
+        decision_id TEXT REFERENCES decisions(id) ON DELETE CASCADE,
+        reason TEXT NOT NULL,
+        suggested_by TEXT NOT NULL,
+        target_version TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        resolved_at TEXT,
+        resolution_id TEXT,
+        undo_json TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_tidy_document ON tidy_suggestions(document_id) WHERE document_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_tidy_decision ON tidy_suggestions(decision_id) WHERE decision_id IS NOT NULL;
+    `);
+
     const ensureColumn = (table: string, column: string, definition: string) => {
       const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
       if (!cols.some((c) => c.name === column)) {
@@ -1837,7 +1896,16 @@ export class PharosStore implements PharosStorePort {
       this.db.prepare('SELECT * FROM files ORDER BY rowid ASC').all() as unknown as RawFileRow[]
     ).map((r) => this.mapFile(r));
 
-    return { projects, stages, items, documents, requests, decisions, files };
+    return {
+      projects,
+      stages,
+      items,
+      documents,
+      requests,
+      decisions,
+      files,
+      tidySuggestions: this.openTidySuggestions(),
+    };
   }
 
   // ── Seed / Reset ───────────────────────────────────────────────────────────
@@ -1867,6 +1935,7 @@ export class PharosStore implements PharosStorePort {
 
     this.withTransaction(() => {
       this.db.exec(`
+        DELETE FROM tidy_suggestions;
         DELETE FROM decisions;
         DELETE FROM requests;
         DELETE FROM document_revisions;
@@ -2106,8 +2175,8 @@ export class PharosStore implements PharosStorePort {
       }
 
       const insDec = this.db.prepare(`
-        INSERT INTO decisions (id, project_id, document_id, stage_id, title, context, options_json, recommendation, status, chosen_option, decided_by, owner_note, sources_json, due_date, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO decisions (id, project_id, document_id, stage_id, title, context, options_json, recommendation, status, chosen_option, decided_by, owner_note, sources_json, due_date, comments_json, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const d of data.decisions) {
         const rec = d.options.find((o) => o.recommended)?.id ?? null;
@@ -2126,7 +2195,27 @@ export class PharosStore implements PharosStorePort {
           d.ownerNote ?? null,
           JSON.stringify(d.sourceFileIds ?? []),
           d.dueDate ?? null,
+          JSON.stringify(d.comments ?? []),
           d.updatedAt,
+        );
+      }
+
+      const insTidy = this.db.prepare(`
+        INSERT INTO tidy_suggestions (id, project_id, document_id, decision_id, reason, suggested_by, target_version, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const s of data.tidySuggestions ?? []) {
+        const target = this.tidyTarget(s.kind, s.targetId);
+        if (target?.projectId !== s.projectId) continue;
+        insTidy.run(
+          s.id,
+          s.projectId,
+          s.kind === 'report' ? s.targetId : null,
+          s.kind === 'decision' ? s.targetId : null,
+          s.reason,
+          s.suggestedBy,
+          target.version,
+          s.createdAt,
         );
       }
 
@@ -2360,6 +2449,7 @@ export class PharosStore implements PharosStorePort {
       })),
       openRequests: requests.filter((r) => r.status === 'open'),
       decisions,
+      tidySuggestions: (ws.tidySuggestions ?? []).filter((s) => s.projectId === project.id),
     };
   }
 
@@ -3098,6 +3188,13 @@ export class PharosStore implements PharosStorePort {
         );
       }
 
+      // Suggesting is not progress, so on its own it leaves the project's date alone.
+      const { project: projectInput, suggestTidy, ...rest } = input;
+      const tidyOnly =
+        Boolean(existing && suggestTidy) &&
+        Object.values(rest).every((v) => v === undefined) &&
+        Object.entries(projectInput).every(([k, v]) => k === 'id' || k === 'slug' || v === undefined);
+
       const projectId = existing?.id ?? input.project.id ?? makeId('prj');
       const projectName = input.project.name ?? existing!.name;
       const projectSummary = input.project.summary ?? existing!.summary;
@@ -3166,7 +3263,7 @@ export class PharosStore implements PharosStorePort {
           nextSortOrder,
           currentStageId,
           isSample,
-          now,
+          tidyOnly ? existing!.updated_at : now,
         );
 
       if (input.deployments && input.deployments.length > 0) {
@@ -4071,6 +4168,13 @@ export class PharosStore implements PharosStorePort {
         }
       }
 
+      const tidySuggestionIds: string[] = [];
+      const withdrawnTidySuggestionIds: string[] = [];
+      for (const s of input.suggestTidy ?? []) {
+        if (s.withdraw) withdrawnTidySuggestionIds.push(this.withdrawTidySuggestionInTx(projectId, s));
+        else tidySuggestionIds.push(this.suggestTidyInTx(projectId, s, now));
+      }
+
       return {
         project: this.resolveProject(projectId),
         stageIds: upsertedStageIds,
@@ -4078,8 +4182,298 @@ export class PharosStore implements PharosStorePort {
         commentIds: createdCommentIds,
         ...(resolvedCommentIds.length > 0 ? { resolvedCommentIds } : {}),
         ...(commentWarnings.length > 0 ? { commentWarnings } : {}),
+        ...(tidySuggestionIds.length > 0 ? { tidySuggestionIds } : {}),
+        ...(withdrawnTidySuggestionIds.length > 0 ? { withdrawnTidySuggestionIds } : {}),
       };
     });
+  }
+
+  // ── Tidy suggestions: agents suggest, only the owner archives or dismisses ──
+
+  /**
+   * The thing a suggestion is about, or undefined once it is deleted. Its version covers all the
+   * owner reads on it, so a rename or a new link voids a suggestion just like new content does.
+   */
+  private tidyTarget(kind: 'report' | 'decision', id: string): TidyTarget | undefined {
+    const versionOf = (parts: unknown[]) =>
+      createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16);
+    if (kind === 'report') {
+      const row = this.db
+        .prepare(
+          `SELECT project_id, title, summary, takeaway, archived_at, revision_number, superseded_by, sources_json, certainty, pinned, parent_document_id
+           FROM documents WHERE id = ?`,
+        )
+        .get(id) as unknown as
+        | Pick<
+            RawDocumentRow,
+            'project_id' | 'title' | 'summary' | 'takeaway' | 'archived_at' | 'revision_number' | 'superseded_by' | 'sources_json' | 'certainty' | 'pinned' | 'parent_document_id'
+          >
+        | undefined;
+      return (
+        row && {
+          projectId: row.project_id,
+          title: row.title,
+          active: !row.archived_at,
+          version: versionOf([
+            ...[row.revision_number ?? 1, row.title, row.summary, row.takeaway],
+            ...[row.superseded_by, row.sources_json, row.certainty],
+            ...[row.pinned, row.parent_document_id],
+            this.db
+              .prepare(
+                'SELECT key, value_json FROM document_field_values WHERE document_id = ? ORDER BY key',
+              )
+              .all(id),
+          ]),
+        }
+      );
+    }
+    const row = this.db.prepare('SELECT * FROM decisions WHERE id = ?').get(id) as unknown as
+      RawDecisionRow | undefined;
+    return (
+      row && {
+        projectId: row.project_id,
+        title: row.title,
+        active: row.status === 'open',
+        version: versionOf([
+          ...[row.title, row.context, row.options_json, row.due_date],
+          ...[row.document_id, row.stage_id, row.sources_json],
+        ]),
+      }
+    );
+  }
+
+  /**
+   * What a suggestion may still act on: there, waiting, unedited since, and without a newer note
+   * to the owner that archiving would take out of the Inbox. Undefined means it is void.
+   */
+  private currentTidyTarget(row: RawTidySuggestionRow): TidyTarget | undefined {
+    const target = row.document_id
+      ? this.tidyTarget('report', row.document_id)
+      : this.tidyTarget('decision', row.decision_id!);
+    if (!target?.active || target.version !== row.target_version) return undefined;
+    if (!row.document_id) return target;
+    const doc = this.db
+      .prepare('SELECT comments_json FROM documents WHERE id = ?')
+      .get(row.document_id) as { comments_json: string };
+    const newNote = safeJsonParse<DocumentComment[]>(doc.comments_json, []).some(
+      (c) =>
+        !c.resolvedAt && c.createdAt > row.created_at && isRecipientForOwner(c.to, c.author),
+    );
+    return newNote ? undefined : target;
+  }
+
+  /** Open suggestions whose report or card is still there, still waiting, and not edited since. */
+  private openTidySuggestions(): TidySuggestion[] {
+    const rows = this.db
+      .prepare("SELECT * FROM tidy_suggestions WHERE status = 'open' ORDER BY created_at DESC, rowid DESC")
+      .all() as unknown as RawTidySuggestionRow[];
+    return rows.flatMap((row) => {
+      const target = this.currentTidyTarget(row);
+      if (!target) return [];
+      return {
+        id: row.id,
+        projectId: row.project_id,
+        kind: row.document_id ? ('report' as const) : ('decision' as const),
+        targetId: (row.document_id ?? row.decision_id)!,
+        targetTitle: target.title,
+        reason: row.reason,
+        suggestedBy: row.suggested_by,
+        createdAt: row.created_at,
+      };
+    });
+  }
+
+  private suggestTidyInTx(projectId: string, input: TidySuggestionInput, now: string): string {
+    const isReport = Boolean(input.documentId);
+    const targetId = (input.documentId ?? input.decisionId)!;
+    const target = this.tidyTarget(isReport ? 'report' : 'decision', targetId);
+    const noun = isReport ? 'Report' : 'Decision';
+    if (!target) throw new PharosStoreError(`${noun} not found: ${targetId}`, 404);
+    if (target.projectId !== projectId) {
+      throw new PharosStoreError(`${noun} "${targetId}" belongs to a different project`, 409);
+    }
+    if (!target.active) {
+      throw new PharosStoreError(
+        `"${target.title}" is already ${isReport ? 'archived' : 'answered'}; nothing to suggest.`,
+        409,
+      );
+    }
+    const column = isReport ? 'document_id' : 'decision_id';
+    const existing = this.db
+      .prepare(`SELECT * FROM tidy_suggestions WHERE ${column} = ?`)
+      .get(targetId) as unknown as RawTidySuggestionRow | undefined;
+    if (existing?.status === 'kept' && existing.target_version === target.version) {
+      throw new PharosStoreError(
+        `The owner chose to keep "${target.title}". Do not suggest it again unless it changes.`,
+        409,
+      );
+    }
+    if (
+      existing?.status === 'open' &&
+      this.currentTidyTarget(existing) &&
+      existing.reason === input.reason &&
+      existing.suggested_by === input.suggestedBy
+    ) {
+      return existing.id;
+    }
+    // Any other row is replaced, so a page that still shows it cannot approve what it never showed.
+    if (existing) this.db.prepare('DELETE FROM tidy_suggestions WHERE id = ?').run(existing.id);
+    const id = makeId('tdy');
+    this.db
+      .prepare(
+        `INSERT INTO tidy_suggestions (id, project_id, ${column}, reason, suggested_by, target_version, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, projectId, targetId, input.reason!, input.suggestedBy, target.version, now);
+    return id;
+  }
+
+  private withdrawTidySuggestionInTx(projectId: string, input: TidySuggestionInput): string {
+    const column = input.documentId ? 'document_id' : 'decision_id';
+    const targetId = (input.documentId ?? input.decisionId)!;
+    const row = this.db
+      .prepare(
+        `SELECT id FROM tidy_suggestions WHERE ${column} = ? AND project_id = ? AND status = 'open'`,
+      )
+      .get(targetId, projectId) as { id: string } | undefined;
+    if (!row) throw new PharosStoreError(`No open suggestion for ${targetId}`, 404);
+    this.db.prepare('DELETE FROM tidy_suggestions WHERE id = ?').run(row.id);
+    return row.id;
+  }
+
+  /** The owner acted on the thing itself, so an open suggestion about it is settled. */
+  private clearOpenTidySuggestionInTx(column: 'document_id' | 'decision_id', targetId: string): void {
+    this.db
+      .prepare(`DELETE FROM tidy_suggestions WHERE ${column} = ? AND status = 'open'`)
+      .run(targetId);
+  }
+
+  /**
+   * Owner only. Approve archives the reports and dismisses the cards together; keep closes the
+   * suggestion and changes nothing else; undo takes either answer back. A report or card that
+   * changed in the meantime is skipped, never overwritten.
+   */
+  resolveTidySuggestions(rawInput: ResolveTidySuggestionsInput): ResolveTidySuggestionsResult {
+    const input = ResolveTidySuggestionsInputSchema.parse(rawInput);
+    return this.withTransaction(() => {
+      const now = nowIso();
+      const resolutionId = input.action === 'undo' ? null : makeId('tres');
+      const ids: string[] = [];
+      const skippedIds: string[] = [];
+      const projectIds = new Set<string>();
+      const save = this.db.prepare(
+        `UPDATE tidy_suggestions SET status = ?, resolved_at = ?, resolution_id = ?, undo_json = ?
+         WHERE id = ?`,
+      );
+      const note = (id: string, row: RawTidySuggestionRow | undefined, ok: boolean) => {
+        (ok ? ids : skippedIds).push(id);
+        if (ok) projectIds.add(row!.project_id);
+      };
+
+      if (input.action === 'undo') {
+        const rows = this.db
+          .prepare('SELECT * FROM tidy_suggestions WHERE resolution_id = ?')
+          .all(input.resolutionId) as unknown as RawTidySuggestionRow[];
+        for (const row of rows) {
+          const ok = row.status === 'kept' || this.undoTidyInTx(row);
+          if (ok) save.run('open', null, null, null, row.id);
+          note(row.id, row, ok);
+        }
+      } else {
+        const find = this.db.prepare("SELECT * FROM tidy_suggestions WHERE id = ? AND status = 'open'");
+        for (const id of new Set(input.ids)) {
+          const row = find.get(id) as unknown as RawTidySuggestionRow | undefined;
+          // The owner approved what they saw listed: anything edited since stays where it is.
+          if (!row || !this.currentTidyTarget(row)) {
+            note(id, row, false);
+          } else if (input.action === 'keep') {
+            save.run('kept', now, resolutionId, null, id);
+            note(id, row, true);
+          } else {
+            const undo = this.applyTidyInTx(row, now);
+            if (undo) save.run('approved', now, resolutionId, JSON.stringify(undo), id);
+            note(id, row, Boolean(undo));
+          }
+        }
+      }
+      return {
+        action: input.action,
+        resolutionId: ids.length > 0 ? resolutionId : null,
+        ids,
+        skippedIds,
+        projectIds: [...projectIds],
+      };
+    });
+  }
+
+  private applyTidyInTx(row: RawTidySuggestionRow, now: string): TidyUndo | null {
+    if (row.document_id) {
+      const res = this.db
+        .prepare('UPDATE documents SET archived_at = ? WHERE id = ? AND archived_at IS NULL')
+        .run(now, row.document_id);
+      return Number(res.changes) === 1 ? {} : null;
+    }
+    const decision = this.db
+      .prepare("SELECT * FROM decisions WHERE id = ? AND status = 'open'")
+      .get(row.decision_id) as unknown as RawDecisionRow | undefined;
+    if (!decision) return null;
+    this.db
+      .prepare(
+        `UPDATE decisions
+         SET status = 'declined', chosen_option = NULL, decided_by = 'owner', updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(now, decision.id);
+    return {
+      updatedAt: decision.updated_at,
+      resolvedCommentIds: this.resolveOwnerNotesForDecisionInTx(decision, now, row.created_at),
+    };
+  }
+
+  private undoTidyInTx(row: RawTidySuggestionRow): boolean {
+    const at = row.resolved_at!;
+    if (row.document_id) {
+      const res = this.db
+        .prepare('UPDATE documents SET archived_at = NULL WHERE id = ? AND archived_at = ?')
+        .run(row.document_id, at);
+      return Number(res.changes) === 1;
+    }
+    const undo = safeJsonParse<TidyUndo>(row.undo_json ?? '{}', {});
+    const res = this.db
+      .prepare(
+        `UPDATE decisions SET status = 'open', decided_by = NULL, updated_at = ?
+         WHERE id = ? AND status = 'declined' AND updated_at = ?`,
+      )
+      .run(undo.updatedAt ?? nowIso(), row.decision_id, at);
+    if (Number(res.changes) !== 1) return false;
+    this.unresolveNotesInTx(new Set(undo.resolvedCommentIds ?? []), at);
+    return true;
+  }
+
+  /** Reopens only the notes one dismissal closed: same ids, same time, closed by Pharos. */
+  private unresolveNotesInTx(ids: Set<string>, at: string): void {
+    if (ids.size === 0) return;
+    const reopenItem = this.db.prepare(
+      `UPDATE item_comments SET resolved_at = NULL, resolved_by = NULL
+       WHERE id = ? AND resolved_at = ? AND resolved_by = 'pharos'`,
+    );
+    for (const id of ids) reopenItem.run(id, at);
+    for (const table of ['documents', 'decisions'] as const) {
+      const rows = this.db
+        .prepare(`SELECT id, comments_json FROM ${table} WHERE instr(comments_json, ?) > 0`)
+        .all(at) as Array<{ id: string; comments_json: string }>;
+      for (const r of rows) {
+        const comments = safeJsonParse<Array<DocumentComment | DecisionComment>>(r.comments_json, []);
+        const next = comments.map((c) => {
+          if (!ids.has(c.id) || c.resolvedAt !== at || c.resolvedBy !== 'pharos') return c;
+          const { resolvedAt: _at, resolvedBy: _by, ...open } = c;
+          return open;
+        });
+        this.db
+          .prepare(`UPDATE ${table} SET comments_json = ? WHERE id = ?`)
+          .run(JSON.stringify(next), r.id);
+      }
+    }
   }
 
   private validateDocumentLinksInTx(
@@ -4185,6 +4579,44 @@ export class PharosStore implements PharosStorePort {
       exists: true,
       fingerprint: computeDocumentStateFingerprint(row),
     };
+  }
+
+  /** Moves a report without its HTML. The date and revision stay, as for an owner edit. */
+  updateDocumentPlacement(rawInput: UpdateDocumentPlacementInput): UpdateDocumentPlacementResult {
+    const input = UpdateDocumentPlacementInputSchema.parse(rawInput);
+    const project = this.resolveProject(input.projectId);
+    return this.withTransaction(() => {
+      const row = this.getPublishTargetRow(input.id);
+      if (!row) throw new PharosStoreError(`Document not found: ${input.id}`, 404);
+      if (row.project_id !== project.id) {
+        throw new PharosStoreError(`Document "${input.id}" belongs to a different project`, 409);
+      }
+      this.validateDocumentLinksInTx(project.id, row.id, input, {
+        existingParentDocumentId: row.parent_document_id,
+      });
+      const wiki = mergeDocumentWikiFields(input, row);
+      const topic = input.topic ?? input.folder ?? row.folder;
+      const similar =
+        topic === row.folder ? undefined : this.similarTopicInTx(project.id, row.id, topic);
+      this.db
+        .prepare(
+          `UPDATE documents SET folder = ?, parent_document_id = ?, sort_order = ?, superseded_by = ?
+           WHERE id = ?`,
+        )
+        .run(topic, wiki.parentDocumentId, wiki.sortOrder, wiki.supersededBy, row.id);
+      return {
+        id: row.id,
+        projectId: project.id,
+        title: row.title,
+        topic,
+        ...wiki,
+        ...(similar
+          ? {
+              topicWarning: `Near-duplicate topic "${topic}". Reuse "${similar}" if you meant the existing topic.`,
+            }
+          : {}),
+      };
+    });
   }
 
   publishDocument(rawInput: PublishDocumentInput): {
@@ -6053,8 +6485,13 @@ export class PharosStore implements PharosStorePort {
    * thread; or it is on a task or report of the same project and its text holds the decision's id
    * or exact title; or it is on the report the decision is tied to and was written before the
    * answer. Comments for agents are left alone, and re-opening the decision reopens nothing.
+   * `writtenBy` leaves later comments open: approving a list only settles what it was made from.
    */
-  private resolveOwnerNotesForDecisionInTx(decision: RawDecisionRow, now: string): string[] {
+  private resolveOwnerNotesForDecisionInTx(
+    decision: RawDecisionRow,
+    now: string,
+    writtenBy = now,
+  ): string[] {
     const resolvedIds: string[] = [];
     // Only auto-resolve owner-only notes; mixed handoffs like `@owner @codex` or `@all` keep pending
     // for the other recipients in list_inbox.
@@ -6073,7 +6510,7 @@ export class PharosStore implements PharosStorePort {
     const own = safeJsonParse<DecisionComment[]>(ownRow?.comments_json ?? '[]', []);
     let ownChanged = false;
     const nextOwn = own.map((c) => {
-      if (c.resolvedAt || !forOwner(c.to, c.author)) return c;
+      if (c.resolvedAt || c.createdAt > writtenBy || !forOwner(c.to, c.author)) return c;
       ownChanged = true;
       resolvedIds.push(c.id);
       return { ...c, resolvedAt: now, resolvedBy: 'pharos' };
@@ -6089,9 +6526,9 @@ export class PharosStore implements PharosStorePort {
     const itemRows = this.db
       .prepare(
         `SELECT id, author, body, recipient FROM item_comments
-         WHERE resolved_at IS NULL AND (instr(body, ?) > 0 OR (? <> '' AND instr(body, ?) > 0))`,
+         WHERE resolved_at IS NULL AND created_at <= ? AND (instr(body, ?) > 0 OR (? <> '' AND instr(body, ?) > 0))`,
       )
-      .all(decision.id, title, title) as unknown as Array<{
+      .all(writtenBy, decision.id, title, title) as unknown as Array<{
       id: string;
       author: string;
       body: string;
@@ -6128,8 +6565,8 @@ export class PharosStore implements PharosStorePort {
       const tied = docRow.id === decision.document_id;
       let changed = false;
       const next = comments.map((c) => {
-        if (c.resolvedAt || !forOwner(c.to, c.author)) return c;
-        if (!mentions(c.body) && !(tied && c.createdAt <= now)) return c;
+        if (c.resolvedAt || c.createdAt > writtenBy || !forOwner(c.to, c.author)) return c;
+        if (!mentions(c.body) && !tied) return c;
         changed = true;
         resolvedIds.push(c.id);
         return { ...c, resolvedAt: now, resolvedBy: 'pharos' };
@@ -6167,6 +6604,7 @@ export class PharosStore implements PharosStorePort {
         )
         .run(input.chosenOptionId, input.ownerNote?.trim() || null, now, decisionId);
       if (row.status === 'open') this.resolveOwnerNotesForDecisionInTx(row, now);
+      this.clearOpenTidySuggestionInTx('decision_id', decisionId);
     });
 
     const updated = this.db
@@ -6191,6 +6629,7 @@ export class PharosStore implements PharosStorePort {
         )
         .run(input.ownerNote?.trim() || null, now, decisionId);
       if (row.status === 'open') this.resolveOwnerNotesForDecisionInTx(row, now);
+      this.clearOpenTidySuggestionInTx('decision_id', decisionId);
     });
 
     const updated = this.db
@@ -6215,6 +6654,7 @@ export class PharosStore implements PharosStorePort {
         )
         .run(input.ownerNote?.trim() || null, now, decisionId);
       if (row.status === 'open') this.resolveOwnerNotesForDecisionInTx(row, now);
+      this.clearOpenTidySuggestionInTx('decision_id', decisionId);
     });
 
     const updated = this.db
@@ -7884,7 +8324,10 @@ export class PharosStore implements PharosStorePort {
       { id: string; project_id: string; archived_at: string | null } | undefined;
     if (!row) throw new PharosStoreError(`${kind === 'document' ? 'Document' : 'Item'} not found: ${id}`, 404);
     const next = input.archived ? (row.archived_at ?? nowIso()) : null;
-    this.db.prepare(`UPDATE ${table} SET archived_at = ? WHERE id = ?`).run(next, id);
+    this.withTransaction(() => {
+      this.db.prepare(`UPDATE ${table} SET archived_at = ? WHERE id = ?`).run(next, id);
+      if (kind === 'document') this.clearOpenTidySuggestionInTx('document_id', id);
+    });
     return { id: row.id, projectId: row.project_id, archivedAt: next };
   }
 

@@ -50,6 +50,9 @@ import type {
   SearchWorkspaceInput,
   SearchWorkspaceResponse,
   SetArchivedInput,
+  ResolveTidySuggestionsInput,
+  TidySuggestion,
+  UpdateDocumentPlacementInput,
   SidebarReorderEntry,
   Stage,
   SubprojectRollup,
@@ -226,6 +229,8 @@ export interface ProjectSnapshot {
   files: ProjectSnapshotFile[];
   openRequests: ReportRequest[];
   decisions: Decision[];
+  /** Open archive and dismiss suggestions waiting for the owner. */
+  tidySuggestions?: TidySuggestion[];
 }
 
 export type ListInboxOptions = ListInboxInput;
@@ -313,6 +318,32 @@ export interface UpsertProgressResult {
   resolvedCommentIds?: string[];
   /** Non-blocking hints when a newly posted comment is too long for narrow side panels. */
   commentWarnings?: string[];
+  /** Tidy suggestions saved (or refreshed) by this call; they wait for the owner. */
+  tidySuggestionIds?: string[];
+  withdrawnTidySuggestionIds?: string[];
+}
+
+export interface UpdateDocumentPlacementResult {
+  id: string;
+  projectId: string;
+  title: string;
+  topic: string;
+  parentDocumentId: string | null;
+  sortOrder: number;
+  supersededBy: string | null;
+  /** Set when the new topic is almost the same as one already in the project. */
+  topicWarning?: string;
+}
+
+export interface ResolveTidySuggestionsResult {
+  action: ResolveTidySuggestionsInput['action'];
+  /** Pass to `undo` to take this answer back. Null when nothing was answered, and for undo. */
+  resolutionId: string | null;
+  /** Suggestions this call answered (or, for undo, reopened). */
+  ids: string[];
+  /** Left alone because the report or card had already changed. */
+  skippedIds: string[];
+  projectIds: string[];
 }
 
 export interface PublishDocumentResult {
@@ -657,6 +688,13 @@ export interface PharosStorePort {
   ): MaybePromise<UpsertProgressResult>;
   publishDocument(rawInput: PublishDocumentInput): MaybePromise<PublishDocumentResult>;
   /**
+   * Optional placement-only `publish_document` (topic and wiki links, no HTML). Must leave the
+   * content, revision, dates, comments and form answers as they are. MCP answers 501 without it.
+   */
+  updateDocumentPlacement?(
+    rawInput: UpdateDocumentPlacementInput,
+  ): MaybePromise<UpdateDocumentPlacementResult>;
+  /**
    * Optional paired staged-publication capability: inspect target existence & edit fingerprint at
    * `prepareHtmlUpload` time and enforce the captured `DocumentTargetPrecondition` atomically inside
    * `publishDocumentWithPrecondition`. Implement both together to enable staged HTML uploads.
@@ -804,6 +842,15 @@ export interface PharosStorePort {
     rawInput: SetArchivedInput,
   ): MaybePromise<SetArchivedResult>;
   renameTopic(idOrSlug: string, rawInput: RenameTopicInput): MaybePromise<RenameTopicResult>;
+  /**
+   * Optional owner answer to agents' tidy suggestions (`POST /api/tidy-suggestions`; HTTP-only,
+   * never MCP). `approve` archives the reports and dismisses the cards in one transaction and
+   * `undo` puts them back. An adapter that provides it must also store `suggestTidy` inside
+   * `upsertProgress`; MCP refuses `suggestTidy` when this method is missing.
+   */
+  resolveTidySuggestions?(
+    rawInput: ResolveTidySuggestionsInput,
+  ): MaybePromise<ResolveTidySuggestionsResult>;
 
   // ── Optional Backend-Specific Capabilities ────────────────────────────────
 

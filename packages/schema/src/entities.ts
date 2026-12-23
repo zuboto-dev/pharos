@@ -511,6 +511,22 @@ export const DecisionSchema = z.object({
 });
 export type Decision = z.infer<typeof DecisionSchema>;
 
+/**
+ * An agent's open suggestion to tidy one thing away: archive a report, or dismiss a decision card
+ * that no longer needs an answer. Nothing changes until the owner approves it.
+ */
+export const TidySuggestionSchema = z.object({
+  id: z.string().min(1),
+  projectId: z.string().min(1),
+  kind: z.enum(['report', 'decision']),
+  targetId: z.string().min(1),
+  targetTitle: z.string().min(1),
+  reason: z.string().min(1),
+  suggestedBy: z.string().min(1),
+  createdAt: z.string().min(1),
+});
+export type TidySuggestion = z.infer<typeof TidySuggestionSchema>;
+
 export const WorkspaceDataSchema = z.object({
   projects: z.array(ProjectSchema),
   stages: z.array(StageSchema),
@@ -519,6 +535,8 @@ export const WorkspaceDataSchema = z.object({
   requests: z.array(ReportRequestSchema),
   decisions: z.array(DecisionSchema),
   files: z.array(AttachedFileSchema),
+  /** Open suggestions only. Absent when the server does not support them. */
+  tidySuggestions: z.array(TidySuggestionSchema).optional(),
 });
 export type WorkspaceData = z.infer<typeof WorkspaceDataSchema>;
 export type WorkspaceDataInput = z.input<typeof WorkspaceDataSchema>;

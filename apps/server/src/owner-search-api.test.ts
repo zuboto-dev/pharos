@@ -927,6 +927,7 @@ describe('Owner escape hatches, backup cleanup, auth enforcement & zero surface 
           'requests',
           'revoked_sessions',
           'stages',
+          'tidy_suggestions',
           'workspace_settings',
         ]);
       } finally {

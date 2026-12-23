@@ -5,9 +5,10 @@ import {
   FileText,
   ListChecks,
   MessageSquareText,
+  X,
 } from 'lucide-react';
 import { Link } from 'react-router';
-import type { Project } from '@pharos/schema';
+import type { Project, TidySuggestion } from '@pharos/schema';
 import type { OwnerComment } from '../lib/counts';
 import { useDecisionParam } from '../lib/decisionDetails';
 import { useWorkspace } from '../state/workspace';
@@ -115,6 +116,57 @@ export function commentHome(
   // The task's panel on the project page, and the map shows where the task is (?find=)
   const params = new URLSearchParams({ task: comment.targetId, find: `task:${comment.targetId}` });
   return `/projects/${comment.projectId}?${params.toString()}`;
+}
+
+/** One thing an agent suggests to tidy away: its title, why, and a button that keeps it. */
+export function TidyRow({
+  suggestion,
+  onKeep,
+}: {
+  suggestion: TidySuggestion;
+  onKeep: () => void;
+}) {
+  const { getProject } = useWorkspace();
+  const details = useDecisionParam();
+  const project = getProject(suggestion.projectId);
+  const isReport = suggestion.kind === 'report';
+  const to = isReport
+    ? `/projects/${suggestion.projectId}/docs/${suggestion.targetId}`
+    : details.hrefFor(suggestion.targetId);
+  const outcome = isReport ? 'Report: will be archived' : 'Decision: will be dismissed';
+
+  return (
+    <div data-tidy-row={suggestion.id} data-tidy-kind={suggestion.kind} className={ROW}>
+      <InboxProjectTag project={project} to={to} />
+      <KindIcon label={outcome} color="var(--mute)">
+        <KindOfThing kind={suggestion.kind} />
+      </KindIcon>
+      <Link
+        to={to}
+        className="min-w-0 flex-1 text-body text-inherit no-underline after:absolute after:inset-0 hover:text-[var(--accent)]"
+      >
+        <ProjectNameForReaders project={project} />
+        <span className="block truncate font-semibold">{suggestion.targetTitle}</span>
+        <span
+          className="block break-words text-small [overflow-wrap:anywhere]"
+          style={{ color: 'var(--mute)' }}
+          title={`Suggested by ${suggestion.suggestedBy}`}
+        >
+          {suggestion.reason}
+        </span>
+      </Link>
+      <button
+        type="button"
+        data-tidy-keep=""
+        onClick={onKeep}
+        title="Keep it here"
+        aria-label={`Keep ${suggestion.targetTitle}`}
+        className="ph-icon-btn relative z-10 shrink-0"
+      >
+        <X className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+    </div>
+  );
 }
 
 /** One comment an agent addressed to the owner: who, on which thing, its first line. */

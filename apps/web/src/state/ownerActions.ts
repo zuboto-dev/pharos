@@ -7,6 +7,8 @@ import {
   type AttachedFile,
   type DeploymentEnvironment,
   type DeploymentStageKey,
+  type ResolveTidySuggestionsInput,
+  type TidySuggestion,
   type UpsertDeploymentEnvironmentInput,
   type WorkspaceData,
 } from '@pharos/schema';
@@ -106,6 +108,79 @@ function archived(
     ? { ...data, documents: data.documents.map(set) }
     : { ...data, items: data.items.map(set) };
 }
+
+/** The workspace after the owner answered these suggestions, as the server will save it. */
+function tidied(
+  data: WorkspaceData,
+  rows: readonly TidySuggestion[],
+  approve: boolean,
+  at: string,
+): WorkspaceData {
+  const ids = new Set(rows.map((r) => r.id));
+  const next = {
+    ...data,
+    tidySuggestions: (data.tidySuggestions ?? []).filter((s) => !ids.has(s.id)),
+  };
+  if (!approve) return next;
+  const cards = new Set(rows.filter((r) => r.kind === 'decision').map((r) => r.targetId));
+  return rows
+    .filter((r) => r.kind === 'report')
+    .reduce<WorkspaceData>((acc, r) => archived(acc, 'report', r.targetId, at), {
+      ...next,
+      decisions: next.decisions.map((d) =>
+        cards.has(d.id) && d.status === 'open'
+          ? { ...d, status: 'declined' as const, decidedBy: 'owner' as const, updatedAt: at }
+          : d,
+      ),
+    });
+}
+
+/**
+ * Takes back what `tidied` did at that time, or what the server says it took back (`at` null).
+ * Only the fields tidying changed are restored, and a thing the owner changed since is left alone.
+ */
+function untidied(
+  data: WorkspaceData,
+  before: WorkspaceData,
+  rows: readonly TidySuggestion[],
+  at: string | null,
+): WorkspaceData {
+  const targets = new Set(rows.map((r) => r.targetId));
+  const oldCards = new Map(before.decisions.map((d) => [d.id, d]));
+  const documents = data.documents.map((d) => {
+    if (!targets.has(d.id) || !d.archivedAt || (at !== null && d.archivedAt !== at)) return d;
+    const { archivedAt: _archivedAt, ...open } = d;
+    return open;
+  });
+  const decisions = data.decisions.map((d) => {
+    const old = targets.has(d.id) ? oldCards.get(d.id) : undefined;
+    if (!old || d.status !== 'declined' || (at !== null && d.updatedAt !== at)) return d;
+    const { decidedBy: _decidedBy, ...card } = d;
+    return {
+      ...card,
+      status: old.status,
+      updatedAt: old.updatedAt,
+      ...(old.decidedBy ? { decidedBy: old.decidedBy } : {}),
+    };
+  });
+  const active = new Set([
+    ...documents.flatMap((d) => ('archivedAt' in d && d.archivedAt ? [] : [d.id])),
+    ...decisions.filter((d) => d.status === 'open').map((d) => d.id),
+  ]);
+  const listed = new Set((data.tidySuggestions ?? []).map((s) => s.targetId));
+  return {
+    ...data,
+    documents,
+    decisions,
+    tidySuggestions: [
+      ...rows.filter((r) => active.has(r.targetId) && !listed.has(r.targetId)),
+      ...(data.tidySuggestions ?? []),
+    ],
+  };
+}
+
+/** Counts answers, so a slow one that finishes late does not replace the Undo of a newer one. */
+let tidyAnswers = 0;
 
 async function sendJson<T>(method: string, url: string, body?: unknown): Promise<T | null> {
   const res = await sendJsonStatus<T>(method, url, body);
@@ -310,6 +385,74 @@ export function useOwnerActions() {
       return succeeded.length > 0;
     },
     [data.documents, data.items, editWorkspace, pushToast, refreshWorkspace, server],
+  );
+
+  /**
+   * Answers agents' tidy suggestions in one request. Approve archives the reports and dismisses
+   * the cards; keep leaves them where they are. One Undo takes the whole answer back.
+   */
+  const answerTidy = useCallback(
+    async (rows: readonly TidySuggestion[], approve: boolean) => {
+      if (rows.length === 0) return;
+      const before = data;
+      const at = new Date().toISOString();
+      const answer = ++tidyAnswers;
+      const post = async (body: ResolveTidySuggestionsInput) => {
+        const res = await fetch('/api/tidy-suggestions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Pharos-UI': '1' },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) throw new Error(`tidy ${body.action} ${res.status}`);
+        return (await res.json()) as {
+          resolutionId: string | null;
+          ids: string[];
+          skippedIds: string[];
+        };
+      };
+      let done = rows;
+      let resolutionId: string | null = null;
+      editWorkspace((d) => tidied(d, rows, approve, at));
+      if (server) {
+        try {
+          const saved = await post({ action: approve ? 'approve' : 'keep', ids: rows.map((r) => r.id) });
+          resolutionId = saved.resolutionId;
+          done = rows.filter((r) => saved.ids.includes(r.id));
+          if (saved.skippedIds.length > 0)
+            pushToast(`${saved.skippedIds.length} had already changed and stayed as they are`, 'info');
+        } catch {
+          pushToast('Could not save', 'info');
+          done = [];
+        }
+        // Put back what was not saved at once; the refresh may fail too.
+        const failed = rows.filter((r) => !done.includes(r));
+        if (failed.length > 0) editWorkspace((d) => untidied(d, before, failed, at));
+        await refreshWorkspace();
+      }
+      if (done.length === 0 || answer !== tidyAnswers) return;
+      const what = done.length === 1 ? done[0]!.targetTitle : `${done.length} suggestions`;
+      const undo = async () => {
+        if (!server) {
+          editWorkspace((d) => untidied(d, before, done, at));
+          return;
+        }
+        try {
+          const undone = await post({ action: 'undo', resolutionId: resolutionId! });
+          const back = done.filter((r) => undone.ids.includes(r.id));
+          editWorkspace((d) => untidied(d, before, back, null));
+          if (back.length < done.length)
+            pushToast(`Could not undo ${done.length - back.length}: changed since`, 'info');
+        } catch {
+          pushToast('Could not undo', 'info');
+          if (answer === tidyAnswers) offerUndo();
+        }
+        await refreshWorkspace();
+      };
+      const offerUndo = () =>
+        sidebarLayer.showUndo({ label: `${approve ? 'Tidied' : 'Kept'} ${what}`, undo });
+      offerUndo();
+    },
+    [data, editWorkspace, pushToast, refreshWorkspace, server],
   );
 
   const saveTopic = useCallback(
@@ -935,6 +1078,7 @@ export function useOwnerActions() {
     probeProjectDeployments,
     setArchived,
     setArchivedMany,
+    answerTidy,
     renameTopic,
   };
 }

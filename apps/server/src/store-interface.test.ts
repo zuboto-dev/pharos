@@ -813,6 +813,15 @@ describe('PharosStorePort SQLite-free server engine seam', () => {
           init: { method: 'PUT', headers: { 'Content-Type': 'text/plain' }, body: 'hello' },
         },
         { label: 'DELETE /api/documents/:id/seen', path: '/api/documents/doc_mem_1/seen', init: { method: 'DELETE' } },
+        {
+          label: 'POST /api/tidy-suggestions',
+          path: '/api/tidy-suggestions',
+          init: {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Pharos-UI': '1' },
+            body: JSON.stringify({ action: 'approve', ids: ['tdy_any'] }),
+          },
+        },
         { label: 'GET /api/search', path: '/api/search?q=adapter' },
         { label: 'GET /api/documents/:id/revisions', path: '/api/documents/doc_mem_1/revisions' },
         { label: 'GET /api/documents/:id/diff', path: '/api/documents/doc_mem_1/diff' },

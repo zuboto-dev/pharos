@@ -8,6 +8,8 @@ import {
   ListProjectsInputSchema,
   ProjectSnapshotInputSchema,
   PublishDocumentInputSchema,
+  UpdateDocumentPlacementInputSchema,
+  isPlacementOnlyPublish,
   PublishDocumentMcpInputSchema,
   ReadDocumentInputSchema,
   UpsertProgressInputSchema,
@@ -21,7 +23,7 @@ import {
 import type { ReportUploadStore } from './report-uploads.js';
 import { readDocument } from './read-document.js';
 import { isReservedOwnerIdentity, isSpoofedOwnerLookalike } from './auth.js';
-import { ZodError } from 'zod';
+import { z, ZodError } from 'zod';
 import {
   PharosStoreError,
   type DocumentTargetPrecondition,
@@ -96,6 +98,7 @@ function upsertProgressActorNames(args: {
   }> | undefined;
   comments?: ReadonlyArray<{ author: string }> | undefined;
   resolveComments?: ReadonlyArray<{ resolvedBy: string }> | undefined;
+  suggestTidy?: ReadonlyArray<{ suggestedBy: string }> | undefined;
 }): Array<{ field: string; name: string }> {
   const out: Array<{ field: string; name: string }> = [];
   for (const i of args.items ?? []) {
@@ -108,6 +111,9 @@ function upsertProgressActorNames(args: {
   for (const c of args.comments ?? []) out.push({ field: 'comments[].author', name: c.author });
   for (const r of args.resolveComments ?? []) {
     out.push({ field: 'resolveComments[].resolvedBy', name: r.resolvedBy });
+  }
+  for (const s of args.suggestTidy ?? []) {
+    out.push({ field: 'suggestTidy[].suggestedBy', name: s.suggestedBy });
   }
   return out;
 }
@@ -165,7 +171,8 @@ function okJson(data: unknown) {
 function errResult(err: unknown, cloudMode = false) {
   let message: string;
   if (cloudMode) {
-    if (err instanceof PharosStoreError && err.statusCode < 500) {
+    // 501 names a feature this server lacks. It is not a failure to hide, and retrying is no use.
+    if (err instanceof PharosStoreError && (err.statusCode < 500 || err.statusCode === 501)) {
       message = err.message;
     } else if (err instanceof ZodError) {
       message = 'Validation failed';
@@ -326,6 +333,21 @@ export function createPharosMcpServer(
   const cloudMode = Boolean(options?.cloudMode);
   const disableReportFields = Boolean(options?.disableReportFields);
   const maxUploadBytes = options?.maxUploadBytes;
+  // Offered only when the storage behind this server can do it.
+  const tidyNote =
+    typeof store.resolveTidySuggestions === 'function'
+      ? 'Use suggestTidy to suggest archiving outdated reports or dismissing open decision cards that no longer need an answer: the owner approves the list in one click in the Inbox, and nothing changes before that. '
+      : '';
+  // Without support the field stays only as a stub: dropping it would silently ignore a suggestion.
+  const progressInputSchema = tidyNote
+    ? UpsertProgressInputSchema
+    : (UpsertProgressInputSchema.extend({
+        suggestTidy: z.unknown().optional().describe('Not supported by this server.'),
+      }) as unknown as typeof UpsertProgressInputSchema);
+  const placementNote =
+    typeof store.updateDocumentPlacement === 'function'
+      ? 'To change only topic, parentDocumentId, sortOrder or supersededBy on an existing report, send projectId, id and those fields without html: its content, comments and answers stay as they are. '
+      : '';
   const uploadCapLabel = formatMcpUploadCap(maxUploadBytes);
   const importRoots = cloudMode ? [] : options?.importRoots;
   const allowSourcePath = cloudMode
@@ -432,10 +454,12 @@ export function createPharosMcpServer(
     {
       title: 'Upsert Progress',
       description:
-        'Keep Pharos progress live proactively as substantive work starts, hits blockers, or finishes — do not wait to be reminded. Create or update a project (including optional 1-level parentProjectId), stages/phases, items (outcomes, dependencies, atomic claim/release, assignee, reviewers list, reviewPolicy "any"|"all", confirmReview/revokeReview, priority, createdBy), addressed comments on tasks (itemId), reports (documentId) or decisions (decisionId), and resolveComments. Tasks with listed reviewers can only move to status="done" after reviewer confirmation satisfies reviewPolicy ("any" by default = at least one listed reviewer confirms; "all" = every listed reviewer confirms); reviewers confirm via confirmReview (never self-approving as assignee or active claimant). Keep comments short and scannable (1–3 sentences, <= 280 chars) and use human-readable titles (never bare internal IDs like doc_… or file_… in visible prose) — for longer details, publish a visual report or attach a file and link it as [Report Title](doc_…), [File Name](file_…), or [label](url). Normal owner comments clear automatically like blue dots when opened; set requiresAck: true only when the owner must explicitly confirm reading a note. Address peer hand-offs to a specific agent via `to` (or inline `@claude`, `@codex`, `@reviewers`, `@assignee`, `@all` tags in `body`) rather than pinging everyone; comments without `to` or `@tags` stay quiet plain notes. Claim a task before working on it; send only the fields you mean to change. ' +
+        'Keep Pharos progress live proactively as substantive work starts, hits blockers, or finishes — do not wait to be reminded. Create or update a project (including optional 1-level parentProjectId), stages/phases, items (outcomes, dependencies, atomic claim/release, assignee, reviewers list, reviewPolicy "any"|"all", confirmReview/revokeReview, priority, createdBy), addressed comments on tasks (itemId), reports (documentId) or decisions (decisionId), and resolveComments. ' +
+        tidyNote +
+        'Tasks with listed reviewers can only move to status="done" after reviewer confirmation satisfies reviewPolicy ("any" by default = at least one listed reviewer confirms; "all" = every listed reviewer confirms); reviewers confirm via confirmReview (never self-approving as assignee or active claimant). Keep comments short and scannable (1–3 sentences, <= 280 chars) and use human-readable titles (never bare internal IDs like doc_… or file_… in visible prose) — for longer details, publish a visual report or attach a file and link it as [Report Title](doc_…), [File Name](file_…), or [label](url). Normal owner comments clear automatically like blue dots when opened; set requiresAck: true only when the owner must explicitly confirm reading a note. Address peer hand-offs to a specific agent via `to` (or inline `@claude`, `@codex`, `@reviewers`, `@assignee`, `@all` tags in `body`) rather than pinging everyone; comments without `to` or `@tags` stay quiet plain notes. Claim a task before working on it; send only the fields you mean to change. ' +
         'Claim scope follows the stored assignee. Blank is open to anyone, direct agents and otopus runs are separate, and otopus:claude#7 can claim otopus or otopus:claude. ASSIGNEE_MISMATCH means the task is routed elsewhere. Use claim.takeover: true only for an intentional, logged reassignment from another agent. It cannot override a human or owner assignment, a different active claim, done or blocked status (CLAIM_CONFLICT), or independent review (REVIEW_GATE_BLOCKED). ' +
         'Review policy follows list_projects workspaceReviewMode, which only the owner can change in Pharos Settings. "strict" (Strict · Peer required, the default): every new action task needs at least one independent agent/peer reviewer; listing "owner" as well is optional and never enough alone. "solo" (Solo · Owner allowed, one assistant working with the owner): reviewers: ["owner"] is accepted as the only reviewer, so no second agent is required, and peer reviewers can still be listed. In both modes reviewers cannot be empty or name the assignee or claimant, reviewPolicy "any" | "all" applies as usual, only the owner can confirm as "owner", in the Pharos UI, and status="done" stays REVIEW_GATE_BLOCKED until the listed reviewers have confirmed as reviewPolicy requires; never invent a peer reviewer to pass the check.',
-      inputSchema: UpsertProgressInputSchema,
+      inputSchema: progressInputSchema,
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -521,6 +545,18 @@ export function createPharosMcpServer(
             501,
           );
         }
+        if (args.suggestTidy?.some((s) => isReservedOwnerIdentity(s.suggestedBy))) {
+          throw new PharosStoreError(
+            'Agents cannot suggest as suggestedBy="owner" over MCP; use your agent name instead.',
+            400,
+          );
+        }
+        if (args.suggestTidy?.length && typeof store.resolveTidySuggestions !== 'function') {
+          throw new PharosStoreError(
+            'Tidy suggestions are not supported by this storage adapter',
+            501,
+          );
+        }
         // Default omitted deployment updatedBy to 'agent' so MCP writes never inherit a prior owner attribution.
         const normalizedArgs =
           args.deployments && args.deployments.length > 0
@@ -561,7 +597,7 @@ export function createPharosMcpServer(
     {
       title: 'Publish Visual Report',
       description:
-        `Proactively publish owner-facing research, audits, plans, scorecards, and milestone recaps here rather than leaving deliverables only in chat or local Markdown. Publishes a self-contained interactive HTML/CSS/SVG editorial visual report under a project topic (or folder; validated for CSP safety; rejects raw Markdown). ${publishTransferNote}For a two-level wiki, set parentDocumentId to an active root in this project, sortOrder to an integer, and supersededBy to the replacement document in this project. Omit fields to preserve them on update. Pass null to clear a link or reset order to zero. Reuse exact topic names. First-pass 0-warning checklist: (1) write a reader-first executive brief (conclusions, impact, risks, and trade-offs — never a "What I did" / "Files changed" activity log; apply installed writing skills and WRITING-CRAFT.md, and keep file/commit lists in task outcomes or <details>); (2) wrap in <main class="page pharos-editorial"> and put .kpis or first visual within <=90 words; (3) for long reports (>= 700 words, or >= 4 sections and >= 450 words; excluding map boards and short interactive fill-in checklists), proactively load the impulse-pharos-video skill when installed (or verify \`pharos impulse status\` resolves a local source != "npx") and ${publishImpulseHint}; (4) cite attached sourceFileIds with <button data-file-id="..."> (group 2+ refs inside <div class="refs">); (5) use html.dark tokens only (never [data-theme="dark"] or fixed white diagram fills); (6) use readable claim-based data-section titles and short data-explain (<60 chars) with details in data-tip; (7) never print raw internal Pharos IDs in visible prose/takeaway or repeat KPI ratios in <h1>. Build on Pharos's Swiss Base Kit (.lead, .kpis/.kpi with .val/.lab/.delta, section.sec, .sec-grid, aside.side, .refs/.refs-label, open table with .num, .st/.dot, details, button[data-file-id]); avoid card soup, thick left-stripe boxes, eyebrows above <h1>, spaced capitals, rounded boxes above 4 px, more than 2 accent colours, pill walls, rainbow chart palettes, and step-circle cards. If the response includes revisionNeeded: true, apply every item in fixHints/qualityWarnings and re-call publish_document with the same id (at most 2 revision rounds, then report any remaining notes to the owner). If the response includes videoSuggestion.recommended: true and impulse-pharos-video is available, generate and embed the narrated Impulse walkthrough and re-publish with the same id. Pass requestId to fulfill an open request, or fieldValues to prefill/update data-field inputs; re-publishing with the same id preserves saved field values and comments. To draw a board on the project map, publish with kind "board" (topic "Boards") and put the board in the HTML as <script type="application/pharos-board+json">{"title":"…","nodes":[{"id":"a","ref":"task:<id>"},{"id":"g","label":"Goal","kind":"goal"}],"edges":[{"from":"a","to":"g","label":"…"}]}</script>; ref is task:, decision:, report: or file: plus an id in this project; x/y are optional (laid out by itself); at most 60 nodes; Pharos shows the live state of each ref. Draw only what no map view already shows.`,
+        `Proactively publish owner-facing research, audits, plans, scorecards, and milestone recaps here rather than leaving deliverables only in chat or local Markdown. Publishes a self-contained interactive HTML/CSS/SVG editorial visual report under a project topic (or folder; validated for CSP safety; rejects raw Markdown). ${publishTransferNote}For a two-level wiki, set parentDocumentId to an active root in this project, sortOrder to an integer, and supersededBy to the replacement document in this project. Omit fields to preserve them on update. Pass null to clear a link or reset order to zero. ${placementNote}Reuse exact topic names. First-pass 0-warning checklist: (1) write a reader-first executive brief (conclusions, impact, risks, and trade-offs — never a "What I did" / "Files changed" activity log; apply installed writing skills and WRITING-CRAFT.md, and keep file/commit lists in task outcomes or <details>); (2) wrap in <main class="page pharos-editorial"> and put .kpis or first visual within <=90 words; (3) for long reports (>= 700 words, or >= 4 sections and >= 450 words; excluding map boards and short interactive fill-in checklists), proactively load the impulse-pharos-video skill when installed (or verify \`pharos impulse status\` resolves a local source != "npx") and ${publishImpulseHint}; (4) cite attached sourceFileIds with <button data-file-id="..."> (group 2+ refs inside <div class="refs">); (5) use html.dark tokens only (never [data-theme="dark"] or fixed white diagram fills); (6) use readable claim-based data-section titles and short data-explain (<60 chars) with details in data-tip; (7) never print raw internal Pharos IDs in visible prose/takeaway or repeat KPI ratios in <h1>. Build on Pharos's Swiss Base Kit (.lead, .kpis/.kpi with .val/.lab/.delta, section.sec, .sec-grid, aside.side, .refs/.refs-label, open table with .num, .st/.dot, details, button[data-file-id]); avoid card soup, thick left-stripe boxes, eyebrows above <h1>, spaced capitals, rounded boxes above 4 px, more than 2 accent colours, pill walls, rainbow chart palettes, and step-circle cards. If the response includes revisionNeeded: true, apply every item in fixHints/qualityWarnings and re-call publish_document with the same id (at most 2 revision rounds, then report any remaining notes to the owner). If the response includes videoSuggestion.recommended: true and impulse-pharos-video is available, generate and embed the narrated Impulse walkthrough and re-publish with the same id. Pass requestId to fulfill an open request, or fieldValues to prefill/update data-field inputs; re-publishing with the same id preserves saved field values and comments. To draw a board on the project map, publish with kind "board" (topic "Boards") and put the board in the HTML as <script type="application/pharos-board+json">{"title":"…","nodes":[{"id":"a","ref":"task:<id>"},{"id":"g","label":"Goal","kind":"goal"}],"edges":[{"from":"a","to":"g","label":"…"}]}</script>; ref is task:, decision:, report: or file: plus an id in this project; x/y are optional (laid out by itself); at most 60 nodes; Pharos shows the live state of each ref. Draw only what no map view already shows.`,
       inputSchema: PublishDocumentMcpInputSchema,
       annotations: {
         readOnlyHint: false,
@@ -585,6 +621,24 @@ export function createPharosMcpServer(
           );
         }
         const normalizedDocId = args.id?.trim() || undefined;
+
+        // Mode 4: move an existing report without its HTML
+        if (isPlacementOnlyPublish(args)) {
+          if (typeof store.updateDocumentPlacement !== 'function') {
+            throw new PharosStoreError(
+              'Changing a report without its html is not supported by this storage adapter; pass the full html instead.',
+              501,
+            );
+          }
+          const moved = await store.updateDocumentPlacement(
+            UpdateDocumentPlacementInputSchema.parse(args),
+          );
+          notifyMutationBestEffort(onMutation, 'mcp:publish_document', {
+            projectId: moved.projectId,
+            entityId: moved.id,
+          });
+          return okJson({ document: moved, contentUnchanged: true });
+        }
 
         // Mode 2: Prepare staged HTML upload (writes nothing to SQLite)
         if (args.prepareHtmlUpload !== undefined) {

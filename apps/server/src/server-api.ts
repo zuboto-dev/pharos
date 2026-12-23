@@ -144,6 +144,8 @@ export {
   type ReviewItemResult,
   type ReviewTaskRow,
   type SetArchivedResult,
+  type ResolveTidySuggestionsResult,
+  type UpdateDocumentPlacementResult,
   type SetWorkspaceReviewModeResult,
   type StorageHealthSummary,
   type StoredFileContent,

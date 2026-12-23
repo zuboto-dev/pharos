@@ -38,6 +38,7 @@ import {
   UpdateDocumentMetadataInputSchema,
   UpdateMentionGroupsInputSchema,
   UpdateUiPreferencesInputSchema,
+  ResolveTidySuggestionsInputSchema,
   UpdateWorkspaceReviewModeInputSchema,
   type CalendarEventKind,
   type DeploymentStageKey,
@@ -4287,6 +4288,34 @@ export function createPharosHttpServer(options: PharosServerOptions): PharosHttp
         projectId: result.projectId,
         entityId: result.id,
       });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // ── Owner answer to agents' tidy suggestions (HTTP only, never MCP) ────
+    if (pathname === '/api/tidy-suggestions' && method === 'POST') {
+      // Same guard as the review policy: only the Pharos page sends this header.
+      const rawUiHeader = req.headers['x-pharos-ui'];
+      const uiHeader = Array.isArray(rawUiHeader) ? rawUiHeader[0] : rawUiHeader;
+      if (uiHeader?.trim() !== '1') {
+        sendJson(res, 403, {
+          error:
+            'Forbidden: suggestions can only be answered in Pharos (missing X-Pharos-UI: 1 header).',
+        });
+        return;
+      }
+      if (!store.resolveTidySuggestions) {
+        sendJson(res, 501, { error: 'Tidy suggestions are not supported by this storage adapter' });
+        return;
+      }
+      assertEmptyOrJsonContentType(req);
+      const body = await readJsonBody(req);
+      const result = await store.resolveTidySuggestions(
+        ResolveTidySuggestionsInputSchema.parse(body),
+      );
+      for (const projectId of result.projectIds) {
+        sseHub.broadcast('tidy_suggestions_resolved', { projectId, entityId: projectId });
+      }
       sendJson(res, 200, result);
       return;
     }

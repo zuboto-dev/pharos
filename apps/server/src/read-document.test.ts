@@ -235,7 +235,6 @@ describe('agrees with the report viewer', () => {
           return `<${tag}${named}><b>w${n++}w</b>${inner}${close}<p>w${n++}w</p>`;
         }).join('');
       const html = `<main>${build(2)}</main>`;
-      if (!html.includes('data-section')) continue;
       for (const section of extractReportSections(html)) {
         const ours = section.title?.replace(' (continued)', '') ?? null;
         for (const word of section.text.match(/w\d+w/g) ?? []) {
@@ -264,6 +263,25 @@ describe('agrees with the report viewer', () => {
     expect(plain('<h2>Budget (continued)</h2><h2>Costs</h2>9')).toBe(
       '## Budget (continued)\n\n## Costs\n9',
     );
+  });
+
+  it('reads walkthroughs, source buttons and empty headings the way the viewer does', () => {
+    const video =
+      '<h2 data-section="Revenue">Revenue</h2><section data-section="Tour" data-pharos-impulse="1"><b>x</b></section><p>Net</p>';
+    expect(extractReportSections(video)).toEqual([
+      { title: 'Revenue', text: '' },
+      { title: 'Tour', text: '[video walkthrough, not included]' },
+      { title: null, text: 'Net' },
+    ]);
+    expect(plain('<h2><button data-file-id="file_1">Lease</button></h2><p>Fee</p>')).toBe(
+      '## Lease\n[Lease](file_1)\nFee',
+    );
+    const empty =
+      '<h2>Revenue</h2><p>Gross</p><h2><input type="checkbox" data-field="q"></h2><p>Net</p>';
+    expect(plain(empty)).toBe('## Revenue\nGross\n[ ] {q}\nNet');
+    expect(plain('<h2><button>Is <em>this</em>?</button></h2>a')).toBe('## Is this?\na');
+    expect(plain('<h2><span>1</span>Costs</h2>a')).toBe('## 1 Costs\na');
+    expect(plain('<textarea data-field="q"></textarea>', { q: { value: 'A\tB' } })).toBe('{q: A\\tB}');
   });
 
   it('never shows inputs or graphic labels the reader cannot see', () => {

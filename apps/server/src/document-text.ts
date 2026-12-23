@@ -281,11 +281,12 @@ function renderInput(attrs: Map<string, string>, fields: SavedFieldValues): stri
   return renderValue(name, saved, decodeHtmlEntities(attrs.get('value') ?? ''));
 }
 
-/** One line per answer: a line break in it is written as \n and a backslash as \\; spaces are kept. */
+/** One line per answer: line breaks, tabs and backslashes are written as \n, \t and \\. */
 function renderValue(name: string, saved: string | boolean | undefined, initial: string): string {
   const text = (typeof saved === 'string' ? saved : initial.trim())
     .replaceAll('\\', '\\\\')
     .replace(/\r\n?|\n/g, '\\n')
+    .replaceAll('\t', '\\t')
     .replace(/\s/g, KEPT_SPACE);
   return ` {${name}: ${/^\uFDD1*$/.test(text) ? '(empty)' : text}} `;
 }
@@ -362,7 +363,14 @@ function extractSections(
     else inline.push(text);
   };
   const endHeading = () => {
-    title = squash(inline.join('')) || null;
+    const found = squash(inline.join(''));
+    inline = [];
+    // Like the viewer, a heading without words does not start a section.
+    if (found) {
+      closeSection();
+      title = found;
+      isContinued = false;
+    }
     inline = headingFields;
     headingFields = [];
     headingEnd = -1;
@@ -419,13 +427,13 @@ function extractSections(
       if (name === 'td' || name === 'th') {
         inCell = false;
         inline.push(` ${CELL} `);
-      } else if (name === 'span' && prefix.startsWith('#')) {
+      } else if (name === 'span' && (headingEnd >= 0 || prefix.startsWith('#'))) {
         // Number badges sit right against the heading text.
-        inline.push(' ');
+        if (/^\s*\d{1,3}[.)]?\s*$/.test(inline.at(-1) ?? '')) inline.push(' ');
       } else if (name === 'a') {
         const href = anchors.pop();
         if (href) inline.push(`](${href})`);
-      } else if (headingEnd >= 0 || (inCell && !TABLE_TAGS.has(name) && BLOCK_TAGS.has(name))) {
+      } else if (BLOCK_TAGS.has(name) && (headingEnd >= 0 || (inCell && !TABLE_TAGS.has(name)))) {
         inline.push(' ');
       } else if (BLOCK_TAGS.has(name)) {
         inCell = false;
@@ -481,12 +489,6 @@ function extractSections(
       continue;
     }
 
-    if (attrs.has('data-pharos-impulse')) {
-      const end = skip(tag);
-      block('[video walkthrough, not included]');
-      if (end) i = end.closeEnd;
-      continue;
-    }
     const isSource = attrs.has('data-file-id') || attrs.has('data-item-id');
     // A button in a heading holds the heading's words; any other one is a control such as a filter.
     const isControl =
@@ -528,11 +530,19 @@ function extractSections(
     } else if (!splitByAttr && tagName === 'h2' && headingEnd < 0) {
       const end = skip(tag);
       if (end) {
-        closeSection();
-        title = null;
+        flush();
+        prefix = '';
         headingEnd = end.contentEnd;
         continue;
       }
+    }
+
+    if (attrs.has('data-pharos-impulse')) {
+      // Its own close tag may end a section, so it is still read.
+      const end = skip(tag);
+      block('[video walkthrough, not included]');
+      if (end) i = end.contentEnd;
+      continue;
     }
 
     for (const attr of DATA_FIGURE_ATTRS) {
@@ -609,6 +619,7 @@ function extractSections(
         const ref = attrs.get('data-file-id') ?? attrs.get('data-item-id');
         const end = skip(tag);
         const label = end ? visibleText(html.slice(i, end.contentEnd)) : '';
+        if (headingEnd >= 0) inline.push(label);
         put(` [${label || 'source'}](${ref}) `);
         if (end) i = end.contentEnd;
         continue;

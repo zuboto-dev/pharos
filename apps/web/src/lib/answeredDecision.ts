@@ -11,11 +11,14 @@ export const AUTO_RESOLVER = 'pharos';
 
 export function answeredDecisionFor(
   target: { kind: 'item' | 'document' | 'decision'; id: string },
-  comment: { body: string; resolvedAt?: string; resolvedBy?: string },
+  comment: { body: string; decisionId?: string; resolvedAt?: string; resolvedBy?: string },
   decisions: readonly Decision[],
 ): Decision | undefined {
   if (comment.resolvedBy !== AUTO_RESOLVER || !comment.resolvedAt) return undefined;
   const answered = decisions.filter((d) => d.status !== 'open');
+  if (comment.decisionId) {
+    return answered.find((d) => d.id === comment.decisionId);
+  }
   const points = (d: Decision) => {
     if (target.kind === 'decision') return d.id === target.id;
     const title = d.title.trim();

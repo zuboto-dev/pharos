@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { Send, X } from 'lucide-react';
 import type { Decision, DecisionOption } from '@pharos/schema';
 import { useWorkspace } from '../state/workspace';
@@ -97,7 +98,33 @@ export function ChoiceNoteBox({
   );
 }
 
-/** The thread a decision's comments live in: its report's thread when it has a report, else its own. */
+/**
+ * Merges comments from a report and one or more linked decisions into a single chronological
+ * thread, deduplicated by id while preserving relative order for equal timestamps.
+ */
+export function mergeThreadComments(
+  ...lists: ReadonlyArray<readonly ThreadEntry[] | undefined>
+): ThreadEntry[] {
+  const seen = new Set<string>();
+  const merged: ThreadEntry[] = [];
+  for (const list of lists) {
+    if (!list) continue;
+    for (const c of list) {
+      if (seen.has(c.id)) continue;
+      seen.add(c.id);
+      merged.push(c);
+    }
+  }
+  return merged.sort((a, b) =>
+    a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0,
+  );
+}
+
+/**
+ * The thread a decision's comments live in: its report's thread when it has a report, else its own.
+ * Always merges comments stored directly on the decision (for example agent notes posted against
+ * `decisionId` over MCP) so they are visible and clearable in the UI.
+ */
 export function useDecisionThread(decision: Decision): {
   target: CommentTarget & { kind: 'document' | 'decision' };
   comments: readonly ThreadEntry[];
@@ -105,14 +132,21 @@ export function useDecisionThread(decision: Decision): {
 } {
   const { getDocument } = useWorkspace();
   const report = decision.documentId ? getDocument(decision.documentId) : undefined;
+  const comments = useMemo(
+    () =>
+      report
+        ? mergeThreadComments(report.comments, decision.comments)
+        : (decision.comments ?? []),
+    [report, decision.comments],
+  );
   if (report) {
     return {
       target: { kind: 'document', id: report.id },
-      comments: report.comments ?? [],
+      comments,
       reportTitle: report.title,
     };
   }
-  return { target: { kind: 'decision', id: decision.id }, comments: decision.comments ?? [] };
+  return { target: { kind: 'decision', id: decision.id }, comments };
 }
 
 /** The decision panel's comments: the one comment thread, shared with the report when there is one. */

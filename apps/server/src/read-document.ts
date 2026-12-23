@@ -20,10 +20,15 @@ const MAX_LISTED_SECTIONS = 60;
 const MAX_LISTED_TITLE_CHARS = 120;
 const MAX_META_TEXT_CHARS = 600;
 const MAX_LISTED_SOURCES = 20;
+const MAX_SOURCE_ID_CHARS = 2_000;
 
 export type ReadDocumentStore = Pick<
   PharosStorePort,
-  'getDocument' | 'getDocumentHtml' | 'getWorkspace' | 'getStoredFileContent' | 'getStoredFileDescriptor'
+  | 'getDocument'
+  | 'getDocumentHtml'
+  | 'getWorkspace'
+  | 'getStoredFileContent'
+  | 'getStoredFileDescriptor'
 >;
 
 export interface ReadDocumentResult {
@@ -68,6 +73,21 @@ function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, findPageEnd(text, 0, max))}…` : text;
 }
 
+/** IDs are useless when cut, so a long list ends early instead; the full count is still sent. */
+function listSources(ids: string[]): Record<string, unknown> {
+  const shown: string[] = [];
+  let left = MAX_SOURCE_ID_CHARS;
+  for (const id of ids.slice(0, MAX_LISTED_SOURCES)) {
+    left -= id.length;
+    if (left < 0) break;
+    shown.push(id);
+  }
+  return {
+    ...(shown.length > 0 ? { sourceFileIds: shown } : {}),
+    ...(shown.length < ids.length ? { sourceFileCount: ids.length } : {}),
+  };
+}
+
 async function loadReport(store: ReadDocumentStore, documentId: string): Promise<LoadedSource> {
   // Adapters without getDocument still have the record (archive state, saved answers) in the workspace.
   const doc = store.getDocument
@@ -95,12 +115,7 @@ async function loadReport(store: ReadDocumentStore, documentId: string): Promise
       projectId: doc.projectId,
       certainty: doc.certainty,
       takeaway: clip(doc.takeaway, MAX_META_TEXT_CHARS),
-      ...(doc.sourceFileIds.length > 0
-        ? { sourceFileIds: doc.sourceFileIds.slice(0, MAX_LISTED_SOURCES) }
-        : {}),
-      ...(doc.sourceFileIds.length > MAX_LISTED_SOURCES
-        ? { sourceFileCount: doc.sourceFileIds.length }
-        : {}),
+      ...listSources(doc.sourceFileIds),
     },
     sections: extractReportSections(
       doc.html || (await store.getDocumentHtml(documentId)).html,
@@ -143,7 +158,11 @@ async function loadFile(store: ReadDocumentStore, fileId: string): Promise<Loade
   const isHtml = /^text\/html\b/i.test(rawMimeType ?? '') || ext === '.html' || ext === '.htm';
   const isMarkdown = ext === '.md' || ext === '.markdown' || /^text\/markdown\b/i.test(mimeType);
   return {
-    meta: { fileId: file.id, name: clip(file.name, MAX_LISTED_TITLE_CHARS), updatedAt: file.updatedAt },
+    meta: {
+      fileId: file.id,
+      name: clip(file.name, MAX_LISTED_TITLE_CHARS),
+      updatedAt: file.updatedAt,
+    },
     intro: { projectId: file.projectId, summary: clip(file.summary, MAX_META_TEXT_CHARS) },
     sections: isHtml
       ? extractReportSections(text)

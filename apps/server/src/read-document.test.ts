@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { computeReportRevisionDiff } from '@pharos/schema';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PharosStore } from './db.js';
 import { extractReportSections, findPageEnd, splitMarkdownSections } from './document-text.js';
@@ -161,7 +162,9 @@ describe('agrees with the report viewer', () => {
 
   it('finds data-section however the attribute is written, and ignores it inside navigation', () => {
     const titles = (html: string) => extractReportSections(html).map((s) => s.title);
-    expect(titles('<section data-section = "Revenue"><h2>Q4</h2>42</section>')).toEqual(['Revenue']);
+    expect(titles('<section data-section = "Revenue"><h2>Q4</h2>42</section>')).toEqual([
+      'Revenue',
+    ]);
     expect(titles('<nav><a data-section="x">x</a></nav><h2>Costs</h2><p>9</p>')).toEqual(['Costs']);
   });
 
@@ -202,12 +205,90 @@ describe('agrees with the report viewer', () => {
       { title: 'Costs (continued)', text: 'Total' },
       { title: null, text: 'Copyright' },
     ]);
-    expect(plain('<h2 data-section="A">A</h2><p>one</p><h2 data-section="B">B</h2><p>two</p>')).toBe(
-      '## A\none\n## B\ntwo',
+    expect(
+      plain('<h2 data-section="A">A</h2><p>one</p><h2 data-section="B">B</h2><p>two</p>'),
+    ).toBe('## A\none\n## B\ntwo');
+  });
+
+  it('puts every text in the section where the report viewer puts it', () => {
+    // A fixed pseudo-random sequence of nested, sibling, hidden and unclosed elements.
+    let seed = 7;
+    const pick = (n: number) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      const t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      return ((t ^ (t >>> 14)) >>> 0) % n;
+    };
+    const tags = ['section', 'div', 'p', 'td', 'h2', 'h3', 'span', 'li', 'button', 'svg'];
+    let checked = 0;
+    for (let round = 0; round < 400; round++) {
+      let n = 0;
+      const build = (depth: number): string =>
+        Array.from({ length: 1 + pick(3) }, () => {
+          const tag = tags[pick(tags.length)]!;
+          const named = pick(2) ? ` data-section="S${n++}"` : '';
+          if (tag === 'svg') return `<svg${named}><text>g</text></svg>`;
+          if (tag === 'button') return `<button data-file-id="f"${named}>src</button>`;
+          // Closed on purpose: after an unclosed hidden element the reader keeps the text.
+          if (!pick(12)) return `<${tag}${named} hidden><b>w${n++}w</b></${tag}>`;
+          const inner = depth > 0 && !/^h/.test(tag) ? build(depth - 1) : '';
+          const close = pick(12) ? `</${tag}>` : '';
+          return `<${tag}${named}><b>w${n++}w</b>${inner}${close}<p>w${n++}w</p>`;
+        }).join('');
+      const html = `<main>${build(2)}</main>`;
+      if (!html.includes('data-section')) continue;
+      for (const section of extractReportSections(html)) {
+        const ours = section.title?.replace(' (continued)', '') ?? null;
+        for (const word of section.text.match(/w\d+w/g) ?? []) {
+          const diff = computeReportRevisionDiff(html, html.replace(word, 'changed'), {
+            fromRevision: 1,
+            toRevision: 2,
+          });
+          const theirs = diff.sections.map((x) => x.title);
+          expect(ours === null ? diff.introChanged : theirs.includes(ours), `${word} ${html}`).toBe(
+            true,
+          );
+          checked++;
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(1000);
+  });
+
+  it('keeps an accordion heading as the section title', () => {
+    expect(plain('<h2><button aria-expanded="true">Costs</button></h2><p>Fee</p>')).toBe(
+      '## Costs\nFee',
+    );
+    expect(plain('<h3><button>More</button></h3><button>Filter</button><p>x</p>')).toBe(
+      '### More\nx',
+    );
+    expect(plain('<h2>Budget (continued)</h2><h2>Costs</h2>9')).toBe(
+      '## Budget (continued)\n\n## Costs\n9',
     );
   });
 
+  it('never shows inputs or graphic labels the reader cannot see', () => {
+    expect(plain('<p>a<input type="hidden" data-field="key" value="internal"></p>')).toBe('a');
+    const svg =
+      '<svg><g display="none"><text>Draft</text></g><text visibility="hidden">Old</text><text>Final</text></svg>';
+    expect(plain(svg)).toBe('[graphic] Final');
+    expect(plain('<div hidden><textarea>Type </div> here</textarea>draft</div>final')).toBe(
+      'final',
+    );
+  });
+
+  it('applies saved answers only where the viewer does, without losing their characters', () => {
+    const saved = { q1: { value: '99' }, n: { value: '7' } };
+    expect(plain('<input data-field=" q1 " value="old">', saved)).toBe('{ q1 : old}');
+    expect(plain('<input type="number" data-field="n" value="1">', saved)).toBe('{n: 1}');
+    const area = '<textarea data-field="q1"></textarea>';
+    expect(plain(area, { q1: { value: '  one\n    two\n' } })).toBe('{q1:   one\\n    two\\n}');
+    expect(plain(area, { q1: { value: 'Sam\\nLee' } })).toBe('{q1: Sam\\\\nLee}');
+  });
+
   it('includes a board kept in the document head once', () => {
+    const settings = '<script type="application/json" id="pharos-board-settings">{"a":1}</script>';
+    const real = '<script type="application/json" id="pharos-board">{"nodes":[]}</script>';
+    expect(plain(settings + real)).toBe('[board data] {"nodes":[]}');
     const board = '<script type="application/pharos-board+json">{"nodes": []}</script>';
     const once = '[board data] {"nodes":[]}';
     expect(plain(`<head>${board}</head><body><h1>Map</h1></body>`)).toBe(`${once}\n# Map`);
@@ -215,7 +296,8 @@ describe('agrees with the report viewer', () => {
   });
 
   it('closes Markdown fences only on a bare fence line, and keeps a first indent', () => {
-    const md = '## Script\n~~~txt\n~~~ more\n# Not a heading\n~~~\n## Next\n    npm test\n    npm run x';
+    const md =
+      '## Script\n~~~txt\n~~~ more\n# Not a heading\n~~~\n## Next\n    npm test\n    npm run x';
     expect(splitMarkdownSections(md)).toEqual([
       { title: 'Script', text: '~~~txt\n~~~ more\n# Not a heading\n~~~' },
       { title: 'Next', text: '    npm test\n    npm run x' },
@@ -359,7 +441,9 @@ describe('read_document over MCP', () => {
   });
 
   it('uses saved answers and hides archived reports on adapters without getDocument', async () => {
-    publish('<main><input type="checkbox" data-field="go" checked></main>', { fieldValues: { go: false } });
+    publish('<main><input type="checkbox" data-field="go" checked></main>', {
+      fieldValues: { go: false },
+    });
     const adapter = {
       getWorkspace: (o: object) => store.getWorkspace(o),
       getDocumentHtml: (id: string) => store.getDocumentHtml(id),

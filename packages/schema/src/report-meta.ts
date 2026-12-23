@@ -400,7 +400,7 @@ export function extractReportSectionTitles(html: string): string[] {
   return fromDataSection.length > 0 ? fromDataSection : fromH2;
 }
 
-function isBoardScriptTag(attrs: Map<string, string>): boolean {
+export function isBoardScriptTag(attrs: Map<string, string>): boolean {
   const type = attrs.get('type')?.trim().toLowerCase();
   if (type === 'application/pharos-board+json') return true;
   const id = attrs.get('id')?.trim();

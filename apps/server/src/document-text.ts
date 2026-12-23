@@ -2,6 +2,8 @@ import {
   decodeHtmlEntities,
   extractBoardBlockFromHtml,
   findRawTextClose,
+  isBoardScriptTag,
+  isValidDocumentFieldKey,
   parseOpenTag,
   type ParsedOpenTag,
 } from '@pharos/schema';
@@ -80,12 +82,6 @@ const VOID_TAGS = new Set([
   'wbr',
 ]);
 
-/** A data-section on one of these holds the whole section; on a heading it only starts one. */
-const CONTAINER_TAGS = new Set([
-  ...['article', 'aside', 'blockquote', 'body', 'details', 'div', 'dl', 'fieldset', 'figure'],
-  ...['footer', 'form', 'header', 'li', 'main', 'ol', 'section', 'table', 'tbody', 'tr', 'ul'],
-]);
-
 /** Elements whose content is never shown to a reader. */
 const SKIPPED_TAGS = new Set(['head', 'nav', 'noscript', 'template']);
 
@@ -104,7 +100,12 @@ const DATA_FIGURE_ATTRS = [
   'data-pharos-motion',
 ] as const;
 
+/** Inputs whose value is not shown to a reader as text. */
+const SILENT_INPUTS = new Set(['button', 'file', 'hidden', 'image', 'password', 'reset', 'submit']);
+
 const MAX_GRAPHIC_LABEL_CHARS = 600;
+/** A title is repeated each time its section continues, so the repeats are cut short. */
+const MAX_CONTINUED_TITLE_CHARS = 120;
 /** Deeper list levels keep this indent, so output cannot outgrow the HTML it came from. */
 const MAX_LIST_INDENT = 8;
 /** Mark a cell border and a kept space until a line is written. Unicode noncharacters: never text. */
@@ -116,8 +117,11 @@ const MAX_UNCLOSED_PER_TAG = 3;
 /** Total skip-ahead work allowed, as a multiple of the document length. Keeps extraction linear. */
 const SKIP_BUDGET_FACTOR = 4;
 
-function isHidden(attrs: Map<string, string>): boolean {
+function isHidden(attrs: Map<string, string>, inGraphic = false): boolean {
   if (attrs.has('hidden')) return true;
+  // Inside SVG these are plain attributes; on HTML elements they do nothing.
+  if (inGraphic && /^\s*none\s*$/i.test(attrs.get('display') ?? '')) return true;
+  if (inGraphic && /^\s*hidden\s*$/i.test(attrs.get('visibility') ?? '')) return true;
   if (attrs.get('aria-hidden')?.trim().toLowerCase() === 'true') return true;
   const style = attrs.get('style');
   return Boolean(
@@ -140,8 +144,12 @@ function sameTitle(a: string, b: string): boolean {
 }
 
 /** Names what follows a nested section, so it stays findable and never doubles its parent. */
-function continued(title: string | null): string | null {
-  return title === null || title.endsWith(' (continued)') ? title : `${title} (continued)`;
+function continued(title: string): string {
+  const cut = title.length > MAX_CONTINUED_TITLE_CHARS;
+  const short = cut
+    ? `${title.slice(0, findPageEnd(title, 0, MAX_CONTINUED_TITLE_CHARS))}…`
+    : title;
+  return `${short} (continued)`;
 }
 
 /** Keeps only link targets an agent can follow: web links and Pharos document or file IDs. */
@@ -169,6 +177,10 @@ function findElementEnd(
   tagName: string,
   limit: number,
 ): { contentEnd: number; closeEnd: number } | null {
+  if (tagName === 'textarea') {
+    const end = findRawTextClose(html, fromIdx, tagName);
+    return end.contentEnd < limit ? end : null;
+  }
   let depth = 1;
   let malformed = 0;
   let i = fromIdx;
@@ -203,7 +215,7 @@ function findElementEnd(
       continue;
     }
     i = tag.endIndex;
-    if (tag.tagName === 'script' || tag.tagName === 'style') {
+    if (tag.tagName === 'script' || tag.tagName === 'style' || tag.tagName === 'textarea') {
       if (!tag.selfClosing) i = findRawTextClose(html, i, tag.tagName).closeEnd;
     } else if (tag.tagName === tagName && !tag.selfClosing) {
       depth++;
@@ -214,7 +226,7 @@ function findElementEnd(
 
 /** Visible words of a small fragment, such as a button or a graphic, without its hidden parts. */
 function visibleText(fragment: string): string {
-  if (!/hidden|display\s*:/i.test(fragment)) return squash(extractVisibleTextFromHtml(fragment));
+  if (!/hidden|display/i.test(fragment)) return squash(extractVisibleTextFromHtml(fragment));
   const kept: string[] = [];
   let budget = fragment.length * SKIP_BUDGET_FACTOR;
   let from = 0;
@@ -228,7 +240,7 @@ function visibleText(fragment: string): string {
       continue;
     }
     i = tag.endIndex;
-    if (tag.selfClosing || VOID_TAGS.has(tag.tagName) || !isHidden(tag.attrs)) continue;
+    if (tag.selfClosing || VOID_TAGS.has(tag.tagName) || !isHidden(tag.attrs, true)) continue;
     const end = findElementEnd(fragment, i, tag.tagName, fragment.length);
     budget -= (end?.closeEnd ?? fragment.length) - i;
     if (!end) continue;
@@ -240,19 +252,23 @@ function visibleText(fragment: string): string {
 }
 
 function fieldName(attrs: Map<string, string>): string {
-  return decodeHtmlEntities(attrs.get('data-field') ?? '').trim();
+  return decodeHtmlEntities(attrs.get('data-field') ?? '');
 }
 
 function savedValue(fields: SavedFieldValues, name: string): string | boolean | undefined {
-  return Object.hasOwn(fields, name) ? fields[name]!.value : undefined;
+  // The viewer ignores fields with an invalid name, so a near match must not borrow an answer.
+  return isValidDocumentFieldKey(name) && Object.hasOwn(fields, name)
+    ? fields[name]!.value
+    : undefined;
 }
 
 /** Follows the report viewer: a saved value of the wrong type leaves the HTML default in place. */
 function renderInput(attrs: Map<string, string>, fields: SavedFieldValues): string {
   const name = fieldName(attrs);
-  if (!name) return '';
-  const saved = savedValue(fields, name);
-  const type = attrs.get('type')?.trim().toLowerCase();
+  const type = (attrs.get('type') || 'text').toLowerCase();
+  if (!name.trim() || SILENT_INPUTS.has(type)) return '';
+  // Only these four kinds can be saved in Pharos.
+  const saved = /^(?:text|date|checkbox|radio)$/.test(type) ? savedValue(fields, name) : undefined;
   if (type === 'checkbox') {
     const on = typeof saved === 'boolean' ? saved : attrs.has('checked');
     return `[${on ? 'x' : ' '}] {${name}} `;
@@ -265,13 +281,13 @@ function renderInput(attrs: Map<string, string>, fields: SavedFieldValues): stri
   return renderValue(name, saved, decodeHtmlEntities(attrs.get('value') ?? ''));
 }
 
-/** One line per answer: line breaks inside it are written as \n, and its spaces are kept. */
+/** One line per answer: a line break in it is written as \n and a backslash as \\; spaces are kept. */
 function renderValue(name: string, saved: string | boolean | undefined, initial: string): string {
-  const text = (typeof saved === 'string' ? saved : initial)
-    .trim()
+  const text = (typeof saved === 'string' ? saved : initial.trim())
+    .replaceAll('\\', '\\\\')
     .replace(/\r\n?|\n/g, '\\n')
     .replace(/\s/g, KEPT_SPACE);
-  return ` {${name}: ${text === '' ? '(empty)' : text}} `;
+  return ` {${name}: ${/^\uFDD1*$/.test(text) ? '(empty)' : text}} `;
 }
 
 /**
@@ -294,14 +310,21 @@ function extractSections(
   const len = html.length;
   const sections: TextSection[] = [];
   let sawSection = false;
-  /** Open data-section elements, so content after one closes is not counted as part of it. */
-  const open: Array<{ tagName: string; nested: number; outer: string | null }> = [];
+  /**
+   * The viewer's rule (report-diff.ts): data-section on a heading runs until the next section, and
+   * on any other element until that element closes. `holders` finds the element a close tag ends.
+   */
+  type Holder = { title: string; nested: number; closed: boolean };
+  const open: Holder[] = [];
+  const holders = new Map<string, Holder[]>();
+  let headingAnchored = false;
   /** Where the h2 being read as a section title ends, or -1. Its form fields go to the body. */
   let headingEnd = -1;
   let headingFields: string[] = [];
   let boardSeen = false;
 
   let title: string | null = null;
+  let isContinued = false;
   let lines: string[] = [];
   let inline: string[] = [];
   let prefix = '';
@@ -318,7 +341,7 @@ function extractSections(
   const closeSection = () => {
     flush();
     const text = lines.join('\n').trim();
-    if (text || (title && !title.endsWith(' (continued)'))) sections.push({ title, text });
+    if (text || (title && !isContinued)) sections.push({ title, text });
     lines = [];
   };
   const flush = () => {
@@ -415,11 +438,18 @@ function extractSections(
         if (name === 'ul' || name === 'ol') listCounters.pop();
         if (name === 'figure') figureKind = null;
       }
-      const at = open.findLastIndex((o) => o.tagName === name);
-      if (at >= 0 && open[at]!.nested-- === 0) {
-        closeSection();
-        title = open[at]!.outer;
-        open.length = at;
+      const holder = holders.get(name)?.at(-1);
+      if (holder && holder.nested-- === 0) {
+        holders.get(name)!.pop();
+        holder.closed = true;
+        const wasInside = open.at(-1) === holder;
+        while (open.at(-1)?.closed) open.pop();
+        if (wasInside && !headingAnchored) {
+          closeSection();
+          const outer = open.at(-1);
+          title = outer ? continued(outer.title) : null;
+          isContinued = true;
+        }
       }
       continue;
     }
@@ -441,7 +471,7 @@ function extractSections(
       const end = tag.selfClosing
         ? { contentEnd: i, closeEnd: i }
         : findRawTextClose(html, i, tagName);
-      const isBoard = /pharos-board/i.test(`${attrs.get('type') ?? ''} ${attrs.get('id') ?? ''}`);
+      const isBoard = isBoardScriptTag(attrs);
       if (tagName === 'script' && isDataScript(attrs) && (figureKind || (isBoard && !boardSeen))) {
         if (!figureKind) boardSeen = true;
         block(`[${figureKind ?? 'board'} data] ${compactJson(html.slice(i, end.contentEnd))}`);
@@ -457,9 +487,11 @@ function extractSections(
       if (end) i = end.closeEnd;
       continue;
     }
-    const isFilterButton =
-      tagName === 'button' && !attrs.has('data-file-id') && !attrs.has('data-item-id');
-    if (SKIPPED_TAGS.has(tagName) || isHidden(attrs) || isFilterButton) {
+    const isSource = attrs.has('data-file-id') || attrs.has('data-item-id');
+    // A button in a heading holds the heading's words; any other one is a control such as a filter.
+    const isControl =
+      tagName === 'button' && !isSource && headingEnd < 0 && !prefix.startsWith('#');
+    if (SKIPPED_TAGS.has(tagName) || isHidden(attrs, tagName === 'svg') || isControl) {
       const end = skip(tag);
       if (end && tagName === 'head' && !boardSeen) {
         const board = extractBoardBlockFromHtml(html.slice(i, end.contentEnd));
@@ -473,17 +505,26 @@ function extractSections(
     }
 
     const isSection = splitByAttr && Boolean(squash(attrs.get('data-section') ?? ''));
-    if (!tag.selfClosing && !(isSection && CONTAINER_TAGS.has(tagName))) {
-      const holder = open.findLast((o) => o.tagName === tagName);
+    const isVoid = tag.selfClosing || VOID_TAGS.has(tagName);
+    const isHolder = isSection && !HEADING_PREFIX[tagName];
+    if (!isVoid && !isHolder) {
+      const holder = holders.get(tagName)?.at(-1);
       if (holder) holder.nested++;
     }
     if (isSection) {
       closeSection();
       sawSection = true;
-      if (CONTAINER_TAGS.has(tagName) && !tag.selfClosing) {
-        open.push({ tagName, nested: 0, outer: continued(title) });
-      }
       title = squash(attrs.get('data-section')!);
+      isContinued = false;
+      headingAnchored = !isHolder;
+      if (isHolder) {
+        const holder = { title, nested: 0, closed: false };
+        open.push(holder);
+        if (!isVoid) {
+          if (!holders.has(tagName)) holders.set(tagName, []);
+          holders.get(tagName)!.push(holder);
+        }
+      }
     } else if (!splitByAttr && tagName === 'h2' && headingEnd < 0) {
       const end = skip(tag);
       if (end) {
@@ -520,7 +561,8 @@ function extractSections(
           const cut = all.length > MAX_GRAPHIC_LABEL_CHARS;
           block(`[graphic] ${cut ? `${all.slice(0, MAX_GRAPHIC_LABEL_CHARS)}…` : all}`);
         }
-        if (end) i = end.closeEnd;
+        // Here and below, stop before the close tag: it may end a section.
+        if (end) i = end.contentEnd;
         continue;
       }
       case 'img': {
@@ -534,7 +576,7 @@ function extractSections(
         const label = squash(attrs.get('aria-label') ?? attrs.get('title') ?? '');
         put(` [${tagName}${label ? `: ${label}` : ''}] `);
         const end = skip(tag);
-        if (end) i = end.closeEnd;
+        if (end) i = end.contentEnd;
         continue;
       }
       case 'input':
@@ -544,15 +586,15 @@ function extractSections(
         const end = findRawTextClose(html, i, 'textarea');
         const name = fieldName(attrs);
         const initial = decodeHtmlEntities(html.slice(i, end.contentEnd));
-        if (name) put(renderValue(name, savedValue(fields, name), initial));
-        i = end.closeEnd;
+        if (name.trim()) put(renderValue(name, savedValue(fields, name), initial));
+        i = end.contentEnd;
         continue;
       }
       case 'select': {
         const end = skip(tag);
         const name = fieldName(attrs);
-        if (name) put(renderValue(name, savedValue(fields, name), ''));
-        if (end) i = end.closeEnd;
+        if (name.trim()) put(renderValue(name, savedValue(fields, name), ''));
+        if (end) i = end.contentEnd;
         continue;
       }
       case 'a': {
@@ -563,11 +605,12 @@ function extractSections(
         continue;
       }
       case 'button': {
+        if (!isSource) break;
         const ref = attrs.get('data-file-id') ?? attrs.get('data-item-id');
         const end = skip(tag);
         const label = end ? visibleText(html.slice(i, end.contentEnd)) : '';
         put(` [${label || 'source'}](${ref}) `);
-        if (end) i = end.closeEnd;
+        if (end) i = end.contentEnd;
         continue;
       }
       default:
@@ -626,14 +669,15 @@ export function splitMarkdownSections(text: string): TextSection[] {
     lines = [];
   };
   for (const line of text.split('\n')) {
-    const found = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    const found = /^ {0,3}(`{3,}|~{3,})/.exec(line);
     if (found) {
-      const [, mark, rest] = found as unknown as [string, string, string];
+      const mark = found[1]!;
+      const rest = line.slice(found[0].length);
       // A closing fence stands alone; an opening ``` line cannot have another ` after it.
       if (!fence) fence = mark[0] === '`' && rest.includes('`') ? null : mark;
       else if (mark[0] === fence[0] && mark.length >= fence.length && !rest.trim()) fence = null;
     }
-    const heading = fence ? null : /^#{1,2}[ \t]+(\S.*)$/.exec(line);
+    const heading = fence ? null : /^#{1,2}[ \t]+(\S.*)$/s.exec(line);
     if (heading) {
       close();
       title = stripClosingHashes(heading[1]!);

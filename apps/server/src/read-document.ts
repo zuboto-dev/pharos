@@ -16,6 +16,8 @@ export const DEFAULT_READ_CHARS = 12_000;
 /** Larger text files are refused before their bytes are loaded. */
 export const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_LISTED_SECTIONS = 60;
+/** Titles are repeated outside the paged text, so long ones are cut to keep responses small. */
+const MAX_LISTED_TITLE_CHARS = 120;
 
 export type ReadDocumentStore = Pick<
   PharosStorePort,
@@ -141,8 +143,17 @@ function sectionName(section: TextSection): string {
   return section.title ?? '(start)';
 }
 
+function sectionLabel(section: TextSection): string {
+  const name = sectionName(section);
+  return name.length > MAX_LISTED_TITLE_CHARS
+    ? `${name.slice(0, findPageEnd(name, 0, MAX_LISTED_TITLE_CHARS))}…`
+    : name;
+}
+
 function listSections(sections: TextSection[]): string {
-  const shown = sections.slice(0, MAX_LISTED_SECTIONS).map((s, i) => `${i + 1}. ${sectionName(s)}`);
+  const shown = sections
+    .slice(0, MAX_LISTED_SECTIONS)
+    .map((s, i) => `${i + 1}. ${sectionLabel(s)}`);
   const more = sections.length - shown.length;
   return `${shown.join('; ')}${more > 0 ? `; and ${more} more` : ''}`;
 }
@@ -207,7 +218,7 @@ export async function readDocument(
       ? {
           outline: sections
             .slice(0, MAX_LISTED_SECTIONS)
-            .map((s, i) => `${i + 1}. ${sectionName(s)} (${renderSection(s).length})`),
+            .map((s, i) => `${i + 1}. ${sectionLabel(s)} (${renderSection(s).length})`),
           ...(sections.length > MAX_LISTED_SECTIONS ? { sectionCount: sections.length } : {}),
         }
       : {};
@@ -217,7 +228,7 @@ export async function readDocument(
       ...source.meta,
       ...(cursor ? {} : source.intro),
       ...(sectionNo > 0
-        ? { section: `${sectionNo}. ${sectionName(sections[sectionNo - 1]!)}` }
+        ? { section: `${sectionNo}. ${sectionLabel(sections[sectionNo - 1]!)}` }
         : {}),
       totalChars: full.length,
       ...(partial || start > 0 ? { range: [start, end] } : {}),

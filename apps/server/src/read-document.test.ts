@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PharosStore } from './db.js';
 import { extractReportSections, findPageEnd, splitMarkdownSections } from './document-text.js';
 import { createPharosMcpServer } from './mcp.js';
+import { readDocument, type ReadDocumentStore } from './read-document.js';
 
 const EXAMPLES = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -82,6 +83,15 @@ describe('report text extraction', () => {
     expect(plain('<section data-section="S"><p>Body')).toBe('## S\nBody');
   });
 
+  it('keeps hiding content after many hidden void elements', () => {
+    const voids = '<img aria-hidden="true"><input hidden><br hidden><hr hidden>'.repeat(4);
+    const text = plain(
+      `${voids}${'<p>Filler</p>'.repeat(200)}<div hidden>Secret</div><button>Filter</button><p>End</p>`,
+    );
+    expect(text).toContain('End');
+    expect(text).not.toMatch(/Secret|Filter/);
+  });
+
   it('stays fast on hostile input', () => {
     const inputs = [
       '<p hidden>'.repeat(150_000),
@@ -92,6 +102,7 @@ describe('report text extraction', () => {
       '<div style="display:none"><!--'.repeat(50_000),
       `<button>${'<a b="'.repeat(250_000)}</button>`,
       `<svg>${'<text a="'.repeat(160_000)}</svg>`,
+      `<pre>${' '.repeat(1_400_000)}x</pre>`,
     ];
     for (const html of inputs) {
       const started = performance.now();
@@ -118,6 +129,17 @@ describe('text helpers', () => {
     const out = splitMarkdownSections('intro\n# One\na\n```sh\n# not a heading\n```\n## Two ##\nb');
     expect(out.map((s) => s.title)).toEqual([null, 'One', 'Two']);
     expect(out[1]!.text).toContain('# not a heading');
+  });
+
+  it('strips closing hashes only when they are separated from the title', () => {
+    const titles = splitMarkdownSections('# A ##  \n# C#\n# #\n## D # e').map((s) => s.title);
+    expect(titles).toEqual(['A', 'C#', '#', 'D # e']);
+  });
+
+  it('stays fast on long blank runs in a Markdown heading', () => {
+    const started = performance.now();
+    splitMarkdownSections(`# a${' '.repeat(4_000_000)}b`);
+    expect(performance.now() - started).toBeLessThan(3_000);
   });
 
   it('never splits a surrogate pair and always advances', () => {
@@ -232,6 +254,25 @@ describe('read_document over MCP', () => {
     expect(more.text).not.toContain('Unpack');
     expect((await read({ documentId: 'doc_r', section: 'pack' })).meta.section).toBe('2. Pack');
     expect((await read({ documentId: 'doc_r', section: 'nope' })).error).toContain('3. Ship');
+  });
+
+  it('keeps the header small when section titles are huge', async () => {
+    const html = Array.from(
+      { length: 40 },
+      (_, i) => `<section data-section="${i} ${'L'.repeat(5_000)}"><p>x</p></section>`,
+    ).join('');
+    const store = { getDocumentHtml: async () => ({ title: 'T', html, projectId: 'p' }) };
+    const read = (section?: string) =>
+      readDocument(store as unknown as ReadDocumentStore, {
+        documentId: 'd',
+        maxChars: 1_000,
+        ...(section ? { section } : {}),
+      });
+    const { meta, text } = await read();
+    expect(text.length).toBeLessThanOrEqual(1_000);
+    expect(JSON.stringify(meta).length).toBeLessThan(8_000);
+    const error = await read('missing').catch((e: Error) => e);
+    expect((error as Error).message.length).toBeLessThan(8_000);
   });
 
   it('refuses a cursor after the content changed, and a made-up cursor', async () => {

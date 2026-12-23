@@ -62,6 +62,23 @@ const BLOCK_TAGS = new Set([
 
 const TABLE_TAGS = new Set(['caption', 'table', 'tbody', 'tfoot', 'thead', 'tr']);
 
+/** Elements that never have content or a close tag, so there is nothing to skip past. */
+const VOID_TAGS = new Set([
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'source',
+  'track',
+  'wbr',
+]);
+
 /** Elements whose content is never shown to a reader. */
 const SKIPPED_TAGS = new Set(['head', 'nav', 'noscript', 'template']);
 
@@ -234,7 +251,7 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
   const flush = () => {
     const raw = inline.join('');
     inline = [];
-    const text = preDepth > 0 ? raw.replace(/\s+$/, '') : raw.replace(/\s+/g, ' ').trim();
+    const text = preDepth > 0 ? raw.trimEnd() : raw.replace(/\s+/g, ' ').trim();
     if (!text || text === '|') return;
     // The section title usually repeats as its first heading; print it once.
     if (prefix.startsWith('#') && title && lines.length === 0 && sameTitle(text, title)) return;
@@ -246,7 +263,7 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
     lines.push(text);
   };
   const skip = (tag: ParsedOpenTag): { contentEnd: number; closeEnd: number } | null => {
-    if (tag.selfClosing || skipBudget <= 0) return null;
+    if (tag.selfClosing || VOID_TAGS.has(tag.tagName) || skipBudget <= 0) return null;
     // One unclosed element means its later siblings are almost surely unclosed too.
     if ((unclosed.get(tag.tagName) ?? 0) >= MAX_UNCLOSED_PER_TAG) return null;
     const limit = Math.min(len, tag.endIndex + skipBudget);
@@ -468,6 +485,15 @@ export function extractReportSections(html: string, fields: SavedFieldValues = {
   return sections;
 }
 
+/** Drops a closing `##` run. Index-based: an end-anchored regex is quadratic on long blank runs. */
+function stripClosingHashes(heading: string): string {
+  const text = heading.trimEnd();
+  let end = text.length;
+  while (end > 0 && text[end - 1] === '#') end--;
+  const closed = end < text.length && (text[end - 1] === ' ' || text[end - 1] === '\t');
+  return closed ? text.slice(0, end).trimEnd() : text;
+}
+
 /** Splits Markdown at level 1 and 2 headings, ignoring `#` lines inside code fences. */
 export function splitMarkdownSections(text: string): TextSection[] {
   const sections: TextSection[] = [];
@@ -488,7 +514,7 @@ export function splitMarkdownSections(text: string): TextSection[] {
     const heading = fence ? null : /^#{1,2}[ \t]+(\S.*)$/.exec(line);
     if (heading) {
       close();
-      title = heading[1]!.replace(/[ \t]+#+[ \t]*$/, '').trim();
+      title = stripClosingHashes(heading[1]!);
     } else {
       lines.push(line);
     }
